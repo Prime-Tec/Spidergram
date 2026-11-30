@@ -33,7 +33,6 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.zip.GZIPOutputStream;
 
 /**
  * Encrypted attachments.
@@ -170,7 +169,7 @@ public final class SpiderMedia {
                     d.plainSize = data.readInt64(true);
                     d.cipherSize = data.readInt64(true);
                     if (d.fileKey == null || d.fileKey.length != SpiderFile.KEY_BYTES || d.plainSize < 0
-                            || d.plainSize > (8L << 30) || d.cipherSize != SpiderFile.cipherLength(d.plainSize)) {
+                            || d.plainSize > (8L << 30) || d.cipherSize != SpiderFile.encryptedLength(d.plainSize)) {
                         return null;
                     }
                     if (d.kind == KIND_PHOTO) {
@@ -313,7 +312,7 @@ public final class SpiderMedia {
             long cipher = b.getLong();
             byte[] fileKey = new byte[SpiderFile.KEY_BYTES];
             b.get(fileKey);
-            if (markedId != id || cipher != SpiderFile.cipherLength(plain)) {
+            if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
                 return NO_KEY;
             }
             FileKey result = new FileKey(fileKey, plain, cipher);
@@ -1054,10 +1053,8 @@ public final class SpiderMedia {
                 int dot = ext.lastIndexOf('.');
                 ext = dot >= 0 ? ext.substring(dot) : "";
                 copy = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), "spider_" + Utilities.random.nextLong() + ext);
-                boolean gzip = "application/x-tgsticker".equals(original.mime_type) && !isGzip(source);
                 try (InputStream in = new FileInputStream(source);
-                     OutputStream raw = new FileOutputStream(copy);
-                     OutputStream out = gzip ? new GZIPOutputStream(raw) : raw) {
+                     OutputStream out = new FileOutputStream(copy)) {
                     byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
@@ -1104,14 +1101,6 @@ public final class SpiderMedia {
                 Spidergram.toast(SpiderStrings.REUPLOAD_FAILED);
             }
         });
-    }
-
-    private static boolean isGzip(File file) {
-        try (InputStream in = new FileInputStream(file)) {
-            return in.read() == 0x1f && in.read() == 0x8b;
-        } catch (Throwable e) {
-            return false;
-        }
     }
 
     private static ArrayList<TLRPC.DocumentAttribute> copyAttributes(ArrayList<TLRPC.DocumentAttribute> attributes) {

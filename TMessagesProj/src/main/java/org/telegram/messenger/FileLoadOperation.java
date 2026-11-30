@@ -189,6 +189,7 @@ public class FileLoadOperation {
     /** Spidergram: the key of an encrypted attachment (null for every other file). */
     private org.telegram.messenger.spidergram.SpiderMedia.FileKey spiderKey;
     private boolean spiderDecrypted;
+    private volatile boolean spiderDecrypting;
     private boolean preloadFinished;
     private File cacheFilePreload;
     private boolean supportsPreloading;
@@ -1800,6 +1801,7 @@ public class FileLoadOperation {
      * Anything that does not authenticate is thrown away, so the next attempt downloads it anew.
      */
     private void spiderDecryptAndFinish(final boolean increment, final int finishCode, final boolean preload) {
+        spiderDecrypting = true;
         cleanup();
         final File cipher = cacheFileTemp;
         final File plain = new File(cipher.getParentFile(), cipher.getName() + ".plain");
@@ -1830,6 +1832,7 @@ public class FileLoadOperation {
             }
             final boolean decrypted = ok;
             Utilities.stageQueue.postRunnable(() -> {
+                spiderDecrypting = false;
                 if (state != stateDownloading && state != stateCancelling) {
                     plain.delete();
                     return;
@@ -1953,6 +1956,9 @@ public class FileLoadOperation {
     }
 
     protected boolean processRequestResult(RequestInfo requestInfo, TLRPC.TL_error error) {
+        if (spiderDecrypting) {
+            return false; // Spidergram: the file is complete and being decrypted; late duplicates are ignored
+        }
         if (state != stateDownloading && state != stateCancelling) {
             if (BuildVars.DEBUG_VERSION && state == stateFinished) {
                 FileLog.e(new FileLog.IgnoreSentException("trying to write to finished file " + fileName + " offset " + requestInfo.offset + " " + totalBytesCount + " reqToken="+requestInfo.requestToken+" (state=" + state + ")"));

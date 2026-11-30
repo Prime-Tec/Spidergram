@@ -29,8 +29,9 @@ import javax.crypto.spec.SecretKeySpec;
  *
  * <pre>
  * file key   = 32 random bytes, a new one for every upload, sent inside the encrypted caption
+ * padded     = file || 0x00 * (paddedLength(size) - size)
  * ciphertext = chunk_0 || chunk_1 || ... || chunk_n
- * chunk_i    = AES-256-GCM(file key, nonce_i, plaintext[i*64 KiB .. +64 KiB], aad) incl. 16-byte tag
+ * chunk_i    = AES-256-GCM(file key, nonce_i, padded[i*64 KiB .. +64 KiB], aad) incl. 16-byte tag
  * nonce_i    = last(1) || 0x000000 || be64(i)      last = 1 only for the final chunk
  * aad        = "spidergram/file/1"
  * </pre>
@@ -38,9 +39,14 @@ import javax.crypto.spec.SecretKeySpec;
  * This is the STREAM construction (Hoang, Reyhanitabar, Rogaway, Vizar 2015): every chunk is
  * authenticated on its own, so the file can be decrypted in one pass with constant memory, and
  * because the position and the "final chunk" flag are part of the nonce, the server cannot
- * reorder, drop, duplicate or cut off chunks without the decryption failing. An empty file is one
- * empty final chunk. A key is used for one file only, so the counter nonces never repeat; the
- * encryptor additionally refuses to encrypt a chunk twice.
+ * reorder, drop, duplicate or cut off chunks without the decryption failing. A key is used for one
+ * file only, so the counter nonces never repeat; the encryptor also refuses to encrypt a chunk
+ * twice.
+ *
+ * The size is padded up to the next of a fixed series of sizes, each about 5% above the previous
+ * one (as Signal does), so the server cannot recognize a known file, e.g. a sticker or GIF from
+ * its catalogue, by its exact size. The real size travels in the encrypted caption; the padding
+ * must be zeros and is cut off after decryption.
  */
 public final class SpiderFile {
 
@@ -48,6 +54,7 @@ public final class SpiderFile {
     public static final int CHUNK = 64 * 1024;
     public static final int TAG = 16;
     private static final int NONCE = 12;
+    private static final long MIN_PADDED = 541;
     private static final byte[] AAD = "spidergram/file/1".getBytes(StandardCharsets.US_ASCII);
 
     private SpiderFile() {
@@ -61,19 +68,36 @@ public final class SpiderFile {
 
     // ---- sizes ----------------------------------------------------------------------------------
 
+    /** Size after padding: the smallest of 541, then +5% each step (integer arithmetic, same on every device). */
+    public static long paddedLength(long length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("negative length");
+        }
+        long bucket = MIN_PADDED;
+        while (bucket < length) {
+            bucket += Math.max(1, bucket / 20);
+        }
+        return bucket;
+    }
+
+    /** Size on the server of a file of this size. */
+    public static long encryptedLength(long length) {
+        return cipherLength(paddedLength(length));
+    }
+
     static long chunkCount(long plainLength) {
         return plainLength == 0 ? 1 : (plainLength + CHUNK - 1) / CHUNK;
     }
 
-    public static long cipherLength(long plainLength) {
+    static long cipherLength(long plainLength) {
         if (plainLength < 0) {
             throw new IllegalArgumentException("negative length");
         }
         return plainLength + chunkCount(plainLength) * TAG;
     }
 
-    /** Plaintext length of a well-formed ciphertext of this length, or -1 if no plaintext has it. */
-    public static long plainLength(long cipherLength) {
+    /** Padded plaintext length of a well-formed ciphertext of this length, or -1 if there is none. */
+    static long plainLength(long cipherLength) {
         if (cipherLength < TAG) {
             return -1;
         }
@@ -117,6 +141,7 @@ public final class SpiderFile {
         private final RandomAccessFile plain;
         private final byte[] key;
         private final long plainLength;
+        private final long paddedLength;
         private final long cipherLength;
         private long position;
         private long cachedIndex = -1;
@@ -130,13 +155,16 @@ public final class SpiderFile {
             this.plain = new RandomAccessFile(file, "r");
             this.key = key.clone();
             this.plainLength = plain.length();
-            this.cipherLength = SpiderFile.cipherLength(plainLength);
+            this.paddedLength = paddedLength(plainLength);
+            this.cipherLength = SpiderFile.cipherLength(paddedLength);
         }
 
+        /** The real size of the file (without padding). */
         public long plainLength() {
             return plainLength;
         }
 
+        /** The size of the ciphertext. */
         public long length() {
             return cipherLength;
         }
@@ -177,15 +205,18 @@ public final class SpiderFile {
             if (index <= highestIndex) {
                 throw new IOException("chunk " + index + " would be encrypted twice");
             }
-            long chunks = chunkCount(plainLength);
+            long chunks = chunkCount(paddedLength);
             if (index >= chunks) {
                 throw new IOException("chunk out of range");
             }
             long start = index * CHUNK;
-            int size = (int) Math.min(CHUNK, plainLength - start);
+            int size = (int) Math.min(CHUNK, paddedLength - start);
             byte[] in = new byte[size];
-            plain.seek(start);
-            plain.readFully(in);
+            int real = (int) Math.max(0, Math.min(size, plainLength - start));
+            if (real > 0) {
+                plain.seek(start);
+                plain.readFully(in, 0, real);
+            }
             if (plain.length() != plainLength) {
                 throw new IOException("file changed while uploading");
             }
@@ -205,15 +236,20 @@ public final class SpiderFile {
         }
     }
 
-    /** Encrypts a whole stream at once (used for small in-memory data and tests). */
-    public static void encrypt(InputStream in, long plainLength, OutputStream out, byte[] key) throws IOException {
-        long chunks = chunkCount(plainLength);
+    /** Encrypts a whole stream at once (used for tests). */
+    public static void encrypt(InputStream in, long length, OutputStream out, byte[] key) throws IOException {
+        long padded = paddedLength(length);
+        long chunks = chunkCount(padded);
         byte[] buf = new byte[CHUNK];
         long done = 0;
         try {
             for (long i = 0; i < chunks; i++) {
-                int size = (int) Math.min(CHUNK, plainLength - done);
-                readFully(in, buf, size);
+                int size = (int) Math.min(CHUNK, padded - done);
+                int real = (int) Math.max(0, Math.min(size, length - done));
+                readFully(in, buf, real);
+                for (int k = real; k < size; k++) {
+                    buf[k] = 0;
+                }
                 out.write(cipher(Cipher.ENCRYPT_MODE, key, i, i == chunks - 1).doFinal(buf, 0, size));
                 done += size;
             }
@@ -225,23 +261,22 @@ public final class SpiderFile {
     // ---- decryption (download) ------------------------------------------------------------------
 
     /**
-     * Decrypts a downloaded file into {@code out}. The output is complete and authentic when this
-     * returns; on any failure it is deleted and an exception is thrown, so a partial or forged file
-     * never ends up where the app would show it.
+     * Decrypts a downloaded file of real size {@code length} into {@code out}. The output is
+     * complete and authentic when this returns; on any failure it is deleted and an exception is
+     * thrown, so a partial or forged file never ends up where the app would show it.
      */
-    public static void decrypt(File in, File out, byte[] key, long expectedPlainLength) throws IOException, AuthenticationException {
+    public static void decrypt(File in, File out, byte[] key, long length) throws IOException, AuthenticationException {
         boolean ok = false;
         try {
             long cipherLen = in.length();
-            long plainLen = plainLength(cipherLen);
-            if (plainLen < 0 || expectedPlainLength >= 0 && plainLen != expectedPlainLength) {
+            if (length < 0 || cipherLen != encryptedLength(length)) {
                 throw new AuthenticationException("wrong size");
             }
             try (InputStream input = new FileInputStream(in);
                  OutputStream output = new BufferedOutputStream(new FileOutputStream(out), 256 * 1024)) {
-                decrypt(input, cipherLen, output, key);
+                decrypt(input, cipherLen, output, key, length);
             }
-            if (out.length() != plainLen) {
+            if (out.length() != length) {
                 throw new IOException("short write");
             }
             ok = true;
@@ -253,27 +288,37 @@ public final class SpiderFile {
         }
     }
 
-    public static void decrypt(InputStream in, long cipherLength, OutputStream out, byte[] key) throws IOException, AuthenticationException {
-        long plainLen = plainLength(cipherLength);
-        if (plainLen < 0) {
+    public static void decrypt(InputStream in, long cipherLength, OutputStream out, byte[] key, long length) throws IOException, AuthenticationException {
+        long padded = plainLength(cipherLength);
+        if (padded < 0 || length < 0 || padded != paddedLength(length)) {
             throw new AuthenticationException("wrong size");
         }
-        long chunks = chunkCount(plainLen);
+        long chunks = chunkCount(padded);
         byte[] buf = new byte[CHUNK + TAG];
         long remaining = cipherLength;
+        long written = 0;
         for (long i = 0; i < chunks; i++) {
             int size = (int) Math.min(CHUNK + TAG, remaining);
             readFully(in, buf, size);
             remaining -= size;
+            byte[] chunk;
             try {
-                out.write(cipher(Cipher.DECRYPT_MODE, key, i, i == chunks - 1).doFinal(buf, 0, size));
+                chunk = cipher(Cipher.DECRYPT_MODE, key, i, i == chunks - 1).doFinal(buf, 0, size);
             } catch (AEADBadTagException e) {
                 throw new AuthenticationException("chunk " + i + " does not authenticate");
             } catch (GeneralSecurityException e) {
                 throw new IOException(e);
             }
+            int real = (int) Math.max(0, Math.min(chunk.length, length - written));
+            for (int k = real; k < chunk.length; k++) {
+                if (chunk[k] != 0) {
+                    throw new AuthenticationException("bad padding");
+                }
+            }
+            out.write(chunk, 0, real);
+            written += real;
         }
-        if (remaining != 0 || in.read() != -1) {
+        if (remaining != 0 || in.read() != -1 || written != length) {
             throw new AuthenticationException("trailing data");
         }
     }
