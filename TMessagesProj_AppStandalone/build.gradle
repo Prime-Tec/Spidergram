@@ -123,7 +123,8 @@ android {
         variant.outputs.all { output ->
             outputFileName = "app.apk"
             // Spidergram: every CI build gets a higher version code, so each APK installs over the previous one.
-            output.versionCodeOverride = defaultConfig.versionCode * 1000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 1000
+            // x100000 (was x1000 up to spider.4): no wrap-around for 100000 builds, still far below the int limit.
+            output.versionCodeOverride = defaultConfig.versionCode * 100000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 100000
         }
     }
 
