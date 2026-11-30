@@ -294,7 +294,18 @@ public class SpiderUpdater {
 
     // ---- downloading ----------------------------------------------------------------------------
 
+    /**
+     * The update button. Several releases may have come out since the last check (it runs every
+     * few hours), so look again first: the button always installs the newest one, in one step.
+     */
     public void downloadUpdate() {
+        if (downloading || versionCode == 0 || TextUtils.isEmpty(fileUrl)) {
+            return;
+        }
+        checkForUpdate(true, this::startDownload);
+    }
+
+    private void startDownload() {
         if (downloading || versionCode == 0 || TextUtils.isEmpty(fileUrl)) {
             return;
         }
