@@ -320,6 +320,7 @@ public final class SpiderAuto {
         if (dialogId >= 0 || userId <= 0) {
             return;
         }
+        boolean added;
         synchronized (lock) {
             if (chats.containsKey(dialogId)) {
                 return;
@@ -329,7 +330,11 @@ public final class SpiderAuto {
                 set = new HashSet<>();
                 spiderSenders.put(dialogId, set);
             }
-            set.add(userId);
+            added = set.add(userId);
+        }
+        if (added) {
+            // The open chat's history may load after the screen: try joining again.
+            AndroidUtilities.runOnUIThread(() -> SpidergramUi.onSpiderSender(dialogId));
         }
     }
 

@@ -306,6 +306,17 @@ public final class SpidergramUi {
         }
     }
 
+    /** Someone new was seen using Spidergram in a chat (UI thread): if it is open, maybe join now. */
+    static void onSpiderSender(long dialogId) {
+        ChatActivity fragment = current.get();
+        if (fragment != null && !fragment.isPaused() && fragment.getDialogId() == dialogId && !SpiderAuto.isAuto(dialogId)) {
+            tryJoin(fragment, dialogId);
+            if (SpiderAuto.isAuto(dialogId)) {
+                AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
+            }
+        }
+    }
+
     /** The keys of a chat changed (called on the UI thread): refresh the lock if that chat is open. */
     static void onKeysChanged(long dialogId) {
         ChatActivity fragment = current.get();
