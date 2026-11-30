@@ -26,9 +26,7 @@ import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ChatActivityEnterView;
 
 import java.lang.ref.WeakReference;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -188,79 +186,12 @@ public final class SpidergramUi {
 
     // ---- admins' menu ---------------------------------------------------------------------------
 
+    /** The admins' encryption screen of this chat. */
     public static void show(final ChatActivity fragment, final long dialogId) {
-        final Context context = fragment.getParentActivity();
-        if (context == null || !Spidergram.isSupportedDialog(dialogId)) {
+        if (fragment == null || fragment.getParentActivity() == null || !Spidergram.isSupportedDialog(dialogId)) {
             return;
         }
-        final int account = fragment.getCurrentAccount();
-        final List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
-        final SpiderAuto.Status auto = SpiderAuto.status(account, dialogId);
-        final ArrayList<CharSequence> items = new ArrayList<>();
-        final ArrayList<Runnable> actions = new ArrayList<>();
-        String message;
-
-        if (auto.auto) {
-            if (auto.waitingForKey) {
-                message = String.format(SpiderStrings.STATUS_AUTO_WAIT, auto.devices);
-            } else {
-                long left = Math.max(0, (auto.keyCreated + SpiderAuto.ROTATE_AFTER - SpiderKeys.now() + 86399) / 86400);
-                String date = new SimpleDateFormat("d MMM", new Locale("ru")).format(new Date(auto.keyCreated * 1000));
-                message = String.format(SpiderStrings.STATUS_AUTO_ON, date, left, auto.devices);
-            }
-            if (auto.pending > 0) {
-                message += String.format(SpiderStrings.STATUS_PENDING, auto.pending);
-            }
-            message += SpiderStrings.STATUS_KEEP;
-            items.add(SpiderStrings.DEVICES);
-            actions.add(() -> showDevices(fragment, account, dialogId));
-            if (keys.isEmpty()) {
-                items.add(SpiderStrings.CREATE_GROUP_KEY);
-                actions.add(() -> {
-                    SpiderAuto.rotate(account, dialogId);
-                    refresh(fragment);
-                });
-            } else {
-                items.add(SpiderStrings.ROTATE_NOW);
-                actions.add(() -> confirm(fragment, SpiderStrings.ROTATE_NOW, SpiderStrings.ROTATE_NOW_CONFIRM, () -> {
-                    SpiderAuto.rotate(account, dialogId);
-                    refresh(fragment);
-                }));
-            }
-            items.add(SpiderStrings.DISABLE_AUTO);
-            actions.add(() -> confirm(fragment, SpiderStrings.DISABLE_AUTO, SpiderStrings.DISABLE_AUTO_CONFIRM, () -> {
-                SpiderAuto.disable(dialogId);
-                refresh(fragment);
-            }));
-        } else {
-            message = keys.isEmpty() ? SpiderStrings.STATUS_NONE : SpiderStrings.STATUS_LEGACY;
-            items.add(SpiderStrings.ENABLE_AUTO);
-            actions.add(() -> {
-                SpiderAuto.enable(account, dialogId);
-                refresh(fragment);
-                bulletin(fragment, SpiderStrings.ENABLED);
-            });
-        }
-        if (!keys.isEmpty()) {
-            items.add(SpiderStrings.DELETE);
-            actions.add(() -> confirm(fragment, SpiderStrings.DELETE, SpiderStrings.DELETE_CONFIRM, () -> {
-                SpiderAuto.disable(dialogId);
-                SpiderKeys.removeAll(dialogId);
-                SpiderMarks.forget(dialogId);
-                refresh(fragment);
-            }));
-        }
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
-        builder.setTitle(SpiderStrings.TITLE);
-        builder.setMessage(message);
-        builder.setItems(items.toArray(new CharSequence[0]), (dialog, which) -> {
-            if (which >= 0 && which < actions.size()) {
-                actions.get(which).run();
-            }
-        });
-        builder.setNegativeButton(SpiderStrings.CANCEL, null);
-        fragment.showDialog(builder.create());
+        fragment.presentFragment(new SpiderEncryptionActivity(dialogId));
     }
 
     // ---- devices and approvals ------------------------------------------------------------------
@@ -323,6 +254,7 @@ public final class SpidergramUi {
         if (fragment != null && fragment.getDialogId() == dialogId) {
             refresh(fragment);
         }
+        SpiderEncryptionActivity.onStateChanged(dialogId);
     }
 
     /** A device asks for a decision in this chat (called on the UI thread). */
@@ -377,7 +309,7 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create(), dialog -> AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 300));
     }
 
-    private static void showDevices(ChatActivity fragment, int account, long dialogId) {
+    static void showDevices(BaseFragment fragment, int account, long dialogId) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
@@ -406,7 +338,7 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
-    private static void showDevice(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+    static void showDevice(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
@@ -433,7 +365,7 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
-    private static void askApprove(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+    static void askApprove(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
         if (d.ownerHasOther && !d.myAccount) {
             info(fragment, SpiderStrings.APPROVE, String.format(SpiderStrings.APPROVE_OWNER, SpiderAuto.name(account, d.userId)));
             return;
@@ -441,7 +373,7 @@ public final class SpidergramUi {
         confirm(fragment, SpiderStrings.APPROVE, String.format(SpiderStrings.APPROVE_CONFIRM, d.code), () -> doApprove(fragment, account, dialogId, d));
     }
 
-    private static void doApprove(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+    private static void doApprove(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
         String result = SpiderAuto.approve(account, dialogId, d.key);
         if (result == null) {
             refresh(fragment);
@@ -451,7 +383,7 @@ public final class SpidergramUi {
         }
     }
 
-    private static void askReject(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+    static void askReject(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
         String text = SpiderStrings.REJECT_CONFIRM;
         List<Long> also = SpiderAuto.wouldAlsoLose(account, dialogId, d.key);
         if (!also.isEmpty()) {
@@ -508,7 +440,7 @@ public final class SpidergramUi {
 
     // ---- helpers --------------------------------------------------------------------------------
 
-    private static void info(ChatActivity fragment, String title, String text) {
+    private static void info(BaseFragment fragment, String title, String text) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
@@ -520,7 +452,7 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
-    private static void confirm(ChatActivity fragment, String title, String text, Runnable onYes) {
+    static void confirm(BaseFragment fragment, String title, String text, Runnable onYes) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
@@ -533,14 +465,22 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
-    private static void refresh(ChatActivity fragment) {
-        ChatActivityEnterView enterView = fragment.getChatActivityEnterView();
-        if (enterView != null) {
-            enterView.updateFieldHint(false);
+    /** After a change: the lock of the open chat and the encryption screen show the new state. */
+    static void refresh(BaseFragment fragment) {
+        ChatActivity chat = fragment instanceof ChatActivity ? (ChatActivity) fragment : current.get();
+        if (chat != null) {
+            ChatActivityEnterView enterView = chat.getChatActivityEnterView();
+            if (enterView != null) {
+                enterView.updateFieldHint(false);
+            }
+            SpiderEncryptionActivity.onStateChanged(chat.getDialogId());
+        }
+        if (fragment instanceof SpiderEncryptionActivity) {
+            ((SpiderEncryptionActivity) fragment).update();
         }
     }
 
-    private static void bulletin(BaseFragment fragment, String text) {
+    static void bulletin(BaseFragment fragment, String text) {
         try {
             BulletinFactory.of(fragment).createSimpleBulletin(R.raw.contact_check, text).show();
         } catch (Exception ignore) {

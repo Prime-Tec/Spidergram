@@ -705,6 +705,8 @@ public final class SpiderAuto {
         if (SpiderKeys.keys(dialogId).size() != keysBefore) {
             // A key arrived: the lock of an open chat stops waiting.
             AndroidUtilities.runOnUIThread(() -> SpidergramUi.onKeysChanged(dialogId));
+        } else if (shown != null) {
+            AndroidUtilities.runOnUIThread(() -> SpiderEncryptionActivity.onStateChanged(dialogId));
         }
         return shown;
     }

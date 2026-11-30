@@ -34,7 +34,39 @@ final class SpiderStrings {
     static final String DEVICES_SHORT = "Устройства";
     static final String AUTO_JOINED = "Spidergram подключился к шифрованию этого чата";
 
-    // ---- admins' menu
+    // ---- admins' screen
+
+    static final String SCREEN_TITLE = "Шифрование";
+    static final String SCREEN_ON = "Шифрование включено";
+    static final String SCREEN_ON_SUB = "ключ сменится через %d дн. · %d %s";
+    static final String SCREEN_WAIT = "Ждём ключ группы";
+    static final String SCREEN_WAIT_SUB = "его пришлёт другой админ, когда подтвердит это устройство";
+    static final String SCREEN_LEGACY = "Ключ из старой версии";
+    static final String SCREEN_LEGACY_SUB = "создан вручную, сам не меняется";
+    static final String SCREEN_OFF = "Шифрование выключено";
+    static final String SCREEN_OFF_SUB = "сообщения в этом чате идут обычным текстом";
+    static final String SCREEN_OFF_INFO = "Spidergram у участников подключится сам: рядом со скрепкой появится замок. "
+            + "Новые устройства подтверждают админы. Участники без Spidergram увидят вместо текста 🔒 и свёрнутые иероглифы.";
+    static final String SCREEN_PENDING = "Ждёт подтверждения";
+    static final String SCREEN_PENDING_INFO = "Код сверяйте голосом или вживую, не в этом чате: у владельца он открывается долгим нажатием на замок у скрепки.";
+    static final String SCREEN_NEW_DEVICE = " · новое устройство";
+    static final String SCREEN_MY_NEW_DEVICE = "Вы · новое устройство";
+    static final String SCREEN_CODE = "код %s";
+    static final String SCREEN_DEVICES = "Устройства в чате";
+    static final String SCREEN_THIS_PHONE = "Этот телефон";
+    static final String SCREEN_MY_CODE = "мой код %s";
+    static final String SCREEN_TRUSTED = "подтверждён";
+    static final String SCREEN_TRUSTED_BY_ME = "подтверждён вами";
+    static final String SCREEN_TRUSTED_BY = "подтвердил(а): %s";
+    static final String SCREEN_REJECTED = "отклонён";
+    static final String SCREEN_PENDING_SHORT = "ждёт подтверждения";
+    static final String SCREEN_DEVICES_INFO = "Нажмите на устройство, чтобы увидеть его код или отклонить его.";
+    static final String SCREEN_DEVICES_EMPTY = "Других устройств со Spidergram в этом чате пока нет.";
+    static final String SCREEN_MORE = "Дополнительно";
+    static final String SCREEN_KEEP = "Ключи старше 90 дней удаляются сами: прочитанное остаётся на телефоне, копии на серверах Telegram больше никто не расшифрует.";
+    static final String ROTATED = "Новый ключ разослан";
+
+    // ---- admins' menu (texts shared with the screen)
 
     static final String STATUS_NONE = "В этом чате шифрования нет.\n\n"
             + "Включите его, и Spidergram у участников подключится сам: рядом со скрепкой появится замок. "
