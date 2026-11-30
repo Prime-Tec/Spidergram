@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import android.util.Base64;
 
@@ -39,7 +39,7 @@ import java.util.Random;
  * Device keys are pinned on first sight (TOFU): a different key for a known device is rejected and
  * shown as a warning. People who want certainty compare safety codes once, in person.
  */
-public final class StyxAuto {
+public final class SpiderAuto {
 
     static final long ROTATE_AFTER = 7L * 24 * 3600;
     private static final long ANSWER_WINDOW = 3L * 24 * 3600;
@@ -54,12 +54,12 @@ public final class StyxAuto {
     private static final Object lock = new Object();
     private static final Random jitter = new Random();
     private static boolean loaded;
-    private static final Map<Long, StyxControl.Identity> identities = new HashMap<>();
-    private static final Map<String, StyxControl.Bundle> devices = new HashMap<>();
+    private static final Map<Long, SpiderControl.Identity> identities = new HashMap<>();
+    private static final Map<String, SpiderControl.Bundle> devices = new HashMap<>();
     private static final Map<Long, ChatState> chats = new HashMap<>();
     private static volatile boolean any;
 
-    private StyxAuto() {
+    private SpiderAuto() {
     }
 
     private static final class ChatState {
@@ -108,10 +108,10 @@ public final class StyxAuto {
             if (st != null) {
                 s.devices = st.members.size();
             }
-            StyxControl.Identity me = identities.get(UserConfig.getInstance(account).getClientUserId());
+            SpiderControl.Identity me = identities.get(UserConfig.getInstance(account).getClientUserId());
             s.myCode = me == null ? null : me.bundle.code();
         }
-        List<StyxKeys.Key> keys = StyxKeys.keys(dialogId);
+        List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
         s.keyCreated = keys.isEmpty() ? 0 : keys.get(0).created;
         s.waitingForKey = s.auto && keys.isEmpty();
         return s;
@@ -124,12 +124,12 @@ public final class StyxAuto {
         long self = UserConfig.getInstance(account).getClientUserId();
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
-            StyxControl.Identity me = identities.get(self);
+            SpiderControl.Identity me = identities.get(self);
             if (st == null) {
                 return out;
             }
             for (String k : st.members) {
-                StyxControl.Bundle b = devices.get(k);
+                SpiderControl.Bundle b = devices.get(k);
                 if (b == null || me != null && b.deviceId == me.bundle.deviceId && b.userId == me.bundle.userId) {
                     continue;
                 }
@@ -144,15 +144,15 @@ public final class StyxAuto {
     public static void enable(int account, long dialogId) {
         ensureLoaded();
         long uid = UserConfig.getInstance(account).getClientUserId();
-        if (uid == 0 || !StyxGram.isSupportedDialog(dialogId)) {
+        if (uid == 0 || !Spidergram.isSupportedDialog(dialogId)) {
             return;
         }
-        StyxControl.Identity me;
+        SpiderControl.Identity me;
         boolean firstKey;
         synchronized (lock) {
             me = identities.get(uid);
             if (me == null) {
-                me = StyxControl.Identity.generate(uid);
+                me = SpiderControl.Identity.generate(uid);
                 identities.put(uid, me);
             }
             ChatState st = chats.get(dialogId);
@@ -161,19 +161,19 @@ public final class StyxAuto {
                 chats.put(dialogId, st);
             }
             st.uid = uid;
-            st.announcedAt = StyxKeys.now();
+            st.announcedAt = SpiderKeys.now();
             st.needAnnounce = false;
             devices.put(deviceKey(me.bundle), me.bundle);
             st.members.add(deviceKey(me.bundle));
-            firstKey = !StyxKeys.hasKeys(dialogId) && st.unknownSeenAt == 0 && !StyxGram.sawStyxTraffic(dialogId) && otherDevices(st, me).isEmpty();
+            firstKey = !SpiderKeys.hasKeys(dialogId) && st.unknownSeenAt == 0 && !Spidergram.sawSpiderTraffic(dialogId) && otherDevices(st, me).isEmpty();
             any = true;
             save();
         }
-        send(account, dialogId, StyxControl.announce(me, dialogId, StyxKeys.now()));
+        send(account, dialogId, SpiderControl.announce(me, dialogId, SpiderKeys.now()));
         if (firstKey) {
             rotate(account, dialogId);
-        } else if (StyxKeys.hasKeys(dialogId)) {
-            StyxKeys.setSendEnabled(dialogId, true);
+        } else if (SpiderKeys.hasKeys(dialogId)) {
+            SpiderKeys.setSendEnabled(dialogId, true);
         }
     }
 
@@ -196,16 +196,16 @@ public final class StyxAuto {
         boolean rotate = false;
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
-            StyxControl.Identity me = identities.get(uid);
+            SpiderControl.Identity me = identities.get(uid);
             if (st == null || st.uid != uid || me == null) {
                 return;
             }
-            List<StyxKeys.Key> keys = StyxKeys.keys(dialogId);
-            long now = StyxKeys.now();
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            long now = SpiderKeys.now();
             if ((keys.isEmpty() || st.needAnnounce) && now - st.announcedAt > REANNOUNCE_GAP) {
                 st.announcedAt = now;
                 st.needAnnounce = false;
-                announce = StyxControl.announce(me, dialogId, now);
+                announce = SpiderControl.announce(me, dialogId, now);
                 save();
             }
             if (!keys.isEmpty() && (st.rotate || now - keys.get(0).created > ROTATE_AFTER)) {
@@ -226,22 +226,22 @@ public final class StyxAuto {
         List<String> texts;
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
-            StyxControl.Identity me = identities.get(uid);
+            SpiderControl.Identity me = identities.get(uid);
             if (st == null || me == null) {
                 return;
             }
-            StyxKeys.Key key = StyxKeys.generate(dialogId);
-            List<StyxControl.Bundle> recipients = otherDevices(st, me);
+            SpiderKeys.Key key = SpiderKeys.generate(dialogId);
+            List<SpiderControl.Bundle> recipients = otherDevices(st, me);
             HashSet<Long> current = participants(account, dialogId);
             if (current != null) {
-                for (Iterator<StyxControl.Bundle> it = recipients.iterator(); it.hasNext(); ) {
+                for (Iterator<SpiderControl.Bundle> it = recipients.iterator(); it.hasNext(); ) {
                     if (!current.contains(it.next().userId)) {
                         it.remove();
                     }
                 }
             }
-            texts = recipients.isEmpty() ? new ArrayList<String>() : StyxControl.keys(me, dialogId, key.created, key.secret, key.keyId, recipients);
-            for (StyxControl.Bundle b : recipients) {
+            texts = recipients.isEmpty() ? new ArrayList<String>() : SpiderControl.keys(me, dialogId, key.created, key.secret, key.keyId, recipients);
+            for (SpiderControl.Bundle b : recipients) {
                 st.served.add(servedKey(key.keyId, b));
             }
             st.rotate = false;
@@ -256,7 +256,7 @@ public final class StyxAuto {
 
     /** Handles a key-exchange message; returns the text to show instead, or null to leave it. */
     static String onControl(TLRPC.Message message, long dialogId, long senderId) {
-        byte[] raw = StyxCodec.unwrapBytes(message.message);
+        byte[] raw = SpiderCodec.unwrapBytes(message.message);
         if (raw == null || raw.length < 2 || !hasAny()) {
             return null;
         }
@@ -265,15 +265,15 @@ public final class StyxAuto {
             if (st == null) {
                 return null;
             }
-            StyxControl.Identity me = identities.get(st.uid);
-            long now = StyxKeys.now();
-            if (raw[1] == StyxControl.TYPE_ANNOUNCE) {
-                StyxControl.Announce a = StyxControl.parseAnnounce(raw);
+            SpiderControl.Identity me = identities.get(st.uid);
+            long now = SpiderKeys.now();
+            if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
+                SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
                 if (a == null || a.chatId != dialogId || a.bundle.userId != senderId) {
-                    return StyxStrings.CONTROL_FORGED;
+                    return SpiderStrings.CONTROL_FORGED;
                 }
                 if (!pin(a.bundle)) {
-                    return StyxStrings.CONTROL_KEY_CHANGED;
+                    return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 st.members.add(deviceKey(a.bundle));
                 st.removed.remove(a.bundle.userId);
@@ -282,14 +282,14 @@ public final class StyxAuto {
                 if (!mine && me != null && message.date > now - ANSWER_WINDOW) {
                     scheduleServe(dialogId, a.bundle);
                 }
-                return mine ? StyxStrings.CONTROL_ANNOUNCE_SELF : String.format(StyxStrings.CONTROL_ANNOUNCE, a.bundle.code());
-            } else if (raw[1] == StyxControl.TYPE_KEYS) {
-                StyxControl.Keys k = StyxControl.parseKeys(raw, me);
+                return mine ? SpiderStrings.CONTROL_ANNOUNCE_SELF : String.format(SpiderStrings.CONTROL_ANNOUNCE, a.bundle.code());
+            } else if (raw[1] == SpiderControl.TYPE_KEYS) {
+                SpiderControl.Keys k = SpiderControl.parseKeys(raw, me);
                 if (k == null || k.chatId != dialogId || k.sender.userId != senderId) {
-                    return StyxStrings.CONTROL_FORGED;
+                    return SpiderStrings.CONTROL_FORGED;
                 }
                 if (!pin(k.sender)) {
-                    return StyxStrings.CONTROL_KEY_CHANGED;
+                    return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 st.members.add(deviceKey(k.sender));
                 st.served.add(servedKey(k.epochKeyId, k.sender));
@@ -303,11 +303,11 @@ public final class StyxAuto {
                 }
                 boolean received = false;
                 if (k.secretForMe != null) {
-                    StyxKeys.Key key = StyxKeys.addEpoch(dialogId, k.secretForMe, Math.min(k.epochCreated, now + 3600));
+                    SpiderKeys.Key key = SpiderKeys.addEpoch(dialogId, k.secretForMe, Math.min(k.epochCreated, now + 3600));
                     received = key != null && key.keyId == k.epochKeyId;
                 }
                 save();
-                return received ? StyxStrings.CONTROL_KEYS_MINE : String.format(StyxStrings.CONTROL_KEYS, k.recipients.size());
+                return received ? SpiderStrings.CONTROL_KEYS_MINE : String.format(SpiderStrings.CONTROL_KEYS, k.recipients.size());
             }
         }
         return null;
@@ -328,7 +328,7 @@ public final class StyxAuto {
             boolean changed = false;
             if (action instanceof TLRPC.TL_messageActionChatDeleteUser) {
                 long left = action.user_id;
-                List<StyxKeys.Key> keys = StyxKeys.keys(dialogId);
+                List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
                 if (st.removed.add(left)) {
                     changed = true;
                 }
@@ -360,7 +360,7 @@ public final class StyxAuto {
             ChatState st = chats.get(dialogId);
             if (st != null && !st.needAnnounce) {
                 st.needAnnounce = true;
-                st.unknownSeenAt = StyxKeys.now();
+                st.unknownSeenAt = SpiderKeys.now();
                 save();
             }
         }
@@ -368,17 +368,17 @@ public final class StyxAuto {
 
     // ---- internals ------------------------------------------------------------------------------
 
-    private static void scheduleServe(final long dialogId, final StyxControl.Bundle bundle) {
+    private static void scheduleServe(final long dialogId, final SpiderControl.Bundle bundle) {
         long delay = 3000 + jitter.nextInt(17000);
         AndroidUtilities.runOnUIThread(() -> serve(dialogId, bundle), delay);
     }
 
-    private static void serve(long dialogId, StyxControl.Bundle bundle) {
+    private static void serve(long dialogId, SpiderControl.Bundle bundle) {
         int account;
         List<String> texts = new ArrayList<>();
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
-            StyxControl.Identity me = st == null ? null : identities.get(st.uid);
+            SpiderControl.Identity me = st == null ? null : identities.get(st.uid);
             account = st == null ? -1 : accountFor(st.uid);
             if (me == null || account < 0 || st.removed.contains(bundle.userId)) {
                 return;
@@ -387,11 +387,11 @@ public final class StyxAuto {
             if (current != null && !current.contains(bundle.userId)) {
                 return;
             }
-            long now = StyxKeys.now();
-            List<StyxKeys.Key> keys = StyxKeys.keys(dialogId);
+            long now = SpiderKeys.now();
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
             int served = 0;
             for (int i = 0; i < keys.size() && served < SERVE_MAX_EPOCHS; i++) {
-                StyxKeys.Key key = keys.get(i);
+                SpiderKeys.Key key = keys.get(i);
                 if (i > 0 && now - key.created > SERVE_HISTORY) {
                     break;
                 }
@@ -400,9 +400,9 @@ public final class StyxAuto {
                 if (st.served.contains(sk)) {
                     continue;
                 }
-                List<StyxControl.Bundle> one = new ArrayList<>();
+                List<SpiderControl.Bundle> one = new ArrayList<>();
                 one.add(bundle);
-                texts.addAll(StyxControl.keys(me, dialogId, key.created, key.secret, key.keyId, one));
+                texts.addAll(SpiderControl.keys(me, dialogId, key.created, key.secret, key.keyId, one));
                 st.served.add(sk);
             }
             if (!texts.isEmpty()) {
@@ -454,10 +454,10 @@ public final class StyxAuto {
         return -1;
     }
 
-    private static List<StyxControl.Bundle> otherDevices(ChatState st, StyxControl.Identity me) {
-        List<StyxControl.Bundle> out = new ArrayList<>();
+    private static List<SpiderControl.Bundle> otherDevices(ChatState st, SpiderControl.Identity me) {
+        List<SpiderControl.Bundle> out = new ArrayList<>();
         for (String k : st.members) {
-            StyxControl.Bundle b = devices.get(k);
+            SpiderControl.Bundle b = devices.get(k);
             if (b == null || st.removed.contains(b.userId)) {
                 continue;
             }
@@ -470,23 +470,23 @@ public final class StyxAuto {
     }
 
     /** Trust on first use: false if this device was seen before with different keys. */
-    private static boolean pin(StyxControl.Bundle b) {
+    private static boolean pin(SpiderControl.Bundle b) {
         String k = deviceKey(b);
-        StyxControl.Bundle known = devices.get(k);
+        SpiderControl.Bundle known = devices.get(k);
         if (known == null) {
             devices.put(k, b);
             return true;
         }
-        return StyxCrypto.constantTimeEquals(known.ed25519, b.ed25519)
-                && StyxCrypto.constantTimeEquals(known.x25519, b.x25519)
-                && StyxCrypto.constantTimeEquals(known.mlkem, b.mlkem);
+        return SpiderCrypto.constantTimeEquals(known.ed25519, b.ed25519)
+                && SpiderCrypto.constantTimeEquals(known.x25519, b.x25519)
+                && SpiderCrypto.constantTimeEquals(known.mlkem, b.mlkem);
     }
 
-    private static String deviceKey(StyxControl.Bundle b) {
+    private static String deviceKey(SpiderControl.Bundle b) {
         return b.userId + ":" + b.deviceId;
     }
 
-    private static String servedKey(int keyId, StyxControl.Bundle b) {
+    private static String servedKey(int keyId, SpiderControl.Bundle b) {
         return keyId + ":" + b.userId + ":" + b.deviceId;
     }
 
@@ -501,25 +501,25 @@ public final class StyxAuto {
                 return;
             }
             try {
-                JSONObject ids = new JSONObject(StyxKeys.prefs().getString(PREF_IDENTITIES, "{}"));
+                JSONObject ids = new JSONObject(SpiderKeys.prefs().getString(PREF_IDENTITIES, "{}"));
                 for (Iterator<String> it = ids.keys(); it.hasNext(); ) {
                     String uid = it.next();
-                    byte[] blob = StyxKeys.unwrap(ids.getJSONObject(uid).getString("w"));
-                    StyxControl.Identity id = blob == null ? null : identityFromBytes(Long.parseLong(uid), ids.getJSONObject(uid).getLong("dev"), blob);
+                    byte[] blob = SpiderKeys.unwrap(ids.getJSONObject(uid).getString("w"));
+                    SpiderControl.Identity id = blob == null ? null : identityFromBytes(Long.parseLong(uid), ids.getJSONObject(uid).getLong("dev"), blob);
                     if (id != null) {
                         identities.put(id.bundle.userId, id);
                     }
                 }
-                JSONObject devs = new JSONObject(StyxKeys.prefs().getString(PREF_DEVICES, "{}"));
+                JSONObject devs = new JSONObject(SpiderKeys.prefs().getString(PREF_DEVICES, "{}"));
                 for (Iterator<String> it = devs.keys(); it.hasNext(); ) {
                     String k = it.next();
                     String[] parts = k.split(":");
                     byte[] pub = Base64.decode(devs.getString(k), Base64.NO_WRAP);
-                    if (parts.length == 2 && pub.length == StyxPq.ED25519_PUBLIC_BYTES + StyxPq.X25519_BYTES + StyxPq.MLKEM_PUBLIC_BYTES) {
+                    if (parts.length == 2 && pub.length == SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES) {
                         devices.put(k, bundleFromBytes(Long.parseLong(parts[0]), Long.parseLong(parts[1]), pub));
                     }
                 }
-                JSONObject auto = new JSONObject(StyxKeys.prefs().getString(PREF_AUTO, "{}"));
+                JSONObject auto = new JSONObject(SpiderKeys.prefs().getString(PREF_AUTO, "{}"));
                 for (Iterator<String> it = auto.keys(); it.hasNext(); ) {
                     String d = it.next();
                     JSONObject o = auto.getJSONObject(d);
@@ -555,16 +555,16 @@ public final class StyxAuto {
     private static void save() {
         try {
             JSONObject ids = new JSONObject();
-            for (StyxControl.Identity id : identities.values()) {
+            for (SpiderControl.Identity id : identities.values()) {
                 JSONObject o = new JSONObject();
                 o.put("dev", id.bundle.deviceId);
-                o.put("w", StyxKeys.wrap(identityToBytes(id)));
+                o.put("w", SpiderKeys.wrap(identityToBytes(id)));
                 ids.put(Long.toString(id.bundle.userId), o);
             }
             JSONObject devs = new JSONObject();
-            for (Map.Entry<String, StyxControl.Bundle> e : devices.entrySet()) {
-                StyxControl.Bundle b = e.getValue();
-                devs.put(e.getKey(), Base64.encodeToString(StyxControl.concat(b.ed25519, b.x25519, b.mlkem), Base64.NO_WRAP));
+            for (Map.Entry<String, SpiderControl.Bundle> e : devices.entrySet()) {
+                SpiderControl.Bundle b = e.getValue();
+                devs.put(e.getKey(), Base64.encodeToString(SpiderControl.concat(b.ed25519, b.x25519, b.mlkem), Base64.NO_WRAP));
             }
             JSONObject auto = new JSONObject();
             for (Map.Entry<Long, ChatState> e : chats.entrySet()) {
@@ -580,7 +580,7 @@ public final class StyxAuto {
                 o.put("served", new JSONArray(st.served));
                 auto.put(Long.toString(e.getKey()), o);
             }
-            StyxKeys.prefs().edit()
+            SpiderKeys.prefs().edit()
                     .putString(PREF_IDENTITIES, ids.toString())
                     .putString(PREF_DEVICES, devs.toString())
                     .putString(PREF_AUTO, auto.toString())
@@ -590,32 +590,32 @@ public final class StyxAuto {
         }
     }
 
-    private static byte[] identityToBytes(StyxControl.Identity id) {
-        return StyxControl.concat(id.ed25519Private, id.x25519Private, id.bundle.ed25519, id.bundle.x25519, id.bundle.mlkem, id.mlkemPrivate);
+    private static byte[] identityToBytes(SpiderControl.Identity id) {
+        return SpiderControl.concat(id.ed25519Private, id.x25519Private, id.bundle.ed25519, id.bundle.x25519, id.bundle.mlkem, id.mlkemPrivate);
     }
 
-    private static StyxControl.Identity identityFromBytes(long uid, long deviceId, byte[] blob) {
-        int fixed = 32 + 32 + StyxPq.ED25519_PUBLIC_BYTES + StyxPq.X25519_BYTES + StyxPq.MLKEM_PUBLIC_BYTES;
+    private static SpiderControl.Identity identityFromBytes(long uid, long deviceId, byte[] blob) {
+        int fixed = 32 + 32 + SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES;
         if (blob.length <= fixed) {
             return null;
         }
         ByteBuffer b = ByteBuffer.wrap(blob);
         byte[] edPriv = new byte[32];
         byte[] xPriv = new byte[32];
-        byte[] edPub = new byte[StyxPq.ED25519_PUBLIC_BYTES];
-        byte[] xPub = new byte[StyxPq.X25519_BYTES];
-        byte[] kemPub = new byte[StyxPq.MLKEM_PUBLIC_BYTES];
+        byte[] edPub = new byte[SpiderPq.ED25519_PUBLIC_BYTES];
+        byte[] xPub = new byte[SpiderPq.X25519_BYTES];
+        byte[] kemPub = new byte[SpiderPq.MLKEM_PUBLIC_BYTES];
         byte[] kemPriv = new byte[blob.length - fixed];
         b.get(edPriv).get(xPriv).get(edPub).get(xPub).get(kemPub).get(kemPriv);
-        return new StyxControl.Identity(new StyxControl.Bundle(uid, deviceId, edPub, xPub, kemPub), edPriv, xPriv, kemPriv);
+        return new SpiderControl.Identity(new SpiderControl.Bundle(uid, deviceId, edPub, xPub, kemPub), edPriv, xPriv, kemPriv);
     }
 
-    private static StyxControl.Bundle bundleFromBytes(long uid, long deviceId, byte[] pub) {
+    private static SpiderControl.Bundle bundleFromBytes(long uid, long deviceId, byte[] pub) {
         ByteBuffer b = ByteBuffer.wrap(pub);
-        byte[] ed = new byte[StyxPq.ED25519_PUBLIC_BYTES];
-        byte[] x = new byte[StyxPq.X25519_BYTES];
-        byte[] kem = new byte[StyxPq.MLKEM_PUBLIC_BYTES];
+        byte[] ed = new byte[SpiderPq.ED25519_PUBLIC_BYTES];
+        byte[] x = new byte[SpiderPq.X25519_BYTES];
+        byte[] kem = new byte[SpiderPq.MLKEM_PUBLIC_BYTES];
         b.get(ed).get(x).get(kem);
-        return new StyxControl.Bundle(uid, deviceId, ed, x, kem);
+        return new SpiderControl.Bundle(uid, deviceId, ed, x, kem);
     }
 }

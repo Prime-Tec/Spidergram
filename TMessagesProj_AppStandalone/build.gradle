@@ -105,7 +105,7 @@ android {
     productFlavors {
         afat {
             ndk {
-                // Styxgram: 64-bit ARM only, every phone since ~2017; four ABIs would quadruple the native build.
+                // Spidergram: 64-bit ARM only, every phone since ~2017; four ABIs would quadruple the native build.
                 abiFilters "arm64-v8a"
             }
             ext {
@@ -122,7 +122,7 @@ android {
     applicationVariants.all { variant ->
         variant.outputs.all { output ->
             outputFileName = "app.apk"
-            // Styxgram: every CI build gets a higher version code, so each APK installs over the previous one.
+            // Spidergram: every CI build gets a higher version code, so each APK installs over the previous one.
             output.versionCodeOverride = defaultConfig.versionCode * 1000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 1000
         }
     }

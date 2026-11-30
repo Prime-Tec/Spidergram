@@ -22,18 +22,18 @@ public class BuildVars {
     public static boolean LOGS_ENABLED = BuildConfig.DEBUG_VERSION;
     public static boolean DEBUG_PRIVATE_VERSION = BuildConfig.DEBUG_PRIVATE_VERSION;
     public static boolean USE_CLOUD_STRINGS = true;
-    public static boolean CHECK_UPDATES = false; // Styxgram: never offer the official APK as an update
+    public static boolean CHECK_UPDATES = false; // Spidergram: never offer the official APK as an update
     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
 
-    // Styxgram: our own api_id from my.telegram.org, injected at build time from repository secrets
-    // (STYXGRAM_API_ID / STYXGRAM_API_HASH), see TMessagesProj/build.gradle.
-    public static int APP_ID = BuildConfig.STYX_API_ID;
-    public static String APP_HASH = BuildConfig.STYX_API_HASH;
+    // Spidergram: our own api_id from my.telegram.org, injected at build time from repository secrets
+    // (SPIDERGRAM_API_ID / SPIDERGRAM_API_HASH), see TMessagesProj/build.gradle.
+    public static int APP_ID = BuildConfig.SPIDERGRAM_API_ID;
+    public static String APP_HASH = BuildConfig.SPIDERGRAM_API_HASH;
 
     // SafetyNet key for Google Identity SDK, set it to empty to disable
     public static String SAFETYNET_KEY = "";
-    public static String PLAYSTORE_APP_URL = "https://github.com/Prime-Tec/Styxgram/releases";
+    public static String PLAYSTORE_APP_URL = "https://github.com/Prime-Tec/Spidergram/releases";
     public static String HUAWEI_STORE_URL = "https://appgallery.huawei.com/app/C101184875";
     public static String GOOGLE_AUTH_CLIENT_ID = "760348033671-81kmi3pi84p11ub8hp9a1funsv0rn2p9.apps.googleusercontent.com";
 

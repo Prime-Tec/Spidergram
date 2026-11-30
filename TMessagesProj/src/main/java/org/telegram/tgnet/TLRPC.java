@@ -402,7 +402,7 @@ public class TLRPC {
                     break;
             }
             final DraftMessage draft = TLdeserialize(DraftMessage.class, result, stream, constructor, exception);
-            org.telegram.messenger.styx.StyxGram.onDraft(draft);
+            org.telegram.messenger.spidergram.Spidergram.onDraft(draft);
             return draft;
         }
     }
@@ -50415,7 +50415,7 @@ public class TLRPC {
             if (hasFlag(flags, FLAG_25)) {
                 ttl_period = stream.readInt32(exception);
             }
-            org.telegram.messenger.styx.StyxGram.onShortChatMessage(this);
+            org.telegram.messenger.spidergram.Spidergram.onShortChatMessage(this);
         }
 
         public void serializeToStream(OutputSerializedData stream) {
@@ -59909,7 +59909,7 @@ public class TLRPC {
                     result.from_id = result.peer_id;
                 }
             }
-            org.telegram.messenger.styx.StyxGram.onMessage(result);
+            org.telegram.messenger.spidergram.Spidergram.onMessage(result);
             return result;
         }
 

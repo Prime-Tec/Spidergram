@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import android.text.TextUtils;
 import android.widget.Toast;
@@ -22,7 +22,7 @@ import org.telegram.tgnet.Vector;
 import java.util.ArrayList;
 
 /**
- * Every place where Styxgram touches the Telegram client goes through this class.
+ * Every place where Spidergram touches the Telegram client goes through this class.
  *
  * Incoming: the deserializers of messages, drafts and short chat updates call {@link #onMessage},
  * {@link #onDraft} and {@link #onShortChatMessage}. Whatever arrives from the network or the local
@@ -38,14 +38,14 @@ import java.util.ArrayList;
  * Only basic groups and supergroups (incl. forums) are supported: in private chats the two sides
  * see different peer ids, which this format does not handle yet.
  */
-public final class StyxGram {
+public final class Spidergram {
 
     /** Room for formatting when the safe text length is computed. */
     private static final int ENTITY_RESERVE_BYTES = 600;
     /** Worst case UTF-8 bytes per UTF-16 unit. */
     private static final int MAX_BYTES_PER_UNIT = 3;
 
-    private StyxGram() {
+    private Spidergram() {
     }
 
     /** Thrown by {@link #beforeWire} to stop a request that would leak plaintext. */
@@ -57,11 +57,11 @@ public final class StyxGram {
 
     // ---- state ----------------------------------------------------------------------------------
 
-    /** Chats where Styxgram messages were seen in this session, even without keys. */
-    private static final java.util.Set<Long> styxTraffic = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
+    /** Chats where Spidergram messages were seen in this session, even without keys. */
+    private static final java.util.Set<Long> spiderTraffic = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
 
-    static boolean sawStyxTraffic(long dialogId) {
-        return styxTraffic.contains(dialogId);
+    static boolean sawSpiderTraffic(long dialogId) {
+        return spiderTraffic.contains(dialogId);
     }
 
     public static boolean isSupportedDialog(long dialogId) {
@@ -70,7 +70,7 @@ public final class StyxGram {
 
     /** True if what is sent to this chat gets encrypted. */
     public static boolean isEncrypted(long dialogId) {
-        return isSupportedDialog(dialogId) && StyxKeys.currentForSending(dialogId) != null;
+        return isSupportedDialog(dialogId) && SpiderKeys.currentForSending(dialogId) != null;
     }
 
     /** Text length (UTF-16 units) that always fits one encrypted message. */
@@ -78,7 +78,7 @@ public final class StyxGram {
         if (!isEncrypted(dialogId)) {
             return limit;
         }
-        int units = (StyxCodec.maxBodyBytes(limit) - ENTITY_RESERVE_BYTES) / MAX_BYTES_PER_UNIT;
+        int units = (SpiderCodec.maxBodyBytes(limit) - ENTITY_RESERVE_BYTES) / MAX_BYTES_PER_UNIT;
         return Math.max(64, Math.min(limit, units));
     }
 
@@ -89,25 +89,25 @@ public final class StyxGram {
             return;
         }
         if (message instanceof TLRPC.TL_messageService) {
-            StyxAuto.onService(message);
+            SpiderAuto.onService(message);
             return;
         }
-        if (!StyxCodec.looksEncrypted(message.message)) {
+        if (!SpiderCodec.looksEncrypted(message.message)) {
             return;
         }
         long dialogId = chatDialogId(message.peer_id);
         if (dialogId == 0) {
             return;
         }
-        int kind = StyxCodec.kind(message.message);
-        if (kind == StyxCodec.CONTROL || kind == StyxCodec.VERSION) {
-            styxTraffic.add(dialogId);
+        int kind = SpiderCodec.kind(message.message);
+        if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
+            spiderTraffic.add(dialogId);
         }
-        if (!StyxKeys.hasAny() && !StyxAuto.hasAny()) {
+        if (!SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return;
         }
-        if (kind == StyxCodec.CONTROL) {
-            String shown = StyxAuto.onControl(message, dialogId, DialogIdOf.peer(message.from_id));
+        if (kind == SpiderCodec.CONTROL) {
+            String shown = SpiderAuto.onControl(message, dialogId, DialogIdOf.peer(message.from_id));
             if (shown != null) {
                 message.message = shown;
                 message.entities = new ArrayList<>();
@@ -115,7 +115,7 @@ public final class StyxGram {
             }
             return;
         }
-        Body body = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), StyxCodec.CONTEXT_MESSAGE);
+        Body body = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
         if (body == null) {
             return;
         }
@@ -129,12 +129,12 @@ public final class StyxGram {
     }
 
     public static void onShortChatMessage(TLRPC.TL_updateShortChatMessage update) {
-        if (update == null || !StyxCodec.looksEncrypted(update.message) || !StyxKeys.hasAny()) {
+        if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
             return;
         }
         long dialogId = -update.chat_id;
         long sender = update.from_id == -dialogId ? 0 : update.from_id;
-        Body body = decrypt(update.message, dialogId, sender, StyxCodec.CONTEXT_MESSAGE);
+        Body body = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (body == null) {
             return;
         }
@@ -148,15 +148,15 @@ public final class StyxGram {
     }
 
     public static void onDraft(TLRPC.DraftMessage draft) {
-        if (draft == null || !StyxCodec.looksEncrypted(draft.message) || !StyxKeys.hasAny()) {
+        if (draft == null || !SpiderCodec.looksEncrypted(draft.message) || !SpiderKeys.hasAny()) {
             return;
         }
-        StyxCodec.Envelope envelope = StyxCodec.parse(draft.message);
-        StyxKeys.Key key = envelope == null ? null : StyxKeys.byId(envelope.keyId);
+        SpiderCodec.Envelope envelope = SpiderCodec.parse(draft.message);
+        SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(envelope.keyId);
         if (key == null) {
             return;
         }
-        Body body = open(envelope, key, StyxCodec.CONTEXT_DRAFT, 0);
+        Body body = open(envelope, key, SpiderCodec.CONTEXT_DRAFT, 0);
         if (body == null) {
             return;
         }
@@ -170,13 +170,13 @@ public final class StyxGram {
     }
 
     private static Body decrypt(String text, long dialogId, long senderId, byte context) {
-        StyxCodec.Envelope envelope = StyxCodec.parse(text);
+        SpiderCodec.Envelope envelope = SpiderCodec.parse(text);
         if (envelope == null) {
             return null;
         }
-        StyxKeys.Key key = StyxKeys.byId(envelope.keyId);
+        SpiderKeys.Key key = SpiderKeys.byId(envelope.keyId);
         if (key == null) {
-            StyxAuto.onUnknownKey(dialogId);
+            SpiderAuto.onUnknownKey(dialogId);
             return null;
         }
         if (key.dialogId != dialogId) {
@@ -185,10 +185,10 @@ public final class StyxGram {
         return open(envelope, key, context, senderId);
     }
 
-    private static Body open(StyxCodec.Envelope envelope, StyxKeys.Key key, byte context, long senderId) {
+    private static Body open(SpiderCodec.Envelope envelope, SpiderKeys.Key key, byte context, long senderId) {
         try {
-            return Body.unpack(StyxCodec.open(envelope, key.aeadKey, context, key.dialogId, senderId));
-        } catch (StyxCrypto.AuthenticationException e) {
+            return Body.unpack(SpiderCodec.open(envelope, key.aeadKey, context, key.dialogId, senderId));
+        } catch (SpiderCrypto.AuthenticationException e) {
             return null;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -203,7 +203,7 @@ public final class StyxGram {
      * puts the original values back after serialization, or null if the request is not ours.
      */
     public static Runnable beforeWire(TLObject request, int account) throws Blocked {
-        if (request == null || !StyxKeys.hasAny() && !StyxAuto.hasAny()) {
+        if (request == null || !SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return null;
         }
         try {
@@ -230,18 +230,18 @@ public final class StyxGram {
     }
 
     private static Runnable wireSendMessage(final TLRPC.TL_messages_sendMessage r, int account) throws Blocked {
-        if (StyxCodec.kind(r.message) == StyxCodec.CONTROL) {
+        if (SpiderCodec.kind(r.message) == SpiderCodec.CONTROL) {
             return null; // key-exchange message, already signed and public by design
         }
         final long dialogId = DialogIdOf.input(r.peer);
-        final StyxKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
             return null;
         }
         if (r.rich_message != null) {
             throw new Blocked("rich");
         }
-        String wire = seal(key, StyxCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxMessageChars(account));
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxMessageChars(account));
         Restore restore = new Restore();
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -260,14 +260,14 @@ public final class StyxGram {
 
     private static Runnable wireSendMedia(final TLRPC.TL_messages_sendMedia r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final StyxKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
             return null;
         }
         checkMedia(r.media);
         Restore restore = new Restore();
         if (!TextUtils.isEmpty(r.message)) {
-            String wire = seal(key, StyxCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxCaptionChars(account));
+            String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxCaptionChars(account));
             final String message = r.message;
             final ArrayList<TLRPC.MessageEntity> entities = r.entities;
             final int flags = r.flags;
@@ -286,7 +286,7 @@ public final class StyxGram {
 
     private static Runnable wireSendMultiMedia(final TLRPC.TL_messages_sendMultiMedia r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final StyxKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
             return null;
         }
@@ -297,7 +297,7 @@ public final class StyxGram {
             if (TextUtils.isEmpty(single.message)) {
                 continue;
             }
-            String wire = seal(key, StyxCodec.CONTEXT_MESSAGE, sender, single.message, single.entities, maxCaptionChars(account));
+            String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, single.message, single.entities, maxCaptionChars(account));
             final String message = single.message;
             final ArrayList<TLRPC.MessageEntity> entities = single.entities;
             final int flags = single.flags;
@@ -316,7 +316,7 @@ public final class StyxGram {
 
     private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final StyxKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
             return null;
         }
@@ -328,7 +328,7 @@ public final class StyxGram {
             return null;
         }
         int limit = r.media != null ? maxCaptionChars(account) : maxMessageChars(account);
-        String wire = seal(key, StyxCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, null), r.message, r.entities, limit);
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, null), r.message, r.entities, limit);
         Restore restore = new Restore();
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -346,7 +346,7 @@ public final class StyxGram {
 
     private static Runnable wireSaveDraft(final TLRPC.TL_messages_saveDraft r) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final StyxKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
             return null;
         }
@@ -356,7 +356,7 @@ public final class StyxGram {
         final TLRPC.InputMedia media = r.media;
         final org.telegram.tgnet.tl.TL_iv.TL_inputRichMessage rich = r.rich_message;
         if (!TextUtils.isEmpty(r.message)) {
-            r.message = seal(key, StyxCodec.CONTEXT_DRAFT, 0, r.message, r.entities, Integer.MAX_VALUE);
+            r.message = seal(key, SpiderCodec.CONTEXT_DRAFT, 0, r.message, r.entities, Integer.MAX_VALUE);
         }
         r.entities = new ArrayList<>();
         r.media = null;
@@ -371,16 +371,16 @@ public final class StyxGram {
         return restore;
     }
 
-    private static StyxKeys.Key keyFor(long dialogId) {
-        return isSupportedDialog(dialogId) ? StyxKeys.currentForSending(dialogId) : null;
+    private static SpiderKeys.Key keyFor(long dialogId) {
+        return isSupportedDialog(dialogId) ? SpiderKeys.currentForSending(dialogId) : null;
     }
 
-    private static String seal(StyxKeys.Key key, byte context, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, int maxChars) throws Blocked {
+    private static String seal(SpiderKeys.Key key, byte context, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, int maxChars) throws Blocked {
         byte[] body = Body.pack(text, entities);
-        if (body.length > StyxCodec.MAX_BODY_BYTES) {
+        if (body.length > SpiderCodec.MAX_BODY_BYTES) {
             throw new Blocked("too_long");
         }
-        String wire = StyxCodec.seal(key.aeadKey, key.keyId, context, key.dialogId, senderId, body);
+        String wire = SpiderCodec.seal(key.aeadKey, key.keyId, context, key.dialogId, senderId, body);
         if (wire.length() > maxChars) {
             throw new Blocked("too_long");
         }
@@ -466,7 +466,7 @@ public final class StyxGram {
     }
 
     private static void notifyBlocked(String reason) {
-        final String text = StyxStrings.blocked(reason);
+        final String text = SpiderStrings.blocked(reason);
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show();

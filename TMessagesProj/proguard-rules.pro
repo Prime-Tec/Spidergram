@@ -88,5 +88,5 @@
 #-dontoptimize
 #-dontobfuscate
 
-# Styxgram: Bouncy Castle (AES-GCM-SIV, HKDF) references JDK-only classes it never uses on Android
+# Spidergram: Bouncy Castle (AES-GCM-SIV, HKDF) references JDK-only classes it never uses on Android
 -dontwarn org.bouncycastle.**

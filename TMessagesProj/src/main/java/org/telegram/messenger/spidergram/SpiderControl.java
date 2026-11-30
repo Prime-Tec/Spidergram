@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -30,18 +30,18 @@ import java.util.List;
  * AES-256-GCM-SIV of the 32-byte group secret under kek. Breaking it needs breaking both X25519 and
  * ML-KEM-768.
  */
-final class StyxControl {
+final class SpiderControl {
 
     static final byte TYPE_ANNOUNCE = 1;
     static final byte TYPE_KEYS = 2;
 
     static final int MAX_ENTRIES_PER_MESSAGE = 4;
-    private static final int ENTRY_BYTES = 8 + 8 + StyxPq.MLKEM_CIPHERTEXT_BYTES + StyxCrypto.KEY_BYTES + StyxCrypto.TAG_BYTES;
-    private static final int ANNOUNCE_BYTES = 2 + 8 * 4 + StyxPq.ED25519_PUBLIC_BYTES + StyxPq.X25519_BYTES + StyxPq.MLKEM_PUBLIC_BYTES + StyxPq.ED25519_SIGNATURE_BYTES;
-    private static final int KEYS_FIXED_BYTES = 2 + 8 * 3 + StyxPq.ED25519_PUBLIC_BYTES + StyxPq.X25519_BYTES + StyxPq.MLKEM_PUBLIC_BYTES
-            + 8 + 4 + StyxPq.X25519_BYTES + 1 + StyxPq.ED25519_SIGNATURE_BYTES;
+    private static final int ENTRY_BYTES = 8 + 8 + SpiderPq.MLKEM_CIPHERTEXT_BYTES + SpiderCrypto.KEY_BYTES + SpiderCrypto.TAG_BYTES;
+    private static final int ANNOUNCE_BYTES = 2 + 8 * 4 + SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES + SpiderPq.ED25519_SIGNATURE_BYTES;
+    private static final int KEYS_FIXED_BYTES = 2 + 8 * 3 + SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES
+            + 8 + 4 + SpiderPq.X25519_BYTES + 1 + SpiderPq.ED25519_SIGNATURE_BYTES;
 
-    private StyxControl() {
+    private SpiderControl() {
     }
 
     // ---- model ----------------------------------------------------------------------------------
@@ -91,10 +91,10 @@ final class StyxControl {
         }
 
         static Identity generate(long userId) {
-            StyxPq.KeyPair ed = StyxPq.ed25519Generate();
-            StyxPq.KeyPair x = StyxPq.x25519Generate();
-            StyxPq.KeyPair kem = StyxPq.mlKemGenerate();
-            long deviceId = ByteBuffer.wrap(StyxCrypto.randomBytes(8)).getLong() & Long.MAX_VALUE;
+            SpiderPq.KeyPair ed = SpiderPq.ed25519Generate();
+            SpiderPq.KeyPair x = SpiderPq.x25519Generate();
+            SpiderPq.KeyPair kem = SpiderPq.mlKemGenerate();
+            long deviceId = ByteBuffer.wrap(SpiderCrypto.randomBytes(8)).getLong() & Long.MAX_VALUE;
             return new Identity(new Bundle(userId, deviceId, ed.publicKey, x.publicKey, kem.publicKey), ed.privateKey, x.privateKey, kem.privateKey);
         }
     }
@@ -131,17 +131,17 @@ final class StyxControl {
 
     static String announce(Identity me, long chatId, long created) {
         ByteBuffer b = ByteBuffer.allocate(ANNOUNCE_BYTES);
-        b.put(StyxCodec.CONTROL).put(TYPE_ANNOUNCE);
+        b.put(SpiderCodec.CONTROL).put(TYPE_ANNOUNCE);
         b.putLong(chatId).putLong(me.bundle.userId).putLong(me.bundle.deviceId).putLong(created);
         b.put(me.bundle.ed25519).put(me.bundle.x25519).put(me.bundle.mlkem);
-        byte[] signed = StyxCodec.slice(b.array(), 0, b.position());
-        b.put(StyxPq.ed25519Sign(me.ed25519Private, concat(label("announce"), signed)));
-        return StyxCodec.wrapBytes(b.array());
+        byte[] signed = SpiderCodec.slice(b.array(), 0, b.position());
+        b.put(SpiderPq.ed25519Sign(me.ed25519Private, concat(label("announce"), signed)));
+        return SpiderCodec.wrapBytes(b.array());
     }
 
     /** Null if malformed or the signature does not verify. */
     static Announce parseAnnounce(byte[] raw) {
-        if (raw.length != ANNOUNCE_BYTES || raw[0] != StyxCodec.CONTROL || raw[1] != TYPE_ANNOUNCE) {
+        if (raw.length != ANNOUNCE_BYTES || raw[0] != SpiderCodec.CONTROL || raw[1] != TYPE_ANNOUNCE) {
             return null;
         }
         ByteBuffer b = ByteBuffer.wrap(raw, 2, raw.length - 2);
@@ -149,12 +149,12 @@ final class StyxControl {
         long userId = b.getLong();
         long deviceId = b.getLong();
         long created = b.getLong();
-        byte[] ed = take(b, StyxPq.ED25519_PUBLIC_BYTES);
-        byte[] x = take(b, StyxPq.X25519_BYTES);
-        byte[] kem = take(b, StyxPq.MLKEM_PUBLIC_BYTES);
+        byte[] ed = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+        byte[] x = take(b, SpiderPq.X25519_BYTES);
+        byte[] kem = take(b, SpiderPq.MLKEM_PUBLIC_BYTES);
         int signedLength = b.position();
-        byte[] sig = take(b, StyxPq.ED25519_SIGNATURE_BYTES);
-        if (!StyxPq.ed25519Verify(ed, concat(label("announce"), StyxCodec.slice(raw, 0, signedLength)), sig)) {
+        byte[] sig = take(b, SpiderPq.ED25519_SIGNATURE_BYTES);
+        if (!SpiderPq.ed25519Verify(ed, concat(label("announce"), SpiderCodec.slice(raw, 0, signedLength)), sig)) {
             return null;
         }
         return new Announce(chatId, created, new Bundle(userId, deviceId, ed, x, kem));
@@ -173,26 +173,26 @@ final class StyxControl {
     }
 
     private static String keysMessage(Identity me, long chatId, long epochCreated, byte[] groupSecret, int epochKeyId, List<Bundle> part) {
-        StyxPq.KeyPair eph = StyxPq.x25519Generate();
+        SpiderPq.KeyPair eph = SpiderPq.x25519Generate();
         ByteBuffer b = ByteBuffer.allocate(KEYS_FIXED_BYTES + part.size() * ENTRY_BYTES);
-        b.put(StyxCodec.CONTROL).put(TYPE_KEYS);
+        b.put(SpiderCodec.CONTROL).put(TYPE_KEYS);
         b.putLong(chatId).putLong(me.bundle.userId).putLong(me.bundle.deviceId).put(me.bundle.ed25519).put(me.bundle.x25519).put(me.bundle.mlkem);
         b.putLong(epochCreated).putInt(epochKeyId).put(eph.publicKey).put((byte) part.size());
         for (Bundle r : part) {
-            byte[][] kem = StyxPq.mlKemEncapsulate(r.mlkem);
+            byte[][] kem = SpiderPq.mlKemEncapsulate(r.mlkem);
             byte[] ssX;
             try {
-                ssX = StyxPq.x25519(eph.privateKey, r.x25519);
-            } catch (StyxCrypto.AuthenticationException e) {
+                ssX = SpiderPq.x25519(eph.privateKey, r.x25519);
+            } catch (SpiderCrypto.AuthenticationException e) {
                 throw new IllegalArgumentException("bad recipient key");
             }
             byte[] kek = kek(kem[1], ssX, eph.publicKey, r.x25519, kem[0], chatId, me.bundle.userId, me.bundle.deviceId, r.userId, r.deviceId, epochKeyId);
-            byte[] wrapped = StyxCrypto.aeadSeal(kek, new byte[StyxCrypto.NONCE_BYTES], groupSecret, label("entry"));
+            byte[] wrapped = SpiderCrypto.aeadSeal(kek, new byte[SpiderCrypto.NONCE_BYTES], groupSecret, label("entry"));
             b.putLong(r.userId).putLong(r.deviceId).put(kem[0]).put(wrapped);
         }
-        byte[] signed = StyxCodec.slice(b.array(), 0, b.position());
-        b.put(StyxPq.ed25519Sign(me.ed25519Private, concat(label("keys"), signed)));
-        return StyxCodec.wrapBytes(b.array());
+        byte[] signed = SpiderCodec.slice(b.array(), 0, b.position());
+        b.put(SpiderPq.ed25519Sign(me.ed25519Private, concat(label("keys"), signed)));
+        return SpiderCodec.wrapBytes(b.array());
     }
 
     /**
@@ -201,43 +201,43 @@ final class StyxControl {
      * Null if malformed or forged.
      */
     static Keys parseKeys(byte[] raw, Identity me) {
-        if (raw.length < KEYS_FIXED_BYTES || raw[0] != StyxCodec.CONTROL || raw[1] != TYPE_KEYS) {
+        if (raw.length < KEYS_FIXED_BYTES || raw[0] != SpiderCodec.CONTROL || raw[1] != TYPE_KEYS) {
             return null;
         }
         ByteBuffer b = ByteBuffer.wrap(raw, 2, raw.length - 2);
         long chatId = b.getLong();
         long senderUser = b.getLong();
         long senderDevice = b.getLong();
-        byte[] senderEd = take(b, StyxPq.ED25519_PUBLIC_BYTES);
-        byte[] senderX = take(b, StyxPq.X25519_BYTES);
-        byte[] senderKem = take(b, StyxPq.MLKEM_PUBLIC_BYTES);
+        byte[] senderEd = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+        byte[] senderX = take(b, SpiderPq.X25519_BYTES);
+        byte[] senderKem = take(b, SpiderPq.MLKEM_PUBLIC_BYTES);
         long epochCreated = b.getLong();
         int epochKeyId = b.getInt();
-        byte[] ephPub = take(b, StyxPq.X25519_BYTES);
+        byte[] ephPub = take(b, SpiderPq.X25519_BYTES);
         int count = b.get() & 0xff;
         if (count == 0 || count > MAX_ENTRIES_PER_MESSAGE || raw.length != KEYS_FIXED_BYTES + count * ENTRY_BYTES) {
             return null;
         }
         int entriesAt = b.position();
         int signedLength = entriesAt + count * ENTRY_BYTES;
-        byte[] sig = StyxCodec.slice(raw, signedLength, StyxPq.ED25519_SIGNATURE_BYTES);
-        if (!StyxPq.ed25519Verify(senderEd, concat(label("keys"), StyxCodec.slice(raw, 0, signedLength)), sig)) {
+        byte[] sig = SpiderCodec.slice(raw, signedLength, SpiderPq.ED25519_SIGNATURE_BYTES);
+        if (!SpiderPq.ed25519Verify(senderEd, concat(label("keys"), SpiderCodec.slice(raw, 0, signedLength)), sig)) {
             return null;
         }
         Keys keys = new Keys(chatId, new Bundle(senderUser, senderDevice, senderEd, senderX, senderKem), epochCreated, epochKeyId);
         for (int i = 0; i < count; i++) {
             long userId = b.getLong();
             long deviceId = b.getLong();
-            byte[] ct = take(b, StyxPq.MLKEM_CIPHERTEXT_BYTES);
-            byte[] wrapped = take(b, StyxCrypto.KEY_BYTES + StyxCrypto.TAG_BYTES);
+            byte[] ct = take(b, SpiderPq.MLKEM_CIPHERTEXT_BYTES);
+            byte[] wrapped = take(b, SpiderCrypto.KEY_BYTES + SpiderCrypto.TAG_BYTES);
             keys.recipients.add(new long[]{userId, deviceId});
             if (me != null && userId == me.bundle.userId && deviceId == me.bundle.deviceId && keys.secretForMe == null) {
                 try {
-                    byte[] ssKem = StyxPq.mlKemDecapsulate(me.mlkemPrivate, ct);
-                    byte[] ssX = StyxPq.x25519(me.x25519Private, ephPub);
+                    byte[] ssKem = SpiderPq.mlKemDecapsulate(me.mlkemPrivate, ct);
+                    byte[] ssX = SpiderPq.x25519(me.x25519Private, ephPub);
                     byte[] kek = kek(ssKem, ssX, ephPub, me.bundle.x25519, ct, chatId, senderUser, senderDevice, userId, deviceId, epochKeyId);
-                    keys.secretForMe = StyxCrypto.aeadOpen(kek, new byte[StyxCrypto.NONCE_BYTES], wrapped, label("entry"));
-                } catch (StyxCrypto.AuthenticationException ignore) {
+                    keys.secretForMe = SpiderCrypto.aeadOpen(kek, new byte[SpiderCrypto.NONCE_BYTES], wrapped, label("entry"));
+                } catch (SpiderCrypto.AuthenticationException ignore) {
                     // Not decryptable for us: treat as if it were not addressed to us.
                 }
             }
@@ -254,11 +254,11 @@ final class StyxControl {
                 .put(kekLabel).put(ephPub).put(recipientX).put(sha256(kemCt))
                 .putLong(chatId).putLong(senderUser).putLong(senderDevice).putLong(userId).putLong(deviceId).putInt(epochKeyId)
                 .array();
-        return StyxCrypto.hkdf(concat(ssKem, ssX), null, info, StyxCrypto.KEY_BYTES);
+        return SpiderCrypto.hkdf(concat(ssKem, ssX), null, info, SpiderCrypto.KEY_BYTES);
     }
 
     static byte[] label(String name) {
-        return ("styxgram/1/" + name).getBytes(StandardCharsets.US_ASCII);
+        return ("spidergram/1/" + name).getBytes(StandardCharsets.US_ASCII);
     }
 
     private static byte[] take(ByteBuffer b, int n) {

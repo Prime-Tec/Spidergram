@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -38,14 +38,14 @@ import javax.crypto.spec.GCMParameterSpec;
  * the Android Keystore. Reads are lock-free (copy-on-write snapshots), because the message
  * deserializer asks for keys on network and storage threads.
  */
-public final class StyxKeys {
+public final class SpiderKeys {
 
-    public static final String EXPORT_PREFIX = "styxgram1:";
+    public static final String EXPORT_PREFIX = "spidergram1:";
 
-    private static final String PREFS = "styxgram";
+    private static final String PREFS = "spidergram";
     private static final String PREFS_CHATS = "chats";
     private static final String KEYSTORE = "AndroidKeyStore";
-    private static final String WRAP_ALIAS = "styxgram-wrap";
+    private static final String WRAP_ALIAS = "spidergram-wrap";
     private static final String WRAPPED = "k1:";
     private static final String PLAIN = "p1:";
 
@@ -61,8 +61,8 @@ public final class StyxKeys {
             this.dialogId = dialogId;
             this.secret = secret;
             this.created = created;
-            this.keyId = ByteBuffer.wrap(StyxCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
-            this.aeadKey = StyxCrypto.hkdf(secret, null, label("aead"), StyxCrypto.KEY_BYTES);
+            this.keyId = ByteBuffer.wrap(SpiderCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
+            this.aeadKey = SpiderCrypto.hkdf(secret, null, label("aead"), SpiderCrypto.KEY_BYTES);
         }
     }
 
@@ -80,11 +80,11 @@ public final class StyxKeys {
     private static volatile Map<Long, Chat> chats = Collections.emptyMap();
     private static volatile Map<Integer, Key> byId = Collections.emptyMap();
 
-    private StyxKeys() {
+    private SpiderKeys() {
     }
 
     private static byte[] label(String name) {
-        return ("styxgram/1/" + name).getBytes(StandardCharsets.US_ASCII);
+        return ("spidergram/1/" + name).getBytes(StandardCharsets.US_ASCII);
     }
 
     // ---- reads (any thread) ---------------------------------------------------------------------
@@ -133,7 +133,7 @@ public final class StyxKeys {
 
     /** Short code both sides can compare to be sure they hold the same key. */
     public static String fingerprint(Key key) {
-        byte[] f = StyxCrypto.hkdf(key.secret, null, label("fingerprint"), 6);
+        byte[] f = SpiderCrypto.hkdf(key.secret, null, label("fingerprint"), 6);
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < f.length; i++) {
             if (i > 0 && i % 2 == 0) {
@@ -147,7 +147,7 @@ public final class StyxKeys {
     // ---- writes (UI thread) ---------------------------------------------------------------------
 
     public static synchronized Key generate(long dialogId) {
-        Key key = new Key(dialogId, StyxCrypto.randomBytes(StyxCrypto.KEY_BYTES), now());
+        Key key = new Key(dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), now());
         addKey(dialogId, key, true);
         return key;
     }
@@ -227,7 +227,7 @@ public final class StyxKeys {
         }
         try {
             byte[] secret = Base64.decode(t.substring(0, end), Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
-            return secret.length == StyxCrypto.KEY_BYTES ? secret : null;
+            return secret.length == SpiderCrypto.KEY_BYTES ? secret : null;
         } catch (IllegalArgumentException e) {
             return null;
         }
@@ -273,7 +273,7 @@ public final class StyxKeys {
         if (loaded) {
             return;
         }
-        synchronized (StyxKeys.class) {
+        synchronized (SpiderKeys.class) {
             if (loaded || ApplicationLoader.applicationContext == null) {
                 return;
             }
@@ -295,7 +295,7 @@ public final class StyxKeys {
                             String stored = item instanceof JSONObject ? ((JSONObject) item).getString("k") : String.valueOf(item);
                             long created = item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0;
                             byte[] secret = unwrap(stored);
-                            if (secret != null && secret.length == StyxCrypto.KEY_BYTES) {
+                            if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
                                 Key k = new Key(dialogId, secret, created);
                                 keys.add(k);
                                 ids.put(k.keyId, k);

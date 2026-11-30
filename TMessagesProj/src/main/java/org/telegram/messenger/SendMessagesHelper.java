@@ -8324,8 +8324,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             existFlags = msgObj.getMediaExistanceFlags();
                             newMsgObj.local_id = newMsgObj.id = res.id;
                             newMsgObj.date = res.date;
-                            if (!org.telegram.messenger.styx.StyxGram.isEncrypted(MessageObject.getDialogId(newMsgObj))) {
-                                // Styxgram: the server only saw ciphertext, keep the local formatting.
+                            if (!org.telegram.messenger.spidergram.Spidergram.isEncrypted(MessageObject.getDialogId(newMsgObj))) {
+                                // Spidergram: the server only saw ciphertext, keep the local formatting.
                                 newMsgObj.entities = res.entities;
                             }
                             newMsgObj.out = res.out;
@@ -10754,7 +10754,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public static void prepareSendingText(AccountInstance accountInstance, CharSequence text, long dialogId, long topicId, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long effectId) {
         accountInstance.getMessagesStorage().getStorageQueue().postRunnable(() -> Utilities.stageQueue.postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
             CharSequence textFinal = getTrimmedString(text);
-            final int limit = org.telegram.messenger.styx.StyxGram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength());
+            final int limit = org.telegram.messenger.spidergram.Spidergram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength());
             if (textFinal != null && textFinal.length() != 0) {
                 int count = (int) Math.ceil(textFinal.length() / (float) limit);
                 MessageObject replyToMsg = null;

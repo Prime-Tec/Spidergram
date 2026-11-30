@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -20,7 +20,7 @@ import java.util.zip.Inflater;
  * wire      = MARKER || cjk14(bytes || 0x80 || 0x00*)       ISO/IEC 7816-4 padding, then 14 bits per char
  * bytes     = header || AES-256-GCM-SIV(aeadKey, nonce, plaintext, aad)
  * header    = version(1) || keyId(4) || nonce(12)
- * aad       = "styxgram/1" || header || context(1) || chatId(8) || senderId(8)
+ * aad       = "spidergram/1" || header || context(1) || chatId(8) || senderId(8)
  * plaintext = flags(1) || body                               flags bit 0: body is raw-deflated
  * </pre>
  *
@@ -28,26 +28,26 @@ import java.util.zip.Inflater;
  * single UTF-16 units that no Unicode normalization touches, so a 4096-unit Telegram message
  * carries about 7 KB, more than twice what base64 would.
  */
-public final class StyxCodec {
+public final class SpiderCodec {
 
-    /** U+1F512 LOCK. People without Styxgram see it in front of the ciphertext. */
+    /** U+1F512 LOCK. People without Spidergram see it in front of the ciphertext. */
     public static final String MARKER = "🔒";
 
     public static final byte VERSION = 1;
-    /** First byte of key-exchange envelopes (see StyxControl). */
+    /** First byte of key-exchange envelopes (see SpiderControl). */
     public static final byte CONTROL = 2;
     public static final byte CONTEXT_MESSAGE = 1;
     public static final byte CONTEXT_DRAFT = 2;
 
-    static final int HEADER_BYTES = 1 + 4 + StyxCrypto.NONCE_BYTES;
-    private static final byte[] AAD_LABEL = "styxgram/1".getBytes(StandardCharsets.US_ASCII);
+    static final int HEADER_BYTES = 1 + 4 + SpiderCrypto.NONCE_BYTES;
+    private static final byte[] AAD_LABEL = "spidergram/1".getBytes(StandardCharsets.US_ASCII);
     private static final int CJK_BASE = 0x4E00;
     private static final int BITS_PER_CHAR = 14;
     private static final int MAX_WIRE_CHARS = 80_000;
     static final int MAX_BODY_BYTES = 256 * 1024;
     private static final int FLAG_DEFLATE = 1;
 
-    private StyxCodec() {
+    private SpiderCodec() {
     }
 
     public static final class Envelope {
@@ -72,11 +72,11 @@ public final class StyxCodec {
     /** Returns null unless the text is a well-formed envelope of a version this build reads. */
     public static Envelope parse(String text) {
         byte[] raw = unwrapBytes(text);
-        if (raw == null || raw.length < HEADER_BYTES + StyxCrypto.TAG_BYTES + 1 || raw[0] != VERSION) {
+        if (raw == null || raw.length < HEADER_BYTES + SpiderCrypto.TAG_BYTES + 1 || raw[0] != VERSION) {
             return null;
         }
         byte[] header = slice(raw, 0, HEADER_BYTES);
-        byte[] nonce = slice(raw, 5, StyxCrypto.NONCE_BYTES);
+        byte[] nonce = slice(raw, 5, SpiderCrypto.NONCE_BYTES);
         byte[] sealed = slice(raw, HEADER_BYTES, raw.length - HEADER_BYTES);
         int keyId = ByteBuffer.wrap(raw, 1, 4).getInt();
         return new Envelope(keyId, header, nonce, sealed);
@@ -136,9 +136,9 @@ public final class StyxCodec {
         plaintext[0] = (byte) flags;
         System.arraycopy(payload, 0, plaintext, 1, payload.length);
 
-        byte[] nonce = StyxCrypto.randomBytes(StyxCrypto.NONCE_BYTES);
+        byte[] nonce = SpiderCrypto.randomBytes(SpiderCrypto.NONCE_BYTES);
         byte[] header = ByteBuffer.allocate(HEADER_BYTES).put(VERSION).putInt(keyId).put(nonce).array();
-        byte[] sealed = StyxCrypto.aeadSeal(aeadKey, nonce, plaintext, aad(header, context, chatId, senderId));
+        byte[] sealed = SpiderCrypto.aeadSeal(aeadKey, nonce, plaintext, aad(header, context, chatId, senderId));
 
         byte[] out = new byte[header.length + sealed.length];
         System.arraycopy(header, 0, out, 0, header.length);
@@ -146,20 +146,20 @@ public final class StyxCodec {
         return wrapBytes(out);
     }
 
-    public static byte[] open(Envelope envelope, byte[] aeadKey, byte context, long chatId, long senderId) throws StyxCrypto.AuthenticationException {
-        byte[] plaintext = StyxCrypto.aeadOpen(aeadKey, envelope.nonce, envelope.sealed, aad(envelope.header, context, chatId, senderId));
+    public static byte[] open(Envelope envelope, byte[] aeadKey, byte context, long chatId, long senderId) throws SpiderCrypto.AuthenticationException {
+        byte[] plaintext = SpiderCrypto.aeadOpen(aeadKey, envelope.nonce, envelope.sealed, aad(envelope.header, context, chatId, senderId));
         if (plaintext.length < 1) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         int flags = plaintext[0] & 0xff;
         byte[] payload = slice(plaintext, 1, plaintext.length - 1);
         if ((flags & ~FLAG_DEFLATE) != 0) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         if ((flags & FLAG_DEFLATE) != 0) {
             payload = inflate(payload);
             if (payload == null) {
-                throw new StyxCrypto.AuthenticationException();
+                throw new SpiderCrypto.AuthenticationException();
             }
         }
         return payload;
@@ -168,7 +168,7 @@ public final class StyxCodec {
     /** The largest body, in bytes, that is guaranteed to fit into maxChars without compression. */
     public static int maxBodyBytes(int maxChars) {
         long bits = (long) (maxChars - MARKER.length()) * BITS_PER_CHAR;
-        long bytes = bits / 8 - 1 - HEADER_BYTES - StyxCrypto.TAG_BYTES - 1;
+        long bytes = bits / 8 - 1 - HEADER_BYTES - SpiderCrypto.TAG_BYTES - 1;
         return (int) Math.max(0, Math.min(bytes, MAX_BODY_BYTES));
     }
 

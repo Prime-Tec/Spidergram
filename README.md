@@ -1,7 +1,7 @@
-# Styxgram
+# Spidergram
 
 Неофициальный клиент Telegram для Android: официальный исходный код [DrKLO/Telegram](https://github.com/DrKLO/Telegram)
-плюс сквозное шифрование для выбранных групп. Участники со Styxgram и ключом читают переписку как обычно, у всех остальных
+плюс сквозное шифрование для выбранных групп. Участники со Spidergram и ключом читают переписку как обычно, у всех остальных
 (и на серверах Telegram) вместо текста лежит `🔒` и шифротекст.
 
 *An unofficial Telegram client: the official Android sources plus end-to-end encryption of chosen group chats.
@@ -9,29 +9,29 @@ Not affiliated with Telegram.*
 
 ## Что изменено
 
-Весь дифф с оригиналом: [DrKLO/Telegram...Prime-Tec/Styxgram](https://github.com/DrKLO/Telegram/compare/master...Prime-Tec:Styxgram:master).
-Новый код лежит в одном пакете [`org.telegram.messenger.styx`](TMessagesProj/src/main/java/org/telegram/messenger/styx);
+Весь дифф с оригиналом: [DrKLO/Telegram...Prime-Tec/Spidergram](https://github.com/DrKLO/Telegram/compare/master...Prime-Tec:Spidergram:master).
+Новый код лежит в одном пакете [`org.telegram.messenger.spidergram`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram);
 в остальных файлах только точечные вызовы в него:
 
 | Файл | Зачем |
 |---|---|
 | `tgnet/ConnectionsManager.java` | перед отправкой запроса в зашифрованный чат текст и подписи заменяются шифротекстом; то, что зашифровать нельзя, не отправляется |
 | `tgnet/TLRPC.java` | входящие сообщения и черновики расшифровываются сразу при чтении из сети или кэша |
-| `ui/ChatActivity.java` | пункт меню «Шифрование Styx»; без превью ссылок в зашифрованном чате |
+| `ui/ChatActivity.java` | пункт меню «Шифрование Spidergram»; без превью ссылок в зашифрованном чате |
 | `ui/Components/ChatActivityEnterView.java` | подсказка в поле ввода, безопасная длина сообщения |
 | `messenger/SendMessagesHelper.java` | форматирование своего сообщения не теряется после отправки |
-| `BuildVars.java`, `build.gradle`, иконка, название | свой api_id, имя пакета `app.styxgram`, без обновлений до официального APK |
+| `BuildVars.java`, `build.gradle`, иконка, название | свой api_id, имя пакета `app.spidergram`, без обновлений до официального APK |
 
 ## Шифрование
 
 Примитивы те же, что в мессенджере Styx: AES-256-GCM-SIV (RFC 8452) и HKDF-SHA256 из Bouncy Castle. Шифротекст привязан
 к чату и отправителю (AAD), так что его нельзя перенести в другой чат или выдать за чужое сообщение. Формат описан в
-[`StyxCodec.java`](TMessagesProj/src/main/java/org/telegram/messenger/styx/StyxCodec.java).
+[`SpiderCodec.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderCodec.java).
 
 ### Автоматический обмен ключами
 
-Ключ группы раздаётся сам ([`StyxAuto.java`](TMessagesProj/src/main/java/org/telegram/messenger/styx/StyxAuto.java),
-формат в [`StyxControl.java`](TMessagesProj/src/main/java/org/telegram/messenger/styx/StyxControl.java)):
+Ключ группы раздаётся сам ([`SpiderAuto.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderAuto.java),
+формат в [`SpiderControl.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderControl.java)):
 
 1. У каждого устройства своя личность: Ed25519 (подпись), X25519 и ML-KEM-768 (постквантовый KEM). Включив шифрование,
    устройство публикует в группе подписанный открытый ключ (ANNOUNCE).
@@ -46,14 +46,14 @@ Not affiliated with Telegram.*
 
 ## Сборка и проверка APK
 
-APK собирает только [GitHub Actions](.github/workflows/styxgram.yml) из этого репозитория, и к каждой сборке
+APK собирает только [GitHub Actions](.github/workflows/spidergram.yml) из этого репозитория, и к каждой сборке
 прикладывается подписанная аттестация происхождения (Sigstore). Проверить, что APK собран из этого кода:
 
 ```
-gh attestation verify Styxgram-*.apk --repo Prime-Tec/Styxgram
+gh attestation verify Spidergram-*.apk --repo Prime-Tec/Spidergram
 ```
 
-Сертификат подписи APK (SHA-256): `DD:02:9B:97:75:86:E1:5A:E0:8C:5B:EA:9C:B2:B1:95:B0:65:FB:C1:BA:0B:B9:F4:8C:75:46:C4:3D:8D:55:8C`
+Сертификат подписи APK (SHA-256): `90:FE:0A:51:99:78:F9:13:59:3C:E5:8E:7E:CE:1B:CE:11:60:67:A6:8B:39:B2:E4:76:59:81:96:65:0B:29:CE`
 
 Ниже — исходный README Telegram.
 

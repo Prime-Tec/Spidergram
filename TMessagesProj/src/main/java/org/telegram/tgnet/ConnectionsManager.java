@@ -424,14 +424,14 @@ public class ConnectionsManager extends BaseController {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
         try {
-            final Runnable styxRestore;
+            final Runnable spiderRestore;
             try {
-                styxRestore = org.telegram.messenger.styx.StyxGram.beforeWire(object, currentAccount);
-            } catch (org.telegram.messenger.styx.StyxGram.Blocked blocked) {
-                // Styxgram: never send readable text into an encrypted chat.
+                spiderRestore = org.telegram.messenger.spidergram.Spidergram.beforeWire(object, currentAccount);
+            } catch (org.telegram.messenger.spidergram.Spidergram.Blocked blocked) {
+                // Spidergram: never send readable text into an encrypted chat.
                 final TLRPC.TL_error error = new TLRPC.TL_error();
                 error.code = 400;
-                error.text = "STYXGRAM_BLOCKED_" + blocked.getMessage();
+                error.text = "SPIDERGRAM_BLOCKED_" + blocked.getMessage();
                 Utilities.stageQueue.postRunnable(() -> {
                     if (onComplete != null) {
                         onComplete.run(null, error);
@@ -446,8 +446,8 @@ public class ConnectionsManager extends BaseController {
                 buffer = new NativeByteBuffer(object.getObjectSize());
                 object.serializeToStream(buffer);
             } finally {
-                if (styxRestore != null) {
-                    styxRestore.run();
+                if (spiderRestore != null) {
+                    spiderRestore.run();
                 }
             }
             object.freeResources();

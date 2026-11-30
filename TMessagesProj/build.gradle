@@ -74,7 +74,7 @@ dependencies {
     implementation 'com.google.mlkit:language-id:17.0.6'
     implementation 'com.android.billingclient:billing:8.0.0'
     implementation 'com.google.code.gson:gson:2.11.0'
-    // Styxgram: AES-256-GCM-SIV and HKDF, the same library the Styx messenger uses
+    // Spidergram: AES-256-GCM-SIV and HKDF, the same library the Styx messenger uses
     implementation 'org.bouncycastle:bcprov-jdk18on:1.85'
     implementation 'com.google.guava:guava:31.1-android'
     implementation 'com.google.android.play:integrity:1.3.0'
@@ -154,16 +154,16 @@ android {
 
         multiDexEnabled true
 
-        // Styxgram: api_id/api_hash come from the environment (GitHub Actions secrets), never from the source.
-        buildConfigField "int", "STYX_API_ID", (System.getenv("STYXGRAM_API_ID") ?: "0")
-        buildConfigField "String", "STYX_API_HASH", "\"" + (System.getenv("STYXGRAM_API_HASH") ?: "") + "\""
+        // Spidergram: api_id/api_hash come from the environment (GitHub Actions secrets), never from the source.
+        buildConfigField "int", "SPIDERGRAM_API_ID", (System.getenv("SPIDERGRAM_API_ID") ?: "0")
+        buildConfigField "String", "SPIDERGRAM_API_HASH", "\"" + (System.getenv("SPIDERGRAM_API_HASH") ?: "") + "\""
 
         externalNativeBuild {
             cmake {
                 version '3.22.1'
                 def cmakeArgs = ['-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23'] //, '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
-                if (System.getenv("STYXGRAM_CCACHE") == "1") {
-                    // Styxgram CI: reuse compiled native objects between GitHub Actions runs.
+                if (System.getenv("SPIDERGRAM_CCACHE") == "1") {
+                    // Spidergram CI: reuse compiled native objects between GitHub Actions runs.
                     cmakeArgs += ['-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache']
                 }
                 arguments(*cmakeArgs)

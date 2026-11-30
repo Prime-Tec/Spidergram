@@ -10520,8 +10520,8 @@ public class ChatActivityEnterView extends FrameLayout implements
             messageEditText.setHintText(getString(R.string.BusinessLinksEnter));
         } else if (replyingMessageObject != null && replyingMessageObject.messageOwner.reply_markup != null && !TextUtils.isEmpty(replyingMessageObject.messageOwner.reply_markup.placeholder)) {
             messageEditText.setHintText(replyingMessageObject.messageOwner.reply_markup.placeholder, animated);
-        } else if (editingMessageObject == null && org.telegram.messenger.styx.StyxGram.isEncrypted(dialog_id)) {
-            messageEditText.setHintText(org.telegram.messenger.styx.StyxGramUi.inputHint(), animated);
+        } else if (editingMessageObject == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id)) {
+            messageEditText.setHintText(org.telegram.messenger.spidergram.SpidergramUi.inputHint(), animated);
         } else if (editingMessageObject != null) {
             messageEditText.setHintText(editingCaption ? getString(R.string.Caption) : getString(R.string.TypeMessage));
         } else if (paidMessagesStarsPrice > 0) {
@@ -11080,8 +11080,8 @@ public class ChatActivityEnterView extends FrameLayout implements
                 millisecondsRecorded = 0;
                 return;
             } else if (richDraftActive && richDraftMessage != null) {
-                if (org.telegram.messenger.styx.StyxGram.isEncrypted(dialog_id)) {
-                    // Styxgram: rich articles cannot be encrypted, send their text as a normal message.
+                if (org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id)) {
+                    // Spidergram: rich articles cannot be encrypted, send their text as a normal message.
                     sendRichDraftAsSimpleMessage();
                     return;
                 }
@@ -11490,7 +11490,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             text = AndroidUtilities.getTrimmedString(text);
         }
         boolean supportsNewEntities = supportsSendingNewEntities();
-        int maxLength = org.telegram.messenger.styx.StyxGram.limitText(dialog_id, accountInstance.getMessagesController().getMaxMessageLength());
+        int maxLength = org.telegram.messenger.spidergram.Spidergram.limitText(dialog_id, accountInstance.getMessagesController().getMaxMessageLength());
         if (text.length() != 0) {
             if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {
                 delegate.prepareMessageSending();

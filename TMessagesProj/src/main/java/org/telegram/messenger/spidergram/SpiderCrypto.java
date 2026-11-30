@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.digests.SHA256Digest;
@@ -18,12 +18,12 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 
 /**
- * The cryptographic primitives Styxgram uses, ported one to one from the Styx messenger
+ * The cryptographic primitives Spidergram uses, ported one to one from the Styx messenger
  * (app.styx.crypto.Crypto): AES-256-GCM-SIV (RFC 8452) and HKDF-SHA256 (RFC 5869), both from
  * Bouncy Castle. Nothing here is implemented by hand, so the whole cryptographic surface fits on
  * one screen.
  */
-public final class StyxCrypto {
+public final class SpiderCrypto {
 
     public static final int KEY_BYTES = 32;
     public static final int NONCE_BYTES = 12;
@@ -31,7 +31,7 @@ public final class StyxCrypto {
 
     private static final SecureRandom random = new SecureRandom();
 
-    private StyxCrypto() {
+    private SpiderCrypto() {
     }
 
     public static final class AuthenticationException extends Exception {

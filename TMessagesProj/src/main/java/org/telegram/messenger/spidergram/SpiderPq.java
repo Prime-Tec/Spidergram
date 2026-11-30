@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import org.bouncycastle.crypto.agreement.X25519Agreement;
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
@@ -29,7 +29,7 @@ import java.security.SecureRandom;
  * X25519 and ML-KEM are always used together (hybrid), so the exchange stays secure if either
  * one is broken, including by a quantum computer.
  */
-final class StyxPq {
+final class SpiderPq {
 
     static final int X25519_BYTES = 32;
     static final int ED25519_PUBLIC_BYTES = 32;
@@ -39,7 +39,7 @@ final class StyxPq {
 
     private static final SecureRandom random = new SecureRandom();
 
-    private StyxPq() {
+    private SpiderPq() {
     }
 
     static final class KeyPair {
@@ -62,9 +62,9 @@ final class StyxPq {
     }
 
     /** Rejects the all-zero output of low-order public keys. */
-    static byte[] x25519(byte[] privateKey, byte[] publicKey) throws StyxCrypto.AuthenticationException {
+    static byte[] x25519(byte[] privateKey, byte[] publicKey) throws SpiderCrypto.AuthenticationException {
         if (privateKey.length != X25519_BYTES || publicKey.length != X25519_BYTES) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         byte[] out = new byte[X25519_BYTES];
         try {
@@ -72,14 +72,14 @@ final class StyxPq {
             agreement.init(new X25519PrivateKeyParameters(privateKey, 0));
             agreement.calculateAgreement(new X25519PublicKeyParameters(publicKey, 0), out, 0);
         } catch (RuntimeException e) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         int acc = 0;
         for (byte b : out) {
             acc |= b;
         }
         if (acc == 0) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         return out;
     }
@@ -137,14 +137,14 @@ final class StyxPq {
         }
     }
 
-    static byte[] mlKemDecapsulate(byte[] privateKey, byte[] ciphertext) throws StyxCrypto.AuthenticationException {
+    static byte[] mlKemDecapsulate(byte[] privateKey, byte[] ciphertext) throws SpiderCrypto.AuthenticationException {
         if (ciphertext.length != MLKEM_CIPHERTEXT_BYTES) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
         try {
             return new MLKEMExtractor(new MLKEMPrivateKeyParameters(MLKEMParameters.ml_kem_768, privateKey)).extractSecret(ciphertext);
         } catch (RuntimeException e) {
-            throw new StyxCrypto.AuthenticationException();
+            throw new SpiderCrypto.AuthenticationException();
         }
     }
 }

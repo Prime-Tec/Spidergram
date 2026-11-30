@@ -1,9 +1,9 @@
 /*
- * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
  * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
  */
 
-package org.telegram.messenger.styx;
+package org.telegram.messenger.spidergram;
 
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -26,139 +26,139 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
-/** The "Шифрование Styx" item in the chat menu. */
-public final class StyxGramUi {
+/** The "Шифрование Spidergram" item in the chat menu. */
+public final class SpidergramUi {
 
-    private StyxGramUi() {
+    private SpidergramUi() {
     }
 
     public static CharSequence menuTitle() {
-        return StyxStrings.MENU_OFF;
+        return SpiderStrings.MENU_OFF;
     }
 
     public static CharSequence inputHint() {
-        return StyxCodec.MARKER + " " + StyxStrings.INPUT_HINT;
+        return SpiderCodec.MARKER + " " + SpiderStrings.INPUT_HINT;
     }
 
     public static void show(final ChatActivity fragment, final long dialogId) {
         final Context context = fragment.getParentActivity();
-        if (context == null || !StyxGram.isSupportedDialog(dialogId)) {
+        if (context == null || !Spidergram.isSupportedDialog(dialogId)) {
             return;
         }
         final int account = fragment.getCurrentAccount();
-        final List<StyxKeys.Key> keys = StyxKeys.keys(dialogId);
-        final StyxAuto.Status auto = StyxAuto.status(account, dialogId);
-        final boolean sending = StyxKeys.isSendEnabled(dialogId);
+        final List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+        final SpiderAuto.Status auto = SpiderAuto.status(account, dialogId);
+        final boolean sending = SpiderKeys.isSendEnabled(dialogId);
         final ArrayList<CharSequence> items = new ArrayList<>();
         final ArrayList<Runnable> actions = new ArrayList<>();
         String message;
 
         if (auto.auto) {
             if (auto.waitingForKey) {
-                message = String.format(StyxStrings.STATUS_AUTO_WAIT, auto.devices);
+                message = String.format(SpiderStrings.STATUS_AUTO_WAIT, auto.devices);
             } else {
-                long left = Math.max(0, (auto.keyCreated + StyxAuto.ROTATE_AFTER - StyxKeys.now() + 86399) / 86400);
+                long left = Math.max(0, (auto.keyCreated + SpiderAuto.ROTATE_AFTER - SpiderKeys.now() + 86399) / 86400);
                 String date = new SimpleDateFormat("d MMM", new Locale("ru")).format(new Date(auto.keyCreated * 1000));
-                message = String.format(StyxStrings.STATUS_AUTO_ON, date, left, auto.devices);
+                message = String.format(SpiderStrings.STATUS_AUTO_ON, date, left, auto.devices);
                 if (!sending) {
-                    message += StyxStrings.STATUS_SEND_OFF;
+                    message += SpiderStrings.STATUS_SEND_OFF;
                 }
             }
-            items.add(StyxStrings.CODES);
+            items.add(SpiderStrings.CODES);
             actions.add(() -> showCodes(fragment, account, dialogId));
             if (keys.isEmpty()) {
-                items.add(StyxStrings.CREATE_GROUP_KEY);
+                items.add(SpiderStrings.CREATE_GROUP_KEY);
                 actions.add(() -> {
-                    StyxAuto.rotate(account, dialogId);
+                    SpiderAuto.rotate(account, dialogId);
                     refresh(fragment);
                 });
             } else {
-                items.add(StyxStrings.ROTATE_NOW);
-                actions.add(() -> confirm(fragment, StyxStrings.ROTATE_NOW, StyxStrings.ROTATE_NOW_CONFIRM, () -> {
-                    StyxAuto.rotate(account, dialogId);
+                items.add(SpiderStrings.ROTATE_NOW);
+                actions.add(() -> confirm(fragment, SpiderStrings.ROTATE_NOW, SpiderStrings.ROTATE_NOW_CONFIRM, () -> {
+                    SpiderAuto.rotate(account, dialogId);
                     refresh(fragment);
                 }));
-                items.add(sending ? StyxStrings.SEND_OFF : StyxStrings.SEND_ON);
+                items.add(sending ? SpiderStrings.SEND_OFF : SpiderStrings.SEND_ON);
                 actions.add(() -> {
-                    StyxKeys.setSendEnabled(dialogId, !sending);
+                    SpiderKeys.setSendEnabled(dialogId, !sending);
                     refresh(fragment);
                 });
-                final StyxKeys.Key current = keys.get(0);
-                items.add(StyxStrings.SHOW_QR);
-                actions.add(() -> showQr(fragment, current, StyxStrings.QR_HELP));
+                final SpiderKeys.Key current = keys.get(0);
+                items.add(SpiderStrings.SHOW_QR);
+                actions.add(() -> showQr(fragment, current, SpiderStrings.QR_HELP));
             }
-            items.add(StyxStrings.DISABLE_AUTO);
-            actions.add(() -> confirm(fragment, StyxStrings.DISABLE_AUTO, StyxStrings.DISABLE_AUTO_CONFIRM, () -> {
-                StyxAuto.disable(dialogId);
+            items.add(SpiderStrings.DISABLE_AUTO);
+            actions.add(() -> confirm(fragment, SpiderStrings.DISABLE_AUTO, SpiderStrings.DISABLE_AUTO_CONFIRM, () -> {
+                SpiderAuto.disable(dialogId);
                 refresh(fragment);
             }));
         } else if (keys.isEmpty()) {
-            message = StyxStrings.STATUS_NONE;
-            items.add(StyxStrings.ENABLE_AUTO);
+            message = SpiderStrings.STATUS_NONE;
+            items.add(SpiderStrings.ENABLE_AUTO);
             actions.add(() -> {
-                StyxAuto.enable(account, dialogId);
+                SpiderAuto.enable(account, dialogId);
                 refresh(fragment);
-                bulletin(fragment, StyxStrings.ENABLED);
+                bulletin(fragment, SpiderStrings.ENABLED);
             });
-            items.add(StyxStrings.PASTE);
+            items.add(SpiderStrings.PASTE);
             actions.add(() -> paste(fragment, dialogId));
-            items.add(StyxStrings.MANUAL_CREATE);
+            items.add(SpiderStrings.MANUAL_CREATE);
             actions.add(() -> {
-                StyxKeys.Key key = StyxKeys.generate(dialogId);
+                SpiderKeys.Key key = SpiderKeys.generate(dialogId);
                 refresh(fragment);
-                showQr(fragment, key, StyxStrings.CREATED);
+                showQr(fragment, key, SpiderStrings.CREATED);
             });
         } else {
-            final StyxKeys.Key current = keys.get(0);
-            message = String.format(sending ? StyxStrings.STATUS_ON : StyxStrings.STATUS_OFF, StyxKeys.fingerprint(current));
+            final SpiderKeys.Key current = keys.get(0);
+            message = String.format(sending ? SpiderStrings.STATUS_ON : SpiderStrings.STATUS_OFF, SpiderKeys.fingerprint(current));
             if (keys.size() > 1) {
-                message += String.format(StyxStrings.STATUS_OLD, keys.size() - 1);
+                message += String.format(SpiderStrings.STATUS_OLD, keys.size() - 1);
             }
-            items.add(StyxStrings.ENABLE_AUTO_TOO);
+            items.add(SpiderStrings.ENABLE_AUTO_TOO);
             actions.add(() -> {
-                StyxAuto.enable(account, dialogId);
+                SpiderAuto.enable(account, dialogId);
                 refresh(fragment);
-                bulletin(fragment, StyxStrings.ENABLED);
+                bulletin(fragment, SpiderStrings.ENABLED);
             });
-            items.add(StyxStrings.SHOW_QR);
-            actions.add(() -> showQr(fragment, current, StyxStrings.QR_HELP));
-            items.add(StyxStrings.COPY);
+            items.add(SpiderStrings.SHOW_QR);
+            actions.add(() -> showQr(fragment, current, SpiderStrings.QR_HELP));
+            items.add(SpiderStrings.COPY);
             actions.add(() -> {
-                AndroidUtilities.addToClipboard(StyxKeys.export(current));
-                bulletin(fragment, StyxStrings.COPIED);
+                AndroidUtilities.addToClipboard(SpiderKeys.export(current));
+                bulletin(fragment, SpiderStrings.COPIED);
             });
-            items.add(sending ? StyxStrings.SEND_OFF : StyxStrings.SEND_ON);
+            items.add(sending ? SpiderStrings.SEND_OFF : SpiderStrings.SEND_ON);
             actions.add(() -> {
-                StyxKeys.setSendEnabled(dialogId, !sending);
+                SpiderKeys.setSendEnabled(dialogId, !sending);
                 refresh(fragment);
             });
-            items.add(StyxStrings.ROTATE);
-            actions.add(() -> confirm(fragment, StyxStrings.ROTATE, StyxStrings.ROTATE_CONFIRM, () -> {
-                StyxKeys.Key key = StyxKeys.generate(dialogId);
+            items.add(SpiderStrings.ROTATE);
+            actions.add(() -> confirm(fragment, SpiderStrings.ROTATE, SpiderStrings.ROTATE_CONFIRM, () -> {
+                SpiderKeys.Key key = SpiderKeys.generate(dialogId);
                 refresh(fragment);
-                showQr(fragment, key, StyxStrings.CREATED);
+                showQr(fragment, key, SpiderStrings.CREATED);
             }));
-            items.add(StyxStrings.PASTE);
+            items.add(SpiderStrings.PASTE);
             actions.add(() -> paste(fragment, dialogId));
         }
         if (!keys.isEmpty()) {
-            items.add(StyxStrings.DELETE);
-            actions.add(() -> confirm(fragment, StyxStrings.DELETE, StyxStrings.DELETE_CONFIRM, () -> {
-                StyxAuto.disable(dialogId);
-                StyxKeys.removeAll(dialogId);
+            items.add(SpiderStrings.DELETE);
+            actions.add(() -> confirm(fragment, SpiderStrings.DELETE, SpiderStrings.DELETE_CONFIRM, () -> {
+                SpiderAuto.disable(dialogId);
+                SpiderKeys.removeAll(dialogId);
                 refresh(fragment);
             }));
         }
 
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
-        builder.setTitle(StyxStrings.TITLE);
+        builder.setTitle(SpiderStrings.TITLE);
         builder.setMessage(message);
         builder.setItems(items.toArray(new CharSequence[0]), (dialog, which) -> {
             if (which >= 0 && which < actions.size()) {
                 actions.get(which).run();
             }
         });
-        builder.setNegativeButton(StyxStrings.CANCEL, null);
+        builder.setNegativeButton(SpiderStrings.CANCEL, null);
         fragment.showDialog(builder.create());
     }
 
@@ -167,11 +167,11 @@ public final class StyxGramUi {
         if (context == null) {
             return;
         }
-        StyxAuto.Status status = StyxAuto.status(account, dialogId);
-        StringBuilder text = new StringBuilder(String.format(StyxStrings.CODES_HEAD, status.myCode == null ? "—" : status.myCode));
-        List<Object[]> codes = StyxAuto.codes(account, dialogId);
+        SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
+        StringBuilder text = new StringBuilder(String.format(SpiderStrings.CODES_HEAD, status.myCode == null ? "—" : status.myCode));
+        List<Object[]> codes = SpiderAuto.codes(account, dialogId);
         if (codes.isEmpty()) {
-            text.append(StyxStrings.CODES_EMPTY);
+            text.append(SpiderStrings.CODES_EMPTY);
         }
         MessagesController controller = MessagesController.getInstance(account);
         for (Object[] row : codes) {
@@ -180,14 +180,14 @@ public final class StyxGramUi {
             String name = user == null ? "id" + uid : UserObject.getUserName(user);
             text.append(name).append(": ").append(row[1]);
             if ((Boolean) row[2]) {
-                text.append(StyxStrings.CODES_LEFT);
+                text.append(SpiderStrings.CODES_LEFT);
             }
             text.append('\n');
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
-        builder.setTitle(StyxStrings.CODES);
+        builder.setTitle(SpiderStrings.CODES);
         builder.setMessage(text.toString().trim());
-        builder.setPositiveButton(StyxStrings.OK, null);
+        builder.setPositiveButton(SpiderStrings.OK, null);
         fragment.showDialog(builder.create());
     }
 
@@ -207,23 +207,23 @@ public final class StyxGramUi {
         } catch (Exception ignore) {
         }
         try {
-            StyxKeys.Key key = StyxKeys.importKey(dialogId, text);
+            SpiderKeys.Key key = SpiderKeys.importKey(dialogId, text);
             refresh(fragment);
-            bulletin(fragment, String.format(StyxStrings.IMPORTED, StyxKeys.fingerprint(key)));
+            bulletin(fragment, String.format(SpiderStrings.IMPORTED, SpiderKeys.fingerprint(key)));
         } catch (IllegalStateException e) {
-            bulletin(fragment, StyxStrings.OTHER_CHAT);
+            bulletin(fragment, SpiderStrings.OTHER_CHAT);
         } catch (IllegalArgumentException e) {
-            bulletin(fragment, StyxStrings.BAD_KEY);
+            bulletin(fragment, SpiderStrings.BAD_KEY);
         }
     }
 
-    private static void showQr(ChatActivity fragment, StyxKeys.Key key, String help) {
+    private static void showQr(ChatActivity fragment, SpiderKeys.Key key, String help) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
         }
-        String title = StyxStrings.TITLE + " · " + StyxKeys.fingerprint(key);
-        fragment.showDialog(new QRCodeBottomSheet(context, title, StyxKeys.export(key), help, false, fragment.getResourceProvider()));
+        String title = SpiderStrings.TITLE + " · " + SpiderKeys.fingerprint(key);
+        fragment.showDialog(new QRCodeBottomSheet(context, title, SpiderKeys.export(key), help, false, fragment.getResourceProvider()));
     }
 
     private static void confirm(ChatActivity fragment, String title, String text, Runnable onYes) {
@@ -234,8 +234,8 @@ public final class StyxGramUi {
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(title);
         builder.setMessage(text);
-        builder.setPositiveButton(StyxStrings.CONTINUE, (dialog, which) -> onYes.run());
-        builder.setNegativeButton(StyxStrings.CANCEL, null);
+        builder.setPositiveButton(SpiderStrings.CONTINUE, (dialog, which) -> onYes.run());
+        builder.setNegativeButton(SpiderStrings.CANCEL, null);
         fragment.showDialog(builder.create());
     }
 
