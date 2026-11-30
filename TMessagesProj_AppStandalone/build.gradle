@@ -122,7 +122,8 @@ android {
     applicationVariants.all { variant ->
         variant.outputs.all { output ->
             outputFileName = "app.apk"
-            output.versionCodeOverride = defaultConfig.versionCode * 10 + variant.productFlavors.get(0).abiVersionCode
+            // Styxgram: every CI build gets a higher version code, so each APK installs over the previous one.
+            output.versionCodeOverride = defaultConfig.versionCode * 1000 + ((System.getenv("GITHUB_RUN_NUMBER") ?: "0") as int) % 1000
         }
     }
 
