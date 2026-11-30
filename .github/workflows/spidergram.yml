@@ -97,28 +97,58 @@ jobs:
 
       - name: Collect APK
         id: apk
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2)
           TAG="v${VERSION}-spider.${GITHUB_RUN_NUMBER}"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
           mkdir -p out
           cp TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk "out/Spidergram-${VERSION}-spider.${GITHUB_RUN_NUMBER}.apk"
           (cd out && sha256sum *.apk | tee SHA256SUMS.txt)
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs out/*.apk | grep -E "SHA-256|DN" | tee -a out/SHA256SUMS.txt
-          # update.json: what the in-app updater reads (releases/latest/download/update.json)
+          "$BT/apksigner" verify --print-certs out/*.apk | grep -E "SHA-256|DN" | tee -a out/SHA256SUMS.txt
           APK=$(ls out/*.apk)
-          CODE=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          CODE=$("$BT/aapt2" dump badging "$APK" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
           SHA=$(sha256sum "$APK" | cut -d' ' -f1)
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$APK")"
-          python3 - "$VERSION" "$CODE" "$URL" "$SHA" > out/update.json <<'PY'
+
+          # Update patches from the last three releases: the phone downloads only the difference
+          # (.github/scripts/spider_patch.py). Any failure here just means no patch: full APK.
+          python3 -m pip install --quiet --user --break-system-packages bsdiff4 || python3 -m pip install --quiet --user bsdiff4 || true
+          : > patches.txt
+          for T in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 3 --json tagName --jq '.[].tagName'); do
+            mkdir -p "prev/$T"
+            gh release download "$T" --repo "$GITHUB_REPOSITORY" --pattern "*.apk" --dir "prev/$T" || continue
+            OLD=$(ls prev/$T/*.apk 2>/dev/null | head -1)
+            [ -n "$OLD" ] || continue
+            OLDCODE=$("$BT/aapt2" dump badging "$OLD" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+            PF="out/Spidergram-${VERSION}-spider.${GITHUB_RUN_NUMBER}-from-${OLDCODE}.spdpatch"
+            if python3 .github/scripts/spider_patch.py "$OLD" "$APK" "$PF"; then
+              echo "$OLDCODE $(sha256sum "$OLD" | cut -d' ' -f1) $(basename "$PF") $(sha256sum "$PF" | cut -d' ' -f1)" >> patches.txt
+            else
+              rm -f "$PF"
+            fi
+          done
+          (cd out && ls *.spdpatch 2>/dev/null | xargs -r sha256sum | tee -a SHA256SUMS.txt) || true
+
+          # update.json: what the in-app updater reads (releases/latest/download/update.json)
+          python3 - "$VERSION" "$CODE" "$URL" "$SHA" "$GITHUB_REPOSITORY" "$TAG" > out/update.json <<'PY'
           import json, os, subprocess, sys
-          version, code, url, sha = sys.argv[1:5]
+          version, code, url, sha, repo, tag = sys.argv[1:7]
           notes = ".github/spidergram-changes.txt"
           if os.path.exists(notes):
               text = open(notes, encoding="utf-8").read().strip()
           else:
               text = subprocess.check_output(["git", "log", "-1", "--format=%s"]).decode().strip()
+          patches = []
+          for line in open("patches.txt", encoding="utf-8"):
+              parts = line.split()
+              if len(parts) == 4:
+                  patches.append({"from_code": int(parts[0]), "from_sha256": parts[1],
+                                  "url": f"https://github.com/{repo}/releases/download/{tag}/{parts[2]}",
+                                  "sha256": parts[3]})
           print(json.dumps({"version": version, "version_code": int(code), "file_url": url,
-                            "sha256": sha, "changelog": text}, ensure_ascii=False))
+                            "sha256": sha, "changelog": text, "patches": patches}, ensure_ascii=False))
           PY
           cat out/update.json
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -137,7 +167,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.apk.outputs.tag }}" out/*.apk out/SHA256SUMS.txt out/update.json \
+          gh release create "${{ steps.apk.outputs.tag }}" $(ls out/*.apk out/*.spdpatch 2>/dev/null) out/SHA256SUMS.txt out/update.json \
             --title "Spidergram ${{ steps.apk.outputs.tag }}" \
             --notes "Built by GitHub Actions run ${GITHUB_RUN_ID} from commit ${GITHUB_SHA}.
           Verify: gh attestation verify <apk> --repo ${GITHUB_REPOSITORY}

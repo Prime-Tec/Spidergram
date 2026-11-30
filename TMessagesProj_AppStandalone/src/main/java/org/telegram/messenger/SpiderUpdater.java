@@ -15,6 +15,7 @@ import android.os.Build;
 import android.text.TextUtils;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.messenger.spidergram.Spidergram;
 import org.telegram.ui.LaunchActivity;
@@ -35,7 +36,12 @@ import java.util.Set;
 /**
  * Checks the latest release of github.com/Prime-Tec/Spidergram, downloads its APK and opens the
  * system installer. The CI workflow publishes update.json next to the APK:
- * {"version": "13.3.1", "version_code": 7346018, "file_url": "...apk", "sha256": "...", "changelog": "..."}
+ * {"version": "13.3.1", "version_code": 734600018, "file_url": "...apk", "sha256": "...", "changelog": "...",
+ *  "patches": [{"from_code": 734600017, "from_sha256": "...", "url": "...spdpatch", "sha256": "..."}]}
+ *
+ * If there is a patch from the installed version (and the installed APK is exactly the one it was
+ * made from), only the patch is downloaded and the new APK is rebuilt on the phone (SpiderPatch).
+ * Anything unexpected on that path falls back to downloading the full APK.
  *
  * Before the installer is opened the APK must match the published SHA-256, carry this app's
  * package name and be signed by the same certificate as the installed app. Android checks the
@@ -64,6 +70,9 @@ public class SpiderUpdater {
     private String changelog;
     private String fileUrl;
     private String sha256;
+    private String patchUrl;
+    private String patchSha;
+    private String patchFromSha;
     private String path;
     private long lastCheck;
 
@@ -91,17 +100,27 @@ public class SpiderUpdater {
         changelog = p.getString("changelog", null);
         fileUrl = p.getString("fileUrl", null);
         sha256 = p.getString("sha256", null);
+        patchUrl = p.getString("patchUrl", null);
+        patchSha = p.getString("patchSha", null);
+        patchFromSha = p.getString("patchFrom", null);
         path = p.getString("path", null);
         lastCheck = p.getLong("lastCheck", 0L);
         if (currentVersionCode() >= versionCode || !TextUtils.isEmpty(path) && !new File(path).exists()) {
             deleteDownloaded();
-            version = null;
-            versionCode = 0;
-            changelog = null;
-            fileUrl = null;
-            sha256 = null;
+            clearUpdate();
             save();
         }
+    }
+
+    private void clearUpdate() {
+        version = null;
+        versionCode = 0;
+        changelog = null;
+        fileUrl = null;
+        sha256 = null;
+        patchUrl = null;
+        patchSha = null;
+        patchFromSha = null;
     }
 
     private void save() {
@@ -110,6 +129,9 @@ public class SpiderUpdater {
         putOrRemove(e, "changelog", changelog);
         putOrRemove(e, "fileUrl", fileUrl);
         putOrRemove(e, "sha256", sha256);
+        putOrRemove(e, "patchUrl", patchUrl);
+        putOrRemove(e, "patchSha", patchSha);
+        putOrRemove(e, "patchFrom", patchFromSha);
         putOrRemove(e, "path", path);
         if (versionCode == 0) {
             e.remove("versionCode");
@@ -190,7 +212,8 @@ public class SpiderUpdater {
                 throw new IllegalStateException("unexpected update.json");
             }
             Spidergram.updateCheckFailed = false;
-            if (newCode > currentVersionCode()) {
+            int current = currentVersionCode();
+            if (newCode > current) {
                 if (newCode != versionCode || !newSha.equals(sha256)) {
                     deleteDownloaded();
                 }
@@ -199,13 +222,24 @@ public class SpiderUpdater {
                 fileUrl = newUrl;
                 sha256 = newSha;
                 changelog = newChangelog;
+                patchUrl = null;
+                patchSha = null;
+                patchFromSha = null;
+                JSONArray patches = json.optJSONArray("patches");
+                for (int i = 0; patches != null && i < patches.length(); i++) {
+                    JSONObject p = patches.getJSONObject(i);
+                    String url = p.optString("url", "");
+                    String sha = p.optString("sha256", "").toLowerCase(Locale.US);
+                    String from = p.optString("from_sha256", "").toLowerCase(Locale.US);
+                    if (p.optInt("from_code") == current && url.startsWith(FILE_PREFIX) && sha.matches("[0-9a-f]{64}") && from.matches("[0-9a-f]{64}")) {
+                        patchUrl = url;
+                        patchSha = sha;
+                        patchFromSha = from;
+                    }
+                }
             } else {
                 deleteDownloaded();
-                version = null;
-                versionCode = 0;
-                fileUrl = null;
-                sha256 = null;
-                changelog = null;
+                clearUpdate();
             }
             lastCheck = System.currentTimeMillis();
             save();
@@ -271,10 +305,116 @@ public class SpiderUpdater {
         downloading = true;
         downloadingProgress = 0.0f;
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateLoading);
+        if (!TextUtils.isEmpty(patchUrl) && !TextUtils.isEmpty(patchSha) && !TextUtils.isEmpty(patchFromSha)) {
+            downloadPatch();
+        } else {
+            downloadFull();
+        }
+    }
+
+    /** The installed APK, if it is a single file the patch can be applied to. */
+    private static File installedApk() {
+        try {
+            android.content.pm.ApplicationInfo info = ApplicationLoader.applicationContext.getApplicationInfo();
+            if (info.splitSourceDirs != null && info.splitSourceDirs.length > 0) {
+                return null;
+            }
+            File f = new File(info.sourceDir);
+            return f.canRead() ? f : null;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
+    /** Downloads only the difference and rebuilds the APK; falls back to the full APK on any problem. */
+    private void downloadPatch() {
+        final String url = patchUrl;
+        final String expectedPatchSha = patchSha;
+        final String fromSha = patchFromSha;
+        final String expectedSha = sha256;
+        final int expectedCode = versionCode;
+        Utilities.globalQueue.postRunnable(() -> {
+            File installed = installedApk();
+            boolean fits = false;
+            try {
+                fits = installed != null && fromSha.equals(SpiderPatch.sha256(installed));
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            if (!fits) {
+                FileLog.d("spidergram update: installed APK is not the patch base, downloading the full APK");
+                AndroidUtilities.runOnUIThread(this::downloadFull);
+                return;
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!downloading) {
+                    return;
+                }
+                downloadingTask = new HttpGetFileTask(
+                        patch -> {
+                            if (!downloading) {
+                                return;
+                            }
+                            if (patch == null) {
+                                downloadFull();
+                                return;
+                            }
+                            Utilities.globalQueue.postRunnable(() -> {
+                                File out = new File(patch.getParentFile(), "spidergram-" + expectedCode + ".apk");
+                                boolean good = false;
+                                try {
+                                    if (expectedPatchSha.equals(SpiderPatch.sha256(patch))) {
+                                        SpiderPatch.apply(installed, patch, out);
+                                        good = verify(out, expectedSha, expectedCode);
+                                    }
+                                } catch (Exception e) {
+                                    FileLog.e(e);
+                                }
+                                try {
+                                    patch.delete();
+                                } catch (Exception ignore) {
+                                }
+                                if (!good) {
+                                    out.delete();
+                                }
+                                final boolean ok = good;
+                                AndroidUtilities.runOnUIThread(() -> {
+                                    if (!downloading) {
+                                        return;
+                                    }
+                                    if (ok) {
+                                        finishDownload(out, false);
+                                    } else {
+                                        FileLog.d("spidergram update: patch did not apply, downloading the full APK");
+                                        downloadFull();
+                                    }
+                                });
+                            });
+                        },
+                        progress -> {
+                            downloadingProgress = progress;
+                            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateLoading);
+                        }
+                ).setOverrideExtension("spdpatch").setMaxSize(300L * 1024 * 1024);
+                downloadingTask.execute(url);
+            });
+        });
+    }
+
+    private void downloadFull() {
+        if (!downloading) {
+            return;
+        }
+        downloadingProgress = 0.0f;
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateLoading);
         final String expectedSha = sha256;
         final int expectedCode = versionCode;
         downloadingTask = new HttpGetFileTask(
                 file -> {
+                    if (!downloading) {
+                        return;
+                    }
                     if (file == null) {
                         finishDownload(null, false);
                         return;
