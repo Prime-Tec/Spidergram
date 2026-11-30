@@ -52,12 +52,15 @@ public final class StyxKeys {
     public static final class Key {
         public final long dialogId;
         public final int keyId;
+        /** Unix time the key was created; the newest key of a chat is the one used for sending. */
+        public final long created;
         final byte[] secret;
         final byte[] aeadKey;
 
-        Key(long dialogId, byte[] secret) {
+        Key(long dialogId, byte[] secret, long created) {
             this.dialogId = dialogId;
             this.secret = secret;
+            this.created = created;
             this.keyId = ByteBuffer.wrap(StyxCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
             this.aeadKey = StyxCrypto.hkdf(secret, null, label("aead"), StyxCrypto.KEY_BYTES);
         }
@@ -144,9 +147,29 @@ public final class StyxKeys {
     // ---- writes (UI thread) ---------------------------------------------------------------------
 
     public static synchronized Key generate(long dialogId) {
-        Key key = new Key(dialogId, StyxCrypto.randomBytes(StyxCrypto.KEY_BYTES));
-        addKey(dialogId, key);
+        Key key = new Key(dialogId, StyxCrypto.randomBytes(StyxCrypto.KEY_BYTES), now());
+        addKey(dialogId, key, true);
         return key;
+    }
+
+    /**
+     * Adds a key that arrived through the automatic exchange. Keys are ordered by creation time,
+     * so a newer key becomes the sending key and an older one is kept only for reading.
+     * Returns null if the key belongs to another chat.
+     */
+    static synchronized Key addEpoch(long dialogId, byte[] secret, long created) {
+        ensureLoaded();
+        Key key = new Key(dialogId, secret, created);
+        Key existing = byId.get(key.keyId);
+        if (existing != null) {
+            return existing.dialogId == dialogId ? existing : null;
+        }
+        addKey(dialogId, key, false);
+        return key;
+    }
+
+    public static long now() {
+        return System.currentTimeMillis() / 1000;
     }
 
     /** Adds a key received from a friend; it becomes the key used for sending. */
@@ -155,12 +178,15 @@ public final class StyxKeys {
         if (secret == null) {
             throw new IllegalArgumentException("format");
         }
-        Key key = new Key(dialogId, secret);
+        Key key = new Key(dialogId, secret, now());
         Key existing = byId.get(key.keyId);
         if (existing != null && existing.dialogId != dialogId) {
             throw new IllegalStateException("other_chat");
         }
-        addKey(dialogId, key);
+        if (existing != null) {
+            return existing;
+        }
+        addKey(dialogId, key, true);
         return key;
     }
 
@@ -211,7 +237,7 @@ public final class StyxKeys {
         return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_';
     }
 
-    private static void addKey(long dialogId, Key key) {
+    private static void addKey(long dialogId, Key key, boolean enableSending) {
         ensureLoaded();
         Chat chat = chats.get(dialogId);
         List<Key> list = new ArrayList<>();
@@ -223,8 +249,9 @@ public final class StyxKeys {
                 }
             }
         }
+        Collections.sort(list, (a, b) -> Long.compare(b.created, a.created));
         Map<Long, Chat> next = new HashMap<>(chats);
-        next.put(dialogId, new Chat(true, list));
+        next.put(dialogId, new Chat(enableSending || chat == null || chat.send, list));
         publish(next);
     }
 
@@ -264,13 +291,17 @@ public final class StyxKeys {
                         JSONArray array = entry.getJSONArray("keys");
                         List<Key> keys = new ArrayList<>();
                         for (int i = 0; i < array.length(); i++) {
-                            byte[] secret = unwrap(array.getString(i));
+                            Object item = array.get(i);
+                            String stored = item instanceof JSONObject ? ((JSONObject) item).getString("k") : String.valueOf(item);
+                            long created = item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0;
+                            byte[] secret = unwrap(stored);
                             if (secret != null && secret.length == StyxCrypto.KEY_BYTES) {
-                                Key k = new Key(dialogId, secret);
+                                Key k = new Key(dialogId, secret, created);
                                 keys.add(k);
                                 ids.put(k.keyId, k);
                             }
                         }
+                        Collections.sort(keys, (a, b) -> Long.compare(b.created, a.created));
                         if (!keys.isEmpty()) {
                             map.put(dialogId, new Chat(entry.optBoolean("send", true), keys));
                         }
@@ -291,7 +322,10 @@ public final class StyxKeys {
             for (Map.Entry<Long, Chat> e : map.entrySet()) {
                 JSONArray keys = new JSONArray();
                 for (Key k : e.getValue().keys) {
-                    keys.put(wrap(k.secret));
+                    JSONObject item = new JSONObject();
+                    item.put("k", wrap(k.secret));
+                    item.put("t", k.created);
+                    keys.put(item);
                 }
                 JSONObject entry = new JSONObject();
                 entry.put("send", e.getValue().send);
@@ -304,7 +338,7 @@ public final class StyxKeys {
         }
     }
 
-    private static SharedPreferences prefs() {
+    static SharedPreferences prefs() {
         return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
@@ -324,7 +358,7 @@ public final class StyxKeys {
         return generator.generateKey();
     }
 
-    private static String wrap(byte[] secret) {
+    static String wrap(byte[] secret) {
         try {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, wrapKey());
@@ -342,7 +376,7 @@ public final class StyxKeys {
         }
     }
 
-    private static byte[] unwrap(String stored) {
+    static byte[] unwrap(String stored) {
         try {
             if (stored.startsWith(PLAIN)) {
                 return Base64.decode(stored.substring(PLAIN.length()), Base64.NO_WRAP);

@@ -57,6 +57,13 @@ public final class StyxGram {
 
     // ---- state ----------------------------------------------------------------------------------
 
+    /** Chats where Styxgram messages were seen in this session, even without keys. */
+    private static final java.util.Set<Long> styxTraffic = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
+
+    static boolean sawStyxTraffic(long dialogId) {
+        return styxTraffic.contains(dialogId);
+    }
+
     public static boolean isSupportedDialog(long dialogId) {
         return dialogId < 0;
     }
@@ -78,11 +85,34 @@ public final class StyxGram {
     // ---- incoming -------------------------------------------------------------------------------
 
     public static void onMessage(TLRPC.Message message) {
-        if (message == null || !StyxCodec.looksEncrypted(message.message) || !StyxKeys.hasAny()) {
+        if (message == null) {
+            return;
+        }
+        if (message instanceof TLRPC.TL_messageService) {
+            StyxAuto.onService(message);
+            return;
+        }
+        if (!StyxCodec.looksEncrypted(message.message)) {
             return;
         }
         long dialogId = chatDialogId(message.peer_id);
         if (dialogId == 0) {
+            return;
+        }
+        int kind = StyxCodec.kind(message.message);
+        if (kind == StyxCodec.CONTROL || kind == StyxCodec.VERSION) {
+            styxTraffic.add(dialogId);
+        }
+        if (!StyxKeys.hasAny() && !StyxAuto.hasAny()) {
+            return;
+        }
+        if (kind == StyxCodec.CONTROL) {
+            String shown = StyxAuto.onControl(message, dialogId, DialogIdOf.peer(message.from_id));
+            if (shown != null) {
+                message.message = shown;
+                message.entities = new ArrayList<>();
+                message.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+            }
             return;
         }
         Body body = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), StyxCodec.CONTEXT_MESSAGE);
@@ -145,7 +175,11 @@ public final class StyxGram {
             return null;
         }
         StyxKeys.Key key = StyxKeys.byId(envelope.keyId);
-        if (key == null || key.dialogId != dialogId) {
+        if (key == null) {
+            StyxAuto.onUnknownKey(dialogId);
+            return null;
+        }
+        if (key.dialogId != dialogId) {
             return null;
         }
         return open(envelope, key, context, senderId);
@@ -169,7 +203,7 @@ public final class StyxGram {
      * puts the original values back after serialization, or null if the request is not ours.
      */
     public static Runnable beforeWire(TLObject request, int account) throws Blocked {
-        if (request == null || !StyxKeys.hasAny()) {
+        if (request == null || !StyxKeys.hasAny() && !StyxAuto.hasAny()) {
             return null;
         }
         try {
@@ -196,6 +230,9 @@ public final class StyxGram {
     }
 
     private static Runnable wireSendMessage(final TLRPC.TL_messages_sendMessage r, int account) throws Blocked {
+        if (StyxCodec.kind(r.message) == StyxCodec.CONTROL) {
+            return null; // key-exchange message, already signed and public by design
+        }
         final long dialogId = DialogIdOf.input(r.peer);
         final StyxKeys.Key key = keyFor(dialogId);
         if (key == null) {

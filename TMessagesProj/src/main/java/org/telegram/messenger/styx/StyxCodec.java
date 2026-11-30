@@ -34,6 +34,8 @@ public final class StyxCodec {
     public static final String MARKER = "🔒";
 
     public static final byte VERSION = 1;
+    /** First byte of key-exchange envelopes (see StyxControl). */
+    public static final byte CONTROL = 2;
     public static final byte CONTEXT_MESSAGE = 1;
     public static final byte CONTEXT_DRAFT = 2;
 
@@ -69,6 +71,39 @@ public final class StyxCodec {
 
     /** Returns null unless the text is a well-formed envelope of a version this build reads. */
     public static Envelope parse(String text) {
+        byte[] raw = unwrapBytes(text);
+        if (raw == null || raw.length < HEADER_BYTES + StyxCrypto.TAG_BYTES + 1 || raw[0] != VERSION) {
+            return null;
+        }
+        byte[] header = slice(raw, 0, HEADER_BYTES);
+        byte[] nonce = slice(raw, 5, StyxCrypto.NONCE_BYTES);
+        byte[] sealed = slice(raw, HEADER_BYTES, raw.length - HEADER_BYTES);
+        int keyId = ByteBuffer.wrap(raw, 1, 4).getInt();
+        return new Envelope(keyId, header, nonce, sealed);
+    }
+
+    /** First byte of the envelope: {@link #VERSION} for messages, {@link #CONTROL} for key exchange; -1 if not ours. */
+    public static int kind(String text) {
+        if (!looksEncrypted(text)) {
+            return -1;
+        }
+        int v = text.charAt(MARKER.length()) - CJK_BASE;
+        if (v < 0 || v > 0x3fff) {
+            return -1;
+        }
+        return v >>> (BITS_PER_CHAR - 8);
+    }
+
+    /** MARKER + cjk14(raw || 0x80 || 0x00*). */
+    static String wrapBytes(byte[] raw) {
+        byte[] out = new byte[raw.length + 1];
+        System.arraycopy(raw, 0, out, 0, raw.length);
+        out[raw.length] = (byte) 0x80;
+        return MARKER + encodeCjk(out);
+    }
+
+    /** Inverse of {@link #wrapBytes}; null if the text is not a well-formed wrapping. */
+    static byte[] unwrapBytes(String text) {
         if (!looksEncrypted(text) || text.length() > MAX_WIRE_CHARS) {
             return null;
         }
@@ -83,15 +118,7 @@ public final class StyxCodec {
         if (end == 0 || padded[end - 1] != (byte) 0x80) {
             return null;
         }
-        end--;
-        if (end < HEADER_BYTES + StyxCrypto.TAG_BYTES + 1 || padded[0] != VERSION) {
-            return null;
-        }
-        byte[] header = slice(padded, 0, HEADER_BYTES);
-        byte[] nonce = slice(padded, 5, StyxCrypto.NONCE_BYTES);
-        byte[] sealed = slice(padded, HEADER_BYTES, end - HEADER_BYTES);
-        int keyId = ByteBuffer.wrap(padded, 1, 4).getInt();
-        return new Envelope(keyId, header, nonce, sealed);
+        return slice(padded, 0, end - 1);
     }
 
     public static String seal(byte[] aeadKey, int keyId, byte context, long chatId, long senderId, byte[] body) {
@@ -113,11 +140,10 @@ public final class StyxCodec {
         byte[] header = ByteBuffer.allocate(HEADER_BYTES).put(VERSION).putInt(keyId).put(nonce).array();
         byte[] sealed = StyxCrypto.aeadSeal(aeadKey, nonce, plaintext, aad(header, context, chatId, senderId));
 
-        byte[] out = new byte[header.length + sealed.length + 1];
+        byte[] out = new byte[header.length + sealed.length];
         System.arraycopy(header, 0, out, 0, header.length);
         System.arraycopy(sealed, 0, out, header.length, sealed.length);
-        out[out.length - 1] = (byte) 0x80;
-        return MARKER + encodeCjk(out);
+        return wrapBytes(out);
     }
 
     public static byte[] open(Envelope envelope, byte[] aeadKey, byte context, long chatId, long senderId) throws StyxCrypto.AuthenticationException {
@@ -239,7 +265,7 @@ public final class StyxCodec {
         }
     }
 
-    private static byte[] slice(byte[] src, int from, int length) {
+    static byte[] slice(byte[] src, int from, int length) {
         byte[] out = new byte[length];
         System.arraycopy(src, from, out, 0, length);
         return out;
