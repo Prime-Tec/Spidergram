@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Styxgram launcher icon: a padlock with the river Styx across it. Not the Telegram plane. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:strokeColor="#E8EBFF"
+        android:strokeWidth="5"
+        android:strokeLineCap="round"
+        android:pathData="M43,49 V43 a11,11 0 0 1 22,0 V49" />
+    <path
+        android:fillColor="#E8EBFF"
+        android:pathData="M41,48 h26 a5,5 0 0 1 5,5 v17 a5,5 0 0 1 -5,5 h-26 a5,5 0 0 1 -5,-5 v-17 a5,5 0 0 1 5,-5 z" />
+    <path
+        android:strokeColor="#4E5BD9"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M40.5,58 q4.5,-4 9,0 t9,0 t9,0 t4,-1" />
+    <path
+        android:strokeColor="#4E5BD9"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M40.5,66 q4.5,-4 9,0 t9,0 t9,0 t4,-1" />
+</vector>

@@ -1,0 +1,127 @@
+# Builds the Styxgram APK from this repository only, and attests it.
+#
+# Anyone can check that a published APK was produced by this workflow from a given commit:
+#   gh attestation verify Styxgram-*.apk --repo Prime-Tec/Styxgram
+# Secrets used: STYXGRAM_API_ID / STYXGRAM_API_HASH (Telegram api_id of this fork) and the
+# release signing key. Neither changes any code: they are values, the code is what you see here.
+
+name: Styxgram APK
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: styxgram-apk
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      NDK_VERSION: 27.2.12479018
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 3G
+      CCACHE_NOHASHDIR: "true"
+      STYXGRAM_CCACHE: "1"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules /usr/share/swift || true
+          for d in "$ANDROID_HOME"/ndk/*; do
+            [ "$(basename "$d")" = "$NDK_VERSION" ] || sudo rm -rf "$d"
+          done
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Android SDK, NDK, CMake, ccache
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null
+          "$SDKM" "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION" "cmake;3.22.1" > /dev/null
+          ccache --version | head -1
+
+      - name: Restore native compile cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ env.NDK_VERSION }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.NDK_VERSION }}-
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.STYXGRAM_KEYSTORE_B64 }}
+        run: |
+          # Replaces the dummy keystore that ships with the Telegram sources.
+          echo "$KEYSTORE_B64" | base64 -d > TMessagesProj/config/release.keystore
+
+      - name: Compile Java (fast check)
+        env:
+          STYXGRAM_API_ID: ${{ secrets.STYXGRAM_API_ID }}
+          STYXGRAM_API_HASH: ${{ secrets.STYXGRAM_API_HASH }}
+        run: ./gradlew --no-daemon :TMessagesProj:compileStandaloneJavaWithJavac
+
+      - name: Build APK
+        env:
+          STYXGRAM_API_ID: ${{ secrets.STYXGRAM_API_ID }}
+          STYXGRAM_API_HASH: ${{ secrets.STYXGRAM_API_HASH }}
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.STYXGRAM_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.STYXGRAM_KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS: ${{ secrets.STYXGRAM_KEY_ALIAS }}
+        run: |
+          ./gradlew --no-daemon :TMessagesProj_AppStandalone:assembleAfatStandalone
+          ccache --show-stats | head -20 || true
+
+      - name: Collect APK
+        id: apk
+        run: |
+          VERSION=$(grep '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2)
+          TAG="v${VERSION}-styx.${GITHUB_RUN_NUMBER}"
+          mkdir -p out
+          cp TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk "out/Styxgram-${VERSION}-styx.${GITHUB_RUN_NUMBER}.apk"
+          (cd out && sha256sum *.apk | tee SHA256SUMS.txt)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs out/*.apk | grep -E "SHA-256|DN" | tee -a out/SHA256SUMS.txt
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Styxgram-apk
+          path: out/
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.apk.outputs.tag }}" out/*.apk out/SHA256SUMS.txt \
+            --title "Styxgram ${{ steps.apk.outputs.tag }}" \
+            --notes "Built by GitHub Actions run ${GITHUB_RUN_ID} from commit ${GITHUB_SHA}.
+          Verify: gh attestation verify <apk> --repo ${GITHUB_REPOSITORY}
+          Changes against official Telegram: https://github.com/DrKLO/Telegram/compare/master...${GITHUB_REPOSITORY_OWNER}:Styxgram:master"
