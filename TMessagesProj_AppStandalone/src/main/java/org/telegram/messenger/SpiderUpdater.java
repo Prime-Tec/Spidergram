@@ -1,0 +1,443 @@
+/*
+ * Spidergram: updates from the project's GitHub releases.
+ * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
+ */
+
+package org.telegram.messenger;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.os.Build;
+import android.text.TextUtils;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+import org.telegram.messenger.spidergram.Spidergram;
+import org.telegram.ui.LaunchActivity;
+import org.telegram.ui.web.HttpGetFileTask;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+
+/**
+ * Checks the latest release of github.com/Prime-Tec/Spidergram, downloads its APK and opens the
+ * system installer. The CI workflow publishes update.json next to the APK:
+ * {"version": "13.3.1", "version_code": 7346018, "file_url": "...apk", "sha256": "...", "changelog": "..."}
+ *
+ * Before the installer is opened the APK must match the published SHA-256, carry this app's
+ * package name and be signed by the same certificate as the installed app. Android checks the
+ * signature again when it installs, so a file from anywhere else cannot replace Spidergram.
+ */
+public class SpiderUpdater {
+
+    private static final String REPO = "https://github.com/Prime-Tec/Spidergram/releases/";
+    private static final String INFO_URL = REPO + "latest/download/update.json";
+    private static final String FILE_PREFIX = REPO + "download/";
+
+    private static final long CHECK_INTERVAL = 6L * 60 * 60 * 1000;
+    private static final long CHECK_INTERVAL_PAUSED = 24L * 60 * 60 * 1000;
+
+    private static SpiderUpdater instance;
+
+    public static SpiderUpdater getInstance() {
+        if (instance == null) {
+            instance = new SpiderUpdater();
+        }
+        return instance;
+    }
+
+    private String version;
+    private int versionCode;
+    private String changelog;
+    private String fileUrl;
+    private String sha256;
+    private String path;
+    private long lastCheck;
+
+    private boolean firstCheck = true;
+    private boolean checking;
+    private boolean downloading;
+    private float downloadingProgress;
+    private HttpGetFileTask downloadingTask;
+    private final Runnable scheduledCheck = () -> checkForUpdate(false, null);
+
+    private SpiderUpdater() {
+        load();
+    }
+
+    // ---- state ----------------------------------------------------------------------------------
+
+    private SharedPreferences prefs() {
+        return ApplicationLoader.applicationContext.getSharedPreferences("spidergram_update", Activity.MODE_PRIVATE);
+    }
+
+    private void load() {
+        SharedPreferences p = prefs();
+        version = p.getString("version", null);
+        versionCode = p.getInt("versionCode", 0);
+        changelog = p.getString("changelog", null);
+        fileUrl = p.getString("fileUrl", null);
+        sha256 = p.getString("sha256", null);
+        path = p.getString("path", null);
+        lastCheck = p.getLong("lastCheck", 0L);
+        if (currentVersionCode() >= versionCode || !TextUtils.isEmpty(path) && !new File(path).exists()) {
+            deleteDownloaded();
+            version = null;
+            versionCode = 0;
+            changelog = null;
+            fileUrl = null;
+            sha256 = null;
+            save();
+        }
+    }
+
+    private void save() {
+        SharedPreferences.Editor e = prefs().edit();
+        putOrRemove(e, "version", version);
+        putOrRemove(e, "changelog", changelog);
+        putOrRemove(e, "fileUrl", fileUrl);
+        putOrRemove(e, "sha256", sha256);
+        putOrRemove(e, "path", path);
+        if (versionCode == 0) {
+            e.remove("versionCode");
+        } else {
+            e.putInt("versionCode", versionCode);
+        }
+        e.putLong("lastCheck", lastCheck);
+        e.apply();
+    }
+
+    private static void putOrRemove(SharedPreferences.Editor e, String key, String value) {
+        if (TextUtils.isEmpty(value)) {
+            e.remove(key);
+        } else {
+            e.putString(key, value);
+        }
+    }
+
+    private void deleteDownloaded() {
+        if (!TextUtils.isEmpty(path)) {
+            try {
+                new File(path).delete();
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        }
+        path = null;
+    }
+
+    // ---- checking -------------------------------------------------------------------------------
+
+    public void checkForUpdate(boolean force, Runnable whenDone) {
+        if (checking) {
+            if (whenDone != null) {
+                AndroidUtilities.runOnUIThread(whenDone, 1500);
+            }
+            return;
+        }
+        if (firstCheck) {
+            force = true;
+        }
+        long interval = ApplicationLoader.mainInterfacePaused ? CHECK_INTERVAL_PAUSED : CHECK_INTERVAL;
+        if (!force && System.currentTimeMillis() - lastCheck < interval) {
+            if (whenDone != null) {
+                whenDone.run();
+            }
+            return;
+        }
+        checking = true;
+        firstCheck = false;
+        Utilities.globalQueue.postRunnable(() -> {
+            String body = fetch(INFO_URL);
+            AndroidUtilities.runOnUIThread(() -> {
+                checking = false;
+                onInfo(body);
+                AndroidUtilities.cancelRunOnUIThread(scheduledCheck);
+                AndroidUtilities.runOnUIThread(scheduledCheck, CHECK_INTERVAL);
+                if (whenDone != null) {
+                    whenDone.run();
+                }
+            });
+        });
+    }
+
+    private void onInfo(String body) {
+        int oldCode = versionCode;
+        try {
+            if (body == null) {
+                throw new IllegalStateException("no response");
+            }
+            JSONObject json = new JSONObject(body);
+            String newVersion = json.getString("version");
+            int newCode = json.getInt("version_code");
+            String newUrl = json.getString("file_url");
+            String newSha = json.getString("sha256").toLowerCase(Locale.US);
+            String newChangelog = json.optString("changelog", null);
+            if (!newUrl.startsWith(FILE_PREFIX) || !newSha.matches("[0-9a-f]{64}")) {
+                throw new IllegalStateException("unexpected update.json");
+            }
+            Spidergram.updateCheckFailed = false;
+            if (newCode > currentVersionCode()) {
+                if (newCode != versionCode || !newSha.equals(sha256)) {
+                    deleteDownloaded();
+                }
+                version = newVersion;
+                versionCode = newCode;
+                fileUrl = newUrl;
+                sha256 = newSha;
+                changelog = newChangelog;
+            } else {
+                deleteDownloaded();
+                version = null;
+                versionCode = 0;
+                fileUrl = null;
+                sha256 = null;
+                changelog = null;
+            }
+            lastCheck = System.currentTimeMillis();
+            save();
+        } catch (Exception e) {
+            Spidergram.updateCheckFailed = true;
+            FileLog.e(e);
+        }
+        if (versionCode != oldCode) {
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateAvailable);
+        }
+    }
+
+    private static String fetch(String address) {
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL(address).openConnection();
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(15000);
+            c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("Accept", "application/json");
+            if (c.getResponseCode() != 200) {
+                return null;
+            }
+            try (InputStream in = c.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 64 * 1024) {
+                        return null;
+                    }
+                }
+                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    public BetaUpdate getUpdate() {
+        if (version == null || versionCode == 0) {
+            return null;
+        }
+        return new BetaUpdate(version, versionCode, changelog);
+    }
+
+    // ---- downloading ----------------------------------------------------------------------------
+
+    public void downloadUpdate() {
+        if (downloading || versionCode == 0 || TextUtils.isEmpty(fileUrl)) {
+            return;
+        }
+        if (getDownloadedFile() != null) {
+            openInstaller();
+            return;
+        }
+        downloading = true;
+        downloadingProgress = 0.0f;
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateLoading);
+        final String expectedSha = sha256;
+        final int expectedCode = versionCode;
+        downloadingTask = new HttpGetFileTask(
+                file -> {
+                    if (file == null) {
+                        finishDownload(null, false);
+                        return;
+                    }
+                    Utilities.globalQueue.postRunnable(() -> {
+                        boolean ok = verify(file, expectedSha, expectedCode);
+                        if (!ok) {
+                            try {
+                                file.delete();
+                            } catch (Exception ignore) {
+                            }
+                        }
+                        AndroidUtilities.runOnUIThread(() -> finishDownload(ok ? file : null, !ok));
+                    });
+                },
+                progress -> {
+                    downloadingProgress = progress;
+                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateLoading);
+                }
+        ).setOverrideExtension("apk").setMaxSize(300L * 1024 * 1024);
+        downloadingTask.execute(fileUrl);
+    }
+
+    private void finishDownload(File file, boolean rejected) {
+        downloading = false;
+        downloadingTask = null;
+        if (file != null) {
+            deleteDownloaded();
+            path = file.getAbsolutePath();
+            downloadingProgress = 1.0f;
+            save();
+        }
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateAvailable);
+        if (rejected) {
+            toast("Обновление не прошло проверку подписи и удалено");
+        } else if (file == null) {
+            toast("Не удалось скачать обновление, попробуйте ещё раз");
+        } else {
+            openInstaller();
+        }
+    }
+
+    private void openInstaller() {
+        File file = getDownloadedFile();
+        Activity activity = LaunchActivity.instance;
+        if (file != null && activity != null && !ApplicationLoader.mainInterfacePaused) {
+            AndroidUtilities.openForView(file, "Spidergram.apk", "application/vnd.android.package-archive", activity, null, false);
+        }
+    }
+
+    public void cancelDownloadingUpdate() {
+        if (!downloading) {
+            return;
+        }
+        if (downloadingTask != null) {
+            downloadingTask.cancel(false);
+        }
+        downloading = false;
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateAvailable);
+    }
+
+    public boolean isDownloading() {
+        return downloading;
+    }
+
+    public float getDownloadingProgress() {
+        return downloadingProgress;
+    }
+
+    public File getDownloadedFile() {
+        if (path == null) {
+            return null;
+        }
+        File file = new File(path);
+        if (!file.exists()) {
+            path = null;
+            save();
+            return null;
+        }
+        return file;
+    }
+
+    // ---- verification ---------------------------------------------------------------------------
+
+    /** SHA-256 as published, our package, a newer version, and signed by the same certificate as this app. */
+    private static boolean verify(File file, String expectedSha, int expectedCode) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    md.update(buf, 0, n);
+                }
+            }
+            if (!hex(md.digest()).equals(expectedSha)) {
+                FileLog.e("spidergram update: sha256 mismatch");
+                return false;
+            }
+            Context context = ApplicationLoader.applicationContext;
+            PackageManager pm = context.getPackageManager();
+            int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            PackageInfo apk = pm.getPackageArchiveInfo(file.getAbsolutePath(), flags);
+            PackageInfo self = pm.getPackageInfo(context.getPackageName(), flags);
+            if (apk == null || !context.getPackageName().equals(apk.packageName)) {
+                FileLog.e("spidergram update: wrong package");
+                return false;
+            }
+            if (apk.versionCode != expectedCode || apk.versionCode <= self.versionCode) {
+                FileLog.e("spidergram update: unexpected version " + apk.versionCode);
+                return false;
+            }
+            Set<String> a = signers(apk);
+            Set<String> b = signers(self);
+            if (a.isEmpty() || !a.equals(b)) {
+                FileLog.e("spidergram update: signer mismatch");
+                return false;
+            }
+            return true;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    private static Set<String> signers(PackageInfo info) throws Exception {
+        Signature[] sigs;
+        if (Build.VERSION.SDK_INT >= 28) {
+            sigs = info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
+        } else {
+            sigs = info.signatures;
+        }
+        Set<String> out = new HashSet<>();
+        if (sigs != null) {
+            for (Signature s : sigs) {
+                out.add(hex(MessageDigest.getInstance("SHA-256").digest(s.toByteArray())));
+            }
+        }
+        return out;
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte x : bytes) {
+            sb.append(String.format(Locale.US, "%02x", x & 0xff));
+        }
+        return sb.toString();
+    }
+
+    private static void toast(String text) {
+        try {
+            Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show();
+        } catch (Exception ignore) {
+        }
+    }
+
+    private static int currentVersionCode() {
+        try {
+            Context c = ApplicationLoader.applicationContext;
+            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            FileLog.e(e);
+            return 0;
+        }
+    }
+}

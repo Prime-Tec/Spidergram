@@ -23,6 +23,9 @@ import java.util.List;
  *            count * { userId(8) deviceId(8) mlkemCt(1088) wrapped(48) } sig(64)
  *            "the group key, wrapped for each of these devices" (carries the sender's full public
  *            bundle, so a newcomer can answer without having seen the sender's ANNOUNCE)
+ * VOUCH    = 0x02 0x03 chatId(8) userId(8) deviceId(8) ed25519(32) verdict(1)
+ *            targetUserId(8) targetDeviceId(8) targetBundleHash(32) created(8) sig(64)
+ *            "I approve (1) / reject (2) this device", a person's decision, see SpiderTrust
  * </pre>
  *
  * Wrapping is a hybrid KEM, in the spirit of X-Wing: kek = HKDF(ss_mlkem || ss_x25519, info binding
@@ -34,12 +37,17 @@ final class SpiderControl {
 
     static final byte TYPE_ANNOUNCE = 1;
     static final byte TYPE_KEYS = 2;
+    static final byte TYPE_VOUCH = 3;
+
+    static final byte VERDICT_APPROVE = 1;
+    static final byte VERDICT_REJECT = 2;
 
     static final int MAX_ENTRIES_PER_MESSAGE = 4;
     private static final int ENTRY_BYTES = 8 + 8 + SpiderPq.MLKEM_CIPHERTEXT_BYTES + SpiderCrypto.KEY_BYTES + SpiderCrypto.TAG_BYTES;
     private static final int ANNOUNCE_BYTES = 2 + 8 * 4 + SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES + SpiderPq.ED25519_SIGNATURE_BYTES;
     private static final int KEYS_FIXED_BYTES = 2 + 8 * 3 + SpiderPq.ED25519_PUBLIC_BYTES + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES
             + 8 + 4 + SpiderPq.X25519_BYTES + 1 + SpiderPq.ED25519_SIGNATURE_BYTES;
+    static final int VOUCH_BYTES = 2 + 8 * 3 + SpiderPq.ED25519_PUBLIC_BYTES + 1 + 8 + 8 + 32 + 8 + SpiderPq.ED25519_SIGNATURE_BYTES;
 
     private SpiderControl() {
     }
@@ -60,6 +68,15 @@ final class SpiderControl {
             this.ed25519 = ed25519;
             this.x25519 = x25519;
             this.mlkem = mlkem;
+        }
+
+        String key() {
+            return userId + ":" + deviceId;
+        }
+
+        /** Binds an approval to exactly these public keys. */
+        byte[] hash() {
+            return sha256(label("bundle"), longBytes(userId), longBytes(deviceId), ed25519, x25519, mlkem);
         }
 
         /** Safety code shown to people who want to compare devices in person. */
@@ -125,6 +142,97 @@ final class SpiderControl {
             this.epochCreated = epochCreated;
             this.epochKeyId = epochKeyId;
         }
+    }
+
+    /** A signed decision of one device about another: approve or reject. */
+    static final class Vouch {
+        final long chatId;
+        final long userId;
+        final long deviceId;
+        final byte[] ed25519;
+        final byte verdict;
+        final long targetUserId;
+        final long targetDeviceId;
+        final byte[] targetHash;
+        final long created;
+        /** The whole signed envelope, kept so the record can be stored and re-verified. */
+        final byte[] raw;
+
+        Vouch(long chatId, long userId, long deviceId, byte[] ed25519, byte verdict, long targetUserId, long targetDeviceId,
+              byte[] targetHash, long created, byte[] raw) {
+            this.chatId = chatId;
+            this.userId = userId;
+            this.deviceId = deviceId;
+            this.ed25519 = ed25519;
+            this.verdict = verdict;
+            this.targetUserId = targetUserId;
+            this.targetDeviceId = targetDeviceId;
+            this.targetHash = targetHash;
+            this.created = created;
+            this.raw = raw;
+        }
+
+        String key() {
+            return userId + ":" + deviceId;
+        }
+
+        String targetKey() {
+            return targetUserId + ":" + targetDeviceId;
+        }
+
+        boolean approves() {
+            return verdict == VERDICT_APPROVE;
+        }
+
+        /** Same decision by the same device about the same target (re-sent or re-delivered). */
+        String id() {
+            return key() + ">" + targetKey() + ":" + verdict + ":" + toHex(targetHash);
+        }
+    }
+
+    // ---- VOUCH ----------------------------------------------------------------------------------
+
+    static String vouch(Identity me, long chatId, Bundle target, byte verdict, long created) {
+        return SpiderCodec.wrapBytes(vouchBytes(me, chatId, target, verdict, created));
+    }
+
+    static byte[] vouchBytes(Identity me, long chatId, Bundle target, byte verdict, long created) {
+        ByteBuffer b = ByteBuffer.allocate(VOUCH_BYTES);
+        b.put(SpiderCodec.CONTROL).put(TYPE_VOUCH);
+        b.putLong(chatId).putLong(me.bundle.userId).putLong(me.bundle.deviceId).put(me.bundle.ed25519);
+        b.put(verdict).putLong(target.userId).putLong(target.deviceId).put(target.hash()).putLong(created);
+        byte[] signed = SpiderCodec.slice(b.array(), 0, b.position());
+        b.put(SpiderPq.ed25519Sign(me.ed25519Private, concat(label("vouch"), signed)));
+        return b.array();
+    }
+
+    /**
+     * Null if malformed or the signature does not verify against the key in the message. The
+     * caller checks that this key is the pinned key of the device the message claims to be from.
+     */
+    static Vouch parseVouch(byte[] raw) {
+        if (raw == null || raw.length != VOUCH_BYTES || raw[0] != SpiderCodec.CONTROL || raw[1] != TYPE_VOUCH) {
+            return null;
+        }
+        ByteBuffer b = ByteBuffer.wrap(raw, 2, raw.length - 2);
+        long chatId = b.getLong();
+        long userId = b.getLong();
+        long deviceId = b.getLong();
+        byte[] ed = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+        byte verdict = b.get();
+        long targetUser = b.getLong();
+        long targetDevice = b.getLong();
+        byte[] targetHash = take(b, 32);
+        long created = b.getLong();
+        int signedLength = b.position();
+        byte[] sig = take(b, SpiderPq.ED25519_SIGNATURE_BYTES);
+        if (verdict != VERDICT_APPROVE && verdict != VERDICT_REJECT) {
+            return null;
+        }
+        if (!SpiderPq.ed25519Verify(ed, concat(label("vouch"), SpiderCodec.slice(raw, 0, signedLength)), sig)) {
+            return null;
+        }
+        return new Vouch(chatId, userId, deviceId, ed, verdict, targetUser, targetDevice, targetHash, created, raw.clone());
     }
 
     // ---- ANNOUNCE -------------------------------------------------------------------------------
@@ -279,6 +387,18 @@ final class SpiderControl {
             at += p.length;
         }
         return out;
+    }
+
+    static byte[] longBytes(long v) {
+        return ByteBuffer.allocate(8).putLong(v).array();
+    }
+
+    static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte x : bytes) {
+            sb.append(Character.forDigit((x >> 4) & 0xf, 16)).append(Character.forDigit(x & 0xf, 16));
+        }
+        return sb.toString();
     }
 
     static byte[] sha256(byte[]... parts) {

@@ -57,6 +57,9 @@ public final class Spidergram {
 
     // ---- state ----------------------------------------------------------------------------------
 
+    /** Set by the updater of the standalone build when the last check could not reach GitHub. */
+    public static volatile boolean updateCheckFailed;
+
     /** Chats where Spidergram messages were seen in this session, even without keys. */
     private static final java.util.Set<Long> spiderTraffic = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<Long, Boolean>());
 

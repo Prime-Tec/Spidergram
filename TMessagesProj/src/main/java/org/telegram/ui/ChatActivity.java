@@ -30745,7 +30745,7 @@ public class ChatActivity extends BaseFragment implements
     @Override
     public void onResume() {
         super.onResume();
-        org.telegram.messenger.spidergram.SpiderAuto.onChatOpened(currentAccount, dialog_id);
+        org.telegram.messenger.spidergram.SpidergramUi.onChatResumed(this);
         checkShowBlur(false);
         activityResumeTime = System.currentTimeMillis();
         if (wasPaused && currentUser != null && currentUser.bot && chatMode == MODE_DEFAULT) {

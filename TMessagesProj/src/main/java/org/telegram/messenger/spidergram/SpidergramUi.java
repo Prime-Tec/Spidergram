@@ -10,19 +10,21 @@ import android.content.ClipboardManager;
 import android.content.Context;
 
 import org.telegram.messenger.AndroidUtilities;
-import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.BetaUpdate;
 import org.telegram.messenger.R;
-import org.telegram.messenger.UserObject;
-import org.telegram.tgnet.TLRPC;
+import org.telegram.messenger.UserConfig;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ChatActivityEnterView;
 import org.telegram.ui.Components.QRCodeBottomSheet;
 
+import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 
@@ -64,8 +66,11 @@ public final class SpidergramUi {
                     message += SpiderStrings.STATUS_SEND_OFF;
                 }
             }
-            items.add(SpiderStrings.CODES);
-            actions.add(() -> showCodes(fragment, account, dialogId));
+            if (auto.pending > 0) {
+                message += String.format(SpiderStrings.STATUS_PENDING, auto.pending);
+            }
+            items.add(SpiderStrings.DEVICES);
+            actions.add(() -> showDevices(fragment, account, dialogId));
             if (keys.isEmpty()) {
                 items.add(SpiderStrings.CREATE_GROUP_KEY);
                 actions.add(() -> {
@@ -149,6 +154,8 @@ public final class SpidergramUi {
                 refresh(fragment);
             }));
         }
+        items.add(SpiderStrings.CHECK_UPDATES);
+        actions.add(() -> checkUpdates(fragment));
 
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(SpiderStrings.TITLE);
@@ -162,31 +169,202 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
-    private static void showCodes(ChatActivity fragment, int account, long dialogId) {
+    // ---- devices and approvals ------------------------------------------------------------------
+
+    /** The chat that is on screen now, to show approval prompts while it is open. */
+    private static WeakReference<ChatActivity> current = new WeakReference<>(null);
+    /** Prompts already shown in this run of the app ("dialogId/deviceKey"), so a "Позже" sticks. */
+    private static final HashSet<String> prompted = new HashSet<>();
+
+    /** ChatActivity.onResume. */
+    public static void onChatResumed(ChatActivity fragment) {
+        if (fragment == null) {
+            return;
+        }
+        long dialogId = fragment.getDialogId();
+        current = new WeakReference<>(fragment);
+        SpiderAuto.onChatOpened(fragment.getCurrentAccount(), dialogId);
+        if (SpiderAuto.isAuto(dialogId)) {
+            AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
+        }
+    }
+
+    /** A device asks for a decision in this chat (called on the UI thread). */
+    static void onDecisionNeeded(long dialogId) {
+        ChatActivity fragment = current.get();
+        if (fragment != null && !fragment.isPaused() && fragment.getDialogId() == dialogId) {
+            showPrompt(fragment);
+        }
+    }
+
+    private static void showPrompt(ChatActivity fragment) {
+        Context context = fragment.getParentActivity();
+        if (context == null || fragment.isPaused() || fragment.getVisibleDialog() != null) {
+            return;
+        }
+        final int account = fragment.getCurrentAccount();
+        final long dialogId = fragment.getDialogId();
+        SpiderAuto.Device next = null;
+        for (SpiderAuto.Device d : SpiderAuto.needsDecision(account, dialogId)) {
+            if (!prompted.contains(dialogId + "/" + d.key)) {
+                next = d;
+                break;
+            }
+        }
+        if (next == null) {
+            return;
+        }
+        final SpiderAuto.Device d = next;
+        prompted.add(dialogId + "/" + d.key);
+        String text;
+        if (d.myAccount) {
+            text = String.format(SpiderStrings.PROMPT_MY_ACCOUNT, d.code);
+        } else if (d.sentKey) {
+            text = String.format(SpiderStrings.PROMPT_SENT_KEY, SpiderAuto.name(account, d.userId), d.code);
+        } else {
+            text = String.format(SpiderStrings.PROMPT_OTHER, SpiderAuto.name(account, d.userId), d.code);
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
+        builder.setTitle(SpiderStrings.PROMPT_TITLE);
+        builder.setMessage(text);
+        builder.setPositiveButton(SpiderStrings.APPROVE, (dialog, which) -> doApprove(fragment, account, dialogId, d));
+        builder.setNeutralButton(SpiderStrings.REJECT, (dialog, which) -> askReject(fragment, account, dialogId, d));
+        builder.setNegativeButton(SpiderStrings.LATER, null);
+        fragment.showDialog(builder.create(), dialog -> AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 300));
+    }
+
+    private static void showDevices(ChatActivity fragment, int account, long dialogId) {
         Context context = fragment.getParentActivity();
         if (context == null) {
             return;
         }
         SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
-        StringBuilder text = new StringBuilder(String.format(SpiderStrings.CODES_HEAD, status.myCode == null ? "—" : status.myCode));
-        List<Object[]> codes = SpiderAuto.codes(account, dialogId);
-        if (codes.isEmpty()) {
-            text.append(SpiderStrings.CODES_EMPTY);
+        final List<SpiderAuto.Device> list = SpiderAuto.devices(account, dialogId);
+        String head = String.format(SpiderStrings.DEVICES_HEAD, status.myCode == null ? "—" : status.myCode);
+        if (list.isEmpty()) {
+            head += SpiderStrings.DEVICES_EMPTY;
         }
-        MessagesController controller = MessagesController.getInstance(account);
-        for (Object[] row : codes) {
-            long uid = (Long) row[0];
-            TLRPC.User user = controller.getUser(uid);
-            String name = user == null ? "id" + uid : UserObject.getUserName(user);
-            text.append(name).append(": ").append(row[1]);
-            if ((Boolean) row[2]) {
-                text.append(SpiderStrings.CODES_LEFT);
-            }
-            text.append('\n');
+        CharSequence[] items = new CharSequence[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            SpiderAuto.Device d = list.get(i);
+            String mark = d.state == SpiderAuto.STATE_TRUSTED ? "✅ " : d.state == SpiderAuto.STATE_REJECTED ? "⛔ " : "⏳ ";
+            items[i] = mark + deviceName(account, d) + " · " + d.code + (d.left ? SpiderStrings.DEVICE_LEFT : "");
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
-        builder.setTitle(SpiderStrings.CODES);
-        builder.setMessage(text.toString().trim());
+        builder.setTitle(SpiderStrings.DEVICES);
+        builder.setMessage(head);
+        builder.setItems(items, (dialog, which) -> {
+            if (which >= 0 && which < list.size()) {
+                showDevice(fragment, account, dialogId, list.get(which));
+            }
+        });
+        builder.setPositiveButton(SpiderStrings.OK, null);
+        fragment.showDialog(builder.create());
+    }
+
+    private static void showDevice(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+        Context context = fragment.getParentActivity();
+        if (context == null) {
+            return;
+        }
+        String state;
+        if (d.state == SpiderAuto.STATE_TRUSTED) {
+            state = d.approvedByUser == 0 ? SpiderStrings.DEVICE_TRUSTED : String.format(SpiderStrings.DEVICE_TRUSTED_BY, approverName(account, d.approvedByUser));
+        } else if (d.state == SpiderAuto.STATE_REJECTED) {
+            state = SpiderStrings.DEVICE_REJECTED;
+        } else {
+            state = d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_OWNER : SpiderStrings.DEVICE_PENDING;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
+        builder.setTitle(deviceName(account, d));
+        builder.setMessage(String.format(SpiderStrings.DEVICE_CODE, d.code) + state);
+        if (d.state == SpiderAuto.STATE_PENDING) {
+            builder.setPositiveButton(SpiderStrings.APPROVE, (dialog, which) -> askApprove(fragment, account, dialogId, d));
+        }
+        if (d.state != SpiderAuto.STATE_REJECTED) {
+            builder.setNeutralButton(SpiderStrings.REJECT, (dialog, which) -> askReject(fragment, account, dialogId, d));
+        }
+        builder.setNegativeButton(SpiderStrings.CANCEL, null);
+        fragment.showDialog(builder.create());
+    }
+
+    private static void askApprove(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+        if (d.ownerHasOther && !d.myAccount) {
+            info(fragment, SpiderStrings.APPROVE, String.format(SpiderStrings.APPROVE_OWNER, SpiderAuto.name(account, d.userId)));
+            return;
+        }
+        confirm(fragment, SpiderStrings.APPROVE, String.format(SpiderStrings.APPROVE_CONFIRM, d.code), () -> doApprove(fragment, account, dialogId, d));
+    }
+
+    private static void doApprove(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+        String result = SpiderAuto.approve(account, dialogId, d.key);
+        if (result == null) {
+            refresh(fragment);
+            bulletin(fragment, SpiderStrings.APPROVED);
+        } else if ("owner".equals(result)) {
+            info(fragment, SpiderStrings.APPROVE, String.format(SpiderStrings.APPROVE_OWNER, SpiderAuto.name(account, d.userId)));
+        }
+    }
+
+    private static void askReject(ChatActivity fragment, int account, long dialogId, SpiderAuto.Device d) {
+        String text = SpiderStrings.REJECT_CONFIRM;
+        List<Long> also = SpiderAuto.wouldAlsoLose(account, dialogId, d.key);
+        if (!also.isEmpty()) {
+            StringBuilder names = new StringBuilder();
+            for (Long uid : also) {
+                if (names.length() > 0) {
+                    names.append(", ");
+                }
+                names.append(SpiderAuto.name(account, uid));
+            }
+            text += String.format(SpiderStrings.REJECT_ALSO, names);
+        }
+        confirm(fragment, SpiderStrings.REJECT, text, () -> {
+            SpiderAuto.reject(account, dialogId, d.key);
+            refresh(fragment);
+            bulletin(fragment, SpiderStrings.REJECTED_DONE);
+        });
+    }
+
+    private static String deviceName(int account, SpiderAuto.Device d) {
+        return d.myAccount ? SpiderStrings.DEVICE_MY_ACCOUNT : SpiderAuto.name(account, d.userId);
+    }
+
+    private static String approverName(int account, long uid) {
+        return uid == UserConfig.getInstance(account).getClientUserId() ? "вы" : SpiderAuto.name(account, uid);
+    }
+
+    // ---- updates --------------------------------------------------------------------------------
+
+    private static void checkUpdates(ChatActivity fragment) {
+        final Context context = fragment.getParentActivity();
+        if (context == null) {
+            return;
+        }
+        final ApplicationLoader loader = ApplicationLoader.applicationLoaderInstance;
+        if (loader == null || !loader.isCustomUpdate()) {
+            bulletin(fragment, SpiderStrings.UPDATE_UNAVAILABLE);
+            return;
+        }
+        final int account = fragment.getCurrentAccount();
+        loader.checkUpdate(true, () -> {
+            BetaUpdate update = loader.getUpdate();
+            if (update != null) {
+                loader.showCustomUpdateAppPopup(context, update, account);
+            } else {
+                bulletin(fragment, Spidergram.updateCheckFailed ? SpiderStrings.UPDATE_FAILED : SpiderStrings.UPDATE_LATEST);
+            }
+        });
+    }
+
+    private static void info(ChatActivity fragment, String title, String text) {
+        Context context = fragment.getParentActivity();
+        if (context == null) {
+            return;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
+        builder.setTitle(title);
+        builder.setMessage(text);
         builder.setPositiveButton(SpiderStrings.OK, null);
         fragment.showDialog(builder.create());
     }

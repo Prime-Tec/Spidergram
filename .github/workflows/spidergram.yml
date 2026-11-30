@@ -104,6 +104,23 @@ jobs:
           cp TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk "out/Spidergram-${VERSION}-spider.${GITHUB_RUN_NUMBER}.apk"
           (cd out && sha256sum *.apk | tee SHA256SUMS.txt)
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs out/*.apk | grep -E "SHA-256|DN" | tee -a out/SHA256SUMS.txt
+          # update.json: what the in-app updater reads (releases/latest/download/update.json)
+          APK=$(ls out/*.apk)
+          CODE=$("$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$APK")"
+          python3 - "$VERSION" "$CODE" "$URL" "$SHA" > out/update.json <<'PY'
+          import json, os, subprocess, sys
+          version, code, url, sha = sys.argv[1:5]
+          notes = ".github/spidergram-changes.txt"
+          if os.path.exists(notes):
+              text = open(notes, encoding="utf-8").read().strip()
+          else:
+              text = subprocess.check_output(["git", "log", "-1", "--format=%s"]).decode().strip()
+          print(json.dumps({"version": version, "version_code": int(code), "file_url": url,
+                            "sha256": sha, "changelog": text}, ensure_ascii=False))
+          PY
+          cat out/update.json
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
@@ -120,7 +137,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.apk.outputs.tag }}" out/*.apk out/SHA256SUMS.txt \
+          gh release create "${{ steps.apk.outputs.tag }}" out/*.apk out/SHA256SUMS.txt out/update.json \
             --title "Spidergram ${{ steps.apk.outputs.tag }}" \
             --notes "Built by GitHub Actions run ${GITHUB_RUN_ID} from commit ${GITHUB_SHA}.
           Verify: gh attestation verify <apk> --repo ${GITHUB_REPOSITORY}
