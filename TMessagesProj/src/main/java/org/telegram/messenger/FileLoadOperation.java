@@ -186,6 +186,9 @@ public class FileLoadOperation {
     private int preloadStreamFileOffset;
     private int totalPreloadedBytes;
     private boolean isPreloadVideoOperation;
+    /** Spidergram: the key of an encrypted attachment (null for every other file). */
+    private org.telegram.messenger.spidergram.SpiderMedia.FileKey spiderKey;
+    private boolean spiderDecrypted;
     private boolean preloadFinished;
     private File cacheFilePreload;
     private boolean supportsPreloading;
@@ -387,6 +390,15 @@ public class FileLoadOperation {
         initialDatacenterId = datacenterId = imageLocation.dc_id;
         currentType = ConnectionsManager.FileTypePhoto;
         totalBytesCount = size;
+        if (location instanceof TLRPC.TL_inputPhotoFileLocation) {
+            // Spidergram: an encrypted photo is a document on the server, decrypted once it is complete.
+            spiderKey = imageLocation.photo != null
+                    ? org.telegram.messenger.spidergram.SpiderMedia.forPhoto(imageLocation.photo)
+                    : org.telegram.messenger.spidergram.SpiderMedia.forId(imageLocation.photoId);
+            if (spiderKey != null && spiderKey.usable()) {
+                totalBytesCount = spiderKey.cipherSize;
+            }
+        }
         ext = extension != null ? extension : "jpg";
     }
 
@@ -465,6 +477,17 @@ public class FileLoadOperation {
             }
             ungzip = "application/x-tgsticker".equals(documentLocation.mime_type) || "application/x-tgwallpattern".equals(documentLocation.mime_type);
             totalBytesCount = documentLocation.size;
+            if (!(documentLocation instanceof TLRPC.TL_documentEncrypted)) {
+                // Spidergram: encrypted attachments are downloaded whole, checked and decrypted, never played while loading.
+                spiderKey = org.telegram.messenger.spidergram.SpiderMedia.forDocument(documentLocation);
+                if (spiderKey != null) {
+                    supportsPreloading = false;
+                    preloadPrefixSize = 0;
+                    if (spiderKey.usable()) {
+                        totalBytesCount = spiderKey.cipherSize;
+                    }
+                }
+            }
             if (key != null) {
                 int toAdd = 0;
                 if (totalBytesCount % 16 != 0) {
@@ -725,6 +748,9 @@ public class FileLoadOperation {
     }
 
     private long getDownloadedLengthFromOffsetInternal(ArrayList<Range> ranges, final long offset, final long length) {
+        if (spiderKey != null && state != stateFinished) {
+            return 0; // Spidergram: players wait for the decrypted file instead of reading ciphertext
+        }
         if (ranges == null || state == stateFinished || ranges.isEmpty()) {
             if (state == stateFinished) {
                 return length;
@@ -760,6 +786,9 @@ public class FileLoadOperation {
     }
 
     protected float getDownloadedLengthFromOffset(final float progress) {
+        if (spiderKey != null && state != stateFinished) {
+            return 0;
+        }
         ArrayList<Range> ranges = notLoadedBytesRangesCopy;
         if (totalBytesCount == 0 || ranges == null) {
             return 0;
@@ -1050,7 +1079,9 @@ public class FileLoadOperation {
             }
         }
         boolean finalFileExist = cacheFileFinalReady = cacheFileFinal.exists();
-        if (finalFileExist && (parentObject instanceof TLRPC.TL_theme || (totalBytesCount != 0 && !ungzip && totalBytesCount != cacheFileFinal.length())) && !delegate.isLocallyCreatedFile(cacheFileFinal.toString())) {
+        // Spidergram: the decrypted file is smaller than the encrypted one, and stays valid after its key is gone.
+        final long expectedFinalSize = spiderKey == null ? totalBytesCount : spiderKey.usable() ? spiderKey.plainSize : cacheFileFinal.length();
+        if (finalFileExist && (parentObject instanceof TLRPC.TL_theme || (totalBytesCount != 0 && !ungzip && expectedFinalSize != cacheFileFinal.length())) && !delegate.isLocallyCreatedFile(cacheFileFinal.toString())) {
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("debug_loading: delete existing file cause file size mismatch " + cacheFileFinal.getName() + " totalSize=" + totalBytesCount + " existingFileSize=" + cacheFileFinal.length());
             }
@@ -1061,6 +1092,11 @@ public class FileLoadOperation {
         }
 
 
+        if (!finalFileExist && spiderKey != null && !spiderKey.usable()) {
+            // Spidergram: encrypted attachment whose key was deleted by age; the server copy is unreadable.
+            onFail(true, 0);
+            return false;
+        }
         if (!finalFileExist) {
             cacheFileTemp = new File(tempPath, fileNameTemp);
             if (ungzip) {
@@ -1349,6 +1385,9 @@ public class FileLoadOperation {
     }
 
     public void setIsPreloadVideoOperation(boolean value) {
+        if (spiderKey != null) {
+            return; // Spidergram: a part of an encrypted file is of no use before the whole file is checked
+        }
         if (isPreloadVideoOperation == value || value && totalBytesCount <= preloadMaxBytes) {
             return;
         }
@@ -1590,6 +1629,10 @@ public class FileLoadOperation {
         if (state != stateDownloading && state != stateCancelling) {
             return;
         }
+        if (spiderKey != null && !spiderDecrypted && !isPreloadVideoOperation && !preload && finishCode != FINISH_CODE_FILE_ALREADY_EXIST && cacheFileTemp != null) {
+            spiderDecryptAndFinish(increment, finishCode, preload);
+            return;
+        }
         state = stateFinished;
         notifyStreamListeners();
         cleanup();
@@ -1749,6 +1792,60 @@ public class FileLoadOperation {
             delegate.didPreFinishLoading(FileLoadOperation.this, cacheFileFinal);
         }
 
+    }
+
+    /**
+     * Spidergram: the downloaded file is ciphertext. It is checked and decrypted next to the temp
+     * file, and only then does the usual finishing (ungzip, rename) put it where the app looks.
+     * Anything that does not authenticate is thrown away, so the next attempt downloads it anew.
+     */
+    private void spiderDecryptAndFinish(final boolean increment, final int finishCode, final boolean preload) {
+        cleanup();
+        final File cipher = cacheFileTemp;
+        final File plain = new File(cipher.getParentFile(), cipher.getName() + ".plain");
+        final File parts = cacheFileParts;
+        final File ivFile = cacheIvTemp;
+        final File preloadFile = cacheFilePreload;
+        final org.telegram.messenger.spidergram.SpiderMedia.FileKey key = spiderKey;
+        filesQueue.postRunnable(() -> {
+            boolean ok = false;
+            try {
+                org.telegram.messenger.spidergram.SpiderMedia.decrypt(cipher, plain, key);
+                ok = true;
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            cipher.delete();
+            if (!ok) {
+                plain.delete();
+                if (parts != null) {
+                    parts.delete();
+                }
+                if (ivFile != null) {
+                    ivFile.delete();
+                }
+                if (preloadFile != null) {
+                    preloadFile.delete();
+                }
+            }
+            final boolean decrypted = ok;
+            Utilities.stageQueue.postRunnable(() -> {
+                if (state != stateDownloading && state != stateCancelling) {
+                    plain.delete();
+                    return;
+                }
+                if (decrypted) {
+                    cacheFileTemp = plain;
+                    spiderDecrypted = true;
+                    onFinishLoadingFile(increment, finishCode, preload);
+                } else {
+                    cacheFileParts = null;
+                    cacheIvTemp = null;
+                    cacheFilePreload = null;
+                    onFail(false, 0);
+                }
+            });
+        });
     }
 
     private void delayRequestInfo(RequestInfo requestInfo) {
@@ -2463,7 +2560,7 @@ public class FileLoadOperation {
                     request = req;
                 } else {
                     TLRPC.TL_upload_getFile req = new TLRPC.TL_upload_getFile();
-                    req.location = location;
+                    req.location = spiderKey != null ? org.telegram.messenger.spidergram.SpiderMedia.documentLocation(location) : location;
                     req.offset = downloadOffset;
                     req.limit = currentDownloadChunkSize;
                     req.cdn_supported = true;

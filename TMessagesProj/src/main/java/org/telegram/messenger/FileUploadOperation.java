@@ -91,6 +91,15 @@ public class FileUploadOperation {
 
     public volatile boolean caughtPremiumFloodWait;
 
+    /**
+     * Spidergram: the file goes to an encrypted chat. It is encrypted part by part while it is read
+     * (a new key for every attempt), never resumed from an earlier attempt, and uploaded only once
+     * it is complete, so the end of the file is known when its last chunk is sealed.
+     */
+    private final boolean spider;
+    private byte[] spiderKey;
+    private org.telegram.messenger.spidergram.SpiderFile.Encryptor spiderStream;
+
     public interface FileUploadOperationDelegate {
         void didFinishUploadingFile(FileUploadOperation operation, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv);
         void didFailedUploadingFile(FileUploadOperation operation);
@@ -103,7 +112,8 @@ public class FileUploadOperation {
         isEncrypted = encrypted;
         estimatedSize = estimated;
         currentType = type;
-        uploadFirstPartLater = estimated != 0 && !isEncrypted;
+        spider = !encrypted && org.telegram.messenger.spidergram.SpiderMedia.takeUploadMark(location);
+        uploadFirstPartLater = estimated != 0 && !isEncrypted && !spider;
     }
 
     public long getTotalFileSize() {
@@ -219,6 +229,14 @@ public class FileUploadOperation {
         } catch (Exception e) {
             FileLog.e(e);
         }
+        try {
+            if (spiderStream != null) {
+                spiderStream.close();
+                spiderStream = null;
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
         AutoDeleteMediaTask.unlockFile(uploadingFilePath);
     }
 
@@ -239,6 +257,20 @@ public class FileUploadOperation {
                 }
             }
 
+            if (spider) {
+                if (estimatedSize != 0 && finalSize != 0) {
+                    estimatedSize = 0;
+                    availableSize = finalSize;
+                    if (state != 1 || started) {
+                        return;
+                    }
+                    for (int a = 0, count = (slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
+                        startUploadRequest();
+                    }
+                    startUploadRequests();
+                }
+                return;
+            }
             if (estimatedSize != 0 && finalSize != 0) {
                 estimatedSize = 0;
                 totalFileSize = finalSize;
@@ -294,6 +326,9 @@ public class FileUploadOperation {
 
         final int currentRequestBytes;
         final byte[] currentRequestIv;
+        if (spider && estimatedSize != 0) {
+            return; // Spidergram: still being written (recording, converting); see checkNewDataAvailable
+        }
         try {
             started = true;
             if (stream == null) {
@@ -315,7 +350,11 @@ public class FileUploadOperation {
                 if (isInternalFile) {
                     throw new Exception("trying to upload internal file");
                 }
-                if (estimatedSize != 0) {
+                if (spider) {
+                    spiderKey = org.telegram.messenger.spidergram.SpiderCrypto.randomBytes(org.telegram.messenger.spidergram.SpiderFile.KEY_BYTES);
+                    spiderStream = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(cacheFile, spiderKey);
+                    totalFileSize = spiderStream.length();
+                } else if (estimatedSize != 0) {
                     totalFileSize = estimatedSize;
                 } else {
                     totalFileSize = cacheFile.length();
@@ -355,7 +394,7 @@ public class FileUploadOperation {
                 long fileSize = preferences.getLong(fileKey + "_size", 0);
                 uploadStartTime = (int)(System.currentTimeMillis() / 1000);
                 boolean rewrite = false;
-                if (!uploadFirstPartLater && !nextPartFirst && estimatedSize == 0 && fileSize == totalFileSize) {
+                if (!spider && !uploadFirstPartLater && !nextPartFirst && estimatedSize == 0 && fileSize == totalFileSize) {
                     currentFileId = preferences.getLong(fileKey + "_id", 0);
                     int date = preferences.getInt(fileKey + "_time", 0);
                     long uploadedSize = preferences.getLong(fileKey + "_uploaded", 0);
@@ -443,7 +482,7 @@ public class FileUploadOperation {
                         System.arraycopy(iv, 0, ivChange, 0, 32);
                     }
                     currentFileId = Utilities.random.nextLong();
-                    if (!nextPartFirst && !uploadFirstPartLater && estimatedSize == 0) {
+                    if (!spider && !nextPartFirst && !uploadFirstPartLater && estimatedSize == 0) {
                         storeFileUploadInfo();
                     }
                 }
@@ -491,6 +530,8 @@ public class FileUploadOperation {
                     currentRequestBytes = stream.read(readBuffer, 0, 1024);
                 }
                 currentPartNum = 0;
+            } else if (spiderStream != null) {
+                currentRequestBytes = spiderStream.read(readBuffer);
             } else {
                 currentRequestBytes = stream.read(readBuffer);
             }
@@ -631,7 +672,13 @@ public class FileUploadOperation {
                         }
                         result.parts = currentPartNum;
                         result.id = currentFileId;
-                        result.name = uploadingFilePath.substring(uploadingFilePath.lastIndexOf("/") + 1);
+                        if (spider && spiderStream != null) {
+                            // Spidergram: nothing about the file is sent in the clear, not even its name.
+                            result.name = org.telegram.messenger.spidergram.SpiderMedia.CONTAINER_NAME;
+                            org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, spiderKey, spiderStream.plainLength(), totalFileSize);
+                        } else {
+                            result.name = uploadingFilePath.substring(uploadingFilePath.lastIndexOf("/") + 1);
+                        }
                         delegate.didFinishUploadingFile(FileUploadOperation.this, result, null, null, null);
                         cleanup();
                     } else {
@@ -662,7 +709,7 @@ public class FileUploadOperation {
                         }
                     }
                 } else if (currentUploadRequetsCount < maxRequestsCount) {
-                    if (estimatedSize == 0 && !uploadFirstPartLater && !nextPartFirst) {
+                    if (!spider && estimatedSize == 0 && !uploadFirstPartLater && !nextPartFirst) {
                         if (saveInfoTimes >= 4) {
                             saveInfoTimes = 0;
                         }

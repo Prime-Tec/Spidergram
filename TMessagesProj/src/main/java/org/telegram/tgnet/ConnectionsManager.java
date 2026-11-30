@@ -443,8 +443,11 @@ public class ConnectionsManager extends BaseController {
             }
             NativeByteBuffer buffer;
             try {
-                buffer = new NativeByteBuffer(object.getObjectSize());
-                object.serializeToStream(buffer);
+                // Spidergram may put a different request of the same answer type on the wire.
+                final TLObject wireObject = spiderRestore instanceof org.telegram.messenger.spidergram.Spidergram.Substitute
+                        ? ((org.telegram.messenger.spidergram.Spidergram.Substitute) spiderRestore).wire : object;
+                buffer = new NativeByteBuffer(wireObject.getObjectSize());
+                wireObject.serializeToStream(buffer);
             } finally {
                 if (spiderRestore != null) {
                     spiderRestore.run();

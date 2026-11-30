@@ -21,7 +21,8 @@ import java.util.zip.Inflater;
  * bytes     = header || AES-256-GCM-SIV(aeadKey, nonce, plaintext, aad)
  * header    = version(1) || keyId(4) || nonce(12)
  * aad       = "spidergram/1" || header || context(1) || chatId(8) || senderId(8)
- * plaintext = flags(1) || body                               flags bit 0: body is raw-deflated
+ * plaintext = flags(1) || body                               flags bit 0: body is raw-deflated,
+ *                                                             bit 1: body describes an attachment
  * </pre>
  *
  * cjk14 maps every 14 bits to one character U+4E00..U+8DFF (CJK Unified Ideographs). These are
@@ -38,6 +39,8 @@ public final class SpiderCodec {
     public static final byte CONTROL = 2;
     public static final byte CONTEXT_MESSAGE = 1;
     public static final byte CONTEXT_DRAFT = 2;
+    /** Local record of a file key, kept with a downloaded attachment (see SpiderMedia). */
+    public static final byte CONTEXT_FILE = 3;
 
     static final int HEADER_BYTES = 1 + 4 + SpiderCrypto.NONCE_BYTES;
     private static final byte[] AAD_LABEL = "spidergram/1".getBytes(StandardCharsets.US_ASCII);
@@ -46,6 +49,7 @@ public final class SpiderCodec {
     private static final int MAX_WIRE_CHARS = 80_000;
     static final int MAX_BODY_BYTES = 256 * 1024;
     private static final int FLAG_DEFLATE = 1;
+    private static final int FLAG_MEDIA = 2;
 
     private SpiderCodec() {
     }
@@ -122,11 +126,16 @@ public final class SpiderCodec {
     }
 
     public static String seal(byte[] aeadKey, int keyId, byte context, long chatId, long senderId, byte[] body) {
+        return seal(aeadKey, keyId, context, chatId, senderId, body, false);
+    }
+
+    /** With media = true the body is an attachment descriptor; older builds refuse those instead of misreading them. */
+    public static String seal(byte[] aeadKey, int keyId, byte context, long chatId, long senderId, byte[] body, boolean media) {
         if (body.length > MAX_BODY_BYTES) {
             throw new IllegalArgumentException("body too large");
         }
         byte[] packed = deflate(body);
-        int flags = 0;
+        int flags = media ? FLAG_MEDIA : 0;
         byte[] payload = body;
         if (packed != null && packed.length < body.length) {
             flags |= FLAG_DEFLATE;
@@ -146,14 +155,33 @@ public final class SpiderCodec {
         return wrapBytes(out);
     }
 
+    /** Opens a text body; attachment descriptors are refused here. */
     public static byte[] open(Envelope envelope, byte[] aeadKey, byte context, long chatId, long senderId) throws SpiderCrypto.AuthenticationException {
+        Opened opened = openAny(envelope, aeadKey, context, chatId, senderId);
+        if (opened.media) {
+            throw new SpiderCrypto.AuthenticationException();
+        }
+        return opened.body;
+    }
+
+    public static final class Opened {
+        public final boolean media;
+        public final byte[] body;
+
+        Opened(boolean media, byte[] body) {
+            this.media = media;
+            this.body = body;
+        }
+    }
+
+    public static Opened openAny(Envelope envelope, byte[] aeadKey, byte context, long chatId, long senderId) throws SpiderCrypto.AuthenticationException {
         byte[] plaintext = SpiderCrypto.aeadOpen(aeadKey, envelope.nonce, envelope.sealed, aad(envelope.header, context, chatId, senderId));
         if (plaintext.length < 1) {
             throw new SpiderCrypto.AuthenticationException();
         }
         int flags = plaintext[0] & 0xff;
         byte[] payload = slice(plaintext, 1, plaintext.length - 1);
-        if ((flags & ~FLAG_DEFLATE) != 0) {
+        if ((flags & ~(FLAG_DEFLATE | FLAG_MEDIA)) != 0) {
             throw new SpiderCrypto.AuthenticationException();
         }
         if ((flags & FLAG_DEFLATE) != 0) {
@@ -162,7 +190,7 @@ public final class SpiderCodec {
                 throw new SpiderCrypto.AuthenticationException();
             }
         }
-        return payload;
+        return new Opened((flags & FLAG_MEDIA) != 0, payload);
     }
 
     /** The largest body, in bytes, that is guaranteed to fit into maxChars without compression. */

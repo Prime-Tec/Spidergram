@@ -8898,6 +8898,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                     } else {
                         location.currentMapProvider = MessagesController.getInstance(messageObject.currentAccount).mapProvider;
                     }
+                    if (point != null && point.access_hash == org.telegram.messenger.spidergram.SpiderMedia.GEO_HASH) {
+                        location.currentMapProvider = -1; // Spidergram: an encrypted location is not sent to a map server
+                    }
                     if (location.loadingThumb == null) {
                         SvgHelper.SvgDrawable svgThumb = DocumentObject.getSvgThumb(R.raw.map_placeholder, Theme.key_chat_outLocationIcon, (Theme.isCurrentThemeDark() ? 3 : 6) * .12f);
                         svgThumb.setAspectCenter(true);

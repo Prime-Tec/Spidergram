@@ -10430,8 +10430,8 @@ public class MessageObject {
     public boolean canStreamVideo() {
         if (hasVideoQualities()) return true;
         TLRPC.Document document = getDocument();
-        if (document == null || document instanceof TLRPC.TL_documentEncrypted) {
-            return false;
+        if (document == null || document instanceof TLRPC.TL_documentEncrypted || org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(document)) {
+            return false; // Spidergram: an encrypted video is downloaded and checked before it plays
         }
         if (SharedConfig.streamAllVideo) {
             return true;

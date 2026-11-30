@@ -128,9 +128,20 @@ final class SpiderStrings {
     static final String OK = "Готово";
     static final String CONTINUE = "Продолжить";
 
+    static final String MEDIA_MISMATCH = "⚠️ Spidergram: вложение не совпадает со своим зашифрованным описанием и не показано";
+    static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
+
     static String blocked(String reason) {
         if ("media".equals(reason)) {
-            return "Spidergram: этот тип вложения (опрос, контакт, место, ссылка) нельзя зашифровать, сообщение не отправлено";
+            return "Spidergram: этот тип вложения (опрос, список задач, игра, файл по ссылке) нельзя зашифровать, сообщение не отправлено";
+        } else if ("media_plain".equals(reason)) {
+            return "Spidergram: файл не был зашифрован при загрузке, сообщение не отправлено. Отправьте его ещё раз";
+        } else if ("live_location".equals(reason)) {
+            return "Spidergram: трансляцию геопозиции нельзя зашифровать, отправьте обычную геометку";
+        } else if ("spider_elsewhere".equals(reason)) {
+            return "Spidergram: это зашифрованное вложение из другого чата, здесь его не прочитают. Сохраните файл и отправьте заново";
+        } else if ("too_long_caption".equals(reason)) {
+            return "Spidergram: подпись не помещается рядом с ключом файла, сократите её";
         } else if ("rich".equals(reason)) {
             return "Spidergram: расширенное форматирование не шифруется, отправьте обычным текстом";
         } else if ("too_long".equals(reason)) {

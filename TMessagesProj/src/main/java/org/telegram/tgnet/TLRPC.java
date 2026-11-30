@@ -29391,6 +29391,7 @@ public class TLRPC {
             result = TLdeserialize(Document.class, result, stream, constructor, exception);
             if (result != null) {
                 result.file_name_fixed = FileLoader.getDocumentFileName(result);
+                org.telegram.messenger.spidergram.SpiderMedia.onDeserialized(result);
             }
             return result;
         }
@@ -33492,7 +33493,9 @@ public class TLRPC {
                     result = new TL_photo_layer82();
                     break;
             }
-            return TLdeserialize(Photo.class, result, stream, constructor, exception);
+            result = TLdeserialize(Photo.class, result, stream, constructor, exception);
+            org.telegram.messenger.spidergram.SpiderMedia.onDeserialized(result);
+            return result;
         }
     }
 

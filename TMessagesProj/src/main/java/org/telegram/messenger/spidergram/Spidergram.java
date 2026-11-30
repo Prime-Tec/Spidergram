@@ -11,6 +11,7 @@ import android.widget.Toast;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ChatObject;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserConfig;
@@ -96,6 +97,13 @@ public final class Spidergram {
             return;
         }
         if (!SpiderCodec.looksEncrypted(message.message)) {
+            if (message.media != null && (message.media.photo != null || message.media.document != null)) {
+                long dialogId = chatDialogId(message.peer_id);
+                if (dialogId != 0) {
+                    // An attachment decrypted earlier and read back from the database: keep it editable.
+                    SpiderMedia.onMessageRead(dialogId, message);
+                }
+            }
             return;
         }
         long dialogId = chatDialogId(message.peer_id);
@@ -118,9 +126,22 @@ public final class Spidergram {
             }
             return;
         }
-        Body body = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
-        if (body == null) {
+        Decrypted decrypted = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
+        if (decrypted == null) {
             return;
+        }
+        if (decrypted.media != null) {
+            if (!SpiderMedia.applyIncoming(message, decrypted.media, decrypted.key, dialogId)) {
+                message.message = SpiderStrings.MEDIA_MISMATCH;
+                message.entities = new ArrayList<>();
+                message.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+            }
+            return;
+        }
+        Body body = decrypted.body;
+        if (decrypted.expired && isContainer(message.media)) {
+            // The encrypted file can never be opened again: do not offer it for download.
+            message.media = new TLRPC.TL_messageMediaEmpty();
         }
         message.message = body.text;
         message.entities = body.entities;
@@ -131,16 +152,24 @@ public final class Spidergram {
         }
     }
 
+    /** The document an encrypted attachment travels in, as the server and people without Spidergram see it. */
+    static boolean isContainer(TLRPC.MessageMedia media) {
+        return media instanceof TLRPC.TL_messageMediaDocument && media.document != null
+                && SpiderMedia.CONTAINER_MIME.equals(media.document.mime_type)
+                && SpiderMedia.CONTAINER_NAME.equals(FileLoader.getDocumentFileName(media.document));
+    }
+
     public static void onShortChatMessage(TLRPC.TL_updateShortChatMessage update) {
         if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
             return;
         }
         long dialogId = -update.chat_id;
         long sender = update.from_id == -dialogId ? 0 : update.from_id;
-        Body body = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
-        if (body == null) {
-            return;
+        Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
+        if (decrypted == null || decrypted.body == null) {
+            return; // a short update has no room for an attachment; the full message shows it
         }
+        Body body = decrypted.body;
         update.message = body.text;
         update.entities = body.entities;
         if (body.entities.isEmpty()) {
@@ -172,7 +201,15 @@ public final class Spidergram {
         }
     }
 
-    private static Body decrypt(String text, long dialogId, long senderId, byte context) {
+    /** A decrypted message: either text (body) or an attachment descriptor (media). */
+    private static final class Decrypted {
+        Body body;
+        SpiderMedia.Descriptor media;
+        SpiderKeys.Key key;
+        boolean expired;
+    }
+
+    private static Decrypted decrypt(String text, long dialogId, long senderId, byte context) {
         SpiderCodec.Envelope envelope = SpiderCodec.parse(text);
         if (envelope == null) {
             return null;
@@ -181,7 +218,10 @@ public final class Spidergram {
         if (key == null) {
             if (SpiderKeys.wasPruned(envelope.keyId)) {
                 // Its key was deleted by age on purpose: say so instead of asking for it again.
-                return Body.note(SpiderStrings.EXPIRED);
+                Decrypted d = new Decrypted();
+                d.body = Body.note(SpiderStrings.EXPIRED);
+                d.expired = true;
+                return d;
             }
             SpiderAuto.onUnknownKey(dialogId);
             return null;
@@ -189,7 +229,25 @@ public final class Spidergram {
         if (key.dialogId != dialogId) {
             return null;
         }
-        return open(envelope, key, context, senderId);
+        try {
+            SpiderCodec.Opened opened = SpiderCodec.openAny(envelope, key.aeadKey, context, key.dialogId, senderId);
+            Decrypted d = new Decrypted();
+            d.key = key;
+            if (opened.media) {
+                d.media = SpiderMedia.Descriptor.unpack(opened.body);
+                if (d.media == null) {
+                    return null;
+                }
+            } else {
+                d.body = Body.unpack(opened.body);
+            }
+            return d;
+        } catch (SpiderCrypto.AuthenticationException e) {
+            return null;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
     }
 
     private static Body open(SpiderCodec.Envelope envelope, SpiderKeys.Key key, byte context, long senderId) {
@@ -220,6 +278,8 @@ public final class Spidergram {
                 return wireSendMedia((TLRPC.TL_messages_sendMedia) request, account);
             } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
                 return wireSendMultiMedia((TLRPC.TL_messages_sendMultiMedia) request, account);
+            } else if (request instanceof TLRPC.TL_messages_uploadMedia) {
+                return wireUploadMedia((TLRPC.TL_messages_uploadMedia) request);
             } else if (request instanceof TLRPC.TL_messages_editMessage) {
                 return wireEditMessage((TLRPC.TL_messages_editMessage) request, account);
             } else if (request instanceof TLRPC.TL_messages_saveDraft) {
@@ -234,6 +294,25 @@ public final class Spidergram {
             throw new Blocked("error");
         }
         return null;
+    }
+
+    /**
+     * Returned by {@link #beforeWire} when a different request has to go on the wire, e.g. a
+     * location becomes an encrypted text message. Its answer has the same type (Updates).
+     */
+    public static final class Substitute implements Runnable {
+        public final TLObject wire;
+        private final Runnable restore;
+
+        Substitute(TLObject wire, Runnable restore) {
+            this.wire = wire;
+            this.restore = restore;
+        }
+
+        @Override
+        public void run() {
+            restore.run();
+        }
     }
 
     private static Runnable wireSendMessage(final TLRPC.TL_messages_sendMessage r, int account) throws Blocked {
@@ -269,12 +348,159 @@ public final class Spidergram {
         final long dialogId = DialogIdOf.input(r.peer);
         final SpiderKeys.Key key = keyFor(dialogId);
         if (key == null) {
+            checkNotForeign(r.media);
             return null;
         }
-        checkMedia(r.media);
+        long sender = outgoingSender(account, dialogId, r.send_as);
         Restore restore = new Restore();
-        if (!TextUtils.isEmpty(r.message)) {
-            String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxCaptionChars(account));
+        stripQuote(r.reply_to, restore);
+        if (r.media instanceof TLRPC.TL_inputMediaDice) {
+            // Only the emoji of the dice is chosen by the sender, the server rolls it.
+            if (!TextUtils.isEmpty(r.message)) {
+                sealCaption(r, key, sender, maxCaptionChars(account), restore);
+            }
+            return restore;
+        }
+        if (isInlineMedia(r.media)) {
+            SpiderMedia.Descriptor d = inlineDescriptor(r.media);
+            d.caption = r.message == null ? "" : r.message;
+            d.entities = r.entities == null ? new ArrayList<>() : r.entities;
+            String wire = sealMedia(key, sender, d, maxMessageChars(account));
+            return new Substitute(asTextMessage(r, wire), restore);
+        }
+        Attachment a = wireAttachment(r.media, restore);
+        a.descriptor.caption = r.message == null ? "" : r.message;
+        a.descriptor.entities = r.entities == null ? new ArrayList<>() : r.entities;
+        String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+        final TLRPC.InputMedia media = r.media;
+        final String message = r.message;
+        final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+        final int flags = r.flags;
+        r.media = a.container;
+        r.message = wire;
+        r.entities = new ArrayList<>();
+        r.flags &= ~8;
+        restore.add(() -> {
+            r.media = media;
+            r.message = message;
+            r.entities = entities;
+            r.flags = flags;
+        });
+        return restore;
+    }
+
+    private static Runnable wireSendMultiMedia(final TLRPC.TL_messages_sendMultiMedia r, int account) throws Blocked {
+        final long dialogId = DialogIdOf.input(r.peer);
+        final SpiderKeys.Key key = keyFor(dialogId);
+        if (key == null) {
+            for (TLRPC.TL_inputSingleMedia single : r.multi_media) {
+                checkNotForeign(single.media);
+            }
+            return null;
+        }
+        Restore restore = new Restore();
+        stripQuote(r.reply_to, restore);
+        long sender = outgoingSender(account, dialogId, r.send_as);
+        for (final TLRPC.TL_inputSingleMedia single : r.multi_media) {
+            Attachment a = wireAttachment(single.media, restore);
+            a.descriptor.caption = single.message == null ? "" : single.message;
+            a.descriptor.entities = single.entities == null ? new ArrayList<>() : single.entities;
+            String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+            final TLRPC.InputMedia media = single.media;
+            final String message = single.message;
+            final ArrayList<TLRPC.MessageEntity> entities = single.entities;
+            final int flags = single.flags;
+            single.media = a.container;
+            single.message = wire;
+            single.entities = new ArrayList<>();
+            single.flags &= ~1;
+            restore.add(() -> {
+                single.media = media;
+                single.message = message;
+                single.entities = entities;
+                single.flags = flags;
+            });
+        }
+        return restore;
+    }
+
+    /** Albums: every file is first turned into a server document with messages.uploadMedia. */
+    private static Runnable wireUploadMedia(final TLRPC.TL_messages_uploadMedia r) throws Blocked {
+        final long dialogId = DialogIdOf.input(r.peer);
+        final SpiderKeys.Key key = keyFor(dialogId);
+        if (key == null) {
+            checkNotForeign(r.media);
+            return null;
+        }
+        if (!(r.media instanceof TLRPC.TL_inputMediaUploadedPhoto) && !(r.media instanceof TLRPC.TL_inputMediaUploadedDocument)) {
+            throw new Blocked("media");
+        }
+        Restore restore = new Restore();
+        Attachment a = wireAttachment(r.media, restore);
+        final TLRPC.InputMedia media = r.media;
+        r.media = a.container;
+        restore.add(() -> r.media = media);
+        return restore;
+    }
+
+    private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
+        final long dialogId = DialogIdOf.input(r.peer);
+        final SpiderKeys.Key key = keyFor(dialogId);
+        if (key == null) {
+            checkNotForeign(r.media);
+            return null;
+        }
+        if (r.rich_message != null) {
+            throw new Blocked("rich");
+        }
+        long sender = outgoingSender(account, dialogId, null);
+        Restore restore = new Restore();
+        if (r.media != null) {
+            if (r.media instanceof TLRPC.TL_inputMediaGeoLive) {
+                throw new Blocked("live_location");
+            }
+            if (isInlineMedia(r.media)) {
+                throw new Blocked("media");
+            }
+            // A new attachment: its descriptor replaces the caption, so the caption is always sent.
+            Attachment a = wireAttachment(r.media, restore);
+            if ((r.flags & 2048) != 0) {
+                a.descriptor.caption = r.message == null ? "" : r.message;
+                a.descriptor.entities = r.entities == null ? new ArrayList<>() : r.entities;
+            } else {
+                SpiderMedia.Descriptor previous = SpiderMedia.forEdit(dialogId, r.id);
+                if (previous != null) {
+                    a.descriptor.caption = previous.caption;
+                    a.descriptor.entities = previous.entities;
+                }
+            }
+            String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+            final TLRPC.InputMedia media = r.media;
+            final String message = r.message;
+            final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+            final int flags = r.flags;
+            r.media = a.container;
+            r.message = wire;
+            r.entities = new ArrayList<>();
+            r.flags |= 2048;
+            r.flags &= ~8;
+            restore.add(() -> {
+                r.media = media;
+                r.message = message;
+                r.entities = entities;
+                r.flags = flags;
+            });
+            return restore;
+        }
+        if ((r.flags & 2048) == 0) {
+            return null;
+        }
+        SpiderMedia.Descriptor attachment = SpiderMedia.forEdit(dialogId, r.id);
+        if (attachment != null) {
+            // New caption of an encrypted attachment: the caption carries the file key, so re-seal it all.
+            attachment.caption = r.message == null ? "" : r.message;
+            attachment.entities = r.entities == null ? new ArrayList<>() : r.entities;
+            String wire = sealMedia(key, sender, attachment, maxCaptionChars(account));
             final String message = r.message;
             final ArrayList<TLRPC.MessageEntity> entities = r.entities;
             final int flags = r.flags;
@@ -286,57 +512,12 @@ public final class Spidergram {
                 r.entities = entities;
                 r.flags = flags;
             });
+            return restore;
         }
-        stripQuote(r.reply_to, restore);
-        return restore;
-    }
-
-    private static Runnable wireSendMultiMedia(final TLRPC.TL_messages_sendMultiMedia r, int account) throws Blocked {
-        final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
-        if (key == null) {
+        if (TextUtils.isEmpty(r.message)) {
             return null;
         }
-        Restore restore = new Restore();
-        long sender = outgoingSender(account, dialogId, r.send_as);
-        for (final TLRPC.TL_inputSingleMedia single : r.multi_media) {
-            checkMedia(single.media);
-            if (TextUtils.isEmpty(single.message)) {
-                continue;
-            }
-            String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, single.message, single.entities, maxCaptionChars(account));
-            final String message = single.message;
-            final ArrayList<TLRPC.MessageEntity> entities = single.entities;
-            final int flags = single.flags;
-            single.message = wire;
-            single.entities = new ArrayList<>();
-            single.flags &= ~1;
-            restore.add(() -> {
-                single.message = message;
-                single.entities = entities;
-                single.flags = flags;
-            });
-        }
-        stripQuote(r.reply_to, restore);
-        return restore;
-    }
-
-    private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
-        final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
-        if (key == null) {
-            return null;
-        }
-        if (r.rich_message != null) {
-            throw new Blocked("rich");
-        }
-        checkMedia(r.media);
-        if ((r.flags & 2048) == 0 || TextUtils.isEmpty(r.message)) {
-            return null;
-        }
-        int limit = r.media != null ? maxCaptionChars(account) : maxMessageChars(account);
-        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, null), r.message, r.entities, limit);
-        Restore restore = new Restore();
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
@@ -394,21 +575,181 @@ public final class Spidergram {
         return wire;
     }
 
-    /** Media whose own content is the user's file or position is sent as is (files are not encrypted yet). Anything that would carry typed text is refused. */
-    private static void checkMedia(TLRPC.InputMedia media) throws Blocked {
-        if (media == null
-                || media instanceof TLRPC.TL_inputMediaUploadedPhoto
-                || media instanceof TLRPC.TL_inputMediaPhoto
-                || media instanceof TLRPC.TL_inputMediaPhotoExternal
-                || media instanceof TLRPC.TL_inputMediaUploadedDocument
-                || media instanceof TLRPC.TL_inputMediaDocument
-                || media instanceof TLRPC.TL_inputMediaDocumentExternal
-                || media instanceof TLRPC.TL_inputMediaGeoPoint
-                || media instanceof TLRPC.TL_inputMediaGeoLive
-                || media instanceof TLRPC.TL_inputMediaDice) {
-            return;
+    private static void sealCaption(final TLRPC.TL_messages_sendMedia r, SpiderKeys.Key key, long sender, int maxChars, Restore restore) throws Blocked {
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxChars);
+        final String message = r.message;
+        final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+        final int flags = r.flags;
+        r.message = wire;
+        r.entities = new ArrayList<>();
+        r.flags &= ~8;
+        restore.add(() -> {
+            r.message = message;
+            r.entities = entities;
+            r.flags = flags;
+        });
+    }
+
+    /** Seals an attachment descriptor; the preview is dropped first if the caption would not fit. */
+    private static String sealMedia(SpiderKeys.Key key, long senderId, SpiderMedia.Descriptor d, int maxChars) throws Blocked {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            byte[] body = d.pack();
+            if (body.length <= SpiderCodec.MAX_BODY_BYTES) {
+                String wire = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_MESSAGE, key.dialogId, senderId, body, true);
+                if (wire.length() <= maxChars) {
+                    return wire;
+                }
+            }
+            if (d.preview == null) {
+                break;
+            }
+            d.preview = null;
         }
-        throw new Blocked("media");
+        throw new Blocked("too_long_caption");
+    }
+
+    /** The encrypted form of one attachment: what goes on the wire, and the descriptor for the caption. */
+    private static final class Attachment {
+        TLRPC.InputMedia container;
+        SpiderMedia.Descriptor descriptor;
+    }
+
+    private static Attachment wireAttachment(TLRPC.InputMedia media, Restore restore) throws Blocked {
+        Attachment a = new Attachment();
+        if (media instanceof TLRPC.TL_inputMediaUploadedPhoto || media instanceof TLRPC.TL_inputMediaUploadedDocument) {
+            SpiderMedia.Sent sent = SpiderMedia.sentForFile(media.file);
+            if (sent == null) {
+                // The file went up unencrypted (or for another chat): never attach it here.
+                throw new Blocked("media_plain");
+            }
+            sent.fillFrom(media);
+            a.descriptor = sent.descriptor();
+            final TLRPC.InputFile file = media.file;
+            final String name = file.name;
+            file.name = SpiderMedia.CONTAINER_NAME;
+            restore.add(() -> file.name = name);
+            TLRPC.TL_inputMediaUploadedDocument container = new TLRPC.TL_inputMediaUploadedDocument();
+            container.file = file;
+            container.mime_type = SpiderMedia.CONTAINER_MIME;
+            container.force_file = true;
+            TLRPC.TL_documentAttributeFilename fileName = new TLRPC.TL_documentAttributeFilename();
+            fileName.file_name = SpiderMedia.CONTAINER_NAME;
+            container.attributes.add(fileName);
+            if (media.ttl_seconds != 0) {
+                container.ttl_seconds = media.ttl_seconds;
+                container.flags |= 2;
+            }
+            a.container = container;
+            return a;
+        }
+        long id = 0;
+        long accessHash = 0;
+        byte[] fileReference = null;
+        if (media instanceof TLRPC.TL_inputMediaDocument && ((TLRPC.TL_inputMediaDocument) media).id != null) {
+            TLRPC.InputDocument d = ((TLRPC.TL_inputMediaDocument) media).id;
+            id = d.id;
+            accessHash = d.access_hash;
+            fileReference = d.file_reference;
+        } else if (media instanceof TLRPC.TL_inputMediaPhoto && ((TLRPC.TL_inputMediaPhoto) media).id != null) {
+            TLRPC.InputPhoto p = ((TLRPC.TL_inputMediaPhoto) media).id;
+            id = p.id;
+            accessHash = p.access_hash;
+            fileReference = p.file_reference;
+        }
+        if (id == 0) {
+            throw new Blocked("media");
+        }
+        SpiderMedia.Sent sent = SpiderMedia.sentForDocument(id);
+        SpiderMedia.Descriptor d = sent != null ? sent.descriptor() : SpiderMedia.forKnownMedia(id);
+        if (d == null) {
+            // A file that is on the server in the clear (a sticker, a forwarded photo...). It is
+            // re-uploaded encrypted before it gets here; if not, it is not sent at all.
+            throw new Blocked("media_plain");
+        }
+        TLRPC.TL_inputMediaDocument container = new TLRPC.TL_inputMediaDocument();
+        container.id = new TLRPC.TL_inputDocument();
+        container.id.id = id;
+        container.id.access_hash = accessHash;
+        container.id.file_reference = fileReference == null ? new byte[0] : fileReference;
+        a.container = container;
+        a.descriptor = d;
+        return a;
+    }
+
+    private static boolean isInlineMedia(TLRPC.InputMedia media) {
+        return media instanceof TLRPC.TL_inputMediaGeoPoint || media instanceof TLRPC.TL_inputMediaVenue || media instanceof TLRPC.TL_inputMediaContact;
+    }
+
+    private static SpiderMedia.Descriptor inlineDescriptor(TLRPC.InputMedia media) throws Blocked {
+        SpiderMedia.Descriptor d = new SpiderMedia.Descriptor();
+        if (media instanceof TLRPC.TL_inputMediaContact) {
+            d.kind = SpiderMedia.KIND_CONTACT;
+            d.phone = nonNull(media.phone_number);
+            d.firstName = nonNull(media.first_name);
+            d.lastName = nonNull(media.last_name);
+            d.vcard = nonNull(media.vcard);
+            return d;
+        }
+        if (!(media.geo_point instanceof TLRPC.TL_inputGeoPoint)) {
+            throw new Blocked("media");
+        }
+        d.kind = media instanceof TLRPC.TL_inputMediaVenue ? SpiderMedia.KIND_VENUE : SpiderMedia.KIND_GEO;
+        d.lat = media.geo_point.lat;
+        d.lon = media.geo_point._long;
+        d.accuracy = (media.geo_point.flags & 1) != 0 ? media.geo_point.accuracy_radius : 0;
+        if (d.kind == SpiderMedia.KIND_VENUE) {
+            d.title = nonNull(media.title);
+            d.address = nonNull(media.address);
+            d.provider = nonNull(media.provider);
+            d.venueId = nonNull(media.venue_id);
+            d.venueType = nonNull(media.venue_type);
+        }
+        return d;
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
+    }
+
+    /** The same message as text: a location or contact travels as an encrypted text message. */
+    private static TLRPC.TL_messages_sendMessage asTextMessage(TLRPC.TL_messages_sendMedia r, String wire) {
+        TLRPC.TL_messages_sendMessage m = new TLRPC.TL_messages_sendMessage();
+        m.flags = r.flags & ~8;
+        m.no_webpage = true;
+        m.silent = r.silent;
+        m.background = r.background;
+        m.clear_draft = r.clear_draft;
+        m.noforwards = r.noforwards;
+        m.update_stickersets_order = r.update_stickersets_order;
+        m.invert_media = r.invert_media;
+        m.peer = r.peer;
+        m.reply_to = r.reply_to;
+        m.message = wire;
+        m.random_id = r.random_id;
+        m.reply_markup = r.reply_markup;
+        m.schedule_date = r.schedule_date;
+        m.schedule_repeat_period = r.schedule_repeat_period;
+        m.send_as = r.send_as;
+        m.quick_reply_shortcut = r.quick_reply_shortcut;
+        m.effect = r.effect;
+        m.allow_paid_stars = r.allow_paid_stars;
+        m.suggested_post = r.suggested_post;
+        return m;
+    }
+
+    /** A decrypted attachment of an encrypted chat may not be referenced from a normal chat: it would arrive as an unreadable file. */
+    private static void checkNotForeign(TLRPC.InputMedia media) throws Blocked {
+        long id = 0;
+        if (media instanceof TLRPC.TL_inputMediaDocument && ((TLRPC.TL_inputMediaDocument) media).id != null) {
+            id = ((TLRPC.TL_inputMediaDocument) media).id.id;
+        } else if (media instanceof TLRPC.TL_inputMediaPhoto && ((TLRPC.TL_inputMediaPhoto) media).id != null) {
+            id = ((TLRPC.TL_inputMediaPhoto) media).id.id;
+        } else if (media != null && media.file != null && SpiderMedia.sentForFile(media.file) != null) {
+            throw new Blocked("spider_elsewhere");
+        }
+        if (id != 0 && (SpiderMedia.forId(id) != null || SpiderMedia.sentForDocument(id) != null)) {
+            throw new Blocked("spider_elsewhere");
+        }
     }
 
     /** A quote is checked by the server against the stored (encrypted) text and would also reveal the quoted words. */
@@ -473,7 +814,10 @@ public final class Spidergram {
     }
 
     private static void notifyBlocked(String reason) {
-        final String text = SpiderStrings.blocked(reason);
+        toast(SpiderStrings.blocked(reason));
+    }
+
+    static void toast(final String text) {
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show();
