@@ -1,0 +1,363 @@
+/*
+ * Styxgram: end-to-end encryption for chosen Telegram group chats.
+ * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
+ */
+
+package org.telegram.messenger.styx;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLog;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * Group keys, one or more per chat. The newest key of a chat encrypts what is sent, every key of
+ * the chat decrypts. Keys live in app-private preferences, wrapped by an AES key that never leaves
+ * the Android Keystore. Reads are lock-free (copy-on-write snapshots), because the message
+ * deserializer asks for keys on network and storage threads.
+ */
+public final class StyxKeys {
+
+    public static final String EXPORT_PREFIX = "styxgram1:";
+
+    private static final String PREFS = "styxgram";
+    private static final String PREFS_CHATS = "chats";
+    private static final String KEYSTORE = "AndroidKeyStore";
+    private static final String WRAP_ALIAS = "styxgram-wrap";
+    private static final String WRAPPED = "k1:";
+    private static final String PLAIN = "p1:";
+
+    public static final class Key {
+        public final long dialogId;
+        public final int keyId;
+        final byte[] secret;
+        final byte[] aeadKey;
+
+        Key(long dialogId, byte[] secret) {
+            this.dialogId = dialogId;
+            this.secret = secret;
+            this.keyId = ByteBuffer.wrap(StyxCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
+            this.aeadKey = StyxCrypto.hkdf(secret, null, label("aead"), StyxCrypto.KEY_BYTES);
+        }
+    }
+
+    private static final class Chat {
+        final boolean send;
+        final List<Key> keys; // newest first
+
+        Chat(boolean send, List<Key> keys) {
+            this.send = send;
+            this.keys = Collections.unmodifiableList(keys);
+        }
+    }
+
+    private static volatile boolean loaded;
+    private static volatile Map<Long, Chat> chats = Collections.emptyMap();
+    private static volatile Map<Integer, Key> byId = Collections.emptyMap();
+
+    private StyxKeys() {
+    }
+
+    private static byte[] label(String name) {
+        return ("styxgram/1/" + name).getBytes(StandardCharsets.US_ASCII);
+    }
+
+    // ---- reads (any thread) ---------------------------------------------------------------------
+
+    public static boolean hasAny() {
+        ensureLoaded();
+        return !byId.isEmpty();
+    }
+
+    public static Key byId(int keyId) {
+        ensureLoaded();
+        return byId.get(keyId);
+    }
+
+    public static boolean hasKeys(long dialogId) {
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        return chat != null && !chat.keys.isEmpty();
+    }
+
+    public static boolean isSendEnabled(long dialogId) {
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        return chat != null && chat.send && !chat.keys.isEmpty();
+    }
+
+    /** The key outgoing messages of this chat are encrypted with, or null if sending is plain. */
+    public static Key currentForSending(long dialogId) {
+        if (dialogId == 0) {
+            return null;
+        }
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        return chat != null && chat.send && !chat.keys.isEmpty() ? chat.keys.get(0) : null;
+    }
+
+    public static List<Key> keys(long dialogId) {
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        return chat == null ? Collections.<Key>emptyList() : chat.keys;
+    }
+
+    public static String export(Key key) {
+        return EXPORT_PREFIX + Base64.encodeToString(key.secret, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+    }
+
+    /** Short code both sides can compare to be sure they hold the same key. */
+    public static String fingerprint(Key key) {
+        byte[] f = StyxCrypto.hkdf(key.secret, null, label("fingerprint"), 6);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < f.length; i++) {
+            if (i > 0 && i % 2 == 0) {
+                sb.append('-');
+            }
+            sb.append(String.format(Locale.US, "%02X", f[i] & 0xff));
+        }
+        return sb.toString();
+    }
+
+    // ---- writes (UI thread) ---------------------------------------------------------------------
+
+    public static synchronized Key generate(long dialogId) {
+        Key key = new Key(dialogId, StyxCrypto.randomBytes(StyxCrypto.KEY_BYTES));
+        addKey(dialogId, key);
+        return key;
+    }
+
+    /** Adds a key received from a friend; it becomes the key used for sending. */
+    public static synchronized Key importKey(long dialogId, String text) {
+        byte[] secret = parseExport(text);
+        if (secret == null) {
+            throw new IllegalArgumentException("format");
+        }
+        Key key = new Key(dialogId, secret);
+        Key existing = byId.get(key.keyId);
+        if (existing != null && existing.dialogId != dialogId) {
+            throw new IllegalStateException("other_chat");
+        }
+        addKey(dialogId, key);
+        return key;
+    }
+
+    public static synchronized void setSendEnabled(long dialogId, boolean send) {
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        if (chat == null) {
+            return;
+        }
+        Map<Long, Chat> next = new HashMap<>(chats);
+        next.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
+        publish(next);
+    }
+
+    public static synchronized void removeAll(long dialogId) {
+        ensureLoaded();
+        if (!chats.containsKey(dialogId)) {
+            return;
+        }
+        Map<Long, Chat> next = new HashMap<>(chats);
+        next.remove(dialogId);
+        publish(next);
+    }
+
+    static byte[] parseExport(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.replaceAll("\\s+", "");
+        int at = t.indexOf(EXPORT_PREFIX);
+        if (at < 0) {
+            return null;
+        }
+        t = t.substring(at + EXPORT_PREFIX.length());
+        int end = 0;
+        while (end < t.length() && isBase64Url(t.charAt(end))) {
+            end++;
+        }
+        try {
+            byte[] secret = Base64.decode(t.substring(0, end), Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+            return secret.length == StyxCrypto.KEY_BYTES ? secret : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static boolean isBase64Url(char c) {
+        return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_';
+    }
+
+    private static void addKey(long dialogId, Key key) {
+        ensureLoaded();
+        Chat chat = chats.get(dialogId);
+        List<Key> list = new ArrayList<>();
+        list.add(key);
+        if (chat != null) {
+            for (Key k : chat.keys) {
+                if (k.keyId != key.keyId) {
+                    list.add(k);
+                }
+            }
+        }
+        Map<Long, Chat> next = new HashMap<>(chats);
+        next.put(dialogId, new Chat(true, list));
+        publish(next);
+    }
+
+    private static void publish(Map<Long, Chat> next) {
+        Map<Integer, Key> ids = new HashMap<>();
+        for (Chat chat : next.values()) {
+            for (Key k : chat.keys) {
+                ids.put(k.keyId, k);
+            }
+        }
+        chats = Collections.unmodifiableMap(next);
+        byId = Collections.unmodifiableMap(ids);
+        save(next);
+    }
+
+    // ---- persistence ----------------------------------------------------------------------------
+
+    private static void ensureLoaded() {
+        if (loaded) {
+            return;
+        }
+        synchronized (StyxKeys.class) {
+            if (loaded || ApplicationLoader.applicationContext == null) {
+                return;
+            }
+            Map<Long, Chat> map = new HashMap<>();
+            Map<Integer, Key> ids = new HashMap<>();
+            try {
+                String json = prefs().getString(PREFS_CHATS, null);
+                if (json != null) {
+                    JSONObject root = new JSONObject(json);
+                    Iterator<String> it = root.keys();
+                    while (it.hasNext()) {
+                        String dialog = it.next();
+                        long dialogId = Long.parseLong(dialog);
+                        JSONObject entry = root.getJSONObject(dialog);
+                        JSONArray array = entry.getJSONArray("keys");
+                        List<Key> keys = new ArrayList<>();
+                        for (int i = 0; i < array.length(); i++) {
+                            byte[] secret = unwrap(array.getString(i));
+                            if (secret != null && secret.length == StyxCrypto.KEY_BYTES) {
+                                Key k = new Key(dialogId, secret);
+                                keys.add(k);
+                                ids.put(k.keyId, k);
+                            }
+                        }
+                        if (!keys.isEmpty()) {
+                            map.put(dialogId, new Chat(entry.optBoolean("send", true), keys));
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            chats = Collections.unmodifiableMap(map);
+            byId = Collections.unmodifiableMap(ids);
+            loaded = true;
+        }
+    }
+
+    private static void save(Map<Long, Chat> map) {
+        try {
+            JSONObject root = new JSONObject();
+            for (Map.Entry<Long, Chat> e : map.entrySet()) {
+                JSONArray keys = new JSONArray();
+                for (Key k : e.getValue().keys) {
+                    keys.put(wrap(k.secret));
+                }
+                JSONObject entry = new JSONObject();
+                entry.put("send", e.getValue().send);
+                entry.put("keys", keys);
+                root.put(Long.toString(e.getKey()), entry);
+            }
+            prefs().edit().putString(PREFS_CHATS, root.toString()).commit();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static SharedPreferences prefs() {
+        return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    private static SecretKey wrapKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance(KEYSTORE);
+        ks.load(null);
+        KeyStore.Entry entry = ks.getEntry(WRAP_ALIAS, null);
+        if (entry instanceof KeyStore.SecretKeyEntry) {
+            return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+        }
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
+        generator.init(new KeyGenParameterSpec.Builder(WRAP_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build());
+        return generator.generateKey();
+    }
+
+    private static String wrap(byte[] secret) {
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey());
+            byte[] iv = cipher.getIV();
+            byte[] ct = cipher.doFinal(secret);
+            byte[] out = new byte[1 + iv.length + ct.length];
+            out[0] = (byte) iv.length;
+            System.arraycopy(iv, 0, out, 1, iv.length);
+            System.arraycopy(ct, 0, out, 1 + iv.length, ct.length);
+            return WRAPPED + Base64.encodeToString(out, Base64.NO_WRAP);
+        } catch (Exception e) {
+            // Keystore broken on this device: keep the key usable rather than lose the chat.
+            FileLog.e(e);
+            return PLAIN + Base64.encodeToString(secret, Base64.NO_WRAP);
+        }
+    }
+
+    private static byte[] unwrap(String stored) {
+        try {
+            if (stored.startsWith(PLAIN)) {
+                return Base64.decode(stored.substring(PLAIN.length()), Base64.NO_WRAP);
+            }
+            if (!stored.startsWith(WRAPPED)) {
+                return null;
+            }
+            byte[] in = Base64.decode(stored.substring(WRAPPED.length()), Base64.NO_WRAP);
+            int ivLength = in[0] & 0xff;
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, wrapKey(), new GCMParameterSpec(128, in, 1, ivLength));
+            return cipher.doFinal(in, 1 + ivLength, in.length - 1 - ivLength);
+        } catch (Exception e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+}

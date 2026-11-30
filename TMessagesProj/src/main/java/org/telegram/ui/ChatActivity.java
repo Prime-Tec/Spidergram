@@ -1731,6 +1731,7 @@ public class ChatActivity extends BaseFragment implements
 
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
+    private final static int styx_encryption = 90;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -4002,6 +4003,8 @@ public class ChatActivity extends BaseFragment implements
                     getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of("/settings", dialog_id, null, null, null, false, null, null, null, true, 0, 0, null, false));
                 } else if (id == search) {
                     openSearchWithText(isSupportedTags() ? "" : null);
+                } else if (id == styx_encryption) {
+                    org.telegram.messenger.styx.StyxGramUi.show(ChatActivity.this, dialog_id);
                 } else if (id == translate) {
                     getMessagesController().getTranslateController().setHideTranslateDialog(getDialogId(), false, true);
                     if (!getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId(), true)) {
@@ -4409,6 +4412,9 @@ public class ChatActivity extends BaseFragment implements
 
             if (searchItem != null) {
                 headerItem.lazilyAddSubItem(search, R.drawable.msg_search, LocaleController.getString(R.string.Search));
+            }
+            if (currentChat != null && currentEncryptedChat == null && org.telegram.messenger.styx.StyxGram.isSupportedDialog(dialog_id)) {
+                headerItem.lazilyAddSubItem(styx_encryption, R.drawable.msg_secret, org.telegram.messenger.styx.StyxGramUi.menuTitle());
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
                 RLottieDrawable drawable = new RLottieDrawable(R.raw.boosts, dp(24), dp(24));
@@ -14710,7 +14716,8 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat != null && getMessagesController().secretWebpagePreview == 0 || editingMessageObject != null && (!editingMessageObject.isWebpage() || editingMessageObject.messageOwner.media.webpage instanceof TLRPC.TL_webPagePending)) {
             return;
         }
-        if (currentChat != null && !ChatObject.canSendEmbed(currentChat)) {
+        if (currentChat != null && (!ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.styx.StyxGram.isEncrypted(dialog_id))) {
+            // Styxgram: a link preview request would send the typed text to the server in the clear.
             if (foundWebPage != null) {
                 foundWebPage = null;
                 if (chatActivityEnterView != null) {

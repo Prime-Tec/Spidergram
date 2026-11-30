@@ -8324,7 +8324,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             existFlags = msgObj.getMediaExistanceFlags();
                             newMsgObj.local_id = newMsgObj.id = res.id;
                             newMsgObj.date = res.date;
-                            newMsgObj.entities = res.entities;
+                            if (!org.telegram.messenger.styx.StyxGram.isEncrypted(MessageObject.getDialogId(newMsgObj))) {
+                                // Styxgram: the server only saw ciphertext, keep the local formatting.
+                                newMsgObj.entities = res.entities;
+                            }
                             newMsgObj.out = res.out;
                             if ((res.flags & 33554432) != 0) {
                                 newMsgObj.ttl_period = res.ttl_period;
@@ -10751,7 +10754,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public static void prepareSendingText(AccountInstance accountInstance, CharSequence text, long dialogId, long topicId, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long effectId) {
         accountInstance.getMessagesStorage().getStorageQueue().postRunnable(() -> Utilities.stageQueue.postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
             CharSequence textFinal = getTrimmedString(text);
-            final int limit = accountInstance.getMessagesController().getMaxMessageLength();
+            final int limit = org.telegram.messenger.styx.StyxGram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength());
             if (textFinal != null && textFinal.length() != 0) {
                 int count = (int) Math.ceil(textFinal.length() / (float) limit);
                 MessageObject replyToMsg = null;

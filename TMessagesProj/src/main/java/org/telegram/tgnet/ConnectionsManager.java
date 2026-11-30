@@ -424,8 +424,32 @@ public class ConnectionsManager extends BaseController {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
         try {
-            NativeByteBuffer buffer = new NativeByteBuffer(object.getObjectSize());
-            object.serializeToStream(buffer);
+            final Runnable styxRestore;
+            try {
+                styxRestore = org.telegram.messenger.styx.StyxGram.beforeWire(object, currentAccount);
+            } catch (org.telegram.messenger.styx.StyxGram.Blocked blocked) {
+                // Styxgram: never send readable text into an encrypted chat.
+                final TLRPC.TL_error error = new TLRPC.TL_error();
+                error.code = 400;
+                error.text = "STYXGRAM_BLOCKED_" + blocked.getMessage();
+                Utilities.stageQueue.postRunnable(() -> {
+                    if (onComplete != null) {
+                        onComplete.run(null, error);
+                    } else if (onCompleteTimestamp != null) {
+                        onCompleteTimestamp.run(null, error, 0);
+                    }
+                });
+                return;
+            }
+            NativeByteBuffer buffer;
+            try {
+                buffer = new NativeByteBuffer(object.getObjectSize());
+                object.serializeToStream(buffer);
+            } finally {
+                if (styxRestore != null) {
+                    styxRestore.run();
+                }
+            }
             object.freeResources();
 
             long startRequestTime = 0;
