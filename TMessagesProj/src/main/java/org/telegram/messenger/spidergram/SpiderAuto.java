@@ -67,6 +67,12 @@ public final class SpiderAuto {
     private static final String PREF_IDENTITIES = "identities";
     private static final String PREF_DEVICES = "devices";
     private static final String PREF_AUTO = "auto";
+    private static final String PREF_OPT_OUT = "optOut";
+
+    /** {@link #maybeJoin} results. */
+    public static final int NOT_JOINED = 0;
+    public static final int JOINED = 1;
+    public static final int JOIN_LATER = 2;
 
     private static final Object lock = new Object();
     private static final Random jitter = new Random();
@@ -75,6 +81,10 @@ public final class SpiderAuto {
     private static final Map<String, SpiderControl.Bundle> devices = new HashMap<>();
     private static final Map<Long, ChatState> chats = new HashMap<>();
     private static volatile boolean any;
+    /** Chats where this device turned encryption off or deleted the keys: it does not rejoin by itself. */
+    private static final Set<Long> optedOut = new HashSet<>();
+    /** Who posted Spidergram messages (encrypted or key exchange) in a chat this device has not joined yet. */
+    private static final Map<Long, Set<Long>> spiderSenders = new HashMap<>();
 
     private SpiderAuto() {
     }
@@ -279,6 +289,7 @@ public final class SpiderAuto {
             st.uid = uid;
             st.announcedAt = SpiderKeys.now();
             st.needAnnounce = false;
+            optedOut.remove(dialogId);
             devices.put(me.bundle.key(), me.bundle);
             st.members.add(me.bundle.key());
             st.trustDirty = true;
@@ -298,9 +309,101 @@ public final class SpiderAuto {
         ensureLoaded();
         synchronized (lock) {
             chats.remove(dialogId);
+            optedOut.add(dialogId);
             any = !chats.isEmpty();
             save();
         }
+    }
+
+    /** A Spidergram message from this person was seen in this chat (any thread). */
+    static void noteSpiderSender(long dialogId, long userId) {
+        if (dialogId >= 0 || userId <= 0) {
+            return;
+        }
+        synchronized (lock) {
+            if (chats.containsKey(dialogId)) {
+                return;
+            }
+            Set<Long> set = spiderSenders.get(dialogId);
+            if (set == null) {
+                set = new HashSet<>();
+                spiderSenders.put(dialogId, set);
+            }
+            set.add(userId);
+        }
+    }
+
+    /**
+     * The chat is opened on a device that does not take part yet. If an admin of the chat uses
+     * Spidergram encryption here, this device joins: it posts its public keys and waits for an
+     * admin to approve it. Returns JOIN_LATER while the admin list is still loading.
+     */
+    public static int maybeJoin(int account, long dialogId) {
+        ensureLoaded();
+        if (!Spidergram.isSupportedDialog(dialogId) || UserConfig.getInstance(account).getClientUserId() == 0) {
+            return NOT_JOINED;
+        }
+        List<Long> senders;
+        synchronized (lock) {
+            if (chats.containsKey(dialogId) || optedOut.contains(dialogId)) {
+                return NOT_JOINED;
+            }
+            Set<Long> set = spiderSenders.get(dialogId);
+            if (set == null || set.isEmpty()) {
+                return NOT_JOINED;
+            }
+            senders = new ArrayList<>(set);
+        }
+        for (Long uid : senders) {
+            if (uid != null && isChatAdmin(account, dialogId, uid)) {
+                enable(account, dialogId);
+                return JOINED;
+            }
+        }
+        MessagesController controller = MessagesController.getInstance(account);
+        TLRPC.Chat chat = controller.getChat(-dialogId);
+        if (chat != null && org.telegram.messenger.ChatObject.isChannel(chat) && !controller.isChannelAdminsLoaded(-dialogId)) {
+            controller.loadChannelAdmins(-dialogId, false);
+            return JOIN_LATER;
+        }
+        return NOT_JOINED;
+    }
+
+    /** True if this person is the creator or an admin of the chat, as far as the app knows. */
+    static boolean isChatAdmin(int account, long dialogId, long uid) {
+        try {
+            MessagesController controller = MessagesController.getInstance(account);
+            long chatId = -dialogId;
+            TLRPC.Chat chat = controller.getChat(chatId);
+            if (chat == null) {
+                return false;
+            }
+            if (uid == UserConfig.getInstance(account).getClientUserId()) {
+                return chat.creator || org.telegram.messenger.ChatObject.hasAdminRights(chat);
+            }
+            TLRPC.ChannelParticipant p = controller.getAdminInChannel(uid, chatId);
+            if (p instanceof TLRPC.TL_channelParticipantAdmin || p instanceof TLRPC.TL_channelParticipantCreator) {
+                return true;
+            }
+            TLRPC.ChatFull full = controller.getChatFull(chatId);
+            if (full != null && full.participants != null && full.participants.participants != null) {
+                for (TLRPC.ChatParticipant cp : full.participants.participants) {
+                    if (cp == null || cp.user_id != uid) {
+                        continue;
+                    }
+                    if (cp instanceof TLRPC.TL_chatParticipantAdmin || cp instanceof TLRPC.TL_chatParticipantCreator) {
+                        return true;
+                    }
+                    if (cp instanceof TLRPC.TL_chatChannelParticipant) {
+                        TLRPC.ChannelParticipant inner = ((TLRPC.TL_chatChannelParticipant) cp).channelParticipant;
+                        return inner instanceof TLRPC.TL_channelParticipantAdmin || inner instanceof TLRPC.TL_channelParticipantCreator;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return false;
     }
 
     /**
@@ -472,6 +575,7 @@ public final class SpiderAuto {
         String shown = null;
         boolean prompt = false;
         List<SpiderControl.Bundle> fresh = Collections.emptyList();
+        final int keysBefore = SpiderKeys.keys(dialogId).size();
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
             if (st == null) {
@@ -592,6 +696,10 @@ public final class SpiderAuto {
         }
         if (prompt) {
             AndroidUtilities.runOnUIThread(() -> SpidergramUi.onDecisionNeeded(dialogId));
+        }
+        if (SpiderKeys.keys(dialogId).size() != keysBefore) {
+            // A key arrived: the lock of an open chat stops waiting.
+            AndroidUtilities.runOnUIThread(() -> SpidergramUi.onKeysChanged(dialogId));
         }
         return shown;
     }
@@ -934,6 +1042,10 @@ public final class SpiderAuto {
                     }
                     chats.put(Long.parseLong(d), st);
                 }
+                JSONArray out = new JSONArray(SpiderKeys.prefs().getString(PREF_OPT_OUT, "[]"));
+                for (int i = 0; i < out.length(); i++) {
+                    optedOut.add(out.getLong(i));
+                }
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -990,6 +1102,7 @@ public final class SpiderAuto {
                     .putString(PREF_IDENTITIES, ids.toString())
                     .putString(PREF_DEVICES, devs.toString())
                     .putString(PREF_AUTO, auto.toString())
+                    .putString(PREF_OPT_OUT, new JSONArray(optedOut).toString())
                     .apply();
         } catch (Exception e) {
             FileLog.e(e);

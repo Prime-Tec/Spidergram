@@ -751,6 +751,9 @@ public class ChatActivityEnterView extends FrameLayout implements
     protected View topView;
     private BotKeyboardView botKeyboardView;
     private ImageView notifyButton;
+    /** Spidergram: the lock next to the paperclip (encrypt what I send to this topic or not). */
+    private ImageView spiderButton;
+    private org.telegram.messenger.spidergram.SpiderLockDrawable spiderLockDrawable;
     @Nullable
     private ImageView scheduledButton;
     @Nullable
@@ -3986,6 +3989,23 @@ public class ChatActivityEnterView extends FrameLayout implements
                         notifyButton.setContentDescription(silent ? getString("AccDescrChanSilentOn", R.string.AccDescrChanSilentOn) : getString("AccDescrChanSilentOff", R.string.AccDescrChanSilentOff));
                         updateFieldHint(true);
                     }
+                });
+            }
+
+            if (chatMode != ChatActivity.MODE_WELCOME_MESSAGES) {
+                // Spidergram: the lock sits right before the paperclip (the last child of attachLayout).
+                spiderButton = new ImageView(context);
+                spiderLockDrawable = new org.telegram.messenger.spidergram.SpiderLockDrawable();
+                spiderButton.setImageDrawable(spiderLockDrawable);
+                ThemeBind.colorFilter(spiderButton, Theme.key_glass_defaultIcon, resourcesProvider, PorterDuff.Mode.MULTIPLY);
+                spiderButton.setScaleType(ImageView.ScaleType.CENTER);
+                ThemeBind.selectorBackground(spiderButton, Theme.createSelectorDrawable(getThemedColor(Theme.key_listSelector)), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);
+                spiderButton.setVisibility(GONE);
+                attachLayout.addView(spiderButton, LayoutHelper.createLinear(DEFAULT_HEIGHT, DEFAULT_HEIGHT));
+                spiderButton.setOnClickListener(v -> org.telegram.messenger.spidergram.SpidergramUi.onLockClick(parentFragment));
+                spiderButton.setOnLongClickListener(v -> {
+                    org.telegram.messenger.spidergram.SpidergramUi.showLockInfo(parentFragment);
+                    return true;
                 });
             }
 
@@ -10271,6 +10291,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     public void onResume() {
         isPaused = false;
+        updateSpiderButton();
         // [VOICE-FIELD-KEEP] a paused voice restored in this chat brings its field text back (the draft may land a bit later)
         if (org.telegram.ui.VoiceLive.VoiceLive.isFieldMode()) {
             for (long d : new long[]{150, 500, 1200}) {
@@ -10466,7 +10487,27 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
 
     public final ColoredImageSpan[] spans = new ColoredImageSpan[1];
+    /** Spidergram: show the lock where this device takes part in encryption, with this topic's state. */
+    public void updateSpiderButton() {
+        if (spiderButton == null) {
+            return;
+        }
+        boolean show = parentFragment != null && editingMessageObject == null && parentFragment.getChatMode() == 0
+                && org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, dialog_id);
+        if (show) {
+            int state = org.telegram.messenger.spidergram.SpidergramUi.lockState(currentAccount, dialog_id, parentFragment.getTopicId());
+            spiderLockDrawable.setState(state);
+            spiderButton.setContentDescription(org.telegram.messenger.spidergram.SpidergramUi.lockDescription(state));
+        }
+        int visibility = show ? VISIBLE : GONE;
+        if (spiderButton.getVisibility() != visibility) {
+            spiderButton.setVisibility(visibility);
+            updateFieldRight(lastAttachVisible);
+        }
+    }
+
     public void updateFieldHint(boolean animated) {
+        updateSpiderButton();
         if (messageEditText == null) {
             return;
         }
@@ -10520,7 +10561,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             messageEditText.setHintText(getString(R.string.BusinessLinksEnter));
         } else if (replyingMessageObject != null && replyingMessageObject.messageOwner.reply_markup != null && !TextUtils.isEmpty(replyingMessageObject.messageOwner.reply_markup.placeholder)) {
             messageEditText.setHintText(replyingMessageObject.messageOwner.reply_markup.placeholder, animated);
-        } else if (editingMessageObject == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id)) {
+        } else if (editingMessageObject == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, parentFragment != null ? parentFragment.getTopicId() : 0)) {
             messageEditText.setHintText(org.telegram.messenger.spidergram.SpidergramUi.inputHint(), animated);
         } else if (editingMessageObject != null) {
             messageEditText.setHintText(editingCaption ? getString(R.string.Caption) : getString(R.string.TypeMessage));
@@ -11080,7 +11121,7 @@ public class ChatActivityEnterView extends FrameLayout implements
                 millisecondsRecorded = 0;
                 return;
             } else if (richDraftActive && richDraftMessage != null) {
-                if (org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id)) {
+                if (org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, parentFragment != null ? parentFragment.getTopicId() : 0)) {
                     // Spidergram: rich articles cannot be encrypted, send their text as a normal message.
                     sendRichDraftAsSimpleMessage();
                     return;
@@ -12496,6 +12537,9 @@ public class ChatActivityEnterView extends FrameLayout implements
                 layoutParams.rightMargin = dp(50);
             }
             if (suggestButtonVisible) {
+                layoutParams.rightMargin += dp(48);
+            }
+            if (spiderButton != null && spiderButton.getVisibility() == VISIBLE) {
                 layoutParams.rightMargin += dp(48);
             }
         } else {

@@ -4413,7 +4413,8 @@ public class ChatActivity extends BaseFragment implements
             if (searchItem != null) {
                 headerItem.lazilyAddSubItem(search, R.drawable.msg_search, LocaleController.getString(R.string.Search));
             }
-            if (currentChat != null && currentEncryptedChat == null && org.telegram.messenger.spidergram.Spidergram.isSupportedDialog(dialog_id)) {
+            if (currentChat != null && currentEncryptedChat == null && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
+                // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
@@ -14716,7 +14717,7 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat != null && getMessagesController().secretWebpagePreview == 0 || editingMessageObject != null && (!editingMessageObject.isWebpage() || editingMessageObject.messageOwner.media.webpage instanceof TLRPC.TL_webPagePending)) {
             return;
         }
-        if (currentChat != null && (!ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id))) {
+        if (currentChat != null && (!ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getTopicId()))) {
             // Spidergram: a link preview request would send the typed text to the server in the clear.
             if (foundWebPage != null) {
                 foundWebPage = null;

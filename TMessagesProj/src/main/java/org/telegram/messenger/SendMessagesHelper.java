@@ -9162,9 +9162,16 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
+    /** Spidergram: the forum topic a delayed (uploading) message goes to. */
+    private static long spiderTopicOf(DelayedMessage message) {
+        MessageObject o = message.obj != null ? message.obj
+                : message.messageObjects != null && !message.messageObjects.isEmpty() ? message.messageObjects.get(0) : null;
+        return o != null ? o.getTopicId() : message.topMessageId;
+    }
+
     private void putToDelayedMessages(String location, DelayedMessage message) {
-        if (message != null && message.sendEncryptedRequest == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(message.peer)) {
-            // Spidergram: this file goes to an encrypted chat, so its upload is encrypted.
+        if (message != null && message.sendEncryptedRequest == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, message.peer, spiderTopicOf(message))) {
+            // Spidergram: this file goes to an encrypted chat (and a topic whose lock is closed), so its upload is encrypted.
             org.telegram.messenger.spidergram.SpiderMedia.markUpload(location);
         }
         ArrayList<DelayedMessage> arrayList = delayedMessages.get(location);

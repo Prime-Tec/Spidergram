@@ -694,6 +694,7 @@ public final class SpiderMedia {
     public static void noteEdit(MessageObject messageObject) {
         if (messageObject != null && messageObject.messageOwner != null) {
             rememberMessage(messageObject.getDialogId(), messageObject.messageOwner);
+            Spidergram.noteEdit(messageObject);
         }
     }
 
@@ -965,8 +966,8 @@ public final class SpiderMedia {
      * over (refused it, or sends it again once the file is ready to be encrypted).
      */
     public static boolean beforeSend(int account, SendMessagesHelper.SendMessageParams params) {
-        if (params == null || params.retryMessageObject != null || !Spidergram.isEncrypted(params.peer)) {
-            return false;
+        if (params == null || params.retryMessageObject != null || !Spidergram.isEncrypted(account, params.peer, topicOf(params))) {
+            return false; // no key here, or this topic's lock is open: Telegram sends it as usual
         }
         // Covers and live photos are made by the server from the file in the clear: not here.
         params.cover = null;
@@ -978,16 +979,27 @@ public final class SpiderMedia {
         if (params.location != null && params.location.geo != null) {
             params.location.geo.access_hash = GEO_HASH; // no map preview of it from Telegram's servers
         }
-        if (needsReupload(params.peer, params.document)) {
+        if (needsReupload(params.document)) {
             sendReuploaded(account, params);
             return true;
         }
         return false;
     }
 
-    public static boolean needsReupload(long peer, TLRPC.TL_document document) {
-        return document != null && document.access_hash != 0 && document.id != 0
-                && Spidergram.isEncrypted(peer) && !isEncrypted(document);
+    /** A file already on the server in the clear (sticker, GIF...) that must go up again, encrypted. */
+    private static boolean needsReupload(TLRPC.TL_document document) {
+        return document != null && document.access_hash != 0 && document.id != 0 && !isEncrypted(document);
+    }
+
+    /** The forum topic a message being sent goes to (0 if unknown: the chat's own lock state then). */
+    private static long topicOf(SendMessagesHelper.SendMessageParams params) {
+        if (params.replyToTopMsg != null) {
+            return params.replyToTopMsg.getId();
+        }
+        if (params.replyToMsg != null) {
+            return params.replyToMsg.isTopicMainMessage ? params.replyToMsg.getId() : params.replyToMsg.getTopicId();
+        }
+        return 0;
     }
 
     private static final int DOWNLOAD_TIMEOUT_MS = 60_000;

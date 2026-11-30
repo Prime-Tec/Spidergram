@@ -45,6 +45,12 @@ public final class Spidergram {
     private static final int ENTITY_RESERVE_BYTES = 600;
     /** Worst case UTF-8 bytes per UTF-16 unit. */
     private static final int MAX_BYTES_PER_UNIT = 3;
+    /**
+     * Ciphertext longer than about three lines on a phone goes inside a collapsed quote, so people
+     * without Spidergram see three lines and an arrow instead of a wall of characters. The quote is
+     * formatting, not text: it does not count toward the length limit.
+     */
+    static final int QUOTE_MIN_CHARS = 46;
 
     private Spidergram() {
     }
@@ -72,9 +78,33 @@ public final class Spidergram {
         return dialogId < 0;
     }
 
-    /** True if what is sent to this chat gets encrypted. */
+    /**
+     * True if this chat has a sending key. Some topics may still send plain (the lock button); this
+     * is the cautious check for code that only needs to know whether files may be reused etc.
+     */
     public static boolean isEncrypted(long dialogId) {
         return isSupportedDialog(dialogId) && SpiderKeys.currentForSending(dialogId) != null;
+    }
+
+    /** True if what this device sends to this topic (0 = no topics; a forum's main view = General) gets encrypted. */
+    public static boolean isEncrypted(int account, long dialogId, long topicId) {
+        return isSupportedDialog(dialogId) && SpiderKeys.currentForSending(dialogId, normalizeTopic(account, dialogId, topicId)) != null;
+    }
+
+    /** The topic the lock belongs to: 0 in a chat without topics, 1 (General) for a forum outside any topic. */
+    public static long normalizeTopic(int account, long dialogId, long topicId) {
+        if (!isForum(account, dialogId)) {
+            return 0;
+        }
+        return topicId <= 0 ? 1 : topicId;
+    }
+
+    static boolean isForum(int account, long dialogId) {
+        try {
+            return dialogId < 0 && ChatObject.isForum(MessagesController.getInstance(account).getChat(-dialogId));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Text length (UTF-16 units) that always fits one encrypted message. */
@@ -114,6 +144,10 @@ public final class Spidergram {
         if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
             spiderTraffic.add(dialogId);
         }
+        if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
+            // Somebody here uses Spidergram: if an admin turned encryption on, this device joins when the chat opens.
+            SpiderAuto.noteSpiderSender(dialogId, DialogIdOf.peer(message.from_id));
+        }
         if (!SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return;
         }
@@ -130,6 +164,7 @@ public final class Spidergram {
         if (decrypted == null) {
             return;
         }
+        SpiderMarks.mark(dialogId, message.id);
         if (decrypted.media != null) {
             if (!SpiderMedia.applyIncoming(message, decrypted.media, decrypted.key, dialogId)) {
                 message.message = SpiderStrings.MEDIA_MISMATCH;
@@ -169,6 +204,7 @@ public final class Spidergram {
         if (decrypted == null || decrypted.body == null) {
             return; // a short update has no room for an attachment; the full message shows it
         }
+        SpiderMarks.mark(dialogId, update.id);
         Body body = decrypted.body;
         update.message = body.text;
         update.entities = body.entities;
@@ -283,7 +319,7 @@ public final class Spidergram {
             } else if (request instanceof TLRPC.TL_messages_editMessage) {
                 return wireEditMessage((TLRPC.TL_messages_editMessage) request, account);
             } else if (request instanceof TLRPC.TL_messages_saveDraft) {
-                return wireSaveDraft((TLRPC.TL_messages_saveDraft) request);
+                return wireSaveDraft((TLRPC.TL_messages_saveDraft) request, account);
             }
         } catch (Blocked e) {
             notifyBlocked(e.getMessage());
@@ -317,10 +353,23 @@ public final class Spidergram {
 
     private static Runnable wireSendMessage(final TLRPC.TL_messages_sendMessage r, int account) throws Blocked {
         if (SpiderCodec.kind(r.message) == SpiderCodec.CONTROL) {
-            return null; // key-exchange message, already signed and public by design
+            // Key-exchange message, already signed and public by design: only fold it into a quote.
+            if (r.message.length() < QUOTE_MIN_CHARS || r.entities != null && !r.entities.isEmpty()) {
+                return null;
+            }
+            Restore restore = new Restore();
+            final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+            final int flags = r.flags;
+            r.entities = wireEntities(r.message);
+            r.flags |= 8;
+            restore.add(() -> {
+                r.entities = entities;
+                r.flags = flags;
+            });
+            return restore;
         }
         final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
             return null;
         }
@@ -333,8 +382,7 @@ public final class Spidergram {
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
         r.message = wire;
-        r.entities = new ArrayList<>();
-        r.flags &= ~8;
+        setWireEntities(r, wire);
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
@@ -346,7 +394,7 @@ public final class Spidergram {
 
     private static Runnable wireSendMedia(final TLRPC.TL_messages_sendMedia r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
             checkNotForeign(r.media);
             return null;
@@ -378,8 +426,7 @@ public final class Spidergram {
         final int flags = r.flags;
         r.media = a.container;
         r.message = wire;
-        r.entities = new ArrayList<>();
-        r.flags &= ~8;
+        setWireEntities(r, wire);
         restore.add(() -> {
             r.media = media;
             r.message = message;
@@ -391,7 +438,7 @@ public final class Spidergram {
 
     private static Runnable wireSendMultiMedia(final TLRPC.TL_messages_sendMultiMedia r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
             for (TLRPC.TL_inputSingleMedia single : r.multi_media) {
                 checkNotForeign(single.media);
@@ -412,8 +459,12 @@ public final class Spidergram {
             final int flags = single.flags;
             single.media = a.container;
             single.message = wire;
-            single.entities = new ArrayList<>();
-            single.flags &= ~1;
+            single.entities = wireEntities(wire);
+            if (single.entities.isEmpty()) {
+                single.flags &= ~1;
+            } else {
+                single.flags |= 1;
+            }
             restore.add(() -> {
                 single.media = media;
                 single.message = message;
@@ -428,7 +479,8 @@ public final class Spidergram {
     private static Runnable wireUploadMedia(final TLRPC.TL_messages_uploadMedia r) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final SpiderKeys.Key key = keyFor(dialogId);
-        if (key == null) {
+        if (key == null || r.media != null && r.media.file != null && SpiderMedia.sentForFile(r.media.file) == null && SpiderKeys.hasPlainTopics(dialogId)) {
+            // No key, or an album file that went up plain because its topic sends plain (the lock is open there).
             checkNotForeign(r.media);
             return null;
         }
@@ -445,7 +497,7 @@ public final class Spidergram {
 
     private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = editKeyFor(dialogId, r.id);
         if (key == null) {
             checkNotForeign(r.media);
             return null;
@@ -481,9 +533,8 @@ public final class Spidergram {
             final int flags = r.flags;
             r.media = a.container;
             r.message = wire;
-            r.entities = new ArrayList<>();
             r.flags |= 2048;
-            r.flags &= ~8;
+            setWireEntities(r, wire);
             restore.add(() -> {
                 r.media = media;
                 r.message = message;
@@ -505,8 +556,7 @@ public final class Spidergram {
             final ArrayList<TLRPC.MessageEntity> entities = r.entities;
             final int flags = r.flags;
             r.message = wire;
-            r.entities = new ArrayList<>();
-            r.flags &= ~8;
+            setWireEntities(r, wire);
             restore.add(() -> {
                 r.message = message;
                 r.entities = entities;
@@ -522,8 +572,7 @@ public final class Spidergram {
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
         r.message = wire;
-        r.entities = new ArrayList<>();
-        r.flags &= ~8;
+        setWireEntities(r, wire);
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
@@ -532,9 +581,9 @@ public final class Spidergram {
         return restore;
     }
 
-    private static Runnable wireSaveDraft(final TLRPC.TL_messages_saveDraft r) throws Blocked {
+    private static Runnable wireSaveDraft(final TLRPC.TL_messages_saveDraft r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
-        final SpiderKeys.Key key = keyFor(dialogId);
+        final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
             return null;
         }
@@ -563,6 +612,110 @@ public final class Spidergram {
         return isSupportedDialog(dialogId) ? SpiderKeys.currentForSending(dialogId) : null;
     }
 
+    /**
+     * The key for a message to one topic, or null if that topic sends plain (the open lock).
+     * When it is not certain which topic a reply goes to, it is encrypted unless every candidate
+     * topic sends plain.
+     */
+    private static SpiderKeys.Key keyFor(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
+        SpiderKeys.Key key = keyFor(dialogId);
+        if (key == null || !SpiderKeys.hasPlainTopics(dialogId)) {
+            return key;
+        }
+        for (long topic : topicCandidates(account, dialogId, replyTo)) {
+            if (!SpiderKeys.isTopicPlain(dialogId, topic)) {
+                return key;
+            }
+        }
+        return null;
+    }
+
+    /** Topics a request may go to: one if known, two if a reply could be either in a topic or in General. */
+    private static long[] topicCandidates(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
+        if (!isForum(account, dialogId)) {
+            return new long[]{0};
+        }
+        if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage)) {
+            return new long[]{1};
+        }
+        TLRPC.TL_inputReplyToMessage r = (TLRPC.TL_inputReplyToMessage) replyTo;
+        if ((r.flags & 1) != 0 && r.top_msg_id != 0) {
+            return new long[]{r.top_msg_id};
+        }
+        if (r.reply_to_msg_id == 0) {
+            return new long[]{1};
+        }
+        // Without top_msg_id the target is either a topic itself (a plain message in that topic) or a message in General.
+        try {
+            org.telegram.messenger.TopicsController topics = MessagesController.getInstance(account).getTopicsController();
+            long chatId = -dialogId;
+            if (topics.findTopic(chatId, r.reply_to_msg_id) != null) {
+                return new long[]{r.reply_to_msg_id};
+            }
+            if (topics.getTopics(chatId) != null && topics.endIsReached(chatId)) {
+                return new long[]{1};
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return new long[]{r.reply_to_msg_id, 1};
+    }
+
+    /** Topics of messages being edited, noted when the edit starts (the edit request does not carry it). */
+    private static final java.util.Map<String, Long> editTopics = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Long>() {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+            return size() > 64;
+        }
+    });
+
+    /** SendMessagesHelper: an edit of this message is about to be sent. */
+    public static void noteEdit(org.telegram.messenger.MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null || !isSupportedDialog(messageObject.getDialogId())) {
+            return;
+        }
+        long dialogId = messageObject.getDialogId();
+        editTopics.put(dialogId + ":" + messageObject.getId(), normalizeTopic(messageObject.currentAccount, dialogId, messageObject.getTopicId()));
+    }
+
+    /** An edit is encrypted if the message was, and otherwise if its topic encrypts. */
+    private static SpiderKeys.Key editKeyFor(long dialogId, int messageId) {
+        SpiderKeys.Key key = keyFor(dialogId);
+        if (key == null || !SpiderKeys.hasPlainTopics(dialogId) || SpiderMarks.isEncrypted(dialogId, messageId)) {
+            return key;
+        }
+        Long topic = editTopics.get(dialogId + ":" + messageId);
+        return topic != null && SpiderKeys.isTopicPlain(dialogId, topic) ? null : key;
+    }
+
+    /** Formatting that goes on the wire with a ciphertext: a collapsed quote around it if it is long. */
+    static ArrayList<TLRPC.MessageEntity> wireEntities(String wire) {
+        ArrayList<TLRPC.MessageEntity> list = new ArrayList<>();
+        if (wire != null && wire.length() >= QUOTE_MIN_CHARS) {
+            TLRPC.TL_messageEntityBlockquote quote = new TLRPC.TL_messageEntityBlockquote();
+            quote.collapsed = true;
+            quote.offset = 0;
+            quote.length = wire.length();
+            list.add(quote);
+        }
+        return list;
+    }
+
+    private static void setWireEntities(TLRPC.TL_messages_sendMessage r, String wire) {
+        r.entities = wireEntities(wire);
+        r.flags = r.entities.isEmpty() ? r.flags & ~8 : r.flags | 8;
+    }
+
+    private static void setWireEntities(TLRPC.TL_messages_sendMedia r, String wire) {
+        r.entities = wireEntities(wire);
+        r.flags = r.entities.isEmpty() ? r.flags & ~8 : r.flags | 8;
+    }
+
+    private static void setWireEntities(TLRPC.TL_messages_editMessage r, String wire) {
+        r.entities = wireEntities(wire);
+        r.flags = r.entities.isEmpty() ? r.flags & ~8 : r.flags | 8;
+    }
+
     private static String seal(SpiderKeys.Key key, byte context, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, int maxChars) throws Blocked {
         byte[] body = Body.pack(text, entities);
         if (body.length > SpiderCodec.MAX_BODY_BYTES) {
@@ -581,8 +734,7 @@ public final class Spidergram {
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
         r.message = wire;
-        r.entities = new ArrayList<>();
-        r.flags &= ~8;
+        setWireEntities(r, wire);
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
@@ -725,6 +877,10 @@ public final class Spidergram {
         m.peer = r.peer;
         m.reply_to = r.reply_to;
         m.message = wire;
+        m.entities = wireEntities(wire);
+        if (!m.entities.isEmpty()) {
+            m.flags |= 8;
+        }
         m.random_id = r.random_id;
         m.reply_markup = r.reply_markup;
         m.schedule_date = r.schedule_date;

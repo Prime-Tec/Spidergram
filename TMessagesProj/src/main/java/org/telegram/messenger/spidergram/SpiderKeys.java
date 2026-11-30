@@ -51,6 +51,8 @@ public final class SpiderKeys {
     private static final String WRAPPED = "k1:";
     private static final String PLAIN = "p1:";
     private static final String PREFS_PRUNED = "pruned";
+    /** Forum topics (or whole chats, topic 0) where this device sends without encryption: {"dialogId": [topicId, ...]}. */
+    private static final String PREFS_PLAIN_TOPICS = "plainTopics";
 
     /**
      * Keys older than this are deleted (each chat's newest key is always kept). Messages already
@@ -92,6 +94,8 @@ public final class SpiderKeys {
     private static volatile Map<Integer, Key> byId = Collections.emptyMap();
     /** Ids of keys deleted by age, so their messages are labelled instead of asked for again. */
     private static volatile Set<Integer> pruned = Collections.emptySet();
+    /** Topics switched to plain sending with the lock button; every other topic is encrypted. */
+    private static volatile Map<Long, Set<Long>> plainTopics = Collections.emptyMap();
 
     private SpiderKeys() {
     }
@@ -132,6 +136,25 @@ public final class SpiderKeys {
         ensureLoaded();
         Chat chat = chats.get(dialogId);
         return chat != null && chat.send && !chat.keys.isEmpty() ? chat.keys.get(0) : null;
+    }
+
+    /** The sending key for one forum topic (0 = a chat without topics), or null if that topic sends plain. */
+    public static Key currentForSending(long dialogId, long topicId) {
+        Key key = currentForSending(dialogId);
+        return key != null && !isTopicPlain(dialogId, topicId) ? key : null;
+    }
+
+    public static boolean isTopicPlain(long dialogId, long topicId) {
+        ensureLoaded();
+        Set<Long> topics = plainTopics.get(dialogId);
+        return topics != null && topics.contains(topicId);
+    }
+
+    /** True if some topic of this chat was switched to plain sending. */
+    public static boolean hasPlainTopics(long dialogId) {
+        ensureLoaded();
+        Set<Long> topics = plainTopics.get(dialogId);
+        return topics != null && !topics.isEmpty();
     }
 
     public static List<Key> keys(long dialogId) {
@@ -273,8 +296,41 @@ public final class SpiderKeys {
         publish(next);
     }
 
+    /** The lock button: encrypt (plain = false) or not what this device sends to one topic. */
+    public static synchronized void setTopicPlain(long dialogId, long topicId, boolean plain) {
+        ensureLoaded();
+        Map<Long, Set<Long>> next = new HashMap<>(plainTopics);
+        Set<Long> topics = new java.util.HashSet<>();
+        if (next.containsKey(dialogId)) {
+            topics.addAll(next.get(dialogId));
+        }
+        if (plain) {
+            topics.add(topicId);
+        } else {
+            topics.remove(topicId);
+        }
+        if (topics.isEmpty()) {
+            next.remove(dialogId);
+        } else {
+            next.put(dialogId, Collections.unmodifiableSet(topics));
+        }
+        plainTopics = Collections.unmodifiableMap(next);
+        savePlainTopics(next);
+        Chat chat = chats.get(dialogId);
+        if (!plain && chat != null && !chat.send) {
+            // Sending used to be off for the whole chat (older versions): the lock turns it back on.
+            setSendEnabled(dialogId, true);
+        }
+    }
+
     public static synchronized void removeAll(long dialogId) {
         ensureLoaded();
+        if (plainTopics.containsKey(dialogId)) {
+            Map<Long, Set<Long>> topics = new HashMap<>(plainTopics);
+            topics.remove(dialogId);
+            plainTopics = Collections.unmodifiableMap(topics);
+            savePlainTopics(topics);
+        }
         if (!chats.containsKey(dialogId)) {
             return;
         }
@@ -391,9 +447,27 @@ public final class SpiderKeys {
             } catch (Exception e) {
                 FileLog.e(e);
             }
+            Map<Long, Set<Long>> plain = new HashMap<>();
+            try {
+                JSONObject root = new JSONObject(prefs().getString(PREFS_PLAIN_TOPICS, "{}"));
+                for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+                    String dialog = it.next();
+                    JSONArray array = root.getJSONArray(dialog);
+                    Set<Long> topics = new java.util.HashSet<>();
+                    for (int i = 0; i < array.length(); i++) {
+                        topics.add(array.getLong(i));
+                    }
+                    if (!topics.isEmpty()) {
+                        plain.put(Long.parseLong(dialog), Collections.unmodifiableSet(topics));
+                    }
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
             chats = Collections.unmodifiableMap(map);
             byId = Collections.unmodifiableMap(ids);
             pruned = Collections.unmodifiableSet(gone);
+            plainTopics = Collections.unmodifiableMap(plain);
             loaded = true;
             pruneLocked();
         }
@@ -416,6 +490,18 @@ public final class SpiderKeys {
                 root.put(Long.toString(e.getKey()), entry);
             }
             prefs().edit().putString(PREFS_CHATS, root.toString()).commit();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static void savePlainTopics(Map<Long, Set<Long>> map) {
+        try {
+            JSONObject root = new JSONObject();
+            for (Map.Entry<Long, Set<Long>> e : map.entrySet()) {
+                root.put(Long.toString(e.getKey()), new JSONArray(e.getValue()));
+            }
+            prefs().edit().putString(PREFS_PLAIN_TOPICS, root.toString()).apply();
         } catch (Exception e) {
             FileLog.e(e);
         }

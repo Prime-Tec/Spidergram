@@ -45,3 +45,9 @@ jobs:
           SPIDERGRAM_API_ID: ${{ secrets.SPIDERGRAM_API_ID }}
           SPIDERGRAM_API_HASH: ${{ secrets.SPIDERGRAM_API_HASH }}
         run: ./gradlew --no-daemon :TMessagesProj:compileStandaloneJavaWithJavac
+
+      - name: App resources (launcher icon)
+        env:
+          SPIDERGRAM_API_ID: ${{ secrets.SPIDERGRAM_API_ID }}
+          SPIDERGRAM_API_HASH: ${{ secrets.SPIDERGRAM_API_HASH }}
+        run: ./gradlew --no-daemon :TMessagesProj_AppStandalone:processAfatStandaloneResources

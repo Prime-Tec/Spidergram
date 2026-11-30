@@ -79,15 +79,23 @@ final class SpiderControl {
             return sha256(label("bundle"), longBytes(userId), longBytes(deviceId), ed25519, x25519, mlkem);
         }
 
-        /** Safety code shown to people who want to compare devices in person. */
+        /**
+         * Safety code people compare by voice or in person: 16 digits in groups of four (53 bits),
+         * no letters, so it is easy to dictate.
+         */
         String code() {
             byte[] h = sha256(label("code"), ed25519, x25519, mlkem);
+            long v = ByteBuffer.wrap(h, 0, 8).getLong();
+            // v as an unsigned number, modulo 10^16 (v = 2q + b)
+            long r = ((v >>> 1) % 5_000_000_000_000_000L) * 2 + (v & 1);
+            String digits = Long.toString(r % 10_000_000_000_000_000L);
             StringBuilder sb = new StringBuilder();
-            for (int i = 0; i < 6; i++) {
-                if (i > 0 && i % 2 == 0) {
-                    sb.append('-');
-                }
-                sb.append(String.format("%02X", h[i] & 0xff));
+            for (int i = digits.length(); i < 16; i++) {
+                sb.append('0');
+            }
+            sb.append(digits);
+            for (int i = 12; i > 0; i -= 4) {
+                sb.insert(i, ' ');
             }
             return sb.toString();
         }
