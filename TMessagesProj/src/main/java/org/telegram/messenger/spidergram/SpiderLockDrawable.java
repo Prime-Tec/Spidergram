@@ -48,14 +48,14 @@ public final class SpiderLockDrawable extends Drawable {
         clear.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
     }
 
-    public void setState(int state) {
+    public void setLockState(int state) {
         if (this.state != state) {
             this.state = state;
             invalidateSelf();
         }
     }
 
-    public int getState() {
+    public int getLockState() {
         return state;
     }
 

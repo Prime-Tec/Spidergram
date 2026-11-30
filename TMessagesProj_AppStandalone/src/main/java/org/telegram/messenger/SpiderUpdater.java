@@ -366,7 +366,7 @@ public class SpiderUpdater {
                                 try {
                                     if (expectedPatchSha.equals(SpiderPatch.sha256(patch))) {
                                         SpiderPatch.apply(installed, patch, out);
-                                        good = verify(out, expectedSha, expectedCode);
+                                        good = verify(out, expectedSha, expectedCode) == null;
                                     }
                                 } catch (Exception e) {
                                     FileLog.e(e);
@@ -420,14 +420,18 @@ public class SpiderUpdater {
                         return;
                     }
                     Utilities.globalQueue.postRunnable(() -> {
-                        boolean ok = verify(file, expectedSha, expectedCode);
+                        String failure = verify(file, expectedSha, expectedCode);
+                        boolean ok = failure == null;
                         if (!ok) {
                             try {
                                 file.delete();
                             } catch (Exception ignore) {
                             }
                         }
-                        AndroidUtilities.runOnUIThread(() -> finishDownload(ok ? file : null, !ok));
+                        AndroidUtilities.runOnUIThread(() -> {
+                            rejectReason = failure;
+                            finishDownload(ok ? file : null, !ok);
+                        });
                     });
                 },
                 progress -> {
@@ -449,7 +453,7 @@ public class SpiderUpdater {
         }
         NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.appUpdateAvailable);
         if (rejected) {
-            toast("Обновление не прошло проверку подписи и удалено");
+            showRejected(rejectReason, lastReport);
         } else if (file == null) {
             toast("Не удалось скачать обновление, попробуйте ещё раз");
         } else {
@@ -499,52 +503,85 @@ public class SpiderUpdater {
 
     // ---- verification ---------------------------------------------------------------------------
 
-    /** SHA-256 as published, our package, a newer version, and signed by the same certificate as this app. */
-    private static boolean verify(File file, String expectedSha, int expectedCode) {
+    /** Why the last downloaded update was refused (shown to the user), and a report to copy. */
+    private String rejectReason;
+    private static volatile String lastReport;
+
+    /**
+     * SHA-256 as published, our package, a newer version, and signed by the same certificate as
+     * this app. Returns null if the file is good, otherwise what is wrong with it.
+     */
+    private static String verify(File file, String expectedSha, int expectedCode) {
+        StringBuilder report = new StringBuilder();
+        report.append("Spidergram update check\n")
+                .append("Android ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append("), ")
+                .append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
+                .append("installed ").append(currentVersionCode()).append(", expected ").append(expectedCode).append('\n');
+        String reason = null;
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long size = 0;
             try (InputStream in = new FileInputStream(file)) {
                 byte[] buf = new byte[64 * 1024];
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     md.update(buf, 0, n);
+                    size += n;
                 }
             }
-            if (!hex(md.digest()).equals(expectedSha)) {
-                FileLog.e("spidergram update: sha256 mismatch");
-                return false;
+            String sha = hex(md.digest());
+            report.append("file ").append(size).append(" bytes, sha256 ").append(sha, 0, 16)
+                    .append(", published ").append(expectedSha == null ? "?" : expectedSha.substring(0, Math.min(16, expectedSha.length()))).append('\n');
+            if (!sha.equals(expectedSha)) {
+                reason = "Файл обновления повреждён при скачивании (контрольная сумма не совпала). Попробуйте ещё раз, лучше через другую сеть.";
+                return reason;
             }
             Context context = ApplicationLoader.applicationContext;
             PackageManager pm = context.getPackageManager();
-            int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES : PackageManager.GET_SIGNATURES;
+            // Android 9 reads the signature of a downloaded APK only for GET_SIGNATURES: ask for both.
+            int flags = Build.VERSION.SDK_INT >= 28 ? PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES : PackageManager.GET_SIGNATURES;
             PackageInfo apk = pm.getPackageArchiveInfo(file.getAbsolutePath(), flags);
             PackageInfo self = pm.getPackageInfo(context.getPackageName(), flags);
+            report.append("apk ").append(apk == null ? "unreadable" : apk.packageName + " " + apk.versionCode).append('\n');
             if (apk == null || !context.getPackageName().equals(apk.packageName)) {
-                FileLog.e("spidergram update: wrong package");
-                return false;
+                reason = "Скачанный файл не читается как Spidergram. Попробуйте ещё раз.";
+                return reason;
             }
             if (apk.versionCode != expectedCode || apk.versionCode <= self.versionCode) {
-                FileLog.e("spidergram update: unexpected version " + apk.versionCode);
-                return false;
+                reason = "Версия в скачанном файле не та, что ожидалась.";
+                return reason;
             }
             Set<String> a = signers(apk);
             Set<String> b = signers(self);
+            report.append("signers apk ").append(shortList(a)).append(", app ").append(shortList(b)).append('\n');
             if (a.isEmpty() || !a.equals(b)) {
-                FileLog.e("spidergram update: signer mismatch");
-                return false;
+                reason = a.isEmpty()
+                        ? "Телефон не смог прочитать подпись скачанного файла."
+                        : "Обновление подписано не тем ключом, что установленный Spidergram. Скорее всего, он был установлен из другой сборки.";
+                return reason;
             }
-            return true;
+            return null;
         } catch (Throwable e) {
             FileLog.e(e);
-            return false;
+            report.append("error ").append(e.getClass().getSimpleName()).append(": ").append(e.getMessage()).append('\n');
+            reason = "Не удалось проверить скачанный файл.";
+            return reason;
+        } finally {
+            if (reason != null) {
+                report.append("result: ").append(reason);
+                FileLog.e("spidergram update rejected: " + report);
+            }
+            lastReport = report.toString();
         }
     }
 
+    /** Certificate hashes of an APK or of this app; signingInfo when the system gives it, the older field otherwise. */
     private static Set<String> signers(PackageInfo info) throws Exception {
-        Signature[] sigs;
-        if (Build.VERSION.SDK_INT >= 28) {
-            sigs = info.signingInfo == null ? null : info.signingInfo.getApkContentsSigners();
-        } else {
+        Signature[] sigs = null;
+        if (Build.VERSION.SDK_INT >= 28 && info.signingInfo != null) {
+            sigs = info.signingInfo.getApkContentsSigners();
+        }
+        if (sigs == null || sigs.length == 0) {
             sigs = info.signatures;
         }
         Set<String> out = new HashSet<>();
@@ -554,6 +591,44 @@ public class SpiderUpdater {
             }
         }
         return out;
+    }
+
+    private static String shortList(Set<String> hashes) {
+        if (hashes.isEmpty()) {
+            return "none";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String h : hashes) {
+            if (sb.length() > 0) {
+                sb.append('/');
+            }
+            sb.append(h, 0, Math.min(16, h.length()));
+        }
+        return sb.toString();
+    }
+
+    /** The update was refused: say why, and offer the report so it can be sent to whoever maintains the app. */
+    private void showRejected(String reason, String report) {
+        String text = "Обновление не прошло проверку и удалено.\n\n" + (reason == null ? "" : reason);
+        Activity activity = LaunchActivity.instance;
+        if (activity == null || activity.isFinishing() || ApplicationLoader.mainInterfacePaused) {
+            toast(text);
+            return;
+        }
+        try {
+            org.telegram.ui.ActionBar.AlertDialog.Builder builder = new org.telegram.ui.ActionBar.AlertDialog.Builder(activity);
+            builder.setTitle("Обновление Spidergram");
+            builder.setMessage(text + "\n\nЕсли повторится, нажмите «Скопировать отчёт» и пришлите его в чат: в отчёте только версии, модель телефона и контрольные суммы.");
+            builder.setPositiveButton("Скопировать отчёт", (dialog, which) -> {
+                AndroidUtilities.addToClipboard(report == null ? text : report);
+                toast("Отчёт скопирован");
+            });
+            builder.setNegativeButton("Закрыть", null);
+            builder.show();
+        } catch (Exception e) {
+            FileLog.e(e);
+            toast(text);
+        }
     }
 
     private static String hex(byte[] bytes) {

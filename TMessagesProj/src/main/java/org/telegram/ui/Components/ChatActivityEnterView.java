@@ -10496,7 +10496,7 @@ public class ChatActivityEnterView extends FrameLayout implements
                 && org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, dialog_id);
         if (show) {
             int state = org.telegram.messenger.spidergram.SpidergramUi.lockState(currentAccount, dialog_id, parentFragment.getTopicId());
-            spiderLockDrawable.setState(state);
+            spiderLockDrawable.setLockState(state);
             spiderButton.setContentDescription(org.telegram.messenger.spidergram.SpidergramUi.lockDescription(state));
         }
         int visibility = show ? VISIBLE : GONE;
