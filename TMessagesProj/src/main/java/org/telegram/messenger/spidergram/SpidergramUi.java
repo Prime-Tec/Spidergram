@@ -69,6 +69,7 @@ public final class SpidergramUi {
             if (auto.pending > 0) {
                 message += String.format(SpiderStrings.STATUS_PENDING, auto.pending);
             }
+            message += SpiderStrings.STATUS_KEEP;
             items.add(SpiderStrings.DEVICES);
             actions.add(() -> showDevices(fragment, account, dialogId));
             if (keys.isEmpty()) {
@@ -119,6 +120,7 @@ public final class SpidergramUi {
             if (keys.size() > 1) {
                 message += String.format(SpiderStrings.STATUS_OLD, keys.size() - 1);
             }
+            message += SpiderStrings.STATUS_KEEP;
             items.add(SpiderStrings.ENABLE_AUTO_TOO);
             actions.add(() -> {
                 SpiderAuto.enable(account, dialogId);
@@ -183,6 +185,7 @@ public final class SpidergramUi {
         }
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
+        SpiderKeys.prune();
         SpiderAuto.onChatOpened(fragment.getCurrentAccount(), dialogId);
         if (SpiderAuto.isAuto(dialogId)) {
             AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);

@@ -179,6 +179,10 @@ public final class Spidergram {
         }
         SpiderKeys.Key key = SpiderKeys.byId(envelope.keyId);
         if (key == null) {
+            if (SpiderKeys.wasPruned(envelope.keyId)) {
+                // Its key was deleted by age on purpose: say so instead of asking for it again.
+                return Body.note(SpiderStrings.EXPIRED);
+            }
             SpiderAuto.onUnknownKey(dialogId);
             return null;
         }
@@ -531,6 +535,10 @@ public final class Spidergram {
         private Body(String text, ArrayList<TLRPC.MessageEntity> entities) {
             this.text = text;
             this.entities = entities;
+        }
+
+        static Body note(String text) {
+            return new Body(text, new ArrayList<>());
         }
 
         static byte[] pack(String text, ArrayList<TLRPC.MessageEntity> entities) {

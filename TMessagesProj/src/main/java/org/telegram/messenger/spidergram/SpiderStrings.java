@@ -27,6 +27,8 @@ final class SpiderStrings {
     static final String STATUS_AUTO_WAIT = "Шифрование включено. Ждём ключ группы от участников со Spidergram: "
             + "он придёт, когда кто-то из них подтвердит это устройство и будет в сети.\nУстройств со Spidergram в чате: %d.";
     static final String STATUS_SEND_OFF = "\nОтправка сейчас НЕ шифруется.";
+    static final String STATUS_KEEP = "\nКлючи старше 90 дней удаляются сами: прочитанное остаётся в памяти телефона, а копии на серверах Telegram больше никто не расшифрует.";
+    static final String EXPIRED = "🔒 Spidergram: сообщение старше 90 дней, его ключ удалён по сроку хранения";
     static final String ENABLE_AUTO = "Включить шифрование";
     static final String ENABLE_AUTO_TOO = "Включить автообмен ключами";
     static final String ROTATE_NOW = "Сменить ключ сейчас";

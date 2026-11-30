@@ -393,6 +393,17 @@ public final class SpiderAuto {
             }
             List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
             long now = SpiderKeys.now();
+            boolean dropped = false;
+            for (Iterator<HeldKey> it = st.held.iterator(); it.hasNext(); ) {
+                HeldKey h = it.next();
+                if (h.created > 0 && h.created < now - SpiderKeys.KEEP_SECONDS) {
+                    it.remove();
+                    dropped = true;
+                }
+            }
+            if (dropped) {
+                save();
+            }
             if ((keys.isEmpty() || st.needAnnounce) && now - st.announcedAt > REANNOUNCE_GAP) {
                 st.announcedAt = now;
                 st.needAnnounce = false;

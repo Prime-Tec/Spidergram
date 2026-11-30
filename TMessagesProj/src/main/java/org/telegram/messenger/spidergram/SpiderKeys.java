@@ -23,9 +23,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -48,6 +50,15 @@ public final class SpiderKeys {
     private static final String WRAP_ALIAS = "spidergram-wrap";
     private static final String WRAPPED = "k1:";
     private static final String PLAIN = "p1:";
+    private static final String PREFS_PRUNED = "pruned";
+
+    /**
+     * Keys older than this are deleted (each chat's newest key is always kept). Messages already
+     * decrypted stay readable from the app's local cache; the copies on Telegram's servers become
+     * unreadable for good, even to someone who steals the keys later.
+     */
+    public static final long KEEP_SECONDS = 90L * 24 * 3600;
+    private static final int MAX_PRUNED_IDS = 2000;
 
     public static final class Key {
         public final long dialogId;
@@ -79,6 +90,8 @@ public final class SpiderKeys {
     private static volatile boolean loaded;
     private static volatile Map<Long, Chat> chats = Collections.emptyMap();
     private static volatile Map<Integer, Key> byId = Collections.emptyMap();
+    /** Ids of keys deleted by age, so their messages are labelled instead of asked for again. */
+    private static volatile Set<Integer> pruned = Collections.emptySet();
 
     private SpiderKeys() {
     }
@@ -155,21 +168,80 @@ public final class SpiderKeys {
     /**
      * Adds a key that arrived through the automatic exchange. Keys are ordered by creation time,
      * so a newer key becomes the sending key and an older one is kept only for reading.
-     * Returns null if the key belongs to another chat.
+     * Returns null if the key belongs to another chat or was already deleted by age.
      */
     static synchronized Key addEpoch(long dialogId, byte[] secret, long created) {
         ensureLoaded();
         Key key = new Key(dialogId, secret, created);
+        if (pruned.contains(key.keyId)) {
+            return null; // deleted on purpose: someone sending it again must not bring it back
+        }
         Key existing = byId.get(key.keyId);
         if (existing != null) {
             return existing.dialogId == dialogId ? existing : null;
         }
         addKey(dialogId, key, false);
+        pruneLocked();
         return key;
     }
 
     public static long now() {
         return System.currentTimeMillis() / 1000;
+    }
+
+    /** True if a key with this id was deleted because of its age. */
+    public static boolean wasPruned(int keyId) {
+        ensureLoaded();
+        return pruned.contains(keyId);
+    }
+
+    /** Deletes keys older than {@link #KEEP_SECONDS}, except the newest key of each chat. */
+    public static synchronized int prune() {
+        ensureLoaded();
+        return pruneLocked();
+    }
+
+    /** Caller holds the class lock. */
+    private static int pruneLocked() {
+        long cutoff = now() - KEEP_SECONDS;
+        Map<Long, Chat> next = null;
+        List<Integer> gone = new ArrayList<>();
+        for (Map.Entry<Long, Chat> e : chats.entrySet()) {
+            Chat chat = e.getValue();
+            List<Key> kept = new ArrayList<>();
+            for (int i = 0; i < chat.keys.size(); i++) {
+                Key k = chat.keys.get(i);
+                if (i > 0 && k.created > 0 && k.created < cutoff) {
+                    gone.add(k.keyId);
+                } else {
+                    kept.add(k);
+                }
+            }
+            if (kept.size() != chat.keys.size()) {
+                if (next == null) {
+                    next = new HashMap<>(chats);
+                }
+                next.put(e.getKey(), new Chat(chat.send, kept));
+            }
+        }
+        if (next == null) {
+            return 0;
+        }
+        LinkedHashSet<Integer> ids = new LinkedHashSet<>(pruned);
+        ids.addAll(gone);
+        Iterator<Integer> it = ids.iterator();
+        while (ids.size() > MAX_PRUNED_IDS && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+        pruned = Collections.unmodifiableSet(ids);
+        try {
+            prefs().edit().putString(PREFS_PRUNED, new JSONArray(ids).toString()).commit();
+        } catch (Exception ex) {
+            FileLog.e(ex);
+        }
+        publish(next);
+        return gone.size();
     }
 
     /** Adds a key received from a friend; it becomes the key used for sending. */
@@ -310,9 +382,20 @@ public final class SpiderKeys {
             } catch (Exception e) {
                 FileLog.e(e);
             }
+            LinkedHashSet<Integer> gone = new LinkedHashSet<>();
+            try {
+                JSONArray array = new JSONArray(prefs().getString(PREFS_PRUNED, "[]"));
+                for (int i = 0; i < array.length(); i++) {
+                    gone.add(array.getInt(i));
+                }
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
             chats = Collections.unmodifiableMap(map);
             byId = Collections.unmodifiableMap(ids);
+            pruned = Collections.unmodifiableSet(gone);
             loaded = true;
+            pruneLocked();
         }
     }
 
