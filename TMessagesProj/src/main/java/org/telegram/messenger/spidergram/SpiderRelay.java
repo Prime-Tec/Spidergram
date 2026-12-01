@@ -94,7 +94,13 @@ public final class SpiderRelay {
     private static final ConcurrentHashMap<String, Boolean> ghostIds = new ConcurrentHashMap<>();
 
     private static final Runnable tick = SpiderRelay::tick;
-    private static final Runnable flush = SpiderRelay::flushOutbox;
+    private static final Runnable flush = () -> {
+        try {
+            flushOutbox();
+        } catch (Throwable e) {
+            FileLog.e(e); // never take the app down from this thread
+        }
+    };
 
     private SpiderRelay() {
     }
@@ -156,13 +162,17 @@ public final class SpiderRelay {
 
     /** LaunchActivity.onResume: the app is on screen again. */
     public static void onAppResumed() {
-        if (!observing) {
-            observing = true;
-            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                NotificationCenter.getInstance(a).addObserver((id, account, args) -> wake(), NotificationCenter.didUpdateConnectionState);
+        try {
+            if (!observing) {
+                observing = true;
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    NotificationCenter.getInstance(a).addObserver((id, account, args) -> wake(), NotificationCenter.didUpdateConnectionState);
+                }
             }
+            wake();
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
-        wake();
     }
 
     /** Poll now (an encrypted chat opened, the connection changed, the app came back). */
@@ -177,6 +187,15 @@ public final class SpiderRelay {
     }
 
     private static void tick() {
+        try {
+            tickInternal();
+        } catch (Throwable e) {
+            FileLog.e(e);
+            schedule(SLOW_MS);
+        }
+    }
+
+    private static void tickInternal() {
         ensureLoaded();
         flushOutbox();
         if (ApplicationLoader.mainInterfacePaused) {
@@ -226,9 +245,14 @@ public final class SpiderRelay {
         if (randomId == 0 || key == null) {
             return null;
         }
-        ensureLoaded();
-        Sealed s = sealed.get(randomId);
-        return s != null && s.keyId == key.keyId ? s.wire : null;
+        try {
+            ensureLoaded();
+            Sealed s = sealed.get(randomId);
+            return s != null && s.keyId == key.keyId ? s.wire : null;
+        } catch (Throwable e) {
+            FileLog.e(e); // the backup channel must never stop a message from going to Telegram
+            return null;
+        }
     }
 
     /** Spidergram.wireSendMessage: an encrypted text message is being handed to Telegram. */
@@ -236,24 +260,32 @@ public final class SpiderRelay {
         if (randomId == 0 || key == null || wire == null) {
             return;
         }
-        ensureLoaded();
-        Sealed previous = sealed.get(randomId);
-        if (previous != null && previous.wire.equals(wire)) {
-            return; // the same message serialized again: posted already
+        try {
+            ensureLoaded();
+            Sealed previous = sealed.get(randomId);
+            if (previous != null && previous.wire.equals(wire)) {
+                return; // the same message serialized again: posted already
+            }
+            sealed.put(randomId, new Sealed(key.keyId, wire, SpiderKeys.now(), false));
+            scheduleSave();
+            post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, topicId, replyTo, wire, randomId);
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
-        sealed.put(randomId, new Sealed(key.keyId, wire, SpiderKeys.now(), false));
-        scheduleSave();
-        post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, topicId, replyTo, wire, randomId);
     }
 
     /** Spidergram.wireSendMessage: a key-exchange message is being handed to Telegram. */
     static void onControlSent(long dialogId, String wire) {
-        List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
-        if (keys.isEmpty() || wire == null) {
-            return; // nothing to address it with: the first key always comes through Telegram
+        try {
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            if (keys.isEmpty() || wire == null) {
+                return; // nothing to address it with: the first key always comes through Telegram
+            }
+            // Into the mailboxes of the newest keys: a device that lacks the newest one reads an older one.
+            post(dialogId, keys.subList(0, Math.min(KEYS_PER_CHAT, keys.size())), SpiderRelayCodec.TYPE_CONTROL, 0, 0, wire, 0);
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
-        // Into the mailboxes of the newest keys: a device that lacks the newest one reads an older one.
-        post(dialogId, keys.subList(0, Math.min(KEYS_PER_CHAT, keys.size())), SpiderRelayCodec.TYPE_CONTROL, 0, 0, wire, 0);
     }
 
     private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, long topicId, int replyTo, String wire, long randomId) {
@@ -285,7 +317,7 @@ public final class SpiderRelay {
                 }
             }
             scheduleSave();
-            flushOutbox();
+            flush.run();
         });
     }
 
@@ -524,6 +556,14 @@ public final class SpiderRelay {
         if (wire == null) {
             return;
         }
+        try {
+            onTelegramCopyInternal(wire);
+        } catch (Throwable e) {
+            FileLog.e(e); // called while a message is being read: never let it fail
+        }
+    }
+
+    private static void onTelegramCopyInternal(String wire) {
         ensureLoaded();
         String id = SpiderRelayCodec.wireId(wire);
         boolean added;
