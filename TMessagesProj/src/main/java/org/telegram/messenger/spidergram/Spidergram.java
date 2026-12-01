@@ -312,6 +312,7 @@ public final class Spidergram {
         if (request == null || !SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return null;
         }
+        dropGhostReplies(request);
         try {
             if (request instanceof TLRPC.TL_messages_sendMessage) {
                 return wireSendMessage((TLRPC.TL_messages_sendMessage) request, account);
@@ -676,6 +677,49 @@ public final class Spidergram {
             FileLog.e(e);
         }
         return new long[]{r.reply_to_msg_id, 1};
+    }
+
+    /**
+     * A reply to a message shown from the backup channel: that message has no id on Telegram, so
+     * the reply goes out as a plain message in the same topic. Changed for good (also for resends).
+     */
+    private static void dropGhostReplies(TLObject request) {
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            r.reply_to = withoutGhost(r.reply_to);
+            if (r.reply_to == null) {
+                r.flags &= ~1;
+            }
+        } else if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
+            r.reply_to = withoutGhost(r.reply_to);
+            if (r.reply_to == null) {
+                r.flags &= ~1;
+            }
+        } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
+            TLRPC.TL_messages_sendMultiMedia r = (TLRPC.TL_messages_sendMultiMedia) request;
+            r.reply_to = withoutGhost(r.reply_to);
+            if (r.reply_to == null) {
+                r.flags &= ~1;
+            }
+        }
+    }
+
+    private static TLRPC.InputReplyTo withoutGhost(TLRPC.InputReplyTo replyTo) {
+        if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage)) {
+            return replyTo;
+        }
+        TLRPC.TL_inputReplyToMessage r = (TLRPC.TL_inputReplyToMessage) replyTo;
+        if (r.reply_to_msg_id >= 0) {
+            return replyTo;
+        }
+        if ((r.flags & 1) != 0 && r.top_msg_id > 0) {
+            r.reply_to_msg_id = r.top_msg_id; // stays in its topic
+            r.flags &= ~(4 | 8 | 16);
+            r.quote_rich = null;
+            return r;
+        }
+        return null;
     }
 
     /** The topic a message shown from the backup channel goes to (General when unsure). */
