@@ -142,6 +142,8 @@ public final class Spidergram {
         }
         // Encrypted on the wire: whatever it turns into below, it must not ring.
         SpiderPush.noteEncrypted(dialogId, message.id);
+        // The Telegram copy is here: a copy shown from the backup channel can go.
+        SpiderRelay.onTelegramCopy(message.message);
         int kind = SpiderCodec.kind(message.message);
         if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
             spiderTraffic.add(dialogId);
@@ -200,6 +202,7 @@ public final class Spidergram {
         if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
             return;
         }
+        SpiderRelay.onTelegramCopy(update.message);
         long dialogId = -update.chat_id;
         long sender = update.from_id == -dialogId ? 0 : update.from_id;
         Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
@@ -356,6 +359,7 @@ public final class Spidergram {
     private static Runnable wireSendMessage(final TLRPC.TL_messages_sendMessage r, int account) throws Blocked {
         if (SpiderCodec.kind(r.message) == SpiderCodec.CONTROL) {
             // Key-exchange message, already signed and public by design: only fold it into a quote.
+            SpiderRelay.onControlSent(DialogIdOf.input(r.peer), r.message);
             if (r.message.length() < QUOTE_MIN_CHARS || r.entities != null && !r.entities.isEmpty()) {
                 return null;
             }
@@ -378,7 +382,18 @@ public final class Spidergram {
         if (r.rich_message != null) {
             throw new Blocked("rich");
         }
-        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, outgoingSender(account, dialogId, r.send_as), r.message, r.entities, maxMessageChars(account));
+        long sender = outgoingSender(account, dialogId, r.send_as);
+        // Sent again (a retry, or after a restart): the same ciphertext as before, so the copy in
+        // the backup channel and the one on Telegram are recognised as one message.
+        // Only plain messages from the person themselves (not scheduled, not "as the channel").
+        boolean relay = sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
+        String wire = relay ? SpiderRelay.reuse(r.random_id, key) : null;
+        if (wire == null) {
+            wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
+        }
+        if (relay) {
+            SpiderRelay.onSealed(dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
+        }
         Restore restore = new Restore();
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -661,6 +676,22 @@ public final class Spidergram {
             FileLog.e(e);
         }
         return new long[]{r.reply_to_msg_id, 1};
+    }
+
+    /** The topic a message shown from the backup channel goes to (General when unsure). */
+    private static long relayTopic(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
+        long[] candidates = topicCandidates(account, dialogId, replyTo);
+        return candidates.length == 1 ? candidates[0] : 1;
+    }
+
+    private static int replyToId(TLRPC.InputReplyTo replyTo) {
+        return replyTo instanceof TLRPC.TL_inputReplyToMessage ? ((TLRPC.TL_inputReplyToMessage) replyTo).reply_to_msg_id : 0;
+    }
+
+    /** SpiderRelay: the text of a message that came over the backup channel, or null. */
+    static Body openRelay(long dialogId, long senderId, String wire) {
+        Decrypted d = decrypt(wire, dialogId, senderId, SpiderCodec.CONTEXT_MESSAGE);
+        return d == null || d.body == null || d.expired ? null : d.body;
     }
 
     /** Topics of messages being edited, noted when the edit starts (the edit request does not carry it). */

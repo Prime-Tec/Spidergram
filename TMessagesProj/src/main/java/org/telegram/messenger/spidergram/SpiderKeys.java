@@ -163,6 +163,18 @@ public final class SpiderKeys {
         return chat == null ? Collections.<Key>emptyList() : chat.keys;
     }
 
+    /** Chats that have at least one key (the backup channel polls their mailboxes). */
+    static List<Long> dialogsWithKeys() {
+        ensureLoaded();
+        List<Long> out = new ArrayList<>();
+        for (Map.Entry<Long, Chat> e : chats.entrySet()) {
+            if (!e.getValue().keys.isEmpty()) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
     public static String export(Key key) {
         return EXPORT_PREFIX + Base64.encodeToString(key.secret, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
     }

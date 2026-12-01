@@ -23,6 +23,27 @@ public final class SpiderLockSpan extends ReplacementSpan {
 
     private final Path path = new Path();
     private final RectF rect = new RectF();
+    private final org.telegram.messenger.MessageObject message;
+
+    public SpiderLockSpan() {
+        this(null);
+    }
+
+    /**
+     * With the message, the lock is drawn hollow while the message is known only through the
+     * backup channel (a copy shown from the mailbox, or our own message Telegram has not taken yet).
+     * It is checked on every draw, so a redraw is enough when that changes.
+     */
+    public SpiderLockSpan(org.telegram.messenger.MessageObject message) {
+        this.message = message;
+    }
+
+    private boolean viaRelay() {
+        if (message == null || message.messageOwner == null || message.getId() >= 0) {
+            return false;
+        }
+        return SpiderRelay.isGhost(message.getDialogId(), message.getId()) || SpiderRelay.isRelayed(message);
+    }
 
     @Override
     public int getSize(Paint paint, CharSequence text, int start, int end, Paint.FontMetricsInt fm) {
@@ -46,8 +67,17 @@ public final class SpiderLockSpan extends ReplacementSpan {
         boolean aa = paint.isAntiAlias();
         paint.setAntiAlias(true);
 
-        paint.setStyle(Paint.Style.FILL);
-        rect.set(left, base - bh, left + bw, base);
+        float stroke = Math.max(1f, size * 0.105f);
+        if (viaRelay()) {
+            // Hollow body: delivered only by the backup channel so far.
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1f, stroke * 0.8f));
+            float inset = paint.getStrokeWidth() / 2f;
+            rect.set(left + inset, base - bh + inset, left + bw - inset, base - inset);
+        } else {
+            paint.setStyle(Paint.Style.FILL);
+            rect.set(left, base - bh, left + bw, base);
+        }
         canvas.drawRoundRect(rect, bw * 0.16f, bw * 0.16f, paint);
 
         float r = bw * 0.30f;
@@ -55,7 +85,7 @@ public final class SpiderLockSpan extends ReplacementSpan {
         float legBottom = base - bh + size * 0.02f;
         float arcCenterY = base - bh - (h - bh - r);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(Math.max(1f, size * 0.105f));
+        paint.setStrokeWidth(stroke);
         paint.setStrokeCap(Paint.Cap.BUTT);
         path.reset();
         path.moveTo(cx - r, legBottom);

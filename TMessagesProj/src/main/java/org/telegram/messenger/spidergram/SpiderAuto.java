@@ -167,6 +167,55 @@ public final class SpiderAuto {
         return any;
     }
 
+    // ---- backup channel (SpiderRelay) -----------------------------------------------------------
+
+    /** This device in one chat: the account it uses there and its signing identity. */
+    static final class Self {
+        final int account;
+        final long uid;
+        final SpiderControl.Identity identity;
+
+        Self(int account, long uid, SpiderControl.Identity identity) {
+            this.account = account;
+            this.uid = uid;
+            this.identity = identity;
+        }
+    }
+
+    /** Null if this device does not take part in the chat's key exchange (it cannot sign for it). */
+    static Self self(long dialogId) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st == null) {
+                return null;
+            }
+            SpiderControl.Identity me = identities.get(st.uid);
+            int account = accountFor(st.uid);
+            return me == null || account < 0 ? null : new Self(account, st.uid, me);
+        }
+    }
+
+    /** The pinned public keys of a device seen in some chat, or null if it was never seen. */
+    static SpiderControl.Bundle pinned(long userId, long deviceId) {
+        ensureLoaded();
+        synchronized (lock) {
+            return devices.get(userId + ":" + deviceId);
+        }
+    }
+
+    /**
+     * A key-exchange message that came over the backup channel. It is handled like the Telegram
+     * copy (which may come later; handling it twice changes nothing), but it is not shown: the
+     * Telegram copy shows it when it arrives.
+     */
+    static void onRelayControl(long dialogId, long senderId, String wire, long date) {
+        TLRPC.TL_message m = new TLRPC.TL_message();
+        m.message = wire;
+        m.date = (int) date;
+        onControl(m, dialogId, senderId);
+    }
+
     public static Status status(int account, long dialogId) {
         ensureLoaded();
         Status s = new Status();

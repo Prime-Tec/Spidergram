@@ -156,8 +156,16 @@ public final class SpidergramUi {
         }
         SpannableStringBuilder sb = new SpannableStringBuilder(text);
         sb.insert(lockAt, SpiderLockSpan.PLACEHOLDER);
-        sb.setSpan(new SpiderLockSpan(), lockAt, lockAt + SpiderLockSpan.PLACEHOLDER.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new SpiderLockSpan(message), lockAt, lockAt + SpiderLockSpan.PLACEHOLDER.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return sb;
+    }
+
+    /**
+     * ChatMessageTransitionParams: our message waits in Telegram's queue, but the backup channel
+     * has delivered it, so it gets a tick instead of the clock (and a hollow lock by the time).
+     */
+    public static boolean deliveredByRelay(MessageObject message) {
+        return message != null && message.isSending() && SpiderRelay.isRelayed(message);
     }
 
     /** «изменено» (or the pre-reform «измѣнено») → «изм.»; other languages keep their word. */
@@ -179,6 +187,9 @@ public final class SpidergramUi {
         int id = message.getId();
         if (id > 0) {
             return SpiderMarks.isEncrypted(dialogId, id);
+        }
+        if (SpiderRelay.isGhost(dialogId, id)) {
+            return true; // came over the backup channel
         }
         // Still being sent: it goes out the way this topic sends now.
         return message.isOut() && Spidergram.isEncrypted(message.currentAccount, dialogId, message.getTopicId());
@@ -210,11 +221,37 @@ public final class SpidergramUi {
         }
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
+        SpiderRelay.wake();
         SpiderKeys.prune();
         tryJoin(fragment, dialogId);
         SpiderAuto.onChatOpened(fragment.getCurrentAccount(), dialogId);
         if (SpiderAuto.isAuto(dialogId)) {
             AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
+        }
+    }
+
+    /** The chat on screen (0 if none): the backup channel polls faster while one is open. */
+    static long openDialogId() {
+        try {
+            ChatActivity fragment = current.get();
+            if (fragment == null || fragment.isFinished || fragment.getParentLayout() == null || fragment.getParentLayout().getLastFragment() != fragment) {
+                return 0;
+            }
+            return fragment.getDialogId();
+        } catch (Exception e) {
+            return 0; // read from the backup channel's thread while the screens change
+        }
+    }
+
+    /** The backup channel delivered something we sent: redraw the ticks of the open chat. */
+    static void redrawOpenChat() {
+        ChatActivity fragment = current.get();
+        org.telegram.ui.Components.RecyclerListView list = fragment == null ? null : fragment.getChatListView();
+        if (list == null) {
+            return;
+        }
+        for (int i = 0; i < list.getChildCount(); i++) {
+            list.getChildAt(i).invalidate();
         }
     }
 
