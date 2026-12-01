@@ -1148,6 +1148,10 @@ public class NotificationsController extends BaseController implements Notificat
                     }
                     continue;
                 }
+                if (org.telegram.messenger.spidergram.SpiderPush.isSilent(messageObject)) {
+                    // Spidergram: messages that arrived encrypted never ring.
+                    continue;
+                }
                 if (messageObject.isStoryPush) {
                     long date = messageObject.messageOwner == null ? System.currentTimeMillis() : messageObject.messageOwner.date * 1000L;
                     long dialogId = messageObject.getDialogId();
@@ -1614,6 +1618,9 @@ public class NotificationsController extends BaseController implements Notificat
                         continue;
                     }
                     MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
+                    if (org.telegram.messenger.spidergram.SpiderPush.isSilent(messageObject)) {
+                        continue;
+                    }
                     if (isPersonalMessage(messageObject)) {
                         personalCount++;
                     }
@@ -1686,6 +1693,9 @@ public class NotificationsController extends BaseController implements Notificat
                     MessageObject messageObject = push.get(a);
                     int mid = messageObject.getId();
                     if (pushMessagesDict.indexOfKey(mid) >= 0) {
+                        continue;
+                    }
+                    if (org.telegram.messenger.spidergram.SpiderPush.isSilent(messageObject)) {
                         continue;
                     }
                     if (isPersonalMessage(messageObject)) {
@@ -4670,7 +4680,7 @@ public class NotificationsController extends BaseController implements Notificat
                     .setGroupSummary(true)
                     .setShowWhen(true)
                     .setWhen(((long) lastMessageObject.messageOwner.date) * 1000)
-                    .setColor(0xff11acfa);
+                    .setColor(0xffe92e3a); // Spidergram: logo red instead of Telegram blue
 
             long[] vibrationPattern = null;
             Uri sound = null;
@@ -5669,7 +5679,7 @@ public class NotificationsController extends BaseController implements Notificat
                     .setContentText(text.toString())
                     .setAutoCancel(true)
                     .setNumber(dialogKey.story ? storyPushMessages.size() : messageObjects.size())
-                    .setColor(0xff11acfa)
+                    .setColor(0xffe92e3a) // Spidergram: logo red instead of Telegram blue
                     .setGroupSummary(false)
                     .setWhen(date)
                     .setShowWhen(true)

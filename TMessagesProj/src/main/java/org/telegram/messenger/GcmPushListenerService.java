@@ -27,6 +27,11 @@ public class GcmPushListenerService extends FirebaseMessagingService {
             FileLog.d("FCM received data: " + data + " from: " + from);
         }
 
+        if (org.telegram.messenger.spidergram.SpiderPush.isWake(data)) {
+            // Spidergram: the relay's empty wake-up; the messages come over the normal connection.
+            org.telegram.messenger.spidergram.SpiderPush.onWake();
+            return;
+        }
         PushListenerController.processRemoteMessage(PushListenerController.PUSH_TYPE_FIREBASE, data.get("p"), time);
     }
 

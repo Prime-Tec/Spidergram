@@ -1,0 +1,6 @@
+# Spidergram push relay. Deploy: npx wrangler deploy (after `npx wrangler login`).
+# The Firebase service-account key is a secret: npx wrangler secret put SA_KEY < key.json
+name = "spidergram-push"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true

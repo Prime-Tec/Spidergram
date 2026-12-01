@@ -16408,6 +16408,14 @@ public class MessagesController extends BaseController implements NotificationCe
             TL_account.unregisterDevice req = new TL_account.unregisterDevice();
             req.token = SharedConfig.pushString;
             req.token_type = SharedConfig.pushType;
+            if (req.token_type == PushListenerController.PUSH_TYPE_FIREBASE) {
+                // Spidergram: registered as Web Push (see registerForPush).
+                String webToken = org.telegram.messenger.spidergram.SpiderPush.webPushToken(SharedConfig.pushString);
+                if (webToken != null) {
+                    req.token_type = org.telegram.messenger.spidergram.SpiderPush.TOKEN_TYPE_WEB;
+                    req.token = webToken;
+                }
+            }
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 UserConfig userConfig = UserConfig.getInstance(a);
                 if (a != currentAccount && userConfig.isClientActivated()) {
@@ -16494,6 +16502,19 @@ public class MessagesController extends BaseController implements NotificationCe
         req.token = regid;
         req.no_muted = false;
         req.secret = SharedConfig.pushAuthKey;
+        if (pushType == PushListenerController.PUSH_TYPE_FIREBASE) {
+            // Spidergram: Telegram reaches phones through Google only for its own app; ask for Web Push
+            // to our relay instead, which wakes this app through Spidergram's Firebase project.
+            String webToken = org.telegram.messenger.spidergram.SpiderPush.webPushToken(regid);
+            if (webToken == null) {
+                registeringForPush = false;
+                return;
+            }
+            req.token_type = org.telegram.messenger.spidergram.SpiderPush.TOKEN_TYPE_WEB;
+            req.token = webToken;
+            // A wake-up shows nothing by itself: no pushes for muted chats.
+            req.no_muted = true;
+        }
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             UserConfig userConfig = UserConfig.getInstance(a);
             if (a != currentAccount && userConfig.isClientActivated()) {
@@ -16505,6 +16526,9 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
         getConnectionsManager().sendRequest(req, (response, error) -> {
+            if (req.token_type == org.telegram.messenger.spidergram.SpiderPush.TOKEN_TYPE_WEB) {
+                org.telegram.messenger.spidergram.SpiderPush.onRegistered(currentAccount, error);
+            }
             if (response instanceof TLRPC.TL_boolTrue) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("account " + currentAccount + " registered for push, push type: " + pushType);

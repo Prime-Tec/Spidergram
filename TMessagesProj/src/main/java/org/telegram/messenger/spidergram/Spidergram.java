@@ -140,6 +140,8 @@ public final class Spidergram {
         if (dialogId == 0) {
             return;
         }
+        // Encrypted on the wire: whatever it turns into below, it must not ring.
+        SpiderPush.noteEncrypted(dialogId, message.id);
         int kind = SpiderCodec.kind(message.message);
         if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
             spiderTraffic.add(dialogId);

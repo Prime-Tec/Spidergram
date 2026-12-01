@@ -1,0 +1,13 @@
+{
+  "name": "spidergram-push-relay",
+  "private": true,
+  "description": "Turns Telegram Web Push into empty FCM wake-ups for Spidergram",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.163.0"
+  },
+  "type": "module"
+}
