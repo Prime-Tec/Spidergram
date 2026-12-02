@@ -53,6 +53,12 @@ public final class Spidergram {
      */
     static final int QUOTE_MIN_CHARS = 46;
 
+    /**
+     * Telegram's sponsored messages (channels, bots, the video player, search) are not requested at
+     * all. Note that Telegram's API terms (3.3) ask third-party apps to show them.
+     */
+    public static final boolean HIDE_ADS = true;
+
     private Spidergram() {
     }
 
