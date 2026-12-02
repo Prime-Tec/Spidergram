@@ -285,7 +285,7 @@ final class SpiderShader {
         void onFirstFrame();
 
         /** Called from the drawing thread, which then ends: the phone cannot draw this. */
-        void onFailed();
+        void onFailed(String reason);
     }
 
     /** Draws into the surface of a TextureView until it is told to stop. */
@@ -421,7 +421,7 @@ final class SpiderShader {
                                 scale = Math.max(.12f, scale * .7f);
                             }
                         } else if (average > 80) {
-                            throw new Exception("too slow: " + average + " ms");
+                            throw new Exception("телефон не успевает, один кадр рисуется " + Math.round(average) + " мс");
                         }
                         measured = 0;
                         spent = 0;
@@ -436,7 +436,7 @@ final class SpiderShader {
             } catch (InterruptedException ignore) {
             } catch (Throwable e) {
                 FileLog.e(e);
-                listener.onFailed();
+                listener.onFailed(String.valueOf(e.getMessage()));
             } finally {
                 s.close();
             }

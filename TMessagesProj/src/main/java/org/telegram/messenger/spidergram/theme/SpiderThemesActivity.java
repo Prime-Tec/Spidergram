@@ -29,6 +29,7 @@ public class SpiderThemesActivity extends UniversalFragment {
     private static final int ID_AS_ALL = 2;
     private static final int ID_NONE = 3;
     private static final int ID_GUIDE = 4;
+    private static final int ID_PROBLEM = 5;
     private static final int ID_THEME = 100;
 
     /** 0: the theme of all chats. */
@@ -107,6 +108,11 @@ public class SpiderThemesActivity extends UniversalFragment {
                 + "Без своей темы Spidergram ничего из неё не держит в памяти и не рисует. "
                 + "Если выбрать обычную тему в «Настройках чатов», своя тема для всех чатов выключится сама."));
 
+        if (SpiderThemes.active() && SpiderThemes.backgroundProblem != null) {
+            items.add(UItem.asButton(ID_PROBLEM, R.drawable.msg_info, "Почему фон не движется?").red());
+            items.add(UItem.asShadow("В последнем открытом чате вместо видео или живого фона показана картинка."));
+        }
+
         items.add(UItem.asButton(ID_GUIDE, R.drawable.msg_info, SpiderThemeGuideActivity.TITLE).accent());
         items.add(UItem.asShadow("Тему рисует ИИ по вашему описанию: три шага, инструкция для него уже в приложении."));
     }
@@ -115,6 +121,10 @@ public class SpiderThemesActivity extends UniversalFragment {
     protected void onClick(UItem item, View view, int position, float x, float y) {
         if (item.id == ID_IMPORT) {
             SpiderThemeImport.pick(this);
+        } else if (item.id == ID_PROBLEM) {
+            if (SpiderThemes.backgroundProblem != null) {
+                SpiderThemeImport.showText(this, "Фон стоит", SpiderThemes.backgroundProblem);
+            }
         } else if (item.id == ID_GUIDE) {
             presentFragment(new SpiderThemeGuideActivity());
         } else if (item.id == ID_AS_ALL) {

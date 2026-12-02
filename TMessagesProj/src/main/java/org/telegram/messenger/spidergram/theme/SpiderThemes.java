@@ -63,6 +63,9 @@ public final class SpiderThemes {
         final Map<Long, String> chats = new HashMap<>();
     }
 
+    /** Why the moving background of the last opened chat stands still; null when it plays. */
+    static volatile String backgroundProblem;
+
     private static volatile boolean known;
     private static volatile Choice choice;
 

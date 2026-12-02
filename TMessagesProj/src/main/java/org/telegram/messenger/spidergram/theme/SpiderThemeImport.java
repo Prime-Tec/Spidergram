@@ -164,8 +164,12 @@ public final class SpiderThemeImport {
 
     /** The text is meant for the one who makes the theme: it can be copied and given to the AI. */
     private static void showError(BaseFragment fragment, String error) {
+        showText(fragment, "Тема не подошла", error);
+    }
+
+    static void showText(BaseFragment fragment, String title, String error) {
         AlertDialog.Builder builder = new AlertDialog.Builder(fragment.getParentActivity(), fragment.getResourceProvider());
-        builder.setTitle("Тема не подошла");
+        builder.setTitle(title);
         builder.setMessage(error);
         builder.setPositiveButton("Скопировать", (dialog, which) -> AndroidUtilities.addToClipboard(error));
         builder.setNegativeButton("Закрыть", null);

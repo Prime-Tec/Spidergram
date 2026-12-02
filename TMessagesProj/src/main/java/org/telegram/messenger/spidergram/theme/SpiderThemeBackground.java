@@ -169,8 +169,14 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
         }
     }
 
-    private void fail() {
+    boolean hasFailed() {
+        return failed;
+    }
+
+    private void fail(String reason) {
         failed = true;
+        SpiderThemes.backgroundProblem = reason + "\n\n" + theme.manifest.name + ", " + spec.file
+                + "\n" + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL + ", Android " + android.os.Build.VERSION.RELEASE;
         release();
         animate().alpha(0).setDuration(150).start();
     }
@@ -199,8 +205,8 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
             }
 
             @Override
-            public void onFailed() {
-                post(SpiderThemeBackground.this::fail);
+            public void onFailed(String reason) {
+                post(() -> fail("Шейдер остановлен: " + reason));
             }
         });
         loop.scroll = scroll;
@@ -322,7 +328,8 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
                 @Override
                 public void onPlayerError(@NonNull PlaybackException error) {
                     FileLog.e(error);
-                    fail();
+                    final Throwable cause = error.getCause();
+                    fail("Видео не воспроизводится: " + error.getErrorCodeName() + (cause == null ? "" : "\n" + cause));
                 }
             });
             p.setVideoTextureView(texture);
@@ -346,7 +353,7 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
             p.play();
         } catch (Throwable e) {
             FileLog.e(e);
-            fail();
+            fail("Видео не запустилось: " + e);
         }
     }
 

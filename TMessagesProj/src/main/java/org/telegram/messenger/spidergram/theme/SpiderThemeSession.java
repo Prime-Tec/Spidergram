@@ -16,6 +16,7 @@ import androidx.recyclerview.widget.RecyclerView;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.LiteMode;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.Utilities;
 import org.telegram.ui.Cells.ChatMessageCell;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.ChatActivityEnterView;
@@ -37,6 +38,8 @@ public final class SpiderThemeSession {
     private final SpiderThemeBackground background;
     private boolean resumed;
 
+    /** The battery is low, or not any more. */
+    private final Utilities.Callback<Boolean> powerSaver = this::onPowerSaver;
     private final Runnable guard = SpiderThemes::guardEnd;
     private final Runnable changeLook = this::changeLookByTime;
     private final Runnable animate = this::animateBubbles;
@@ -46,7 +49,9 @@ public final class SpiderThemeSession {
         this.chat = new WeakReference<>(chat);
         this.theme = theme;
         this.list = list;
-        if (theme.hasAnimatedBackground() && wallpaper != null && LiteMode.isEnabled(LiteMode.FLAG_CHAT_BACKGROUND)) {
+        // Not LiteMode.FLAG_CHAT_BACKGROUND: that switch is for Telegram's own wallpapers and is off on most phones
+        // from the start, while a moving background is what this theme was chosen for. Only power saving stops it.
+        if (theme.hasAnimatedBackground() && wallpaper != null) {
             background = new SpiderThemeBackground(content.getContext(), chat.getCurrentAccount(), chat.getDialogId(), theme, this::onClip);
             content.addView(background, content.indexOfChild(wallpaper) + 1, new android.widget.FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             if ("shader".equals(theme.manifest.background.type)) {
@@ -83,14 +88,28 @@ public final class SpiderThemeSession {
         resumed = true;
         SpiderThemes.guardStart(theme.key);
         AndroidUtilities.runOnUIThread(guard, SpiderThemes.guardTime());
-        if (background != null && LiteMode.isEnabled(LiteMode.FLAG_CHAT_BACKGROUND)) {
-            background.play();
+        if (background != null) {
+            LiteMode.addOnPowerSaverAppliedListener(powerSaver);
+            powerSaver.run(LiteMode.isPowerSaverApplied());
         }
         if (theme.manifest.looks.size() > 1 && theme.manifest.switchEvery > 0) {
             AndroidUtilities.runOnUIThread(changeLook, Math.round(theme.manifest.switchEvery * 1000d));
         }
         if (theme.manifest.bubbleFps > 0) {
             AndroidUtilities.runOnUIThread(animate);
+        }
+    }
+
+    private void onPowerSaver(boolean on) {
+        if (!resumed) {
+            return;
+        }
+        if (on) {
+            background.pause();
+            SpiderThemes.backgroundProblem = "Включено энергосбережение Telegram (заряд ниже порога или оно включено всегда). Фон оживёт, когда оно выключится.";
+        } else if (!background.hasFailed()) {
+            SpiderThemes.backgroundProblem = null;
+            background.play();
         }
     }
 
@@ -104,6 +123,7 @@ public final class SpiderThemeSession {
         AndroidUtilities.cancelRunOnUIThread(animate);
         SpiderThemes.guardEnd();
         if (background != null) {
+            LiteMode.removeOnPowerSaverAppliedListener(powerSaver);
             background.pause();
         }
     }
