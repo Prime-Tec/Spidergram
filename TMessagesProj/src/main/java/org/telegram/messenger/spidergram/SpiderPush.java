@@ -145,6 +145,7 @@ public final class SpiderPush {
                     ConnectionsManager.getInstance(a).resumeNetworkMaybe();
                 }
             }
+            SpiderRelay.onPush(); // the push may be about a message in the backup channel
         });
     }
 

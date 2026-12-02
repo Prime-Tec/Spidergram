@@ -25,10 +25,19 @@ messages but cannot read or forge them. Items expire after 90 days (YDB TTL), as
 To update: zip `index.py` + `requirements.txt` and upload it as a new version in the console
 (Cloud Functions → spider-relay → Редактор → ZIP-архив, entry point `index.handler`).
 
+## Waking closed apps
+
+A phone registers its Firebase token with the boxes it reads (table `subs`, 30 days). After posting a
+message that only exists here, the sender asks for `wake`: the function POSTs to the push relay in
+`relay/` (it holds the Firebase key), which sends every other phone of the box an empty message. So the
+server also knows which push addresses share a box, and when they were woken; never any content.
+
 ## API
 
 ```
 POST {"op":"ping"}                                   -> {"ok":true}
 POST {"op":"send","k":b64,"d":b64}                    -> {"seq":n}
 POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}  -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}]}],"more":bool}
+POST {"op":"reg","boxes":[k,...],"devs":[hex,...],"token":t}  -> {"ok":true}
+POST {"op":"wake","k":b64,"dev":hex}                  -> {"woken":n}
 ```

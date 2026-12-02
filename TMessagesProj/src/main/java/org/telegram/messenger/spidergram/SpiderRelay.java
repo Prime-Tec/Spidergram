@@ -54,7 +54,9 @@ import java.util.concurrent.ConcurrentHashMap;
  * so nothing arrives hours later with a late time. Replies to such messages go the same way, since
  * Telegram has no id to point at.
  *
- * Receiving. The mailboxes are polled while the app is open (often while an encrypted chat is open).
+ * Receiving. The mailboxes are polled while the app is open (often while an encrypted chat is open),
+ * and for a few seconds after a push: whoever posts a mailbox-only message has the other phones woken
+ * (see relay-yc/). A phone that has fetched such a message says so, which is the sender's second tick.
  * A message from the mailbox becomes a local message in its chat and topic, placed by its time.
  * One that also went to Telegram is replaced by its Telegram copy when that arrives; one that went
  * only through the mailbox stays as it is.
@@ -97,6 +99,14 @@ public final class SpiderRelay {
     private static final long OUTBOX_TTL = 2L * 24 * 3600;
     private static final String FILE = "spidergram_relay.json";
     private static final int STATE_VERSION = 2;
+    /** A phone woken by a push looks into its mailboxes this long. */
+    private static final long WAKE_POLL_MS = 12_000;
+    /** Telegram gets this long to connect after a start before it counts as unreachable for reading. */
+    private static final long SETTLE_MS = 7_000;
+    private static final long REGISTER_EVERY = 3L * 24 * 3600;
+    private static final long REGISTER_RETRY_MS = 60_000;
+    private static final int MAX_REGISTER = 32;
+    private static final java.util.regex.Pattern PUSH_TOKEN = java.util.regex.Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_:\\-]{19,511}$");
 
     private static final DispatchQueue queue = new DispatchQueue("spiderRelay");
     private static final Object lock = new Object();
@@ -107,6 +117,13 @@ public final class SpiderRelay {
     private static long lastPollMs;
     /** When the mailbox server last answered (unix time), and what went wrong since (null = nothing). */
     private static volatile long lastAnswer;
+    /** When the app came to the screen or was woken by a push (ms), and until when a woken app polls. */
+    private static volatile long lastStart;
+    private static volatile long wakeUntil;
+    /** What this phone's push address was last registered for, and when. */
+    private static String registered = "";
+    private static long registeredAt;
+    private static long registerTriedMs;
     private static volatile String lastError;
     private static int pollCount;
 
@@ -140,7 +157,7 @@ public final class SpiderRelay {
     private static final LinkedHashMap<String, Integer> redirects = lru(MAX_REDIRECTS);
     /** Mailbox items that cannot be read yet: their key or their sender's keys have not arrived. */
     private static final ArrayList<Deferred> waiting = new ArrayList<>();
-    /** Mailbox copies waiting a moment for their Telegram copy (not saved). */
+    /** Mailbox copies waiting a moment for their Telegram copy. */
     private static final ArrayList<Deferred> deferred = new ArrayList<>();
     /** Late Telegram copies removed in this session, "account:dialogId:msgId" -> time (not saved). */
     private static final HashMap<String, Long> hidden = new HashMap<>();
@@ -162,12 +179,15 @@ public final class SpiderRelay {
         final String d;
         final long randomId;
         final long added;
+        /** This device's name in the box if the other phones should be woken for it, else null. */
+        final String wakeFrom;
 
-        Pending(String k, String d, long randomId, long added) {
+        Pending(String k, String d, long randomId, long added, String wakeFrom) {
             this.k = k;
             this.d = d;
             this.randomId = randomId;
             this.added = added;
+            this.wakeFrom = wakeFrom;
         }
     }
 
@@ -288,10 +308,21 @@ public final class SpiderRelay {
                     NotificationCenter.getInstance(a).addObserver((id, account, args) -> wake(), NotificationCenter.didUpdateConnectionState);
                 }
             }
+            lastStart = System.currentTimeMillis();
             wake();
         } catch (Throwable e) {
             FileLog.e(e);
         }
+    }
+
+    /** SpiderPush: a push woke the phone (the app may be closed). What waits in the mailboxes is fetched now. */
+    static void onPush() {
+        long now = System.currentTimeMillis();
+        if (ApplicationLoader.mainInterfacePaused && now > wakeUntil) {
+            lastStart = now;
+        }
+        wakeUntil = now + WAKE_POLL_MS;
+        wake();
     }
 
     /** Poll now (an encrypted chat opened, the connection changed, the app came back). */
@@ -321,9 +352,11 @@ public final class SpiderRelay {
         if (down) {
             reroute();
         }
-        processDeferred(down);
-        if (ApplicationLoader.mainInterfacePaused) {
-            return; // onAppResumed starts again
+        processDeferred(telegramGone());
+        boolean background = ApplicationLoader.mainInterfacePaused;
+        if (background && System.currentTimeMillis() > wakeUntil) {
+            flushAcks();
+            return; // onAppResumed or the next push starts again
         }
         List<Long> dialogs = SpiderKeys.dialogsWithKeys();
         if (dialogs.isEmpty()) {
@@ -332,7 +365,7 @@ public final class SpiderRelay {
         long open = SpidergramUi.openDialogId();
         boolean chatOpen = open != 0 && SpiderKeys.hasKeys(open);
         boolean active = SpiderKeys.now() - lastActivity < ACTIVE_SECONDS;
-        long next = chatOpen ? (down || active ? OPEN_FAST_MS : OPEN_MS) : IDLE_MS;
+        long next = background ? OPEN_FAST_MS : chatOpen ? (down || active ? OPEN_FAST_MS : OPEN_MS) : IDLE_MS;
         if (!deferred.isEmpty()) {
             next = Math.min(next, 2_000);
         }
@@ -349,7 +382,9 @@ public final class SpiderRelay {
             FileLog.e(e);
         }
         processWaiting();
+        flushAcks();
         schedule(more ? 200 : next);
+        register(dialogs);
     }
 
     /** One line for the lock's info window: does this phone reach the backup channel? */
@@ -385,6 +420,14 @@ public final class SpiderRelay {
     private static boolean telegramDown(int account) {
         int state = ConnectionsManager.getInstance(account).getConnectionState();
         return state != ConnectionsManager.ConnectionStateConnected && state != ConnectionsManager.ConnectionStateUpdating;
+    }
+
+    /**
+     * For what comes in: Telegram is not just connecting after a start, it cannot be reached. Until
+     * then its copy of a message is given time, so messages do not appear twice and jump.
+     */
+    private static boolean telegramGone() {
+        return telegramDown() && System.currentTimeMillis() - lastStart > SETTLE_MS;
     }
 
     private static void noteActivity() {
@@ -729,7 +772,8 @@ public final class SpiderRelay {
         for (SpiderKeys.Key key : keys) {
             byte[] relayKey = SpiderRelayCodec.relayKey(key.secret);
             byte[] raw = SpiderRelayCodec.seal(item, relayKey, self.identity.ed25519Private);
-            posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now()));
+            boolean wakes = type == SpiderRelayCodec.TYPE_MESSAGE && item.relayOnly(); // Telegram has no push for it
+            posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null));
         }
         queue.postRunnable(() -> {
             ensureLoaded();
@@ -764,6 +808,7 @@ public final class SpiderRelay {
         if (todo.isEmpty()) {
             return;
         }
+        LinkedHashMap<String, String> wakes = new LinkedHashMap<>();
         for (Pending p : todo) {
             JSONObject answer;
             try {
@@ -795,7 +840,64 @@ public final class SpiderRelay {
                     AndroidUtilities.runOnUIThread(() -> finishTaken(t));
                 }
             }
+            if (p.wakeFrom != null) {
+                wakes.put(p.k, p.wakeFrom);
+            }
             scheduleSave();
+        }
+        for (Map.Entry<String, String> w : wakes.entrySet()) {
+            try {
+                call(new JSONObject().put("op", "wake").put("k", w.getKey()).put("dev", w.getValue()));
+            } catch (Throwable e) {
+                FileLog.e(e); // they find the message when they open the app
+            }
+        }
+    }
+
+    /** Tells the mailbox server where this phone can be woken, for every box it reads. */
+    private static void register(List<Long> dialogs) {
+        try {
+            String token = org.telegram.messenger.SharedConfig.pushString;
+            if (org.telegram.messenger.SharedConfig.pushType != org.telegram.messenger.PushListenerController.PUSH_TYPE_FIREBASE
+                    || token == null || !PUSH_TOKEN.matcher(token).matches()) {
+                return;
+            }
+            ArrayList<String> boxes = new ArrayList<>();
+            ArrayList<String> devs = new ArrayList<>();
+            StringBuilder all = new StringBuilder(token);
+            for (long dialogId : dialogs) {
+                SpiderAuto.Self self = SpiderAuto.self(dialogId);
+                if (self == null) {
+                    continue;
+                }
+                List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+                for (int i = 0; i < keys.size() && i < KEYS_PER_CHAT; i++) {
+                    byte[] relayKey = SpiderRelayCodec.relayKey(keys.get(i).secret);
+                    boxes.add(b64(relayKey));
+                    devs.add(SpiderRelayCodec.deviceName(self.identity.bundle.deviceId, relayKey));
+                    all.append(' ').append(devs.get(devs.size() - 1));
+                }
+            }
+            String state = SpiderControl.toHex(SpiderControl.sha256(all.toString().getBytes(StandardCharsets.UTF_8)));
+            long now = SpiderKeys.now();
+            long nowMs = System.currentTimeMillis();
+            if (boxes.isEmpty() || state.equals(registered) && now - registeredAt < REGISTER_EVERY || nowMs - registerTriedMs < REGISTER_RETRY_MS) {
+                return;
+            }
+            registerTriedMs = nowMs;
+            for (int from = 0; from < boxes.size(); from += MAX_REGISTER) {
+                int to = Math.min(boxes.size(), from + MAX_REGISTER);
+                JSONObject answer = call(new JSONObject().put("op", "reg").put("token", token)
+                        .put("boxes", new JSONArray(boxes.subList(from, to))).put("devs", new JSONArray(devs.subList(from, to))));
+                if (answer == null || !answer.optBoolean("ok")) {
+                    return;
+                }
+            }
+            registered = state;
+            registeredAt = now;
+            scheduleSave();
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
     }
 
@@ -985,20 +1087,25 @@ public final class SpiderRelay {
         }
     }
 
-    private static void processDeferred(boolean down) {
+    private static void processDeferred(boolean gone) {
         ArrayList<Deferred> due = new ArrayList<>();
         synchronized (lock) {
             if (deferred.isEmpty()) {
                 return;
             }
             long now = SpiderKeys.now();
+            boolean connecting = !gone && telegramDown();
             for (Iterator<Deferred> it = deferred.iterator(); it.hasNext(); ) {
                 Deferred d = it.next();
-                if (down || d.due <= now) {
+                // While Telegram is still connecting nobody knows yet whether its copy will come.
+                if (gone || d.due <= now && !connecting) {
                     it.remove();
                     due.add(d);
                 }
             }
+        }
+        if (!due.isEmpty()) {
+            scheduleSave();
         }
         for (Deferred d : due) {
             try {
@@ -1017,15 +1124,17 @@ public final class SpiderRelay {
     /** False if the item cannot be read yet and has to be tried again later. */
     private static boolean onItem(long dialogId, byte[] relayKey, byte[] raw, boolean firstRead) {
         SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
-        if (item == null || item.type != SpiderRelayCodec.TYPE_MESSAGE || item.relayOnly() || telegramDown()) {
+        if (item == null || item.type != SpiderRelayCodec.TYPE_MESSAGE || item.relayOnly() || telegramGone()) {
             return onItemNow(dialogId, relayKey, raw, firstRead);
         }
         long now = SpiderKeys.now();
-        if (item.date > now - TELEGRAM_GRACE && !firstRead) {
-            // Telegram works and has this one too: give its copy a moment, so nothing flickers.
+        boolean connecting = telegramDown();
+        if (connecting || item.date > now - TELEGRAM_GRACE && !firstRead) {
+            // Telegram works (or is connecting) and has this one too: give its copy a moment, so nothing flickers.
             synchronized (lock) {
-                deferred.add(new Deferred(dialogId, relayKey, raw, item.date + TELEGRAM_GRACE));
+                deferred.add(new Deferred(dialogId, relayKey, raw, Math.max(item.date + TELEGRAM_GRACE, connecting ? now + SETTLE_MS / 1000 + 1 : 0)));
             }
+            scheduleSave();
             return true;
         }
         return onItemNow(dialogId, relayKey, raw, firstRead);
@@ -1052,11 +1161,20 @@ public final class SpiderRelay {
             onDeleteItem(self.account, dialogId, item);
             return true;
         }
+        if (item.type == SpiderRelayCodec.TYPE_ACK) {
+            if (!mine) {
+                onAckItem(self.account, dialogId, item);
+            }
+            return true;
+        }
         String wire = SpiderCodec.wrapBytes(item.envelope);
         String id = SpiderRelayCodec.wireId(wire);
         boolean relayOnly = item.relayOnly();
         synchronized (lock) {
             if (seen.containsKey(id) || handled.containsKey(id) || locals.containsKey(id)) {
+                if (firstRead && relayOnly && !mine && locals.containsKey(id)) {
+                    noteAck(wire, id); // fetched by a build that did not say so
+                }
                 return true;
             }
         }
@@ -1073,7 +1191,7 @@ public final class SpiderRelay {
             return true;
         }
         long now = SpiderKeys.now();
-        if (!relayOnly && !telegramDown() && (firstRead || item.date < now - FRESH)) {
+        if (!relayOnly && !telegramGone() && (firstRead || item.date < now - FRESH)) {
             // Also went to Telegram, and Telegram is here: its copy is (or will be) in the history.
             // Not marked handled: a later copy of it that says "mailbox only" must still get through.
             return true;
@@ -1092,8 +1210,101 @@ public final class SpiderRelay {
         }
         markHandled(id);
         noteActivity();
-        showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly);
+        if (showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly) && relayOnly && !mine) {
+            noteAck(wire, id);
+        }
         return true;
+    }
+
+    // ---- the second tick --------------------------------------------------------------------------
+
+    /** Wire ids of fetched messages to report, by the id of the key they were sealed with. */
+    private static final HashMap<Integer, ArrayList<String>> acks = new HashMap<>();
+    private static final int MAX_ACK = 200;
+
+    private static void noteAck(String wire, String id) {
+        SpiderKeys.Key key = Spidergram.keyOfWire(wire);
+        if (key == null) {
+            return;
+        }
+        synchronized (lock) {
+            ArrayList<String> ids = acks.get(key.keyId);
+            if (ids == null) {
+                ids = new ArrayList<>();
+                acks.put(key.keyId, ids);
+            }
+            ids.add(id);
+        }
+    }
+
+    private static void flushAcks() {
+        HashMap<Integer, ArrayList<String>> todo;
+        synchronized (lock) {
+            if (acks.isEmpty()) {
+                return;
+            }
+            todo = new HashMap<>(acks);
+            acks.clear();
+        }
+        for (Map.Entry<Integer, ArrayList<String>> e : todo.entrySet()) {
+            // Under the key the sender used: that box the sender reads for sure.
+            SpiderKeys.Key key = SpiderKeys.byId(e.getKey());
+            if (key == null) {
+                continue;
+            }
+            ArrayList<String> ids = e.getValue();
+            for (int from = 0; from < ids.size(); from += MAX_ACK) {
+                ByteArrayOutputStream wires = new ByteArrayOutputStream();
+                for (String id : ids.subList(from, Math.min(ids.size(), from + MAX_ACK))) {
+                    byte[] b = fromHex(id);
+                    wires.write(b, 0, b.length);
+                }
+                post(key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_ACK, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                        0, 0, null, wires.toByteArray(), 0, SpiderKeys.now(), null, 0);
+            }
+        }
+    }
+
+    /** Another person's phone has fetched messages: ours among them get the second tick. */
+    private static void onAckItem(final int account, final long dialogId, SpiderRelayCodec.Item item) {
+        int size = SpiderRelayCodec.WIRE_ID_BYTES;
+        final ArrayList<Integer> ids = new ArrayList<>();
+        synchronized (lock) {
+            for (int at = 0; at + size <= item.envelope.length; at += size) {
+                Local l = locals.get(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size)));
+                if (l != null && l.dialogId == dialogId && l.relayOnly && l.msgId < 0) {
+                    ids.add(l.msgId);
+                }
+            }
+        }
+        if (ids.isEmpty()) {
+            return;
+        }
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        storage.getStorageQueue().postRunnable(() -> {
+            try {
+                String where = " SET read_state = read_state | 1 WHERE uid = " + dialogId + " AND out = 1 AND mid IN (" + android.text.TextUtils.join(",", ids) + ")";
+                storage.getDatabase().executeFast("UPDATE messages_v2" + where).stepThis().dispose();
+                storage.getDatabase().executeFast("UPDATE messages_topics" + where).stepThis().dispose();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                try {
+                    ArrayList<MessageObject> last = MessagesController.getInstance(account).dialogMessage.get(dialogId);
+                    for (int i = 0; last != null && i < last.size(); i++) {
+                        MessageObject o = last.get(i);
+                        if (o != null && o.isOut() && ids.contains(o.getId())) {
+                            o.setIsRead();
+                        }
+                    }
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE);
+                    SpidergramUi.showDelivered(dialogId, ids);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
+            });
+        });
     }
 
     // ---- deleting ---------------------------------------------------------------------------------
@@ -1219,11 +1430,33 @@ public final class SpiderRelay {
         scheduleSave();
     }
 
-    /** Adds a message from the mailbox to its chat as a local message, placed by its time. */
-    private static void showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
-                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly) {
+    /** The chat or null; from the database if a push started the app and nothing is loaded yet (not on the storage thread). */
+    private static TLRPC.Chat chatOf(int account, long dialogId) {
+        if (dialogId >= 0) {
+            return null;
+        }
         MessagesController controller = MessagesController.getInstance(account);
         TLRPC.Chat chat = controller.getChat(-dialogId);
+        if (chat == null) {
+            chat = MessagesStorage.getInstance(account).getChatSync(-dialogId);
+            if (chat != null) {
+                controller.putChat(chat, true);
+            }
+        }
+        return chat;
+    }
+
+    /** Adds a message from the mailbox to its chat as a local message, placed by its time. False if it cannot be shown. */
+    private static boolean showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
+                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly) {
+        MessagesController controller = MessagesController.getInstance(account);
+        TLRPC.Chat chat = chatOf(account, dialogId);
+        if (controller.getUser(item.userId) == null) {
+            TLRPC.User user = MessagesStorage.getInstance(account).getUserSync(item.userId);
+            if (user != null) {
+                controller.putUser(user, true);
+            }
+        }
         boolean forum = ChatObject.isForum(chat);
         long now = SpiderKeys.now();
         long topic = forum ? Math.max(1, item.topicId) : 0;
@@ -1268,14 +1501,14 @@ public final class SpiderRelay {
             if (attachment.hasFile()) {
                 SpiderKeys.Key key = Spidergram.keyOfWire(wire);
                 if (key == null) {
-                    return;
+                    return false;
                 }
                 m.media = SpiderMedia.relayMedia(attachment, key, item.objectId, m.date);
             } else {
                 m.media = SpiderMedia.inlineMedia(attachment);
             }
             if (m.media == null) {
-                return;
+                return false;
             }
         } else {
             m.message = body.text;
@@ -1331,6 +1564,9 @@ public final class SpiderRelay {
             } catch (Throwable e) {
                 FileLog.e(e);
             }
+            if (ApplicationLoader.mainInterfacePaused && controller.dialogs_dict.get(dialogId) == null) {
+                return; // started by a push, no chats are loaded: they come from the database later
+            }
             try {
                 ArrayList<MessageObject> objects = new ArrayList<>();
                 objects.add(new MessageObject(account, m, true, true));
@@ -1340,6 +1576,7 @@ public final class SpiderRelay {
                 FileLog.e(e);
             }
         });
+        return true;
     }
 
     /**
@@ -1926,7 +2163,7 @@ public final class SpiderRelay {
                 JSONArray a = o.optJSONArray("outbox");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject p = a.getJSONObject(i);
-                    outbox.add(new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t")));
+                    outbox.add(new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t"), p.has("w") ? p.getString("w") : null));
                 }
                 a = o.optJSONArray("sealed");
                 for (int i = 0; a != null && i < a.length(); i++) {
@@ -1978,6 +2215,13 @@ public final class SpiderRelay {
                 for (int i = 0; a != null && i < a.length(); i++) {
                     handled.put(a.getString(i), true);
                 }
+                registered = o.optString("reg");
+                registeredAt = o.optLong("regAt");
+                a = o.optJSONArray("deferred");
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    JSONObject w = a.getJSONObject(i);
+                    deferred.add(new Deferred(w.getLong("dl"), Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t")));
+                }
                 a = o.optJSONArray("waiting");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject w = a.getJSONObject(i);
@@ -2019,7 +2263,11 @@ public final class SpiderRelay {
                 o.put("cursors", c);
                 JSONArray a = new JSONArray();
                 for (Pending p : outbox) {
-                    a.put(new JSONObject().put("k", p.k).put("d", p.d).put("r", p.randomId).put("t", p.added));
+                    JSONObject x = new JSONObject().put("k", p.k).put("d", p.d).put("r", p.randomId).put("t", p.added);
+                    if (p.wakeFrom != null) {
+                        x.put("w", p.wakeFrom);
+                    }
+                    a.put(x);
                 }
                 o.put("outbox", a);
                 a = new JSONArray();
@@ -2076,6 +2324,12 @@ public final class SpiderRelay {
                     a.put(new JSONObject().put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due));
                 }
                 o.put("waiting", a);
+                a = new JSONArray();
+                for (Deferred d : deferred) {
+                    a.put(new JSONObject().put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due));
+                }
+                o.put("deferred", a);
+                o.put("reg", registered).put("regAt", registeredAt);
                 a = new JSONArray();
                 for (Map.Entry<String, Integer> e : redirects.entrySet()) {
                     a.put(new JSONArray().put(e.getKey()).put(e.getValue()));

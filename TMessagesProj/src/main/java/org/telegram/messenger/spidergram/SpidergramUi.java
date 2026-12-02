@@ -263,6 +263,20 @@ public final class SpidergramUi {
         }
     }
 
+    /** These messages of ours were fetched by someone's phone: their second tick, if their chat is open. */
+    static void showDelivered(long dialogId, List<Integer> ids) {
+        ChatActivity fragment = current.get();
+        if (fragment == null || fragment.getDialogId() != dialogId) {
+            return;
+        }
+        for (MessageObject o : fragment.messages) {
+            if (o != null && o.messageOwner != null && o.isOut() && ids.contains(o.getId())) {
+                o.setIsRead();
+            }
+        }
+        redrawOpenChat();
+    }
+
     /** An admin turned encryption on here: this device joins by itself (and the lock appears). */
     private static void tryJoin(ChatActivity fragment, long dialogId) {
         int account = fragment.getCurrentAccount();

@@ -10,6 +10,14 @@
 #   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}]}],"more":bool}
 #   POST {"op":"ping"}                                       -> {"ok":true}
 #
+# Waking phones whose app is closed: a device registers its push address (a Firebase token of
+# Spidergram's own project) with the boxes it reads, and whoever has just posted a message that only
+# exists here asks for the others to be woken. The wake-up is empty and goes through the push relay
+# (relay/worker.js), which holds the Firebase key; the phone then polls its boxes.
+#
+#   POST {"op":"reg","boxes":[k,...],"devs":[hex,...],"token":t}   -> {"ok":true}
+#   POST {"op":"wake","k":b64,"dev":hex}                           -> {"woken":n}
+#
 # Attachments: an encrypted file (SpiderFile container) is cut into chunks of at most 2 MiB and kept
 # in a private Object Storage bucket for 14 days (bucket lifecycle rule; the bucket is capped at 1 GB).
 # The object id is 16 random bytes chosen by the sender and known only to the chat (it travels inside
@@ -20,12 +28,14 @@
 #   POST ?op=get&o=<32 hex>&n=<chunk>                         -> raw bytes     (404 = gone)
 
 import base64
+import datetime
 import hashlib
 import json
 import os
 import re
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import ydb
 import ydb.iam
@@ -39,6 +49,13 @@ BUCKET = os.environ.get("MEDIA_BUCKET", "spidergram-media-k7q2x9")
 CHUNK_MAX = 2 * 1024 * 1024
 MAX_CHUNKS = 1024         # 2 GB per file at most
 _OBJECT = re.compile(r"^[0-9a-f]{32}$")
+
+PUSH_RELAY = os.environ.get("PUSH_RELAY", "https://spidergram-push.spidergram.workers.dev/p/")
+SUB_TTL = "P30D"          # a phone registers again every few days
+MAX_WAKE = 50             # phones per wake-up
+WAKE_GAP = 5              # seconds between two wake-ups of one phone
+_DEV = re.compile(r"^[0-9a-f]{16}$")
+_TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{20,512}$")
 
 _pool = None
 _schema_ready = False
@@ -67,6 +84,10 @@ def _ensure_schema(pool):
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS items (box String NOT NULL, seq Uint64 NOT NULL, ts Timestamp, d String, "
         "PRIMARY KEY (box, seq)) WITH (TTL = Interval(\"%s\") ON ts)" % ITEM_TTL
+    )
+    pool.execute_with_retries(
+        "CREATE TABLE IF NOT EXISTS subs (box String NOT NULL, dev String NOT NULL, token String, ts Timestamp, "
+        "woke Timestamp, PRIMARY KEY (box, dev)) WITH (TTL = Interval(\"%s\") ON ts)" % SUB_TTL
     )
     try:
         # Messages that went through the mailbox only live here as long as their keys (90 days).
@@ -172,6 +193,97 @@ def _poll(pool, req):
     return 200, {"boxes": out, "more": more}
 
 
+REG = """
+DECLARE $rows AS List<Struct<box: String, dev: String, token: String>>;
+UPSERT INTO subs (box, dev, token, ts)
+SELECT box, dev, token, CurrentUtcTimestamp() AS ts FROM AS_TABLE($rows);
+"""
+
+SUBS = """
+DECLARE $box AS String;
+DECLARE $dev AS String;
+DECLARE $gap AS Interval;
+SELECT dev, token FROM subs
+WHERE box = $box AND dev != $dev AND (woke IS NULL OR woke < CurrentUtcTimestamp() - $gap)
+LIMIT %d;
+""" % MAX_WAKE
+
+WOKE = """
+DECLARE $rows AS List<Struct<box: String, dev: String>>;
+UPSERT INTO subs (box, dev, woke)
+SELECT box, dev, CurrentUtcTimestamp() AS woke FROM AS_TABLE($rows);
+"""
+
+GONE = """
+DECLARE $rows AS List<Struct<box: String, dev: String>>;
+DELETE FROM subs ON SELECT box, dev FROM AS_TABLE($rows);
+"""
+
+SUB_TYPE = ydb.StructType().add_member("box", ydb.PrimitiveType.String).add_member("dev", ydb.PrimitiveType.String)
+REG_TYPE = (
+    ydb.StructType()
+    .add_member("box", ydb.PrimitiveType.String)
+    .add_member("dev", ydb.PrimitiveType.String)
+    .add_member("token", ydb.PrimitiveType.String)
+)
+
+
+def _reg(pool, req):
+    keys = req.get("boxes") or []
+    devs = req.get("devs") or []
+    token = req.get("token") or ""
+    if not keys or len(keys) != len(devs) or len(keys) > 32 or not _TOKEN.match(token):
+        return 400, {"error": "reg"}
+    rows = []
+    for k, dev in zip(keys, devs):
+        if not _DEV.match(dev):
+            return 400, {"error": "dev"}
+        rows.append({"box": _box(k), "dev": dev.encode("ascii"), "token": token.encode("ascii")})
+    pool.execute_with_retries(REG, {"$rows": (rows, ydb.ListType(REG_TYPE))})
+    return 200, {"ok": True}
+
+
+def _push(token):
+    """True = woken, False = this address is gone for good, None = did not work this time."""
+    req = urllib.request.Request(
+        PUSH_RELAY + token, data=b"", method="POST", headers={"TTL": "86400", "User-Agent": "spidergram-relay"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return True if r.status in (200, 201) else None
+    except urllib.error.HTTPError as e:
+        if e.code == 410:
+            return False
+        print("relay wake: http %d" % e.code)
+    except Exception as e:
+        print("relay wake: %r" % (e,))
+    return None
+
+
+def _wake(pool, req):
+    box = _box(req["k"])
+    dev = req.get("dev") or ""
+    if not _DEV.match(dev):
+        return 400, {"error": "dev"}
+    rs = pool.execute_with_retries(SUBS, {
+        "$box": (box, ydb.PrimitiveType.String),
+        "$dev": (dev.encode("ascii"), ydb.PrimitiveType.String),
+        "$gap": (datetime.timedelta(seconds=WAKE_GAP), ydb.PrimitiveType.Interval),
+    })
+    subs = [(row.dev, row.token.decode("ascii")) for row in rs[0].rows if row.token]
+    if not subs:
+        return 200, {"woken": 0}
+    with ThreadPoolExecutor(max_workers=min(16, len(subs))) as ex:
+        results = list(ex.map(_push, [t for _, t in subs]))
+    woken = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok]
+    gone = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok is False]
+    if woken:
+        pool.execute_with_retries(WOKE, {"$rows": (woken, ydb.ListType(SUB_TYPE))})
+    if gone:
+        pool.execute_with_retries(GONE, {"$rows": (gone, ydb.ListType(SUB_TYPE))})
+    return 200, {"woken": len(woken)}
+
+
 def _reply(code, obj):
     return {
         "statusCode": code,
@@ -246,11 +358,12 @@ def handler(event, context):
         op = req.get("op")
         if op == "ping":
             return _reply(200, {"ok": True})
-        if op not in ("send", "poll"):
+        ops = {"send": _send, "poll": _poll, "reg": _reg, "wake": _wake}
+        if op not in ops:
             return _reply(400, {"error": "op"})
         pool = _get_pool()
         _ensure_schema(pool)
-        code, obj = _send(pool, req) if op == "send" else _poll(pool, req)
+        code, obj = ops[op](pool, req)
         return _reply(code, obj)
     except (ValueError, KeyError, TypeError) as e:
         return _reply(400, {"error": "bad request"})

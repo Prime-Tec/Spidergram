@@ -36,6 +36,8 @@ final class SpiderRelayCodec {
     static final byte TYPE_CONTROL = 2;
     /** The sender deletes messages that only exist here: the envelope is their wire ids in a row. */
     static final byte TYPE_DELETE = 3;
+    /** This device has fetched messages that only exist here: the envelope is their wire ids in a row. */
+    static final byte TYPE_ACK = 4;
 
     /** The message never goes to Telegram: this item is its only copy, keep it. */
     static final int FLAG_RELAY_ONLY = 1;
@@ -54,6 +56,7 @@ final class SpiderRelayCodec {
     static final int MAX_ENVELOPE = 15 * 1024;
     private static final byte[] SIG_LABEL = "spidergram/relay/1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] BOX_LABEL = "spidergram/relay-box/1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] DEVICE_LABEL = "spidergram/relay-device/1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] KEY_LABEL = "spidergram/1/relay".getBytes(StandardCharsets.US_ASCII);
 
     private SpiderRelayCodec() {
@@ -90,6 +93,12 @@ final class SpiderRelayCodec {
     /** The name the server files the mailbox under (it computes the same from the relay key). */
     static byte[] box(byte[] relayKey) {
         return SpiderControl.sha256(BOX_LABEL, relayKey);
+    }
+
+    /** The name a device registers its push address under in one mailbox (different in every box). */
+    static String deviceName(long deviceId, byte[] relayKey) {
+        byte[] h = SpiderControl.sha256(DEVICE_LABEL, ByteBuffer.allocate(8).putLong(deviceId).array(), box(relayKey));
+        return SpiderControl.toHex(SpiderCodec.slice(h, 0, 8));
     }
 
     static byte[] seal(Item item, byte[] relayKey, byte[] ed25519Private) {
@@ -197,7 +206,7 @@ final class SpiderRelayCodec {
         if (length <= 0 || length > MAX_ENVELOPE || raw.length != b.position() + length + SIG_BYTES) {
             return null;
         }
-        if (item.type != TYPE_MESSAGE && item.type != TYPE_CONTROL && item.type != TYPE_DELETE) {
+        if (item.type < TYPE_MESSAGE || item.type > TYPE_ACK) {
             return null;
         }
         item.envelope = new byte[length];
