@@ -22,6 +22,7 @@ MAX_ITEM = 16 * 1024      # bytes of one item (a text message is at most ~7 KB)
 MAX_BOXES = 8             # boxes per poll
 MAX_ITEMS = 100           # items per poll answer
 KEY_BYTES = 32
+ITEM_TTL = "P90D"         # = SpiderKeys.KEEP_SECONDS: older messages cannot be decrypted anyway
 
 _pool = None
 _schema_ready = False
@@ -49,8 +50,13 @@ def _ensure_schema(pool):
     )
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS items (box String NOT NULL, seq Uint64 NOT NULL, ts Timestamp, d String, "
-        "PRIMARY KEY (box, seq)) WITH (TTL = Interval(\"P30D\") ON ts)"
+        "PRIMARY KEY (box, seq)) WITH (TTL = Interval(\"%s\") ON ts)" % ITEM_TTL
     )
+    try:
+        # Messages that went through the mailbox only live here as long as their keys (90 days).
+        pool.execute_with_retries("ALTER TABLE items SET (TTL = Interval(\"%s\") ON ts)" % ITEM_TTL)
+    except Exception as e:
+        print("relay: ttl not changed: %r" % (e,))
     _schema_ready = True
 
 

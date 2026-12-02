@@ -1021,12 +1021,7 @@ public class ChatMessageTransitionParams {
             boolean drawClock = false;
             boolean drawError = false;
 
-            if (org.telegram.messenger.spidergram.SpidergramUi.deliveredByRelay(cell.currentMessageObject)) {
-                // Spidergram: Telegram still has it queued, the backup channel delivered it.
-                drawCheck2 = true;
-                drawClock = false;
-                drawError = false;
-            } else if (cell.currentMessageObject.isSending() || cell.currentMessageObject.isEditing()) {
+            if (cell.currentMessageObject.isSending() || cell.currentMessageObject.isEditing()) {
                 drawCheck2 = false;
                 drawClock = true;
                 drawError = false;

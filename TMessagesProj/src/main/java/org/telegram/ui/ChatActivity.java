@@ -26746,7 +26746,8 @@ public class ChatActivity extends BaseFragment implements
                 }
 
                 if (placeToPaste == -1) {
-                    if (!obj.scheduled && obj.messageOwner.id < 0 || obj.isQuickReply() || messages.isEmpty()) {
+                    // Spidergram: a message from the backup channel has a local id but goes where its time puts it.
+                    if (!obj.scheduled && obj.messageOwner.id < 0 && !org.telegram.messenger.spidergram.SpiderRelay.placeByDate(obj) || obj.isQuickReply() || messages.isEmpty()) {
                         placeToPaste = 0;
                     } else {
                         final int size = messages.size();

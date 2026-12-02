@@ -81,9 +81,12 @@ public final class SpiderMarks {
         }
     }
 
-    /** True if this message of this chat arrived encrypted on this device. */
+    /**
+     * True if this message of this chat arrived encrypted on this device. Negative ids are local
+     * messages that went through the backup channel only (see SpiderRelay).
+     */
     public static boolean isEncrypted(long dialogId, int messageId) {
-        if (messageId <= 0) {
+        if (messageId == 0) {
             return false;
         }
         synchronized (lock) {
@@ -93,9 +96,9 @@ public final class SpiderMarks {
         }
     }
 
-    /** Called when a message (with its server id) was decrypted. */
+    /** Called when a message (with its server id, or a local one from the backup channel) was decrypted. */
     static void mark(long dialogId, int messageId) {
-        if (messageId <= 0 || dialogId == 0) {
+        if (messageId == 0 || dialogId == 0) {
             return;
         }
         synchronized (lock) {

@@ -18,8 +18,10 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 
 import java.io.ByteArrayOutputStream;
@@ -44,32 +46,53 @@ import java.util.concurrent.ConcurrentHashMap;
  * The backup channel ("запасной канал"): encrypted messages also go through a small mailbox server
  * of our own in Russia (Yandex Cloud), so a chat keeps working when Telegram itself is blocked.
  *
- * Sending: every encrypted text message and every key-exchange message is posted to the mailbox of
- * its group key, signed by this device, at the moment it is handed to Telegram. Telegram keeps the
- * message in its own queue (with the same ciphertext, see {@link #reuse}) and delivers it when it
- * can, so the chat's history on Telegram stays complete.
+ * Sending. While Telegram is connected, an encrypted text message goes to Telegram as usual and a
+ * copy goes to the mailbox, for the members who cannot reach Telegram right now. While Telegram is
+ * not connected, the message goes ONLY to the mailbox ({@link #sendInstead}) and never to Telegram:
+ * it keeps its local id and is marked sent once the mailbox has it. A message that was already in
+ * Telegram's queue when the connection dropped is taken out of it the same way ({@link #reroute}),
+ * so nothing arrives hours later with a late time. Replies to such messages go the same way, since
+ * Telegram has no id to point at.
  *
- * Receiving: while the app is open and Telegram cannot connect, the mailboxes of the chats are
- * polled every few seconds (every 20 seconds while Telegram works and an encrypted chat is open).
- * A message from the mailbox is shown at once as a local message ("ghost") in its chat and topic;
- * when its Telegram copy arrives (same wire text), the ghost is removed and the real one stays.
+ * Receiving. The mailboxes are polled while the app is open (often while an encrypted chat is open).
+ * A message from the mailbox becomes a local message in its chat and topic, placed by its time.
+ * One that also went to Telegram is replaced by its Telegram copy when that arrives; one that went
+ * only through the mailbox stays as it is.
  */
 public final class SpiderRelay {
 
     static final String URL = "https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p";
 
-    private static final long FAST_MS = 3_000;
-    private static final long SLOW_MS = 20_000;
+    /** Polling: an encrypted chat is open and Telegram is down, or people are writing right now. */
+    private static final long OPEN_FAST_MS = 3_000;
+    /** Polling: an encrypted chat is open, Telegram works. */
+    private static final long OPEN_MS = 6_000;
+    /** Polling: the app is open on some other screen. */
+    private static final long IDLE_MS = 30_000;
+    /** Seconds after mailbox traffic in which the chat counts as a running conversation. */
+    private static final long ACTIVE_SECONDS = 90;
+    /** No two polls closer than this, however often something wakes the poller. */
+    private static final long MIN_GAP_MS = 1_500;
     private static final long RETRY_MS = 10_000;
+    /** A message Telegram has held this long while it is not connected goes through the mailbox only. */
+    private static final long REROUTE_AFTER = 8;
+    /** A mailbox copy of a message that also went to Telegram waits this long for the Telegram copy. */
+    private static final long TELEGRAM_GRACE = 8;
+    /** Such copies older than this are not shown while Telegram works (Telegram has them). */
+    private static final long FRESH = 10 * 60;
+    /** The previous key's mailbox is read on every n-th poll only. */
+    private static final int OLD_BOX_EVERY = 5;
     private static final int KEYS_PER_CHAT = 2;
     private static final int MAX_BOXES = 8;
     private static final int MAX_SEEN = 4000;
-    private static final int MAX_HANDLED = 2000;
+    private static final int MAX_HANDLED = 4000;
+    private static final int MAX_LOCALS = 5000;
+    private static final int MAX_REDIRECTS = 2000;
     private static final int MAX_SEALED = 100;
-    private static final int MAX_OUTBOX = 200;
+    private static final int MAX_OUTBOX = 300;
     private static final long SEALED_TTL = 3L * 24 * 3600;
+    private static final long TAKEN_TTL = 3L * 24 * 3600;
     private static final long OUTBOX_TTL = 2L * 24 * 3600;
-    private static final long GHOST_TTL = 30L * 24 * 3600;
     private static final String FILE = "spidergram_relay.json";
 
     private static final DispatchQueue queue = new DispatchQueue("spiderRelay");
@@ -77,21 +100,42 @@ public final class SpiderRelay {
     private static boolean loaded;
     private static boolean saveQueued;
     private static boolean observing;
+    private static volatile long lastActivity;
+    private static long lastPollMs;
+    private static int pollCount;
 
     /** Mailbox cursors: box (hex) -> last item read. */
     private static final HashMap<String, Long> cursors = new HashMap<>();
     /** Posts waiting for the server. */
     private static final ArrayList<Pending> outbox = new ArrayList<>();
-    /** What this device sealed for Telegram, by random_id, until its Telegram copy is seen. */
+    /** Our messages that went to Telegram (and the mailbox), by random_id, until Telegram has them. */
     private static final ConcurrentHashMap<Long, Sealed> sealed = new ConcurrentHashMap<>();
-    /** Wire ids of messages that came from Telegram (newest last). */
-    private static final LinkedHashMap<String, Boolean> seen = lru(MAX_SEEN);
+    /** Our messages that go only through the mailbox, by random_id, until they are marked sent. */
+    private static final ConcurrentHashMap<Long, Taken> taken = new ConcurrentHashMap<>();
+    /** Wire id -> Telegram message id of encrypted messages seen from Telegram (newest last). */
+    private static final LinkedHashMap<String, Integer> seen = lru(MAX_SEEN);
     /** Wire ids of mailbox items already acted on. */
     private static final LinkedHashMap<String, Boolean> handled = lru(MAX_HANDLED);
-    /** Messages shown from the mailbox, by wire id. */
-    private static final ConcurrentHashMap<String, Ghost> ghosts = new ConcurrentHashMap<>();
-    /** "dialogId:messageId" of the ghosts, for the chat's drawing code. */
-    private static final ConcurrentHashMap<String, Boolean> ghostIds = new ConcurrentHashMap<>();
+    /** Messages this device knows only through the mailbox (shown copies and our own), by wire id. */
+    private static final LinkedHashMap<String, Local> locals = new LinkedHashMap<String, Local>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Local> eldest) {
+            if (size() > MAX_LOCALS) {
+                Local l = eldest.getValue();
+                localWire.remove(l.dialogId + ":" + l.msgId);
+                return true;
+            }
+            return false;
+        }
+    };
+    /** "dialogId:msgId" -> wire id, the reverse of {@link #locals}. */
+    private static final HashMap<String, String> localWire = new HashMap<>();
+    /** "dialogId:localId" -> Telegram id: a shown copy that was replaced by its Telegram copy. */
+    private static final LinkedHashMap<String, Integer> redirects = lru(MAX_REDIRECTS);
+    /** Mailbox copies waiting a moment for their Telegram copy (not saved). */
+    private static final ArrayList<Deferred> deferred = new ArrayList<>();
+    /** Late Telegram copies removed in this session, "account:dialogId:msgId" -> time (not saved). */
+    private static final HashMap<String, Long> hidden = new HashMap<>();
 
     private static final Runnable tick = SpiderRelay::tick;
     private static final Runnable flush = () -> {
@@ -119,40 +163,102 @@ public final class SpiderRelay {
         }
     }
 
+    /** One of our messages on its way to Telegram, with a copy in the mailbox. */
     private static final class Sealed {
+        final int account;
+        final long dialogId;
         final int keyId;
         final String wire;
         final long time;
+        final long topicId;
+        final int replyTo;
         volatile boolean delivered;
+        /** Telegram never got it: it went through the mailbox only (see {@link #reroute}). */
+        volatile boolean rerouted;
 
-        Sealed(int keyId, String wire, long time, boolean delivered) {
+        Sealed(int account, long dialogId, int keyId, String wire, long time, long topicId, int replyTo) {
+            this.account = account;
+            this.dialogId = dialogId;
             this.keyId = keyId;
             this.wire = wire;
             this.time = time;
-            this.delivered = delivered;
+            this.topicId = topicId;
+            this.replyTo = replyTo;
         }
     }
 
-    private static final class Ghost {
+    /** One of our messages that goes through the mailbox only. */
+    private static final class Taken {
         final int account;
         final long dialogId;
-        final int messageId;
-        final long topicId;
+        final int msgId;
+        final int keyId;
+        final String wire;
+        /** The message's own time (shown the same on every phone). */
         final long time;
+        final long topicId;
+        final int replyTo;
+        /** Hex wire id of the message it answers, if that one has no Telegram id. */
+        final String replyWire;
+        volatile boolean posted;
+        volatile boolean delivered;
 
-        Ghost(int account, long dialogId, int messageId, long topicId, long time) {
+        Taken(int account, long dialogId, int msgId, int keyId, String wire, long time, long topicId, int replyTo, String replyWire) {
             this.account = account;
             this.dialogId = dialogId;
-            this.messageId = messageId;
-            this.topicId = topicId;
+            this.msgId = msgId;
+            this.keyId = keyId;
+            this.wire = wire;
             this.time = time;
+            this.topicId = topicId;
+            this.replyTo = replyTo;
+            this.replyWire = replyWire;
+        }
+
+        Taken withMessageId(int id) {
+            Taken t = new Taken(account, dialogId, id, keyId, wire, time, topicId, replyTo, replyWire);
+            t.posted = posted;
+            t.delivered = delivered;
+            return t;
         }
     }
 
-    private static <K> LinkedHashMap<K, Boolean> lru(final int max) {
-        return new LinkedHashMap<K, Boolean>(64, 0.75f, false) {
+    /** A message known on this device only through the mailbox. */
+    private static final class Local {
+        final int account;
+        final long dialogId;
+        final int msgId;
+        /** It never goes to Telegram: there will be no Telegram copy to replace it. */
+        final boolean relayOnly;
+        final long topicId;
+
+        Local(int account, long dialogId, int msgId, boolean relayOnly, long topicId) {
+            this.account = account;
+            this.dialogId = dialogId;
+            this.msgId = msgId;
+            this.relayOnly = relayOnly;
+            this.topicId = topicId;
+        }
+    }
+
+    private static final class Deferred {
+        final long dialogId;
+        final byte[] relayKey;
+        final byte[] raw;
+        final long due;
+
+        Deferred(long dialogId, byte[] relayKey, byte[] raw, long due) {
+            this.dialogId = dialogId;
+            this.relayKey = relayKey;
+            this.raw = raw;
+            this.due = due;
+        }
+    }
+
+    private static <K, V> LinkedHashMap<K, V> lru(final int max) {
+        return new LinkedHashMap<K, V>(64, 0.75f, false) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<K, Boolean> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
                 return size() > max;
             }
         };
@@ -191,13 +297,18 @@ public final class SpiderRelay {
             tickInternal();
         } catch (Throwable e) {
             FileLog.e(e);
-            schedule(SLOW_MS);
+            schedule(IDLE_MS);
         }
     }
 
     private static void tickInternal() {
         ensureLoaded();
         flushOutbox();
+        boolean down = telegramDown();
+        if (down) {
+            reroute();
+        }
+        processDeferred(down);
         if (ApplicationLoader.mainInterfacePaused) {
             return; // onAppResumed starts again
         }
@@ -205,18 +316,26 @@ public final class SpiderRelay {
         if (dialogs.isEmpty()) {
             return;
         }
-        boolean down = telegramDown();
-        boolean chatOpen = SpiderKeys.hasKeys(SpidergramUi.openDialogId());
-        if (!down && !chatOpen) {
-            return; // idle; an opened chat or a lost connection wakes it
+        long open = SpidergramUi.openDialogId();
+        boolean chatOpen = open != 0 && SpiderKeys.hasKeys(open);
+        boolean active = SpiderKeys.now() - lastActivity < ACTIVE_SECONDS;
+        long next = chatOpen ? (down || active ? OPEN_FAST_MS : OPEN_MS) : IDLE_MS;
+        if (!deferred.isEmpty()) {
+            next = Math.min(next, 2_000);
+        }
+        long sinceLast = System.currentTimeMillis() - lastPollMs;
+        if (sinceLast < MIN_GAP_MS) {
+            schedule(MIN_GAP_MS - sinceLast);
+            return;
         }
         boolean more = false;
         try {
-            more = poll(dialogs);
+            lastPollMs = System.currentTimeMillis();
+            more = poll(dialogs, pollCount++ % OLD_BOX_EVERY == 0);
         } catch (Throwable e) {
             FileLog.e(e);
         }
-        schedule(more ? 200 : down ? FAST_MS : SLOW_MS);
+        schedule(more ? 200 : next);
     }
 
     /** True if no account can reach Telegram right now. */
@@ -226,13 +345,21 @@ public final class SpiderRelay {
             if (!UserConfig.getInstance(a).isClientActivated()) {
                 continue;
             }
-            int state = ConnectionsManager.getInstance(a).getConnectionState();
-            if (state == ConnectionsManager.ConnectionStateConnected || state == ConnectionsManager.ConnectionStateUpdating) {
+            if (!telegramDown(a)) {
                 return false;
             }
             any = true;
         }
         return any;
+    }
+
+    private static boolean telegramDown(int account) {
+        int state = ConnectionsManager.getInstance(account).getConnectionState();
+        return state != ConnectionsManager.ConnectionStateConnected && state != ConnectionsManager.ConnectionStateUpdating;
+    }
+
+    private static void noteActivity() {
+        lastActivity = SpiderKeys.now();
     }
 
     // ---- sending ----------------------------------------------------------------------------------
@@ -247,6 +374,10 @@ public final class SpiderRelay {
         }
         try {
             ensureLoaded();
+            Taken t = taken.get(randomId);
+            if (t != null) {
+                return t.wire;
+            }
             Sealed s = sealed.get(randomId);
             return s != null && s.keyId == key.keyId ? s.wire : null;
         } catch (Throwable e) {
@@ -255,8 +386,75 @@ public final class SpiderRelay {
         }
     }
 
+    /**
+     * SendMessagesHelper, right before a message is handed to Telegram: true if the mailbox takes
+     * it instead (Telegram is not connected, or it answers a message Telegram has no id for).
+     * The message then stays in "sending" until the mailbox has it, and never reaches Telegram.
+     */
+    public static boolean sendInstead(int account, TLObject req, MessageObject msgObj, boolean scheduled) {
+        try {
+            if (!(req instanceof TLRPC.TL_messages_sendMessage) || scheduled || msgObj == null || msgObj.messageOwner == null) {
+                return false;
+            }
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) req;
+            TLRPC.Message m = msgObj.messageOwner;
+            if (m.id >= 0 || r.random_id == 0 || r.schedule_date != 0 || r.quick_reply_shortcut != null) {
+                return false;
+            }
+            ensureLoaded();
+            Taken t = taken.get(r.random_id);
+            if (t == null) {
+                int replyTo = Spidergram.replyToId(r.reply_to);
+                if (replyTo >= 0 && !telegramDown(account)) {
+                    return false; // Telegram is here: it sends, with a copy to the mailbox (see onSealed)
+                }
+                Spidergram.RelayDraft draft = Spidergram.draftForRelay(account, r);
+                if (draft == null) {
+                    return false; // not encrypted here, or not something the mailbox can carry
+                }
+                SpiderAuto.Self self = SpiderAuto.self(draft.dialogId);
+                if (self == null || self.account != account) {
+                    return false;
+                }
+                String replyWire = null;
+                if (replyTo < 0) {
+                    replyWire = wireOfLocal(draft.dialogId, replyTo);
+                    replyTo = 0;
+                }
+                long date = m.date > 0 ? m.date : SpiderKeys.now();
+                t = new Taken(account, draft.dialogId, m.id, draft.key.keyId, draft.wire, date, draft.topicId, replyTo, replyWire);
+                taken.put(r.random_id, t);
+            } else if (t.msgId != m.id) {
+                t = t.withMessageId(m.id);
+                taken.put(r.random_id, t);
+            }
+            SpiderMarks.mark(t.dialogId, t.msgId);
+            remember(t.wire, new Local(account, t.dialogId, t.msgId, true, t.topicId));
+            noteActivity();
+            if (t.delivered) {
+                final Taken done = t;
+                AndroidUtilities.runOnUIThread(() -> finishTaken(done));
+            } else if (!t.posted) {
+                SpiderKeys.Key key = SpiderKeys.byId(t.keyId);
+                if (key == null) {
+                    final Taken failed = t;
+                    AndroidUtilities.runOnUIThread(() -> SendMessagesHelper.getInstance(failed.account).spiderSendFailed(failed.msgId));
+                } else {
+                    t.posted = true;
+                    post(t.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                            t.topicId, t.replyTo, t.replyWire == null ? null : fromHex(t.replyWire), t.wire, r.random_id, t.time);
+                }
+            }
+            scheduleSave();
+            return true;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false; // whatever went wrong here, Telegram still gets the message
+        }
+    }
+
     /** Spidergram.wireSendMessage: an encrypted text message is being handed to Telegram. */
-    static void onSealed(long dialogId, SpiderKeys.Key key, long randomId, long topicId, int replyTo, String wire) {
+    static void onSealed(int account, long dialogId, SpiderKeys.Key key, long randomId, long topicId, int replyTo, String wire) {
         if (randomId == 0 || key == null || wire == null) {
             return;
         }
@@ -266,9 +464,10 @@ public final class SpiderRelay {
             if (previous != null && previous.wire.equals(wire)) {
                 return; // the same message serialized again: posted already
             }
-            sealed.put(randomId, new Sealed(key.keyId, wire, SpiderKeys.now(), false));
+            sealed.put(randomId, new Sealed(account, dialogId, key.keyId, wire, SpiderKeys.now(), topicId, replyTo));
+            noteActivity();
             scheduleSave();
-            post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, topicId, replyTo, wire, randomId);
+            post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, 0, topicId, replyTo, null, wire, randomId, SpiderKeys.now());
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -282,13 +481,13 @@ public final class SpiderRelay {
                 return; // nothing to address it with: the first key always comes through Telegram
             }
             // Into the mailboxes of the newest keys: a device that lacks the newest one reads an older one.
-            post(dialogId, keys.subList(0, Math.min(KEYS_PER_CHAT, keys.size())), SpiderRelayCodec.TYPE_CONTROL, 0, 0, wire, 0);
+            post(dialogId, keys.subList(0, Math.min(KEYS_PER_CHAT, keys.size())), SpiderRelayCodec.TYPE_CONTROL, 0, 0, 0, null, wire, 0, SpiderKeys.now());
         } catch (Throwable e) {
             FileLog.e(e);
         }
     }
 
-    private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, long topicId, int replyTo, String wire, long randomId) {
+    private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, String wire, long randomId, long date) {
         SpiderAuto.Self self = SpiderAuto.self(dialogId);
         byte[] envelope = SpiderCodec.unwrapBytes(wire);
         if (self == null || envelope == null || envelope.length > SpiderRelayCodec.MAX_ENVELOPE) {
@@ -296,11 +495,13 @@ public final class SpiderRelay {
         }
         SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
         item.type = type;
+        item.flags = flags;
         item.userId = self.uid;
         item.deviceId = self.identity.bundle.deviceId;
-        item.date = SpiderKeys.now();
+        item.date = date;
         item.topicId = topicId;
         item.replyTo = replyTo;
+        item.replyWire = replyWire;
         item.envelope = envelope;
         final ArrayList<Pending> posts = new ArrayList<>();
         for (SpiderKeys.Key key : keys) {
@@ -313,7 +514,7 @@ public final class SpiderRelay {
             synchronized (lock) {
                 outbox.addAll(posts);
                 while (outbox.size() > MAX_OUTBOX) {
-                    outbox.remove(0);
+                    dropPending(outbox.remove(0));
                 }
             }
             scheduleSave();
@@ -323,19 +524,24 @@ public final class SpiderRelay {
 
     private static void flushOutbox() {
         ArrayList<Pending> todo;
+        ArrayList<Pending> expired = new ArrayList<>();
         synchronized (lock) {
             long cutoff = SpiderKeys.now() - OUTBOX_TTL;
             for (Iterator<Pending> it = outbox.iterator(); it.hasNext(); ) {
-                if (it.next().added < cutoff) {
+                Pending p = it.next();
+                if (p.added < cutoff) {
                     it.remove();
+                    expired.add(p);
                 }
             }
             todo = new ArrayList<>(outbox);
         }
+        for (Pending p : expired) {
+            dropPending(p);
+        }
         if (todo.isEmpty()) {
             return;
         }
-        boolean delivered = false;
         for (Pending p : todo) {
             JSONObject answer;
             try {
@@ -358,30 +564,109 @@ public final class SpiderRelay {
             }
             if (p.randomId != 0) {
                 Sealed s = sealed.get(p.randomId);
-                if (s != null && !s.delivered) {
+                if (s != null) {
                     s.delivered = true;
-                    delivered = true;
+                }
+                final Taken t = taken.get(p.randomId);
+                if (t != null && !t.delivered) {
+                    t.delivered = true;
+                    AndroidUtilities.runOnUIThread(() -> finishTaken(t));
                 }
             }
             scheduleSave();
         }
-        if (delivered) {
-            AndroidUtilities.runOnUIThread(SpidergramUi::redrawOpenChat);
+    }
+
+    /** A post the server never took: a message that had no other way out fails visibly. */
+    private static void dropPending(Pending p) {
+        if (p.randomId == 0) {
+            return;
+        }
+        final Taken t = taken.get(p.randomId);
+        if (t == null || t.delivered) {
+            return;
+        }
+        t.posted = false; // a retry from the chat posts it again
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                SendMessagesHelper.getInstance(t.account).spiderSendFailed(t.msgId);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    /** UI thread: the mailbox has one of our mailbox-only messages, so it is sent. */
+    private static void finishTaken(Taken t) {
+        try {
+            // If Telegram is not sending it right now (e.g. after a restart, before its retry), the
+            // retry comes back to sendInstead, which finds it delivered and finishes it then.
+            SendMessagesHelper.getInstance(t.account).spiderSentElsewhere(t.msgId);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    /**
+     * Telegram is not connected: our messages it still holds although the mailbox delivered them
+     * are taken out of its queue and count as sent, so they never arrive late through Telegram.
+     */
+    private static void reroute() {
+        if (sealed.isEmpty()) {
+            return;
+        }
+        long now = SpiderKeys.now();
+        for (Map.Entry<Long, Sealed> e : sealed.entrySet()) {
+            final Sealed s = e.getValue();
+            final long randomId = e.getKey();
+            if (!s.delivered || s.rerouted || now - s.time < REROUTE_AFTER || !telegramDown(s.account)) {
+                continue;
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                try {
+                    if (s.rerouted || !sealed.containsKey(randomId)) {
+                        return;
+                    }
+                    int mid = SendMessagesHelper.getInstance(s.account).spiderReroute(randomId);
+                    if (mid == 0) {
+                        sealed.remove(randomId); // Telegram has sent it already, or it is not being sent
+                        scheduleSave();
+                        return;
+                    }
+                    s.rerouted = true;
+                    SpiderMarks.mark(s.dialogId, mid);
+                    remember(s.wire, new Local(s.account, s.dialogId, mid, true, s.topicId));
+                    scheduleSave();
+                    // Tell the mailbox it is the only copy (the same ciphertext: whoever has it skips it).
+                    SpiderKeys.Key key = SpiderKeys.byId(s.keyId);
+                    if (key != null) {
+                        post(s.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                                s.topicId, s.replyTo, null, s.wire, 0, s.time);
+                    }
+                } catch (Throwable ex) {
+                    FileLog.e(ex);
+                }
+            });
         }
     }
 
     // ---- receiving --------------------------------------------------------------------------------
 
     /** Polls the mailboxes of these chats; true if the server has more right away. */
-    private static boolean poll(List<Long> dialogs) throws Exception {
+    private static boolean poll(List<Long> dialogs, boolean withOldKeys) throws Exception {
         ArrayList<Long> boxDialogs = new ArrayList<>();
         ArrayList<byte[]> boxKeys = new ArrayList<>();
+        long now = SpiderKeys.now();
         for (long dialogId : dialogs) {
             if (SpiderAuto.self(dialogId) == null) {
                 continue;
             }
             List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
             for (int i = 0; i < keys.size() && i < KEYS_PER_CHAT; i++) {
+                // The previous key's box gets late writers only: read it now and then, or right after a change.
+                if (i > 0 && !withOldKeys && now - keys.get(0).created > 24 * 3600) {
+                    continue;
+                }
                 boxDialogs.add(dialogId);
                 boxKeys.add(SpiderRelayCodec.relayKey(keys.get(i).secret));
             }
@@ -418,6 +703,7 @@ public final class SpiderRelay {
     private static void onBox(long dialogId, byte[] relayKey, JSONObject box) {
         long last = box.optLong("last");
         long cursor = cursor(relayKey);
+        boolean firstRead = cursor == 0;
         if (cursor > last) {
             cursor = 0; // the box was reset on the server: read it again (known items are skipped)
         }
@@ -429,7 +715,7 @@ public final class SpiderRelay {
             }
             long seq = it.optLong("s");
             try {
-                onItem(dialogId, relayKey, Base64.decode(it.optString("d"), Base64.NO_WRAP));
+                onItem(dialogId, relayKey, Base64.decode(it.optString("d"), Base64.NO_WRAP), firstRead);
             } catch (Throwable e) {
                 FileLog.e(e);
             }
@@ -438,103 +724,186 @@ public final class SpiderRelay {
         setCursor(relayKey, cursor);
     }
 
-    private static void onItem(long dialogId, byte[] relayKey, byte[] raw) {
-        SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
-        if (item == null || isMyUser(item.userId)) {
-            return; // our own posts are in the chat already
+    private static void processDeferred(boolean down) {
+        ArrayList<Deferred> due = new ArrayList<>();
+        synchronized (lock) {
+            if (deferred.isEmpty()) {
+                return;
+            }
+            long now = SpiderKeys.now();
+            for (Iterator<Deferred> it = deferred.iterator(); it.hasNext(); ) {
+                Deferred d = it.next();
+                if (down || d.due <= now) {
+                    it.remove();
+                    due.add(d);
+                }
+            }
         }
+        for (Deferred d : due) {
+            try {
+                onItemNow(d.dialogId, d.relayKey, d.raw, false);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
+    }
+
+    private static void onItem(long dialogId, byte[] relayKey, byte[] raw, boolean firstRead) {
+        SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
+        if (item == null || item.type != SpiderRelayCodec.TYPE_MESSAGE || item.relayOnly() || telegramDown()) {
+            onItemNow(dialogId, relayKey, raw, firstRead);
+            return;
+        }
+        long now = SpiderKeys.now();
+        if (item.date > now - TELEGRAM_GRACE && !firstRead) {
+            // Telegram works and has this one too: give its copy a moment, so nothing flickers.
+            synchronized (lock) {
+                deferred.add(new Deferred(dialogId, relayKey, raw, item.date + TELEGRAM_GRACE));
+            }
+            return;
+        }
+        onItemNow(dialogId, relayKey, raw, firstRead);
+    }
+
+    private static void onItemNow(long dialogId, byte[] relayKey, byte[] raw, boolean firstRead) {
+        SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
         SpiderAuto.Self self = SpiderAuto.self(dialogId);
+        if (item == null || self == null) {
+            return;
+        }
+        boolean mine = isMyUser(item.userId);
+        if (mine && item.userId == self.uid && item.deviceId == self.identity.bundle.deviceId) {
+            return; // posted by this very device
+        }
         SpiderControl.Bundle sender = SpiderAuto.pinned(item.userId, item.deviceId);
-        if (self == null || sender == null || !SpiderRelayCodec.verify(raw, relayKey, sender.ed25519)) {
+        if (sender == null || !SpiderRelayCodec.verify(raw, relayKey, sender.ed25519)) {
             return; // only devices met in the key exchange; anything else waits for Telegram
         }
         String wire = SpiderCodec.wrapBytes(item.envelope);
         String id = SpiderRelayCodec.wireId(wire);
+        boolean relayOnly = item.relayOnly();
         synchronized (lock) {
-            if (seen.containsKey(id) || handled.containsKey(id) || ghosts.containsKey(id)) {
+            if (seen.containsKey(id) || handled.containsKey(id) || locals.containsKey(id)) {
                 return;
             }
-            handled.put(id, true);
         }
-        scheduleSave();
         int kind = SpiderCodec.kind(wire);
         if (item.type == SpiderRelayCodec.TYPE_CONTROL) {
+            markHandled(id);
             if (kind == SpiderCodec.CONTROL) {
                 SpiderAuto.onRelayControl(dialogId, item.userId, wire, item.date);
             }
             return;
         }
         if (kind != SpiderCodec.VERSION) {
+            markHandled(id);
+            return;
+        }
+        long now = SpiderKeys.now();
+        if (!relayOnly && !telegramDown() && (firstRead || item.date < now - FRESH)) {
+            // Also went to Telegram, and Telegram is here: its copy is (or will be) in the history.
+            // Not marked handled: a later copy of it that says "mailbox only" must still get through.
             return;
         }
         Spidergram.Body body = Spidergram.openRelay(dialogId, item.userId, wire);
-        if (body != null) {
-            showGhost(self.account, dialogId, item, body, id);
+        if (body == null) {
+            return; // no key for it yet: the next poll after the key exchange tries again
         }
+        markHandled(id);
+        noteActivity();
+        showLocal(self.account, dialogId, item, body, wire, id, mine, relayOnly);
     }
 
-    /** Shows a message from the mailbox in its chat as a local message. */
-    private static void showGhost(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body, final String id) {
+    private static void markHandled(String id) {
+        synchronized (lock) {
+            handled.put(id, true);
+        }
+        scheduleSave();
+    }
+
+    /** Adds a message from the mailbox to its chat as a local message, placed by its time. */
+    private static void showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
+                                  final String wire, final String id, final boolean mine, final boolean relayOnly) {
+        MessagesController controller = MessagesController.getInstance(account);
+        TLRPC.Chat chat = controller.getChat(-dialogId);
+        boolean forum = ChatObject.isForum(chat);
+        long now = SpiderKeys.now();
+        long topic = forum ? Math.max(1, item.topicId) : 0;
+
+        // What it answers: a Telegram id, or a message known here only through the mailbox.
+        int replyTo = item.replyTo;
+        if (item.replyWire != null) {
+            replyTo = localIdForWire(dialogId, SpiderControl.toHex(item.replyWire));
+        } else if (replyTo < 0) {
+            replyTo = 0; // a local id of another phone means nothing here
+        }
+        if (replyTo == topic) {
+            replyTo = 0;
+        }
+        TLRPC.Message replyMessage = null;
+        if (replyTo != 0) {
+            try {
+                replyMessage = MessagesStorage.getInstance(account).getMessage(dialogId, replyTo);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
+
+        TLRPC.TL_message m = new TLRPC.TL_message();
+        UserConfig config = UserConfig.getInstance(account);
+        m.id = config.getNewMessageId();
+        config.saveConfig(false);
+        m.dialog_id = dialogId;
+        m.peer_id = controller.getPeer(dialogId);
+        m.from_id = new TLRPC.TL_peerUser();
+        m.from_id.user_id = item.userId;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        m.date = (int) Math.max(now - SpiderKeys.KEEP_SECONDS, Math.min(item.date, now));
+        m.message = body.text;
+        m.entities = body.entities;
+        if (!body.entities.isEmpty()) {
+            m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        }
+        m.media = new TLRPC.TL_messageMediaEmpty();
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+        m.out = mine;
+        m.unread = false;
+        m.media_unread = false;
+        m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+        if (topic > 1 || replyTo != 0) {
+            TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
+            if (topic > 1) {
+                header.forum_topic = true;
+                if (replyTo != 0) {
+                    header.reply_to_msg_id = replyTo;
+                    header.reply_to_top_id = (int) topic;
+                    header.flags |= 16 | 2;
+                } else {
+                    header.reply_to_msg_id = (int) topic;
+                    header.flags |= 16;
+                }
+            } else {
+                header.reply_to_msg_id = replyTo;
+                header.flags |= 16;
+            }
+            m.reply_to = header;
+            m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+            if (replyMessage != null && replyTo != 0) {
+                m.replyMessage = replyMessage;
+            }
+        }
+
+        SpiderMarks.mark(dialogId, m.id);
+        remember(wire, new Local(account, dialogId, m.id, relayOnly, topic));
+        scheduleSave();
+
         AndroidUtilities.runOnUIThread(() -> {
             synchronized (lock) {
-                if (seen.containsKey(id)) {
+                if (!locals.containsKey(id)) {
                     return; // the Telegram copy came in the meantime
                 }
             }
             try {
-                MessagesController controller = MessagesController.getInstance(account);
-                TLRPC.Chat chat = controller.getChat(-dialogId);
-                boolean forum = ChatObject.isForum(chat);
-                long now = SpiderKeys.now();
-
-                TLRPC.TL_message m = new TLRPC.TL_message();
-                UserConfig config = UserConfig.getInstance(account);
-                m.id = config.getNewMessageId();
-                config.saveConfig(false);
-                m.dialog_id = dialogId;
-                m.peer_id = controller.getPeer(dialogId);
-                m.from_id = new TLRPC.TL_peerUser();
-                m.from_id.user_id = item.userId;
-                m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
-                m.date = (int) Math.max(now - GHOST_TTL, Math.min(item.date, now));
-                m.message = body.text;
-                m.entities = body.entities;
-                if (!body.entities.isEmpty()) {
-                    m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
-                }
-                m.media = new TLRPC.TL_messageMediaEmpty();
-                m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
-                m.out = false;
-                m.unread = false;
-                m.media_unread = false;
-                m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
-                long topic = forum ? Math.max(1, item.topicId) : 0;
-                int replyTo = item.replyTo == topic ? 0 : item.replyTo;
-                if (topic > 1 || replyTo != 0) {
-                    TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
-                    if (topic > 1) {
-                        header.forum_topic = true;
-                        if (replyTo != 0) {
-                            header.reply_to_msg_id = replyTo;
-                            header.reply_to_top_id = (int) topic;
-                            header.flags |= 16 | 2;
-                        } else {
-                            header.reply_to_msg_id = (int) topic;
-                            header.flags |= 16;
-                        }
-                    } else {
-                        header.reply_to_msg_id = replyTo;
-                        header.flags |= 16;
-                    }
-                    m.reply_to = header;
-                    m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
-                }
-
-                Ghost ghost = new Ghost(account, dialogId, m.id, topic, now);
-                ghosts.put(id, ghost);
-                ghostIds.put(dialogId + ":" + m.id, true);
-                scheduleSave();
-
                 ArrayList<MessageObject> objects = new ArrayList<>();
                 objects.add(new MessageObject(account, m, true, true));
                 controller.updateInterfaceWithMessages(dialogId, objects, 0);
@@ -550,50 +919,120 @@ public final class SpiderRelay {
 
     /**
      * Spidergram.onMessage: an encrypted message came from Telegram (network or local database).
-     * Its mailbox copy is not needed any more, and a ghost of it is removed.
+     * A copy of it shown from the mailbox gives way to it; a late copy of something that went
+     * through the mailbox only is removed again.
      */
-    static void onTelegramCopy(String wire) {
+    static void onTelegramCopy(String wire, long dialogId, int msgId) {
         if (wire == null) {
             return;
         }
         try {
-            onTelegramCopyInternal(wire);
+            onTelegramCopyInternal(wire, dialogId, msgId);
         } catch (Throwable e) {
             FileLog.e(e); // called while a message is being read: never let it fail
         }
     }
 
-    private static void onTelegramCopyInternal(String wire) {
+    private static void onTelegramCopyInternal(String wire, long dialogId, int msgId) {
         ensureLoaded();
         String id = SpiderRelayCodec.wireId(wire);
-        boolean added;
+        boolean changed;
+        Local local;
         synchronized (lock) {
-            added = seen.put(id, true) == null;
+            Integer before = msgId > 0 ? seen.put(id, msgId) : null;
+            changed = msgId > 0 && (before == null || before != msgId);
+            local = locals.get(id);
         }
         if (!sealed.isEmpty()) {
             for (Iterator<Map.Entry<Long, Sealed>> it = sealed.entrySet().iterator(); it.hasNext(); ) {
-                if (it.next().getValue().wire.equals(wire)) {
-                    it.remove(); // our own message reached Telegram
-                    added = true;
+                Sealed s = it.next().getValue();
+                if (!s.wire.equals(wire)) {
+                    continue;
+                }
+                if (!s.rerouted) {
+                    it.remove(); // our message reached Telegram
+                    changed = true;
                 }
             }
         }
-        final Ghost ghost = ghosts.remove(id);
-        if (ghost != null) {
-            ghostIds.remove(ghost.dialogId + ":" + ghost.messageId);
-            AndroidUtilities.runOnUIThread(() -> removeGhost(ghost));
-            added = true;
+        if (local != null && msgId > 0 && local.dialogId == dialogId) {
+            if (local.relayOnly) {
+                // Went through the mailbox only, yet Telegram got it after all (a request that was
+                // already on its way): keep the copy in its place, drop the late one.
+                hide(local.account, dialogId, msgId);
+            } else {
+                synchronized (lock) {
+                    locals.remove(id);
+                    localWire.remove(local.dialogId + ":" + local.msgId);
+                    redirects.put(dialogId + ":" + local.msgId, msgId);
+                }
+                final Local gone = local;
+                AndroidUtilities.runOnUIThread(() -> removeLocal(gone));
+                changed = true;
+            }
         }
-        if (added) {
+        if (changed) {
             scheduleSave();
         }
     }
 
-    private static void removeGhost(Ghost ghost) {
+    private static void removeLocal(Local local) {
         try {
             ArrayList<Integer> ids = new ArrayList<>();
-            ids.add(ghost.messageId);
-            MessagesController.getInstance(ghost.account).deleteMessages(ids, null, null, ghost.dialogId, ghost.topicId > 1 ? (int) ghost.topicId : 0, false, 0, true);
+            ids.add(local.msgId);
+            MessagesController.getInstance(local.account).deleteMessages(ids, null, null, local.dialogId, local.topicId > 1 ? (int) local.topicId : 0, false, 0, true);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** Removes a late Telegram copy from this device (only from the local cache). */
+    private static void hide(final int account, final long dialogId, final int msgId) {
+        String k = account + ":" + dialogId + ":" + msgId;
+        long now = SpiderKeys.now();
+        synchronized (lock) {
+            Long at = hidden.get(k);
+            if (at != null && now - at < 60) {
+                return;
+            }
+            hidden.put(k, now);
+        }
+        // After the message has been stored and shown, so the deletion does not run ahead of it.
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                ArrayList<Integer> ids = new ArrayList<>();
+                ids.add(msgId);
+                MessagesController.getInstance(account).deleteMessages(ids, null, null, dialogId, 0, false, 0, true);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }, 2000);
+    }
+
+    /**
+     * Spidergram.onMessage: a message that answers a copy from the mailbox which has since been
+     * replaced by its Telegram copy now points at the Telegram one.
+     */
+    static void redirectReply(TLRPC.Message message) {
+        if (message.reply_to == null || message.reply_to.reply_to_msg_id >= 0 || message.peer_id == null) {
+            return;
+        }
+        try {
+            ensureLoaded();
+            long dialogId = message.peer_id.channel_id != 0 ? -message.peer_id.channel_id : message.peer_id.chat_id != 0 ? -message.peer_id.chat_id : 0;
+            if (dialogId == 0) {
+                return;
+            }
+            Integer to;
+            synchronized (lock) {
+                if (redirects.isEmpty()) {
+                    return;
+                }
+                to = redirects.get(dialogId + ":" + message.reply_to.reply_to_msg_id);
+            }
+            if (to != null) {
+                message.reply_to.reply_to_msg_id = to;
+            }
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -601,18 +1040,46 @@ public final class SpiderRelay {
 
     // ---- what the chat draws ----------------------------------------------------------------------
 
-    /** A message shown from the mailbox (not yet from Telegram). */
-    public static boolean isGhost(long dialogId, int messageId) {
-        return messageId < 0 && !ghostIds.isEmpty() && ghostIds.containsKey(dialogId + ":" + messageId);
-    }
-
-    /** Our message still waits in Telegram's queue, but the mailbox has delivered it. */
-    public static boolean isRelayed(MessageObject message) {
-        if (message == null || message.messageOwner == null || message.getId() >= 0 || sealed.isEmpty()) {
+    /** Went through the mailbox only (or has not reached Telegram here): the hollow lock. */
+    public static boolean viaRelay(MessageObject message) {
+        if (message == null || message.messageOwner == null || message.getId() >= 0 || message.isSending()) {
             return false;
         }
-        Sealed s = sealed.get(message.messageOwner.random_id);
-        return s != null && s.delivered;
+        return SpiderMarks.isEncrypted(message.getDialogId(), message.getId());
+    }
+
+    /** ChatActivity: a mailbox message that arrives late goes where its time puts it, not to the bottom. */
+    public static boolean placeByDate(MessageObject message) {
+        return viaRelay(message);
+    }
+
+    // ---- local ids and wire ids -------------------------------------------------------------------
+
+    private static void remember(String wire, Local local) {
+        String id = SpiderRelayCodec.wireId(wire);
+        synchronized (lock) {
+            locals.put(id, local);
+            localWire.put(local.dialogId + ":" + local.msgId, id);
+        }
+    }
+
+    /** The wire id of a message this device knows only through the mailbox, or null. */
+    private static String wireOfLocal(long dialogId, int msgId) {
+        synchronized (lock) {
+            return localWire.get(dialogId + ":" + msgId);
+        }
+    }
+
+    /** The id the message with this wire id has here (local or Telegram), or 0. */
+    private static int localIdForWire(long dialogId, String wireId) {
+        synchronized (lock) {
+            Local l = locals.get(wireId);
+            if (l != null && l.dialogId == dialogId) {
+                return l.msgId;
+            }
+            Integer tg = seen.get(wireId);
+            return tg == null ? 0 : tg;
+        }
     }
 
     // ---- server -----------------------------------------------------------------------------------
@@ -666,6 +1133,22 @@ public final class SpiderRelay {
 
     private static String b64(byte[] bytes) {
         return Base64.encodeToString(bytes, Base64.NO_WRAP);
+    }
+
+    static byte[] fromHex(String hex) {
+        if (hex == null || hex.length() % 2 != 0) {
+            return null;
+        }
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            int hi = Character.digit(hex.charAt(2 * i), 16);
+            int lo = Character.digit(hex.charAt(2 * i + 1), 16);
+            if (hi < 0 || lo < 0) {
+                return null;
+            }
+            out[i] = (byte) (hi << 4 | lo);
+        }
+        return out;
     }
 
     private static String boxName(byte[] relayKey) {
@@ -730,25 +1213,54 @@ public final class SpiderRelay {
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject s = a.getJSONObject(i);
                     if (s.optLong("t") > now - SEALED_TTL) {
-                        sealed.put(s.getLong("r"), new Sealed(s.getInt("k"), s.getString("w"), s.optLong("t"), s.optBoolean("d")));
+                        Sealed x = new Sealed(s.optInt("a"), s.optLong("dl"), s.getInt("k"), s.getString("w"), s.optLong("t"), s.optLong("p"), s.optInt("rt"));
+                        x.delivered = s.optBoolean("d");
+                        x.rerouted = s.optBoolean("rr");
+                        sealed.put(s.getLong("r"), x);
                     }
                 }
-                a = o.optJSONArray("ghosts");
+                a = o.optJSONArray("taken");
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    JSONObject s = a.getJSONObject(i);
+                    if (s.optLong("t") > now - TAKEN_TTL) {
+                        Taken x = new Taken(s.getInt("a"), s.getLong("dl"), s.getInt("m"), s.getInt("k"), s.getString("w"), s.optLong("t"),
+                                s.optLong("p"), s.optInt("rt"), s.has("rw") ? s.getString("rw") : null);
+                        x.delivered = s.optBoolean("d");
+                        x.posted = s.optBoolean("po");
+                        taken.put(s.getLong("r"), x);
+                    }
+                }
+                a = o.optJSONArray("locals");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject g = a.getJSONObject(i);
-                    if (g.optLong("t") > now - GHOST_TTL) {
-                        Ghost ghost = new Ghost(g.getInt("a"), g.getLong("d"), g.getInt("m"), g.optLong("p"), g.optLong("t"));
-                        ghosts.put(g.getString("i"), ghost);
-                        ghostIds.put(ghost.dialogId + ":" + ghost.messageId, true);
-                    }
+                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), g.optBoolean("o"), g.optLong("p"));
+                    locals.put(g.getString("i"), l);
+                    localWire.put(l.dialogId + ":" + l.msgId, g.getString("i"));
+                }
+                a = o.optJSONArray("ghosts"); // spider.11: copies that wait for their Telegram copy
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    JSONObject g = a.getJSONObject(i);
+                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), false, g.optLong("p"));
+                    locals.put(g.getString("i"), l);
+                    localWire.put(l.dialogId + ":" + l.msgId, g.getString("i"));
                 }
                 a = o.optJSONArray("seen");
                 for (int i = 0; a != null && i < a.length(); i++) {
-                    seen.put(a.getString(i), true);
+                    Object v = a.get(i);
+                    if (v instanceof JSONArray) {
+                        seen.put(((JSONArray) v).getString(0), ((JSONArray) v).optInt(1));
+                    } else {
+                        seen.put(String.valueOf(v), 0);
+                    }
                 }
                 a = o.optJSONArray("handled");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     handled.put(a.getString(i), true);
+                }
+                a = o.optJSONArray("redirects");
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    JSONArray r = a.getJSONArray(i);
+                    redirects.put(r.getString(0), r.getInt(1));
                 }
             } catch (Throwable e) {
                 FileLog.e(e);
@@ -771,6 +1283,7 @@ public final class SpiderRelay {
         synchronized (lock) {
             saveQueued = false;
             try {
+                long now = SpiderKeys.now();
                 JSONObject o = new JSONObject();
                 JSONObject c = new JSONObject();
                 for (Map.Entry<String, Long> e : cursors.entrySet()) {
@@ -787,23 +1300,40 @@ public final class SpiderRelay {
                 Collections.sort(entries, (x, y) -> Long.compare(y.getValue().time, x.getValue().time));
                 for (int i = 0; i < entries.size(); i++) {
                     Map.Entry<Long, Sealed> e = entries.get(i);
-                    if (i >= MAX_SEALED) {
+                    Sealed s = e.getValue();
+                    if (i >= MAX_SEALED || s.time < now - SEALED_TTL) {
                         sealed.remove(e.getKey());
                         continue;
                     }
-                    Sealed s = e.getValue();
-                    a.put(new JSONObject().put("r", e.getKey()).put("k", s.keyId).put("w", s.wire).put("t", s.time).put("d", s.delivered));
+                    a.put(new JSONObject().put("r", e.getKey()).put("a", s.account).put("dl", s.dialogId).put("k", s.keyId).put("w", s.wire)
+                            .put("t", s.time).put("p", s.topicId).put("rt", s.replyTo).put("d", s.delivered).put("rr", s.rerouted));
                 }
                 o.put("sealed", a);
                 a = new JSONArray();
-                for (Map.Entry<String, Ghost> e : ghosts.entrySet()) {
-                    Ghost g = e.getValue();
-                    a.put(new JSONObject().put("i", e.getKey()).put("a", g.account).put("d", g.dialogId).put("m", g.messageId).put("p", g.topicId).put("t", g.time));
+                for (Iterator<Map.Entry<Long, Taken>> it = taken.entrySet().iterator(); it.hasNext(); ) {
+                    Map.Entry<Long, Taken> e = it.next();
+                    Taken t = e.getValue();
+                    if (t.time < now - TAKEN_TTL) {
+                        it.remove();
+                        continue;
+                    }
+                    JSONObject x = new JSONObject().put("r", e.getKey()).put("a", t.account).put("dl", t.dialogId).put("m", t.msgId).put("k", t.keyId)
+                            .put("w", t.wire).put("t", t.time).put("p", t.topicId).put("rt", t.replyTo).put("d", t.delivered).put("po", t.posted);
+                    if (t.replyWire != null) {
+                        x.put("rw", t.replyWire);
+                    }
+                    a.put(x);
                 }
-                o.put("ghosts", a);
+                o.put("taken", a);
                 a = new JSONArray();
-                for (String id : seen.keySet()) {
-                    a.put(id);
+                for (Map.Entry<String, Local> e : locals.entrySet()) {
+                    Local l = e.getValue();
+                    a.put(new JSONObject().put("i", e.getKey()).put("a", l.account).put("d", l.dialogId).put("m", l.msgId).put("o", l.relayOnly).put("p", l.topicId));
+                }
+                o.put("locals", a);
+                a = new JSONArray();
+                for (Map.Entry<String, Integer> e : seen.entrySet()) {
+                    a.put(new JSONArray().put(e.getKey()).put(e.getValue()));
                 }
                 o.put("seen", a);
                 a = new JSONArray();
@@ -811,6 +1341,11 @@ public final class SpiderRelay {
                     a.put(id);
                 }
                 o.put("handled", a);
+                a = new JSONArray();
+                for (Map.Entry<String, Integer> e : redirects.entrySet()) {
+                    a.put(new JSONArray().put(e.getKey()).put(e.getValue()));
+                }
+                o.put("redirects", a);
                 text = o.toString();
             } catch (Throwable e) {
                 FileLog.e(e);

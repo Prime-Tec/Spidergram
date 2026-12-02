@@ -160,14 +160,6 @@ public final class SpidergramUi {
         return sb;
     }
 
-    /**
-     * ChatMessageTransitionParams: our message waits in Telegram's queue, but the backup channel
-     * has delivered it, so it gets a tick instead of the clock (and a hollow lock by the time).
-     */
-    public static boolean deliveredByRelay(MessageObject message) {
-        return message != null && message.isSending() && SpiderRelay.isRelayed(message);
-    }
-
     /** «изменено» (or the pre-reform «измѣнено») → «изм.»; other languages keep their word. */
     static String shortEdited(String label) {
         if (label.length() > 4 && label.toLowerCase(Locale.ROOT).startsWith("изм")) {
@@ -188,8 +180,8 @@ public final class SpidergramUi {
         if (id > 0) {
             return SpiderMarks.isEncrypted(dialogId, id);
         }
-        if (SpiderRelay.isGhost(dialogId, id)) {
-            return true; // came over the backup channel
+        if (SpiderMarks.isEncrypted(dialogId, id)) {
+            return true; // went through the backup channel only
         }
         // Still being sent: it goes out the way this topic sends now.
         return message.isOut() && Spidergram.isEncrypted(message.currentAccount, dialogId, message.getTopicId());

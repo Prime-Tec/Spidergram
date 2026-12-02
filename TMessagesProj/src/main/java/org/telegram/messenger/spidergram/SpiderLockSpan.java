@@ -30,8 +30,8 @@ public final class SpiderLockSpan extends ReplacementSpan {
     }
 
     /**
-     * With the message, the lock is drawn hollow while the message is known only through the
-     * backup channel (a copy shown from the mailbox, or our own message Telegram has not taken yet).
+     * With the message, the lock is drawn hollow for a message known only through the backup
+     * channel (a copy shown from the mailbox, or our own message that went only there).
      * It is checked on every draw, so a redraw is enough when that changes.
      */
     public SpiderLockSpan(org.telegram.messenger.MessageObject message) {
@@ -39,10 +39,7 @@ public final class SpiderLockSpan extends ReplacementSpan {
     }
 
     private boolean viaRelay() {
-        if (message == null || message.messageOwner == null || message.getId() >= 0) {
-            return false;
-        }
-        return SpiderRelay.isGhost(message.getDialogId(), message.getId()) || SpiderRelay.isRelayed(message);
+        return SpiderRelay.viaRelay(message);
     }
 
     @Override

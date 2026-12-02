@@ -122,6 +122,8 @@ public final class Spidergram {
         if (message == null) {
             return;
         }
+        // A reply to a backup-channel copy that has since been replaced by its Telegram copy.
+        SpiderRelay.redirectReply(message);
         if (message instanceof TLRPC.TL_messageService) {
             SpiderAuto.onService(message);
             return;
@@ -143,7 +145,7 @@ public final class Spidergram {
         // Encrypted on the wire: whatever it turns into below, it must not ring.
         SpiderPush.noteEncrypted(dialogId, message.id);
         // The Telegram copy is here: a copy shown from the backup channel can go.
-        SpiderRelay.onTelegramCopy(message.message);
+        SpiderRelay.onTelegramCopy(message.message, dialogId, message.id);
         int kind = SpiderCodec.kind(message.message);
         if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
             spiderTraffic.add(dialogId);
@@ -202,8 +204,8 @@ public final class Spidergram {
         if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
             return;
         }
-        SpiderRelay.onTelegramCopy(update.message);
         long dialogId = -update.chat_id;
+        SpiderRelay.onTelegramCopy(update.message, dialogId, update.id);
         long sender = update.from_id == -dialogId ? 0 : update.from_id;
         Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null || decrypted.body == null) {
@@ -393,7 +395,7 @@ public final class Spidergram {
             wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
         }
         if (relay) {
-            SpiderRelay.onSealed(dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
+            SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
         }
         Restore restore = new Restore();
         final String message = r.message;
@@ -728,8 +730,50 @@ public final class Spidergram {
         return candidates.length == 1 ? candidates[0] : 1;
     }
 
-    private static int replyToId(TLRPC.InputReplyTo replyTo) {
+    static int replyToId(TLRPC.InputReplyTo replyTo) {
         return replyTo instanceof TLRPC.TL_inputReplyToMessage ? ((TLRPC.TL_inputReplyToMessage) replyTo).reply_to_msg_id : 0;
+    }
+
+    /** A text message the backup channel carries instead of Telegram: its ciphertext and where it goes. */
+    static final class RelayDraft {
+        long dialogId;
+        SpiderKeys.Key key;
+        String wire;
+        long topicId;
+    }
+
+    /**
+     * SpiderRelay: seals a text message for the backup channel alone, exactly as Telegram would
+     * have got it. Null if it is not encrypted here, or not one the channel can carry (key
+     * exchange, "as the channel", rich text, too long: Telegram's own path then decides).
+     */
+    static RelayDraft draftForRelay(int account, TLRPC.TL_messages_sendMessage r) {
+        if (r == null || r.message == null || SpiderCodec.kind(r.message) == SpiderCodec.CONTROL || r.rich_message != null) {
+            return null;
+        }
+        long dialogId = DialogIdOf.input(r.peer);
+        SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
+        if (key == null) {
+            return null;
+        }
+        long sender = outgoingSender(account, dialogId, r.send_as);
+        if (sender <= 0 || sender != UserConfig.getInstance(account).getClientUserId()) {
+            return null;
+        }
+        String wire = SpiderRelay.reuse(r.random_id, key);
+        if (wire == null) {
+            try {
+                wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
+            } catch (Blocked e) {
+                return null;
+            }
+        }
+        RelayDraft d = new RelayDraft();
+        d.dialogId = dialogId;
+        d.key = key;
+        d.wire = wire;
+        d.topicId = relayTopic(account, dialogId, r.reply_to);
+        return d;
     }
 
     /** SpiderRelay: the text of a message that came over the backup channel, or null. */

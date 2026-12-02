@@ -7709,6 +7709,64 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         }
     }
 
+    /**
+     * Spidergram: a message that went out through the backup channel instead of Telegram is sent.
+     * It keeps its local id (like a message of a secret chat). False if it is not being sent now.
+     */
+    public boolean spiderSentElsewhere(int mid) {
+        final TLRPC.Message newMsgObj = sendingMessages.get(mid);
+        if (newMsgObj == null || newMsgObj.id != mid) {
+            return false;
+        }
+        final int date = newMsgObj.date != 0 ? newMsgObj.date : getConnectionsManager().getCurrentTime();
+        newMsgObj.date = date;
+        newMsgObj.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+        newMsgObj.reqId = 0;
+        getMessagesStorage().getStorageQueue().postRunnable(() -> {
+            getMessagesStorage().updateMessageStateAndId(newMsgObj.random_id, MessageObject.getPeerId(newMsgObj.peer_id), mid, mid, date, false, 0, 0);
+            AndroidUtilities.runOnUIThread(() -> {
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
+                processSentMessage(mid);
+                removeFromSendingMessages(mid, false);
+            });
+        });
+        return true;
+    }
+
+    /**
+     * Spidergram: Telegram is not connected and the backup channel has delivered this message, so
+     * it is taken out of Telegram's queue and counts as sent. Returns its id, or 0 if it is not
+     * waiting for Telegram any more.
+     */
+    public int spiderReroute(long randomId) {
+        for (int a = 0; a < sendingMessages.size(); a++) {
+            TLRPC.Message m = sendingMessages.valueAt(a);
+            if (m == null || m.random_id != randomId || m.id >= 0 || m.send_state != MessageObject.MESSAGE_SEND_STATE_SENDING) {
+                continue;
+            }
+            if (m.reqId != 0) {
+                getConnectionsManager().cancelRequest(m.reqId, false);
+            }
+            int mid = m.id;
+            return spiderSentElsewhere(mid) ? mid : 0;
+        }
+        return 0;
+    }
+
+    /** Spidergram: the backup channel could not deliver this message; it shows the error mark. */
+    public void spiderSendFailed(int mid) {
+        TLRPC.Message m = sendingMessages.get(mid);
+        if (m == null) {
+            return;
+        }
+        m.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+        getMessagesStorage().markMessageAsSendError(m, 0);
+        getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, mid);
+        processSentMessage(mid);
+        removeFromSendingMessages(mid, false);
+    }
+
     public boolean isSendingMessage(int mid) {
         return sendingMessages.indexOfKey(mid) >= 0 || editingMessages.indexOfKey(mid) >= 0;
     }
@@ -8153,6 +8211,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             return;
         }
 
+        if (org.telegram.messenger.spidergram.SpiderRelay.sendInstead(currentAccount, req, msgObj, scheduled)) {
+            // Spidergram: Telegram is not connected; the backup channel delivers this message instead.
+            return;
+        }
         newMsgObj.reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
             if (error != null && (req instanceof TLRPC.TL_messages_sendMedia || req instanceof TL_ephemeral.TL_sendMessage || req instanceof TLRPC.TL_messages_editMessage || req instanceof TLRPC.TL_messages_addPollAnswer) && FileRefController.isFileRefError(error.text)) {
                 if (FileRefController.isFileRefErrorCover(error.text)) {

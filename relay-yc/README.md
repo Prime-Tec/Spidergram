@@ -8,7 +8,7 @@ Russia since 2025, so this cannot live next to the push relay in `relay/`.
 The server stores only ciphertext. A box belongs to one group key: the client sends
 `k = HKDF(group secret, "spidergram/1/relay")`, the box is `SHA-256("spidergram/relay-box/1" || k)`.
 Items are signed by the sending device (see `SpiderRelayCodec.java`), so the server can drop or delay
-messages but cannot read or forge them. Items expire after 30 days (YDB TTL).
+messages but cannot read or forge them. Items expire after 90 days (YDB TTL), as long as the keys live.
 
 ## Deployment (done 2026-12-01)
 
