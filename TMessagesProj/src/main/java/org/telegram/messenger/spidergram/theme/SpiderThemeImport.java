@@ -232,7 +232,7 @@ public final class SpiderThemeImport {
         }
 
         final ButtonWithCounterView all = new ButtonWithCounterView(context, true, colors);
-        all.setText("Для всех чатов", false);
+        all.setText("Для всего Telegram", false);
         all.setOnClickListener(v -> {
             sheet[0].dismiss();
             apply(fragment, 0, installed);

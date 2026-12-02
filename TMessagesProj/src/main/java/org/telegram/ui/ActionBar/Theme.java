@@ -6177,6 +6177,18 @@ public class Theme {
         return hsv[1] > .02f ? adaptHue(baseColor, bubbleColor) : baseColor;
     }
 
+    /** Spidergram: the colors of a custom theme lie over those of the current one. */
+    private static boolean spiderPalette;
+
+    /** Whether a color that a theme does not have is taken from another one of it. */
+    public static boolean hasFallback(int key) {
+        return fallbackKeys.get(key, -1) >= 0;
+    }
+
+    public static boolean isSpiderPalette() {
+        return spiderPalette;
+    }
+
     public static void refreshThemeColors() {
         refreshThemeColors(false, false);
     }
@@ -6193,6 +6205,7 @@ public class Theme {
         applyCalculatedTableColors(currentColorsNoAccent, colors, currentTheme.isDark());
         applyCalculatedArticleCodeColors(currentColorsNoAccent, colors, currentTheme.isDark());
         shouldDrawGradientIcons = gradientIcons;
+        spiderPalette = org.telegram.messenger.spidergram.theme.SpiderThemes.paintApp(colors, currentTheme.isDark());
         currentColors = colors;
         if (!messages) {
             boolean async = !(LaunchActivity.getLastFragment() instanceof ChatActivity);
@@ -9162,6 +9175,12 @@ public class Theme {
         if (serviceBitmapShader != null && (key_chat_serviceText == key || key_chat_serviceLink == key || key_chat_serviceIcon == key
                 || key_chat_stickerReplyLine == key || key_chat_stickerReplyNameText == key || key_chat_stickerReplyMessageText == key)) {
             return 0xffffffff;
+        }
+        if (spiderPalette && currentColors == Theme.currentColors) {
+            final int painted = currentColors.indexOfKey(key);
+            if (painted >= 0) {
+                return currentColors.valueAt(painted);
+            }
         }
         if (currentTheme == defaultTheme) {
             boolean useDefault;

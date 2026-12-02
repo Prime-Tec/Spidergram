@@ -91,6 +91,12 @@ public final class SpiderThemeFormat {
         public String base = "app";
         public String attheme;
         public final Map<String, Integer> colors = new LinkedHashMap<>();
+        /** The theme of all chats also colors the rest of the app; the four colors are 0 when they follow from the theme. */
+        public boolean paintApp = true;
+        public int appBackground;
+        public int appSurface;
+        public int appText;
+        public int appAccent;
         public Background background;
         /** The looks of the bubbles; more than one when they take turns. Empty: Telegram's own bubbles. */
         public final List<Look> looks = new ArrayList<>();
@@ -295,6 +301,18 @@ public final class SpiderThemeFormat {
         if (colors != null) {
             for (String key : colors.keys()) {
                 m.colors.put(key, colors.color(key, 0));
+            }
+        }
+        if (root.opt("app") instanceof Boolean) {
+            m.paintApp = node.bool("app", true);
+        } else {
+            Node app = node.child("app");
+            if (app != null) {
+                m.appBackground = app.solid("background");
+                m.appSurface = app.solid("surface");
+                m.appText = app.solid("text");
+                m.appAccent = app.solid("accent");
+                app.done();
             }
         }
         Node background = node.child("background");
@@ -936,6 +954,12 @@ public final class SpiderThemeFormat {
         int color(String key, int def) throws ThemeException {
             seen.add(key);
             return has(key) ? parseColor(at(key), object.opt(key)) : def;
+        }
+
+        /** A color without transparency, 0 when there is none. */
+        int solid(String key) throws ThemeException {
+            final int color = color(key, 0);
+            return color == 0 ? 0 : color | 0xff000000;
         }
 
         int[] colors(String key, int min, int max) throws ThemeException {

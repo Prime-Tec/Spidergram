@@ -74,6 +74,7 @@ public final class SpiderThemes {
     private static final int KEEP = 2;
     private static final HashSet<String> broken = new HashSet<>();
     private static boolean guardChecked;
+    private static boolean started;
 
     private SpiderThemes() {
     }
@@ -192,6 +193,7 @@ public final class SpiderThemes {
     /** One of Telegram's own themes was chosen: the custom ones are over, in every chat. */
     public static void onTelegramThemeChosen() {
         if (active()) {
+            SpiderApp.forget();
             use(0, "");
         }
     }
@@ -268,6 +270,7 @@ public final class SpiderThemes {
             }
         }
         AndroidUtilities.runOnUIThread(SpiderThemeSession::syncAll);
+        SpiderApp.sync();
     }
 
     // ---- loading ----------------------------------------------------------------------------------
@@ -281,7 +284,19 @@ public final class SpiderThemes {
         return key.isEmpty() ? null : get(key);
     }
 
-    private static SpiderTheme get(String key) {
+    static File dir(String key) {
+        return new File(folder(), key);
+    }
+
+    /**
+     * Telegram has just built the colors of the app; the theme of all chats lays its own over them.
+     * @return whether it did
+     */
+    public static boolean paintApp(android.util.SparseIntArray colors, boolean dark) {
+        return active() && SpiderApp.paint(colors, dark);
+    }
+
+    static SpiderTheme get(String key) {
         synchronized (loaded) {
             SpiderTheme theme = loaded.get(key);
             if (theme != null) {
@@ -318,6 +333,10 @@ public final class SpiderThemes {
             return;
         }
         Utilities.globalQueue.postRunnable(() -> get(key));
+        if (!started) {
+            started = true;
+            SpiderApp.onStart();
+        }
     }
 
     // ---- a theme that kills the app is switched off -------------------------------------------------
@@ -546,7 +565,7 @@ public final class SpiderThemes {
             }
             for (String name : manifest.colors.keySet()) {
                 if (!SpiderThemeFormat.isChatColor(name)) {
-                    result.notes.add("colors." + name + ": меню и окна поверх чата остаются в цветах Telegram, пропущено");
+                    result.notes.add("colors." + name + ": действует, только если тема включена для всего Telegram, а не для одного чата");
                 }
             }
             checkContents(temp, manifest, result.notes);

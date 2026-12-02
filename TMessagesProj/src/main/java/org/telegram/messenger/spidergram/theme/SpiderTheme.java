@@ -63,6 +63,8 @@ public final class SpiderTheme {
     volatile int look;
 
     private final SparseIntArray own = new SparseIntArray();
+    /** What the author has set by name; "own" also has what was made from it. */
+    private SparseIntArray given;
     private int[] table;
     /** The colors of menus and windows over the chat: not of this theme. */
     private boolean[] foreign;
@@ -161,6 +163,7 @@ public final class SpiderTheme {
                 own.removeAt(i);
             }
         }
+        given = own.clone();
         if (!manifest.looks.isEmpty()) {
             SpiderThemeFormat.Look first = manifest.looks.get(0);
             if (first.in != null) {
@@ -323,6 +326,30 @@ public final class SpiderTheme {
         if (chosen >= 0 && !manifest.colors.containsKey(side + "ReactionButtonTextSelected")) {
             own.put(chosen, bubble);
         }
+    }
+
+    boolean isSet(int k) {
+        return given.indexOfKey(k) >= 0;
+    }
+
+    /** Whether this theme, chosen for all chats, also colors the rest of the app. */
+    boolean paintsApp() {
+        return manifest.paintApp && !"app".equals(manifest.base);
+    }
+
+    /** Telegram's light or dark colors; 0 where that theme leaves the color to others. */
+    static int[] baseColors(boolean dark) {
+        final SparseIntArray base = dark ? Theme.getThemeFileValues(null, "night.attheme", null) : new SparseIntArray();
+        final int[] defaults = Theme.getDefaultColors();
+        final int[] result = new int[defaults.length];
+        for (int k = 0; k < result.length; k++) {
+            if (base.indexOfKey(k) >= 0) {
+                result[k] = base.get(k);
+            } else if (!dark || !Theme.hasFallback(k) && !SpiderRamp.isGrey(defaults[k])) {
+                result[k] = defaults[k]; // a grey of the light theme says nothing about the dark one
+            }
+        }
+        return result;
     }
 
     private static boolean isChatColor(int k) {

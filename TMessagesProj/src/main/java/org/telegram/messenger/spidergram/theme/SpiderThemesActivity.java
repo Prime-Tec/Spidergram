@@ -94,9 +94,9 @@ public class SpiderThemesActivity extends UniversalFragment {
         items.add(UItem.asShadow("Файл .spidertheme можно также открыть нажатием прямо в чате."));
 
         final String chosen = dialogId == 0 ? SpiderThemes.forAll() : SpiderThemes.forChat(dialogId);
-        items.add(UItem.asHeader(dialogId == 0 ? "Для всех чатов" : "Для этого чата"));
+        items.add(UItem.asHeader(dialogId == 0 ? "Для всего Telegram" : "Для этого чата"));
         if (dialogId != 0) {
-            items.add(UItem.asRadio(ID_AS_ALL, "Как во всех чатах").setChecked(chosen == null));
+            items.add(UItem.asRadio(ID_AS_ALL, "Как во всём Telegram").setChecked(chosen == null));
         }
         items.add(UItem.asRadio(ID_NONE, "Без своей темы, как в Telegram").setChecked("".equals(chosen)));
         for (int i = 0; i < themes.size(); i++) {
@@ -107,6 +107,7 @@ public class SpiderThemesActivity extends UniversalFragment {
         final int own = dialogId == 0 ? SpiderThemes.ownCount() : 0;
         items.add(UItem.asShadow("Долгое нажатие на тему: предпросмотр и удаление.\n\n"
                 + (own == 0 ? "" : "Чатов, где тема выбрана отдельно: " + own + ". «Без своей темы» выключит её и там.\n\n")
+                + (dialogId == 0 ? "Тема меняет чаты, а её цветами красятся список чатов, настройки и меню. Прежняя тема Telegram вернётся, когда вы её выключите.\n\n" : "")
                 + "Без своей темы Spidergram ничего из неё не держит в памяти и не рисует. "
                 + "Если выбрать обычную тему в «Настройках чатов», свои темы выключатся во всех чатах."));
 

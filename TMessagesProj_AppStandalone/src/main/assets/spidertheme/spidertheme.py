@@ -431,10 +431,19 @@ def check_manifest(text, files, warnings):
     known = known_colors()
     for key in own:
         if key.startswith(NOT_CHAT):
-            warnings.append(f'colors.{key}: меню и окна поверх чата остаются в цветах Telegram, приложение это пропустит')
+            warnings.append(f'colors.{key}: действует, только если тема включена для всего Telegram, а не для одного чата')
         elif known and key not in known:
             near = [k for k in known if k.lower() == key.lower()]
             warnings.append(f'colors.{key}: такого цвета в Telegram нет' + (f', есть {near[0]}' if near else ''))
+
+    if isinstance(root.get('app'), bool):
+        n.bool('app', True)
+    else:
+        app = n.child('app')
+        if app:
+            for key in ('background', 'surface', 'text', 'accent'):
+                app.color(key, None)
+            app.done()
 
     clips = 0
     b = n.child('background')
