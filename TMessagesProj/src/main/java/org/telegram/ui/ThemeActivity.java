@@ -245,6 +245,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
     private int appIconHeaderRow;
     @Keep
     private int appIconSelectorRow;
+    private int spiderNameRow;
     private int appIconShadowRow;
 
     private int rowCount;
@@ -724,6 +725,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
 
         appIconHeaderRow = -1;
         appIconSelectorRow = -1;
+        spiderNameRow = -1;
         appIconShadowRow = -1;
         lastShadowRow = -1;
 
@@ -795,6 +797,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
 
             appIconHeaderRow = rowCount++;
             appIconSelectorRow = rowCount++;
+            spiderNameRow = rowCount++;
             appIconShadowRow = rowCount++;
 
             swipeGestureHeaderRow = rowCount++;
@@ -1612,6 +1615,11 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                 showDialog(dialog);
             } else if (position == scheduleUpdateLocationRow) {
                 updateSunTime(null, true);
+            } else if (position == spiderNameRow) {
+                LauncherIconController.setTelegramName(!LauncherIconController.isTelegramName());
+                if (view instanceof TextCheckCell) {
+                    ((TextCheckCell) view).setChecked(LauncherIconController.isTelegramName());
+                }
             } else if (position == spiderImportRow) {
                 org.telegram.messenger.spidergram.theme.SpiderThemeImport.pick(this);
             } else if (position == spiderGuideRow) {
@@ -2757,6 +2765,8 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                         textCheckCell.setTextAndValueAndCheck(getString("DirectShare", R.string.DirectShare), getString("DirectShareInfo", R.string.DirectShareInfo), SharedConfig.directShare, false, true);
                     } else if (position == sensitiveContentRow) {
                         textCheckCell.setTextAndValueAndCheck(getString(R.string.ShowSensitiveContent), getString(R.string.ShowSensitiveContentInfo), getMessagesController().showSensitiveContent(), true, true);
+                    } else if (position == spiderNameRow) {
+                        textCheckCell.setTextAndValueAndCheck("Название «Telegram»", "Под значком на главном экране. После переключения значок может оказаться в другом месте.", LauncherIconController.isTelegramName(), true, false);
                     } else if (position == chatBlurRow) {
                         textCheckCell.setTextAndCheck(getString("BlurInChat", R.string.BlurInChat), SharedConfig.chatBlurEnabled(), true);
                     }
@@ -2909,7 +2919,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                 return TYPE_HEADER;
             } else if (position == automaticBrightnessRow) {
                 return TYPE_BRIGHTNESS;
-            } else if (position == scheduleLocationRow || position == sendByEnterRow ||
+            } else if (position == scheduleLocationRow || position == sendByEnterRow || position == spiderNameRow ||
                     position == raiseToSpeakRow || position == raiseToListenRow || position == pauseOnRecordRow ||
                     position == directShareRow || position == chatBlurRow || position == pauseOnMediaRow || position == nextMediaTapRow || position == sensitiveContentRow) {
                 return TYPE_TEXT_CHECK;
