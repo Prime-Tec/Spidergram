@@ -669,6 +669,11 @@ public class EmojiView extends FrameLayout implements
         }
 
         @Override
+        public boolean allowPremiumStickers() {
+            return allowEmojisForNonPremium;
+        }
+
+        @Override
         public boolean needSend(int contentType) {
             if (contentType == ContentPreviewViewer.CONTENT_TYPE_EMOJI) {
                 return fragment instanceof ChatActivity && ((ChatActivity) fragment).canSendMessage() && (UserConfig.getInstance(UserConfig.selectedAccount).isPremium() || org.telegram.messenger.spidergram.SpiderPremium.sealedChat(fragment) || ((ChatActivity) fragment).getCurrentUser() != null && UserObject.isUserSelf(((ChatActivity) fragment).getCurrentUser()));

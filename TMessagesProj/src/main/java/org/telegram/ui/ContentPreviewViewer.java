@@ -136,6 +136,11 @@ public class ContentPreviewViewer {
     }
 
     public interface ContentPreviewViewerDelegate {
+        /** Spidergram: Premium stickers can be sent from here (an encrypted chat). */
+        default boolean allowPremiumStickers() {
+            return false;
+        }
+
         default ItemOptions getCustomItemOptions(@NonNull ViewGroup container, @NonNull View scrimView) {
             return null;
         }
@@ -712,7 +717,7 @@ public class ContentPreviewViewer {
                 menuVisible = true;
                 containerView.invalidate();
             } else if (currentContentType == CONTENT_TYPE_STICKER) {
-                if (MessageObject.isPremiumSticker(currentDocument) && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
+                if (MessageObject.isPremiumSticker(currentDocument) && !(delegate != null && delegate.allowPremiumStickers()) && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
                     showUnlockPremiumView();
                     menuVisible = true;
                     containerView.invalidate();

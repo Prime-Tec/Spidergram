@@ -857,7 +857,7 @@ public class MessagesController extends BaseController implements NotificationCe
             return;
         }
         if (!premium) {
-            if (!dialogFilters.get(0).isDefault()) {
+            if (!org.telegram.messenger.spidergram.SpiderPremium.ON && !dialogFilters.get(0).isDefault()) {
                 for (int i = 1; i < dialogFilters.size(); i++) {
                     if (dialogFilters.get(i).isDefault()) {
                         DialogFilter defaultFilter = dialogFilters.remove(i);
@@ -883,6 +883,11 @@ public class MessagesController extends BaseController implements NotificationCe
         if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > dialogFiltersLimitDefault) {
             int n = dialogFilters.size() - 1 - dialogFiltersLimitDefault;
             ArrayList<DialogFilter> filtersSortedById = new ArrayList<>(dialogFilters);
+            for (int i = filtersSortedById.size() - 1; i >= 0; i--) { // "All chats" may stand last here, it is never locked
+                if (filtersSortedById.get(i).isDefault()) {
+                    filtersSortedById.remove(i);
+                }
+            }
             Collections.reverse(filtersSortedById);
             for (int i = 0; i < filtersSortedById.size(); i++) {
                 if (i < n) {

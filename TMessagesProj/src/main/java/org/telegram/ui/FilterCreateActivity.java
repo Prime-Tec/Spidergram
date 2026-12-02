@@ -1155,7 +1155,7 @@ public class FilterCreateActivity extends BaseFragment {
         req.filter.title.text = newFilterName;
         req.filter.title.entities = newFilterNameEntities;
         req.filter.title_noanimate = newFilterNoanimate;
-        if (newFilterColor < 0) {
+        if (newFilterColor < 0 || org.telegram.messenger.spidergram.SpiderPremium.folderTagsAreLocal(fragment.getCurrentAccount())) {
             req.filter.flags &=~ 134217728;
             req.filter.color = 0;
         } else {
