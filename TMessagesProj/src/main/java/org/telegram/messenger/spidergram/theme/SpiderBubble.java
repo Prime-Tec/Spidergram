@@ -57,7 +57,6 @@ public final class SpiderBubble {
     private final PathMeasure measure = new PathMeasure();
     private final Matrix mirror = new Matrix();
     private final float[] position = new float[2];
-    private final float[] tangent = new float[2];
     private final float[] radii = new float[4];
     private final RectF layer = new RectF();
 
@@ -359,6 +358,14 @@ public final class SpiderBubble {
         final float amplitude = Math.min(w.amplitude * density, box.height() * .12f);
         final Random random = new Random(w.seed * 31L + (sketch ? Math.round(box.width()) * 7L + Math.round(box.height()) : 0));
         final double p1 = random.nextFloat() * 2 * Math.PI, p2 = random.nextFloat() * 2 * Math.PI, p3 = random.nextFloat() * 2 * Math.PI;
+        // The direction comes from the neighbours and not from the path itself: where two of its corners meet,
+        // the path can step back by a pixel, and the wave would jump to the other side there.
+        final float[] points = new float[count * 2];
+        for (int i = 0; i < count; i++) {
+            measure.getPosTan(length * i / count, position, null);
+            points[i * 2] = position[0];
+            points[i * 2 + 1] = position[1];
+        }
         float firstX = 0, firstY = 0, lastX = 0, lastY = 0;
         for (int i = 0; i <= count; i++) {
             final float x, y;
@@ -376,9 +383,11 @@ public final class SpiderBubble {
                 } else {
                     wave = Math.sin(cycles * a + p1);
                 }
-                measure.getPosTan(length * at, position, tangent);
-                x = position[0] - tangent[1] * amplitude * (float) wave;
-                y = position[1] + tangent[0] * amplitude * (float) wave;
+                final int before = (i + count - 1) % count * 2, after = (i + 1) % count * 2;
+                float dx = points[after] - points[before], dy = points[after + 1] - points[before + 1];
+                final float d = Math.max(.001f, (float) Math.hypot(dx, dy));
+                x = points[i * 2] - dy / d * amplitude * (float) wave;
+                y = points[i * 2 + 1] + dx / d * amplitude * (float) wave;
             }
             if (i == 0) {
                 firstX = x;
