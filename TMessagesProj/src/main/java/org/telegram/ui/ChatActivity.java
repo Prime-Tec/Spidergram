@@ -14717,7 +14717,7 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat != null && getMessagesController().secretWebpagePreview == 0 || editingMessageObject != null && (!editingMessageObject.isWebpage() || editingMessageObject.messageOwner.media.webpage instanceof TLRPC.TL_webPagePending)) {
             return;
         }
-        if (currentChat != null && (!ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getTopicId()))) {
+        if (currentChat != null && !ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getTopicId())) {
             // Spidergram: a link preview request would send the typed text to the server in the clear.
             if (foundWebPage != null) {
                 foundWebPage = null;
