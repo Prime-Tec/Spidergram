@@ -99,6 +99,10 @@ public class FileUploadOperation {
     private final boolean spider;
     private byte[] spiderKey;
     private org.telegram.messenger.spidergram.SpiderFile.Encryptor spiderStream;
+    /** Spidergram: Telegram was not connected when the upload began, so it goes to the backup channel's storage. */
+    private boolean spiderRelay;
+    private boolean spiderRelayDecided;
+    private boolean spiderRelayStarted;
 
     public interface FileUploadOperationDelegate {
         void didFinishUploadingFile(FileUploadOperation operation, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv);
@@ -316,6 +320,63 @@ public class FileUploadOperation {
         forceSmallFile = true;
     }
 
+    /**
+     * Spidergram: the whole encrypted file goes to the backup channel's storage in chunks, on a
+     * thread of its own; Telegram never sees it. The result is an InputFile that only Spidergram
+     * understands (SpiderRelay takes the message that carries it).
+     */
+    private void startRelayUpload() {
+        if (spiderRelayStarted || state != 1) {
+            return;
+        }
+        spiderRelayStarted = true;
+        started = true;
+        final File file = new File(uploadingFilePath);
+        new Thread(() -> {
+            final byte[] key = org.telegram.messenger.spidergram.SpiderCrypto.randomBytes(org.telegram.messenger.spidergram.SpiderFile.KEY_BYTES);
+            try (org.telegram.messenger.spidergram.SpiderFile.Encryptor enc = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(file, key)) {
+                final long total = enc.length();
+                final long plain = enc.plainLength();
+                final String object = org.telegram.messenger.spidergram.SpiderRelay.uploadObject(enc, (done, all) -> {
+                    Utilities.stageQueue.postRunnable(() -> {
+                        if (state == 1) {
+                            delegate.didChangedUploadProgress(FileUploadOperation.this, done, all);
+                        }
+                    });
+                    return state == 1;
+                });
+                Utilities.stageQueue.postRunnable(() -> {
+                    if (state != 1) {
+                        return;
+                    }
+                    state = 3;
+                    if (currentFileId == 0) {
+                        currentFileId = Utilities.random.nextLong();
+                    }
+                    TLRPC.TL_inputFile result = new TLRPC.TL_inputFile();
+                    result.md5_checksum = "";
+                    result.parts = (int) ((total + org.telegram.messenger.spidergram.SpiderRelay.CHUNK - 1) / org.telegram.messenger.spidergram.SpiderRelay.CHUNK);
+                    result.id = currentFileId;
+                    result.name = org.telegram.messenger.spidergram.SpiderMedia.CONTAINER_NAME;
+                    org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, key, plain, total, uploadingFilePath, object);
+                    delegate.didFinishUploadingFile(FileUploadOperation.this, result, null, null, null);
+                    cleanup();
+                });
+            } catch (Throwable e) {
+                FileLog.e(e);
+                org.telegram.messenger.spidergram.SpiderRelay.onUploadFailed(e);
+                Utilities.stageQueue.postRunnable(() -> {
+                    if (state != 1) {
+                        return;
+                    }
+                    state = 4;
+                    delegate.didFailedUploadingFile(FileUploadOperation.this);
+                    cleanup();
+                });
+            }
+        }, "spiderRelayUpload").start();
+    }
+
     private void startUploadRequest() {
         if (state != 1) {
             return;
@@ -328,6 +389,14 @@ public class FileUploadOperation {
         final byte[] currentRequestIv;
         if (spider && estimatedSize != 0) {
             return; // Spidergram: still being written (recording, converting); see checkNewDataAvailable
+        }
+        if (spider && !spiderRelayDecided && stream == null) {
+            spiderRelayDecided = true;
+            spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.uploadViaRelay(currentAccount, new File(uploadingFilePath).length());
+        }
+        if (spiderRelay) {
+            startRelayUpload();
+            return;
         }
         try {
             started = true;
@@ -675,7 +744,7 @@ public class FileUploadOperation {
                         if (spider && spiderStream != null) {
                             // Spidergram: nothing about the file is sent in the clear, not even its name.
                             result.name = org.telegram.messenger.spidergram.SpiderMedia.CONTAINER_NAME;
-                            org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, spiderKey, spiderStream.plainLength(), totalFileSize);
+                            org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, spiderKey, spiderStream.plainLength(), totalFileSize, uploadingFilePath, null);
                         } else {
                             result.name = uploadingFilePath.substring(uploadingFilePath.lastIndexOf("/") + 1);
                         }

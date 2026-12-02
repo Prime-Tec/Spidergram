@@ -424,6 +424,18 @@ public class ConnectionsManager extends BaseController {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
         try {
+            final TLObject spiderAnswer = org.telegram.messenger.spidergram.Spidergram.localAnswer(object);
+            if (spiderAnswer != null) {
+                // Spidergram: answered on the phone (a file that went to the backup channel's storage).
+                Utilities.stageQueue.postRunnable(() -> {
+                    if (onComplete != null) {
+                        onComplete.run(spiderAnswer, null);
+                    } else if (onCompleteTimestamp != null) {
+                        onCompleteTimestamp.run(spiderAnswer, null, 0);
+                    }
+                });
+                return;
+            }
             final Runnable spiderRestore;
             try {
                 spiderRestore = org.telegram.messenger.spidergram.Spidergram.beforeWire(object, currentAccount);

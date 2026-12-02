@@ -61,6 +61,8 @@ public final class SpiderMedia {
     static final String MARKER_PREFIX = "spdr1:";
     /** access_hash of decrypted geo points: no map preview is requested from Telegram for them. */
     public static final long GEO_HASH = 0x5350445247454f31L;
+    /** access_hash of an attachment that lives in the backup channel's storage (file_reference = object id). */
+    public static final long RELAY_HASH = 0x535044524f424a31L;
 
     static final int FORMAT = 1;
     static final int KIND_PHOTO = 1;
@@ -342,6 +344,7 @@ public final class SpiderMedia {
             String marker = findMarker(document.thumbs);
             if (marker != null) {
                 markers.put(document.id, marker);
+                noteRelayObject(document.id, document.access_hash, document.file_reference);
             }
         }
     }
@@ -351,8 +354,69 @@ public final class SpiderMedia {
             String marker = findMarker(photo.sizes);
             if (marker != null) {
                 markers.put(photo.id, marker);
+                noteRelayObject(photo.id, photo.access_hash, photo.file_reference);
             }
         }
+    }
+
+    // ---- attachments in the backup channel's storage --------------------------------------------
+
+    /** Object id (hex) of the attachments kept by the backup channel, by document (= photo) id. */
+    private static final ConcurrentHashMap<Long, String> relayObjects = new ConcurrentHashMap<>();
+
+    private static void noteRelayObject(long id, long accessHash, byte[] reference) {
+        if (accessHash == RELAY_HASH && reference != null && reference.length == SpiderRelayCodec.OBJECT_ID_BYTES) {
+            relayObjects.put(id, SpiderControl.toHex(reference));
+        }
+    }
+
+    /** FileLoadOperation: the backup channel's object behind this document, or null for a Telegram file. */
+    public static String relayObject(TLRPC.Document document) {
+        if (document == null) {
+            return null;
+        }
+        noteRelayObject(document.id, document.access_hash, document.file_reference);
+        return relayObjects.get(document.id);
+    }
+
+    public static String relayObject(TLRPC.Photo photo) {
+        if (photo == null) {
+            return null;
+        }
+        noteRelayObject(photo.id, photo.access_hash, photo.file_reference);
+        return relayObjects.get(photo.id);
+    }
+
+    public static String relayObject(long id) {
+        return id == 0 ? null : relayObjects.get(id);
+    }
+
+    /**
+     * SpiderRelay: the media of a message that came through the backup channel with its file in the
+     * channel's storage. Its document (or photo) id is made from the object id; access_hash marks
+     * it as such and file_reference holds the object id, so FileLoadOperation fetches it from there.
+     */
+    static TLRPC.MessageMedia relayMedia(Descriptor d, SpiderKeys.Key key, byte[] objectId, int date) {
+        TLRPC.TL_document container = new TLRPC.TL_document();
+        container.id = java.nio.ByteBuffer.wrap(objectId).getLong() & Long.MAX_VALUE | 1L << 62;
+        container.access_hash = RELAY_HASH;
+        container.file_reference = objectId.clone();
+        container.date = date;
+        container.dc_id = 2;
+        container.size = d.cipherSize;
+        String marker = makeMarker(key, container.id, d.fileKey, d.plainSize, d.cipherSize);
+        TLRPC.MessageMedia media = d.kind == KIND_PHOTO ? fakePhoto(container, d, marker) : fakeDocument(container, d, marker);
+        markers.put(container.id, marker);
+        openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize));
+        relayObjects.put(container.id, SpiderControl.toHex(objectId));
+        return media;
+    }
+
+    /** SpiderRelay: a location or contact from the backup channel (no file). */
+    static TLRPC.MessageMedia inlineMedia(Descriptor d) {
+        TLRPC.TL_message m = new TLRPC.TL_message();
+        m.media = new TLRPC.TL_messageMediaEmpty();
+        return applyIncoming(m, d, null, 0) ? m.media : null;
     }
 
     /** Null if this is not an encrypted attachment; {@link #NO_KEY} if it is one without a usable key. */
@@ -732,6 +796,10 @@ public final class SpiderMedia {
         volatile boolean spoiler;
         volatile boolean described;
         final long created = System.currentTimeMillis();
+        /** The plain file it was encrypted from (a copy for the backup channel is made from it). */
+        volatile String sourcePath;
+        /** Hex id of the object in the backup channel's storage, if it went there instead of Telegram. */
+        volatile String relayObject;
 
         Sent(byte[] key, long plainSize, long cipherSize) {
             this.key = key;
@@ -772,7 +840,18 @@ public final class SpiderMedia {
 
     /** Called by the upload when the last part of an encrypted file is on the server. */
     public static void onUploaded(long fileId, byte[] key, long plainSize, long cipherSize) {
-        sentByFile.put(fileId, new Sent(key.clone(), plainSize, cipherSize));
+        onUploaded(fileId, key, plainSize, cipherSize, null, null);
+    }
+
+    /**
+     * Also for the backup channel: sourcePath is the plain file (for a copy in the channel's storage),
+     * relayObject the object it went to instead of Telegram (null if it went to Telegram).
+     */
+    public static void onUploaded(long fileId, byte[] key, long plainSize, long cipherSize, String sourcePath, String relayObject) {
+        Sent sent = new Sent(key.clone(), plainSize, cipherSize);
+        sent.sourcePath = sourcePath;
+        sent.relayObject = relayObject;
+        sentByFile.put(fileId, sent);
         long now = System.currentTimeMillis();
         for (Iterator<Map.Entry<Long, Sent>> it = sentByFile.entrySet().iterator(); it.hasNext(); ) {
             if (now - it.next().getValue().created > 2 * UPLOAD_MARK_MS) {

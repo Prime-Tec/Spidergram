@@ -7818,6 +7818,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (!EphemeralMessagesHelper.getInstance(currentAccount).beforeSendingFinalRequest(request, msgObjs, (newReq) -> performSendMessageRequestMulti(newReq, msgObjs, originalPaths, parentObjects, delayedMessage, scheduled))) {
             return;
         }
+        if (org.telegram.messenger.spidergram.SpiderRelay.sendInsteadMulti(currentAccount, request, msgObjs, scheduled)) {
+            // Spidergram: the album went to the backup channel's storage, or Telegram is not connected.
+            return;
+        }
 
         getConnectionsManager().sendRequest(request, (response, error) -> {
             if (error != null && FileRefController.isFileRefError(error.text)) {

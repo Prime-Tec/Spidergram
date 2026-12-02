@@ -167,6 +167,7 @@ final class SpiderStrings {
     static final String CONTINUE = "Продолжить";
 
     static final String MEDIA_MISMATCH = "⚠️ Spidergram: вложение не совпадает со своим зашифрованным описанием и не показано";
+    static final String RELAY_STORAGE_FULL = "Spidergram: хранилище запасного канала заполнено (1 ГБ), файл не отправлен. Старые файлы удаляются через 14 дней; пока отправьте его с Telegram";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 
     static String blocked(String reason) {

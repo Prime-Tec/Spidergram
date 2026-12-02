@@ -429,17 +429,25 @@ public final class Spidergram {
             }
             return restore;
         }
+        boolean relay = sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         if (isInlineMedia(r.media)) {
             SpiderMedia.Descriptor d = inlineDescriptor(r.media);
             d.caption = r.message == null ? "" : r.message;
             d.entities = r.entities == null ? new ArrayList<>() : r.entities;
             String wire = sealMedia(key, sender, d, maxMessageChars(account));
+            if (relay) {
+                SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
+            }
             return new Substitute(asTextMessage(r, wire), restore);
         }
         Attachment a = wireAttachment(r.media, restore);
         a.descriptor.caption = r.message == null ? "" : r.message;
         a.descriptor.entities = r.entities == null ? new ArrayList<>() : r.entities;
         String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+        if (relay) {
+            // A copy of the encrypted file for those who cannot reach Telegram right now.
+            SpiderRelay.onSealedMedia(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire, sentOf(r.media));
+        }
         final TLRPC.InputMedia media = r.media;
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -473,6 +481,9 @@ public final class Spidergram {
             a.descriptor.caption = single.message == null ? "" : single.message;
             a.descriptor.entities = single.entities == null ? new ArrayList<>() : single.entities;
             String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+            if (sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null) {
+                SpiderRelay.onSealedMedia(account, dialogId, key, single.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire, sentOf(single.media));
+            }
             final TLRPC.InputMedia media = single.media;
             final String message = single.message;
             final ArrayList<TLRPC.MessageEntity> entities = single.entities;
@@ -734,12 +745,101 @@ public final class Spidergram {
         return replyTo instanceof TLRPC.TL_inputReplyToMessage ? ((TLRPC.TL_inputReplyToMessage) replyTo).reply_to_msg_id : 0;
     }
 
-    /** A text message the backup channel carries instead of Telegram: its ciphertext and where it goes. */
+    /** A message the backup channel carries instead of Telegram: its ciphertext and where it goes. */
     static final class RelayDraft {
         long dialogId;
         SpiderKeys.Key key;
         String wire;
         long topicId;
+        /** The attachment's object in the channel's storage (hex), and its encrypted size. */
+        String object;
+        long objectSize;
+        /** True if the attachment exists only in the channel's storage: Telegram cannot take it. */
+        boolean mustRelay;
+    }
+
+    /**
+     * SpiderRelay: seals one attachment (or location, contact) for the backup channel alone. Null if
+     * it is not encrypted here or the channel cannot carry it (then Telegram's path decides).
+     */
+    static RelayDraft draftMediaForRelay(int account, TLRPC.InputPeer peer, TLRPC.InputReplyTo replyTo, TLRPC.InputPeer sendAs,
+                                         TLRPC.InputMedia media, String caption, ArrayList<TLRPC.MessageEntity> entities) {
+        if (media == null) {
+            return null;
+        }
+        long dialogId = DialogIdOf.input(peer);
+        SpiderKeys.Key key = keyFor(account, dialogId, replyTo);
+        if (key == null) {
+            return null;
+        }
+        long sender = outgoingSender(account, dialogId, sendAs);
+        if (sender <= 0 || sender != UserConfig.getInstance(account).getClientUserId()) {
+            return null;
+        }
+        RelayDraft draft = new RelayDraft();
+        draft.dialogId = dialogId;
+        draft.key = key;
+        draft.topicId = relayTopic(account, dialogId, replyTo);
+        try {
+            SpiderMedia.Descriptor d;
+            int maxChars = maxCaptionChars(account);
+            if (isInlineMedia(media)) {
+                d = inlineDescriptor(media);
+                maxChars = maxMessageChars(account);
+            } else {
+                SpiderMedia.Sent sent = null;
+                if (media instanceof TLRPC.TL_inputMediaUploadedPhoto || media instanceof TLRPC.TL_inputMediaUploadedDocument) {
+                    sent = SpiderMedia.sentForFile(media.file);
+                    if (sent != null) {
+                        sent.fillFrom(media);
+                    }
+                } else if (media instanceof TLRPC.TL_inputMediaDocument && ((TLRPC.TL_inputMediaDocument) media).id != null) {
+                    sent = SpiderMedia.sentForDocument(((TLRPC.TL_inputMediaDocument) media).id.id);
+                }
+                if (sent == null || sent.relayObject == null) {
+                    return null; // the file is on Telegram (or not ours): only Telegram can deliver it
+                }
+                d = sent.descriptor();
+                draft.object = sent.relayObject;
+                draft.objectSize = sent.cipherSize;
+                draft.mustRelay = true;
+            }
+            d.caption = caption == null ? "" : caption;
+            d.entities = entities == null ? new ArrayList<>() : entities;
+            draft.wire = sealMedia(key, sender, d, maxChars);
+        } catch (Blocked e) {
+            return null;
+        }
+        return draft;
+    }
+
+    /** SpiderRelay: an attachment message that came over the backup channel, or null. */
+    static SpiderMedia.Descriptor openRelayMedia(long dialogId, long senderId, String wire) {
+        Decrypted d = decrypt(wire, dialogId, senderId, SpiderCodec.CONTEXT_MESSAGE);
+        return d == null || d.expired ? null : d.media;
+    }
+
+    /** SpiderRelay: the key a backup-channel message was sealed with (for the file marker). */
+    static SpiderKeys.Key keyOfWire(String wire) {
+        SpiderCodec.Envelope envelope = SpiderCodec.parse(wire);
+        return envelope == null ? null : SpiderKeys.byId(envelope.keyId);
+    }
+
+    /**
+     * ConnectionsManager: a request that is answered on the phone instead of by Telegram. Albums
+     * first turn every file into a document with messages.uploadMedia; a file that went to the
+     * backup channel's storage gets its document here.
+     */
+    public static TLObject localAnswer(TLObject request) {
+        if (!(request instanceof TLRPC.TL_messages_uploadMedia) || !SpiderKeys.hasAny()) {
+            return null;
+        }
+        try {
+            return SpiderRelay.localUploadMedia((TLRPC.TL_messages_uploadMedia) request);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
     }
 
     /**
@@ -947,6 +1047,17 @@ public final class Spidergram {
         a.container = container;
         a.descriptor = d;
         return a;
+    }
+
+    /** What is known about the encrypted upload behind an attachment, or null. */
+    private static SpiderMedia.Sent sentOf(TLRPC.InputMedia media) {
+        if (media instanceof TLRPC.TL_inputMediaUploadedPhoto || media instanceof TLRPC.TL_inputMediaUploadedDocument) {
+            return SpiderMedia.sentForFile(media.file);
+        }
+        if (media instanceof TLRPC.TL_inputMediaDocument && ((TLRPC.TL_inputMediaDocument) media).id != null) {
+            return SpiderMedia.sentForDocument(((TLRPC.TL_inputMediaDocument) media).id.id);
+        }
+        return null;
     }
 
     private static boolean isInlineMedia(TLRPC.InputMedia media) {

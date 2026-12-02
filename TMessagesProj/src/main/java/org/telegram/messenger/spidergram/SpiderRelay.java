@@ -200,6 +200,9 @@ public final class SpiderRelay {
         final int replyTo;
         /** Hex wire id of the message it answers, if that one has no Telegram id. */
         final String replyWire;
+        /** Its attachment in the channel's storage (hex id) and the attachment's encrypted size. */
+        volatile String object;
+        volatile long objectSize;
         volatile boolean posted;
         volatile boolean delivered;
 
@@ -217,6 +220,8 @@ public final class SpiderRelay {
 
         Taken withMessageId(int id) {
             Taken t = new Taken(account, dialogId, id, keyId, wire, time, topicId, replyTo, replyWire);
+            t.object = object;
+            t.objectSize = objectSize;
             t.posted = posted;
             t.delivered = delivered;
             return t;
@@ -388,69 +393,207 @@ public final class SpiderRelay {
 
     /**
      * SendMessagesHelper, right before a message is handed to Telegram: true if the mailbox takes
-     * it instead (Telegram is not connected, or it answers a message Telegram has no id for).
-     * The message then stays in "sending" until the mailbox has it, and never reaches Telegram.
+     * it instead (Telegram is not connected, it answers a message Telegram has no id for, or its
+     * file went to the channel's storage). The message then stays in "sending" until the mailbox
+     * has it, and never reaches Telegram.
      */
     public static boolean sendInstead(int account, TLObject req, MessageObject msgObj, boolean scheduled) {
         try {
-            if (!(req instanceof TLRPC.TL_messages_sendMessage) || scheduled || msgObj == null || msgObj.messageOwner == null) {
+            if (scheduled || msgObj == null || msgObj.messageOwner == null) {
                 return false;
             }
-            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) req;
             TLRPC.Message m = msgObj.messageOwner;
-            if (m.id >= 0 || r.random_id == 0 || r.schedule_date != 0 || r.quick_reply_shortcut != null) {
-                return false;
-            }
-            ensureLoaded();
-            Taken t = taken.get(r.random_id);
-            if (t == null) {
-                int replyTo = Spidergram.replyToId(r.reply_to);
-                if (replyTo >= 0 && !telegramDown(account)) {
-                    return false; // Telegram is here: it sends, with a copy to the mailbox (see onSealed)
-                }
-                Spidergram.RelayDraft draft = Spidergram.draftForRelay(account, r);
-                if (draft == null) {
-                    return false; // not encrypted here, or not something the mailbox can carry
-                }
-                SpiderAuto.Self self = SpiderAuto.self(draft.dialogId);
-                if (self == null || self.account != account) {
+            if (req instanceof TLRPC.TL_messages_sendMessage) {
+                TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) req;
+                if (m.id >= 0 || r.random_id == 0 || r.schedule_date != 0 || r.quick_reply_shortcut != null) {
                     return false;
                 }
-                String replyWire = null;
-                if (replyTo < 0) {
-                    replyWire = wireOfLocal(draft.dialogId, replyTo);
-                    replyTo = 0;
+                ensureLoaded();
+                Taken t = taken.get(r.random_id);
+                if (t == null) {
+                    int replyTo = Spidergram.replyToId(r.reply_to);
+                    if (replyTo >= 0 && !telegramDown(account)) {
+                        return false; // Telegram is here: it sends, with a copy to the mailbox (see onSealed)
+                    }
+                    t = newTaken(account, m, replyTo, Spidergram.draftForRelay(account, r));
+                    if (t == null) {
+                        return false; // not encrypted here, or not something the mailbox can carry
+                    }
+                    taken.put(r.random_id, t);
                 }
-                long date = m.date > 0 ? m.date : SpiderKeys.now();
-                t = new Taken(account, draft.dialogId, m.id, draft.key.keyId, draft.wire, date, draft.topicId, replyTo, replyWire);
-                taken.put(r.random_id, t);
-            } else if (t.msgId != m.id) {
-                t = t.withMessageId(m.id);
-                taken.put(r.random_id, t);
+                return take(account, r.random_id, t, m);
             }
-            SpiderMarks.mark(t.dialogId, t.msgId);
-            remember(t.wire, new Local(account, t.dialogId, t.msgId, true, t.topicId));
-            noteActivity();
-            if (t.delivered) {
-                final Taken done = t;
-                AndroidUtilities.runOnUIThread(() -> finishTaken(done));
-            } else if (!t.posted) {
-                SpiderKeys.Key key = SpiderKeys.byId(t.keyId);
-                if (key == null) {
-                    final Taken failed = t;
-                    AndroidUtilities.runOnUIThread(() -> SendMessagesHelper.getInstance(failed.account).spiderSendFailed(failed.msgId));
-                } else {
-                    t.posted = true;
-                    post(t.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY,
-                            t.topicId, t.replyTo, t.replyWire == null ? null : fromHex(t.replyWire), t.wire, r.random_id, t.time);
+            if (req instanceof TLRPC.TL_messages_sendMedia) {
+                TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) req;
+                if (m.id >= 0 || r.random_id == 0 || r.schedule_date != 0 || r.quick_reply_shortcut != null || r.media instanceof TLRPC.TL_inputMediaDice) {
+                    return false;
                 }
+                ensureLoaded();
+                Taken t = taken.get(r.random_id);
+                if (t == null) {
+                    int replyTo = Spidergram.replyToId(r.reply_to);
+                    Spidergram.RelayDraft draft = Spidergram.draftMediaForRelay(account, r.peer, r.reply_to, r.send_as, r.media, r.message, r.entities);
+                    if (draft == null || !draft.mustRelay && replyTo >= 0 && !telegramDown(account)) {
+                        return false;
+                    }
+                    t = newTaken(account, m, replyTo, draft);
+                    if (t == null) {
+                        return false;
+                    }
+                    taken.put(r.random_id, t);
+                }
+                return take(account, r.random_id, t, m);
             }
-            scheduleSave();
-            return true;
+            return false;
         } catch (Throwable e) {
             FileLog.e(e);
             return false; // whatever went wrong here, Telegram still gets the message
         }
+    }
+
+    /**
+     * SendMessagesHelper: an album about to be handed to Telegram. True if the mailbox takes all of
+     * it (its files went to the channel's storage, or Telegram is not connected and it can).
+     */
+    public static boolean sendInsteadMulti(int account, TLObject req, ArrayList<MessageObject> msgObjs, boolean scheduled) {
+        try {
+            if (scheduled || !(req instanceof TLRPC.TL_messages_sendMultiMedia) || msgObjs == null) {
+                return false;
+            }
+            TLRPC.TL_messages_sendMultiMedia r = (TLRPC.TL_messages_sendMultiMedia) req;
+            if (r.schedule_date != 0 || r.quick_reply_shortcut != null || r.multi_media.size() != msgObjs.size() || r.multi_media.isEmpty()) {
+                return false;
+            }
+            ensureLoaded();
+            int replyTo = Spidergram.replyToId(r.reply_to);
+            ArrayList<Taken> items = new ArrayList<>();
+            boolean must = false;
+            boolean missing = false;
+            for (int i = 0; i < r.multi_media.size(); i++) {
+                TLRPC.TL_inputSingleMedia single = r.multi_media.get(i);
+                TLRPC.Message m = msgObjs.get(i).messageOwner;
+                if (m == null || m.id >= 0 || single.random_id == 0) {
+                    return false;
+                }
+                Taken t = taken.get(single.random_id);
+                if (t == null) {
+                    Spidergram.RelayDraft draft = Spidergram.draftMediaForRelay(account, r.peer, r.reply_to, r.send_as, single.media, single.message, single.entities);
+                    t = draft == null ? null : newTaken(account, m, replyTo, draft);
+                    if (t == null) {
+                        missing = true;
+                        continue;
+                    }
+                    must |= draft.mustRelay;
+                } else {
+                    must = true;
+                }
+                items.add(t);
+            }
+            if (missing) {
+                if (!must) {
+                    return false; // Telegram sends it
+                }
+                // Some files went to the channel's storage and some cannot go there: none can go anywhere.
+                for (MessageObject o : msgObjs) {
+                    final int mid = o.getId();
+                    AndroidUtilities.runOnUIThread(() -> SendMessagesHelper.getInstance(account).spiderSendFailed(mid));
+                }
+                return true;
+            }
+            if (!must && replyTo >= 0 && !telegramDown(account)) {
+                return false;
+            }
+            for (int i = 0; i < items.size(); i++) {
+                long randomId = r.multi_media.get(i).random_id;
+                if (!taken.containsKey(randomId)) {
+                    taken.put(randomId, items.get(i));
+                }
+                take(account, randomId, items.get(i), msgObjs.get(i).messageOwner);
+            }
+            return true;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    private static Taken newTaken(int account, TLRPC.Message m, int replyTo, Spidergram.RelayDraft draft) {
+        if (draft == null) {
+            return null;
+        }
+        SpiderAuto.Self self = SpiderAuto.self(draft.dialogId);
+        if (self == null || self.account != account) {
+            return null;
+        }
+        String replyWire = null;
+        if (replyTo < 0) {
+            replyWire = wireOfLocal(draft.dialogId, replyTo);
+            replyTo = 0;
+        }
+        long date = m.date > 0 ? m.date : SpiderKeys.now();
+        Taken t = new Taken(account, draft.dialogId, m.id, draft.key.keyId, draft.wire, date, draft.topicId, replyTo, replyWire);
+        t.object = draft.object;
+        t.objectSize = draft.objectSize;
+        return t;
+    }
+
+    /** The mailbox takes this message: post it (once) and mark it sent when the server has it. */
+    private static boolean take(int account, long randomId, Taken t, TLRPC.Message m) {
+        if (t.msgId != m.id) {
+            t = t.withMessageId(m.id);
+            taken.put(randomId, t);
+        }
+        SpiderMarks.mark(t.dialogId, t.msgId);
+        remember(t.wire, new Local(account, t.dialogId, t.msgId, true, t.topicId));
+        noteActivity();
+        if (t.delivered) {
+            final Taken done = t;
+            AndroidUtilities.runOnUIThread(() -> finishTaken(done));
+        } else if (!t.posted) {
+            SpiderKeys.Key key = SpiderKeys.byId(t.keyId);
+            if (key == null) {
+                final Taken failed = t;
+                AndroidUtilities.runOnUIThread(() -> SendMessagesHelper.getInstance(failed.account).spiderSendFailed(failed.msgId));
+            } else {
+                t.posted = true;
+                post(t.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                        t.topicId, t.replyTo, t.replyWire == null ? null : fromHex(t.replyWire), t.wire, randomId, t.time,
+                        t.object == null ? null : fromHex(t.object), t.objectSize);
+            }
+        }
+        scheduleSave();
+        return true;
+    }
+
+    /**
+     * Spidergram.localAnswer: messages.uploadMedia for a file that went to the channel's storage.
+     * The answer is a document of our own, so the album goes on to sendMultiMedia (taken above).
+     */
+    static TLRPC.MessageMedia localUploadMedia(TLRPC.TL_messages_uploadMedia req) {
+        if (req.media == null || req.media.file == null) {
+            return null;
+        }
+        SpiderMedia.Sent sent = SpiderMedia.sentForFile(req.media.file);
+        if (sent == null || sent.relayObject == null) {
+            return null;
+        }
+        sent.fillFrom(req.media); // what kind of file it is (Telegram's path learns it at wire time)
+        byte[] objectId = fromHex(sent.relayObject);
+        TLRPC.TL_document doc = new TLRPC.TL_document();
+        doc.id = java.nio.ByteBuffer.wrap(objectId).getLong() & Long.MAX_VALUE | 1L << 62;
+        doc.access_hash = SpiderMedia.RELAY_HASH;
+        doc.file_reference = objectId;
+        doc.date = (int) SpiderKeys.now();
+        doc.mime_type = SpiderMedia.CONTAINER_MIME;
+        doc.size = sent.cipherSize;
+        doc.dc_id = 2;
+        TLRPC.TL_documentAttributeFilename name = new TLRPC.TL_documentAttributeFilename();
+        name.file_name = SpiderMedia.CONTAINER_NAME;
+        doc.attributes.add(name);
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = doc;
+        media.flags |= 1;
+        return media;
     }
 
     /** Spidergram.wireSendMessage: an encrypted text message is being handed to Telegram. */
@@ -488,6 +631,11 @@ public final class SpiderRelay {
     }
 
     private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, String wire, long randomId, long date) {
+        post(dialogId, keys, type, flags, topicId, replyTo, replyWire, wire, randomId, date, null, 0);
+    }
+
+    private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, String wire, long randomId, long date,
+                             byte[] objectId, long objectSize) {
         SpiderAuto.Self self = SpiderAuto.self(dialogId);
         byte[] envelope = SpiderCodec.unwrapBytes(wire);
         if (self == null || envelope == null || envelope.length > SpiderRelayCodec.MAX_ENVELOPE) {
@@ -502,6 +650,8 @@ public final class SpiderRelay {
         item.topicId = topicId;
         item.replyTo = replyTo;
         item.replyWire = replyWire;
+        item.objectId = objectId;
+        item.objectSize = objectSize;
         item.envelope = envelope;
         final ArrayList<Pending> posts = new ArrayList<>();
         for (SpiderKeys.Key key : keys) {
@@ -806,12 +956,20 @@ public final class SpiderRelay {
             return;
         }
         Spidergram.Body body = Spidergram.openRelay(dialogId, item.userId, wire);
+        SpiderMedia.Descriptor media = null;
         if (body == null) {
-            return; // no key for it yet: the next poll after the key exchange tries again
+            media = Spidergram.openRelayMedia(dialogId, item.userId, wire);
+            if (media == null) {
+                return; // no key for it yet: the next poll after the key exchange tries again
+            }
+            if (media.hasFile() && (item.objectId == null || item.objectSize != media.cipherSize)) {
+                // The file is only on Telegram: its Telegram copy shows it.
+                return;
+            }
         }
         markHandled(id);
         noteActivity();
-        showLocal(self.account, dialogId, item, body, wire, id, mine, relayOnly);
+        showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly);
     }
 
     private static void markHandled(String id) {
@@ -823,7 +981,7 @@ public final class SpiderRelay {
 
     /** Adds a message from the mailbox to its chat as a local message, placed by its time. */
     private static void showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
-                                  final String wire, final String id, final boolean mine, final boolean relayOnly) {
+                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly) {
         MessagesController controller = MessagesController.getInstance(account);
         TLRPC.Chat chat = controller.getChat(-dialogId);
         boolean forum = ChatObject.isForum(chat);
@@ -859,12 +1017,29 @@ public final class SpiderRelay {
         m.from_id.user_id = item.userId;
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
         m.date = (int) Math.max(now - SpiderKeys.KEEP_SECONDS, Math.min(item.date, now));
-        m.message = body.text;
-        m.entities = body.entities;
-        if (!body.entities.isEmpty()) {
+        if (attachment != null) {
+            m.message = attachment.caption;
+            m.entities = attachment.entities;
+            if (attachment.hasFile()) {
+                SpiderKeys.Key key = Spidergram.keyOfWire(wire);
+                if (key == null) {
+                    return;
+                }
+                m.media = SpiderMedia.relayMedia(attachment, key, item.objectId, m.date);
+            } else {
+                m.media = SpiderMedia.inlineMedia(attachment);
+            }
+            if (m.media == null) {
+                return;
+            }
+        } else {
+            m.message = body.text;
+            m.entities = body.entities;
+            m.media = new TLRPC.TL_messageMediaEmpty();
+        }
+        if (!m.entities.isEmpty()) {
             m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         }
-        m.media = new TLRPC.TL_messageMediaEmpty();
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
         m.out = mine;
         m.unread = false;
@@ -1082,6 +1257,241 @@ public final class SpiderRelay {
         }
     }
 
+    // ---- attachments in the channel's storage -----------------------------------------------------
+
+    /** Bytes per stored chunk (the server takes at most 2 MiB per request). */
+    public static final int CHUNK = 2 * 1024 * 1024;
+    /** Largest attachment that goes through the channel when Telegram is not connected. */
+    public static final long MAX_RELAY_ONLY_FILE = 200L * 1024 * 1024;
+    /** Largest attachment that also gets a copy in the channel while Telegram works. */
+    private static final long MAX_COPY_FILE = 50L * 1024 * 1024;
+    private static final int CHUNK_TRIES = 4;
+    private static final DispatchQueue copyQueue = new DispatchQueue("spiderRelayCopy");
+
+    /** Thrown when the channel's storage is full (the bucket's 1 GB cap). */
+    public static final class StorageFullException extends java.io.IOException {
+        StorageFullException() {
+            super("storage full");
+        }
+    }
+
+    public interface Progress {
+        /** Return false to stop. */
+        boolean onProgress(long done, long total);
+    }
+
+    /** FileUploadOperation: an encrypted upload goes to the channel's storage instead of Telegram. */
+    public static boolean uploadViaRelay(int account, long size) {
+        try {
+            return size > 0 && size <= MAX_RELAY_ONLY_FILE && SpiderKeys.hasAny() && telegramDown(account);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    /**
+     * Uploads an encrypted file, chunk by chunk, under a new random object id; returns that id (hex).
+     * Runs on the caller's thread.
+     */
+    public static String uploadObject(SpiderFile.Encryptor source, Progress progress) throws java.io.IOException {
+        byte[] objectId = SpiderCrypto.randomBytes(SpiderRelayCodec.OBJECT_ID_BYTES);
+        String hex = SpiderControl.toHex(objectId);
+        long total = source.length();
+        byte[] buf = new byte[CHUNK];
+        long done = 0;
+        int n = 0;
+        while (done < total) {
+            int len = 0;
+            while (len < CHUNK) {
+                int r = source.read(buf, len, CHUNK - len);
+                if (r < 0) {
+                    break;
+                }
+                len += r;
+            }
+            if (len == 0) {
+                break;
+            }
+            putChunk(hex, n, buf, len);
+            done += len;
+            n++;
+            if (progress != null && !progress.onProgress(done, total)) {
+                throw new java.io.InterruptedIOException("cancelled");
+            }
+        }
+        if (done != total) {
+            throw new java.io.IOException("short read " + done + " of " + total);
+        }
+        noteActivity();
+        return hex;
+    }
+
+    /** Downloads an object into a file (the ciphertext, decrypted by the caller). */
+    public static void downloadObject(String objectHex, long size, File out, Progress progress) throws java.io.IOException {
+        int chunks = (int) ((size + CHUNK - 1) / CHUNK);
+        long done = 0;
+        try (FileOutputStream os = new FileOutputStream(out)) {
+            for (int n = 0; n < chunks; n++) {
+                byte[] data = getChunk(objectHex, n);
+                long expected = Math.min(CHUNK, size - (long) n * CHUNK);
+                if (data == null || data.length != expected) {
+                    throw new java.io.IOException("chunk " + n + ": " + (data == null ? "gone" : data.length + " != " + expected));
+                }
+                os.write(data);
+                done += data.length;
+                if (progress != null && !progress.onProgress(done, size)) {
+                    throw new java.io.InterruptedIOException("cancelled");
+                }
+            }
+            os.getFD().sync();
+        }
+    }
+
+    private static void putChunk(String objectHex, int n, byte[] data, int len) throws java.io.IOException {
+        java.io.IOException last = null;
+        for (int attempt = 0; attempt < CHUNK_TRIES; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(1500L * attempt);
+                } catch (InterruptedException e) {
+                    throw new java.io.InterruptedIOException("interrupted");
+                }
+            }
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(URL + "?op=put&o=" + objectHex + "&n=" + n).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(60000);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setUseCaches(false);
+                c.setRequestProperty("Content-Type", "application/octet-stream");
+                c.setFixedLengthStreamingMode(len);
+                try (OutputStream out = c.getOutputStream()) {
+                    out.write(data, 0, len);
+                }
+                int code = c.getResponseCode();
+                if (code == 200) {
+                    return;
+                }
+                if (code == 507) {
+                    throw new StorageFullException();
+                }
+                last = new java.io.IOException("put " + code);
+                if (code == 400 || code == 413) {
+                    break;
+                }
+            } catch (StorageFullException e) {
+                throw e;
+            } catch (java.io.IOException e) {
+                last = e;
+            } finally {
+                if (c != null) {
+                    c.disconnect();
+                }
+            }
+        }
+        throw last != null ? last : new java.io.IOException("put failed");
+    }
+
+    /** The chunk's bytes, or null if the server no longer has it. */
+    private static byte[] getChunk(String objectHex, int n) throws java.io.IOException {
+        java.io.IOException last = null;
+        for (int attempt = 0; attempt < CHUNK_TRIES; attempt++) {
+            if (attempt > 0) {
+                try {
+                    Thread.sleep(1500L * attempt);
+                } catch (InterruptedException e) {
+                    throw new java.io.InterruptedIOException("interrupted");
+                }
+            }
+            HttpURLConnection c = null;
+            try {
+                c = (HttpURLConnection) new URL(URL + "?op=get&o=" + objectHex + "&n=" + n).openConnection();
+                c.setConnectTimeout(10000);
+                c.setReadTimeout(60000);
+                c.setRequestMethod("POST");
+                c.setDoOutput(true);
+                c.setUseCaches(false);
+                c.setFixedLengthStreamingMode(0);
+                c.getOutputStream().close();
+                int code = c.getResponseCode();
+                if (code == 404) {
+                    return null;
+                }
+                if (code != 200) {
+                    last = new java.io.IOException("get " + code);
+                    continue;
+                }
+                try (InputStream in = c.getInputStream()) {
+                    ByteArrayOutputStream buf = new ByteArrayOutputStream(CHUNK);
+                    byte[] b = new byte[64 * 1024];
+                    int r;
+                    while ((r = in.read(b)) > 0) {
+                        buf.write(b, 0, r);
+                        if (buf.size() > CHUNK) {
+                            throw new java.io.IOException("chunk too big");
+                        }
+                    }
+                    return buf.toByteArray();
+                }
+            } catch (java.io.IOException e) {
+                last = e;
+            } finally {
+                if (c != null) {
+                    c.disconnect();
+                }
+            }
+        }
+        throw last != null ? last : new java.io.IOException("get failed");
+    }
+
+    /** FileUploadOperation: an upload to the storage failed (a full storage is worth a word). */
+    public static void onUploadFailed(Throwable e) {
+        if (e instanceof StorageFullException) {
+            Spidergram.toast(SpiderStrings.RELAY_STORAGE_FULL);
+        }
+    }
+
+    /** Attachments already copied to the storage for Telegram-bound messages, by random_id. */
+    private static final ConcurrentHashMap<Long, Boolean> copies = new ConcurrentHashMap<>();
+
+    /**
+     * Spidergram.wireSendMedia: an encrypted attachment goes to Telegram. A copy of the same
+     * ciphertext also goes to the channel's storage (in the background), with a mailbox item for
+     * those who cannot reach Telegram right now. Large files only go to Telegram.
+     */
+    static void onSealedMedia(int account, long dialogId, SpiderKeys.Key key, long randomId, long topicId, int replyTo, String wire, SpiderMedia.Sent sent) {
+        try {
+            if (randomId == 0 || key == null || wire == null || sent == null || sent.relayObject != null || sent.sourcePath == null
+                    || sent.cipherSize <= 0 || sent.cipherSize > MAX_COPY_FILE || copies.putIfAbsent(randomId, true) != null) {
+                return;
+            }
+            final File source = new File(sent.sourcePath);
+            if (!source.isFile() || source.length() != sent.plainSize || SpiderAuto.self(dialogId) == null) {
+                return;
+            }
+            final byte[] fileKey = sent.key;
+            final long cipherSize = sent.cipherSize;
+            final long date = SpiderKeys.now();
+            copyQueue.postRunnable(() -> {
+                try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(source, fileKey)) {
+                    if (enc.length() != cipherSize) {
+                        return;
+                    }
+                    String object = uploadObject(enc, null);
+                    post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, 0, topicId, replyTo, null, wire, 0, date,
+                            fromHex(object), cipherSize);
+                } catch (Throwable e) {
+                    FileLog.e(e); // Telegram still has it
+                }
+            });
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
     // ---- server -----------------------------------------------------------------------------------
 
     private static JSONObject call(JSONObject request) throws Exception {
@@ -1227,6 +1637,8 @@ public final class SpiderRelay {
                                 s.optLong("p"), s.optInt("rt"), s.has("rw") ? s.getString("rw") : null);
                         x.delivered = s.optBoolean("d");
                         x.posted = s.optBoolean("po");
+                        x.object = s.has("ob") ? s.getString("ob") : null;
+                        x.objectSize = s.optLong("os");
                         taken.put(s.getLong("r"), x);
                     }
                 }
@@ -1321,6 +1733,9 @@ public final class SpiderRelay {
                             .put("w", t.wire).put("t", t.time).put("p", t.topicId).put("rt", t.replyTo).put("d", t.delivered).put("po", t.posted);
                     if (t.replyWire != null) {
                         x.put("rw", t.replyWire);
+                    }
+                    if (t.object != null) {
+                        x.put("ob", t.object).put("os", t.objectSize);
                     }
                     a.put(x);
                 }

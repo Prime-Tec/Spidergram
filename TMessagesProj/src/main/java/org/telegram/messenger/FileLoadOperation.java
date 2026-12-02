@@ -190,6 +190,9 @@ public class FileLoadOperation {
     private org.telegram.messenger.spidergram.SpiderMedia.FileKey spiderKey;
     private boolean spiderDecrypted;
     private volatile boolean spiderDecrypting;
+    /** Spidergram: the encrypted file is in the backup channel's storage (object id, hex), not on Telegram. */
+    private String spiderRelayObject;
+    private boolean spiderRelayStarted;
     private boolean preloadFinished;
     private File cacheFilePreload;
     private boolean supportsPreloading;
@@ -399,6 +402,11 @@ public class FileLoadOperation {
             if (spiderKey != null && spiderKey.usable()) {
                 totalBytesCount = spiderKey.cipherSize;
             }
+            if (spiderKey != null) {
+                spiderRelayObject = imageLocation.photo != null
+                        ? org.telegram.messenger.spidergram.SpiderMedia.relayObject(imageLocation.photo)
+                        : org.telegram.messenger.spidergram.SpiderMedia.relayObject(imageLocation.photoId);
+            }
         }
         ext = extension != null ? extension : "jpg";
     }
@@ -487,6 +495,7 @@ public class FileLoadOperation {
                     if (spiderKey.usable()) {
                         totalBytesCount = spiderKey.cipherSize;
                     }
+                    spiderRelayObject = org.telegram.messenger.spidergram.SpiderMedia.relayObject(documentLocation);
                 }
             }
             if (key != null) {
@@ -2391,8 +2400,59 @@ public class FileLoadOperation {
         FileRefController.getInstance(currentAccount).requestReference(parentObject, location, this, requestInfo);
     }
 
+    /**
+     * Spidergram: the file is fetched from the backup channel's storage in one go, on a thread of
+     * its own, into the temp file; the usual finish then checks and decrypts it.
+     */
+    private void startRelayDownload() {
+        if (spiderRelayStarted || state != stateDownloading || spiderKey == null || !spiderKey.usable() || cacheFileTemp == null) {
+            return;
+        }
+        spiderRelayStarted = true;
+        final String object = spiderRelayObject;
+        final long size = spiderKey.cipherSize;
+        final File out = cacheFileTemp;
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                org.telegram.messenger.spidergram.SpiderRelay.downloadObject(object, size, out, (done, all) -> {
+                    Utilities.stageQueue.postRunnable(() -> {
+                        if (state == stateDownloading) {
+                            downloadedBytes = done;
+                            if (delegate != null) {
+                                delegate.didChangedLoadProgress(FileLoadOperation.this, done, all);
+                            }
+                        }
+                    });
+                    return state == stateDownloading;
+                });
+                ok = true;
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            final boolean loaded = ok;
+            Utilities.stageQueue.postRunnable(() -> {
+                spiderRelayStarted = false;
+                if (state != stateDownloading) {
+                    return;
+                }
+                if (loaded) {
+                    downloadedBytes = size;
+                    onFinishLoadingFile(true, FINISH_CODE_DEFAULT, false);
+                } else {
+                    out.delete();
+                    onFail(false, 0);
+                }
+            });
+        }, "spiderRelayDownload").start();
+    }
+
     protected void startDownloadRequest(int useConnectionType) {
         Utilities.stageQueue.cancelRunnable(pacedDownloadRequest);
+        if (spiderRelayObject != null) {
+            startRelayDownload();
+            return;
+        }
         if (BuildVars.DEBUG_PRIVATE_VERSION) {
             if (Utilities.stageQueue != null && Utilities.stageQueue.isReady() && Thread.currentThread() != Utilities.stageQueue) {
                 throw new RuntimeException("Wrong thread!!!");

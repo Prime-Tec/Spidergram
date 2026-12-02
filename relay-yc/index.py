@@ -9,11 +9,23 @@
 #   POST {"op":"send","k":b64,"d":b64}                      -> {"seq":n}
 #   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}]}],"more":bool}
 #   POST {"op":"ping"}                                       -> {"ok":true}
+#
+# Attachments: an encrypted file (SpiderFile container) is cut into chunks of at most 2 MiB and kept
+# in a private Object Storage bucket for 14 days (bucket lifecycle rule; the bucket is capped at 1 GB).
+# The object id is 16 random bytes chosen by the sender and known only to the chat (it travels inside
+# the mailbox item). The bucket is never public: chunks go in and out through this function, which
+# uses its service account's token.
+#
+#   POST ?op=put&o=<32 hex>&n=<chunk>   body = raw bytes      -> {"ok":true}   (507 = storage full)
+#   POST ?op=get&o=<32 hex>&n=<chunk>                         -> raw bytes     (404 = gone)
 
 import base64
 import hashlib
 import json
 import os
+import re
+import urllib.error
+import urllib.request
 
 import ydb
 import ydb.iam
@@ -23,6 +35,10 @@ MAX_BOXES = 8             # boxes per poll
 MAX_ITEMS = 100           # items per poll answer
 KEY_BYTES = 32
 ITEM_TTL = "P90D"         # = SpiderKeys.KEEP_SECONDS: older messages cannot be decrypted anyway
+BUCKET = os.environ.get("MEDIA_BUCKET", "spidergram-media-k7q2x9")
+CHUNK_MAX = 2 * 1024 * 1024
+MAX_CHUNKS = 1024         # 2 GB per file at most
+_OBJECT = re.compile(r"^[0-9a-f]{32}$")
 
 _pool = None
 _schema_ready = False
@@ -164,8 +180,63 @@ def _reply(code, obj):
     }
 
 
+def _token(context):
+    token = getattr(context, "token", None)
+    if isinstance(token, dict):
+        return token.get("access_token")
+    return None
+
+
+def _chunk_url(q):
+    o = (q.get("o") or "").lower()
+    n = int(q.get("n") or "-1")
+    if not _OBJECT.match(o) or not 0 <= n < MAX_CHUNKS:
+        raise ValueError("object")
+    return "https://storage.yandexcloud.net/%s/m/%s/%d" % (BUCKET, o, n)
+
+
+def _media(op, event, context, q):
+    url = _chunk_url(q)
+    token = _token(context)
+    if not token:
+        return _reply(503, {"error": "no token"})
+    headers = {"X-YaCloud-SubjectToken": token}
+    if op == "put":
+        if not event.get("isBase64Encoded"):
+            return _reply(400, {"error": "binary body expected"})
+        data = base64.b64decode(event.get("body") or "")
+        if not 0 < len(data) <= CHUNK_MAX:
+            return _reply(413, {"error": "size"})
+        headers["Content-Type"] = "application/octet-stream"
+        req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
+    else:
+        req = urllib.request.Request(url, method="GET", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            payload = r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read()[:300]
+        if e.code == 404:
+            return _reply(404, {"error": "gone"})
+        if b"uota" in detail or e.code == 507:
+            return _reply(507, {"error": "full"})
+        print("relay media %s %d %r" % (op, e.code, detail))
+        return _reply(503, {"error": "storage"})
+    if op == "put":
+        return _reply(200, {"ok": True})
+    return {
+        "statusCode": 200,
+        "headers": {"Content-Type": "application/octet-stream", "Cache-Control": "no-store"},
+        "body": base64.b64encode(payload).decode("ascii"),
+        "isBase64Encoded": True,
+    }
+
+
 def handler(event, context):
     try:
+        q = event.get("queryStringParameters") or {}
+        if q.get("op") in ("put", "get"):
+            return _media(q.get("op"), event, context, q)
         body = event.get("body") or ""
         if event.get("isBase64Encoded"):
             body = base64.b64decode(body).decode("utf-8")
