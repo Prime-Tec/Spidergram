@@ -10516,7 +10516,7 @@ public class MessageObject {
     }
 
     public boolean canSetReaction() {
-        if (isEphemeral()) {
+        if (isEphemeral() || org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) {
             return false;
         }
         if (messageOwner instanceof TLRPC.TL_messageService)
@@ -11982,6 +11982,7 @@ public class MessageObject {
 
     public boolean canForwardMessage() {
         if (isQuickReply()) return false;
+        if (org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) return false; // Telegram does not have it
         if (type == TYPE_GIFT_STARS || type == TYPE_GIFT_THEME_UPDATE || type == TYPE_SUGGEST_BIRTHDAY || type == TYPE_GIFT_OFFER || type == TYPE_SHARING_OFFER || type == TYPE_COMMUNITY_CHANGED) return false;
         return !(messageOwner instanceof TLRPC.TL_message_secret) && !needDrawBluredPreview() && !isLiveLocation() && type != MessageObject.TYPE_PHONE_CALL && !isSponsored() && !messageOwner.noforwards;
     }

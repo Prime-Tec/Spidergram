@@ -107,6 +107,8 @@ public final class SpiderMedia {
         long userId;
         String caption = "";
         ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
+        /** What the message answers, if Telegram's reply id cannot say it. */
+        Spidergram.Ref ref;
 
         boolean hasFile() {
             return kind == KIND_PHOTO || kind == KIND_DOCUMENT;
@@ -149,7 +151,7 @@ public final class SpiderMedia {
                     data.writeString(vcard);
                     data.writeInt64(userId);
                 }
-                data.writeByteArray(Spidergram.Body.pack(caption, entities));
+                data.writeByteArray(Spidergram.Body.pack(caption, entities, ref));
                 return data.toByteArray();
             } finally {
                 data.cleanup();
@@ -229,6 +231,7 @@ public final class SpiderMedia {
                 Spidergram.Body body = Spidergram.Body.unpack(data.readByteArray(true));
                 d.caption = body.text;
                 d.entities = body.entities;
+                d.ref = body.ref;
                 return d;
             } catch (Throwable e) {
                 return null;

@@ -203,6 +203,11 @@ public final class Spidergram {
             return;
         }
         SpiderMarks.mark(dialogId, message.id);
+        TLRPC.MessageReplyHeader reply = replyFromRef(dialogId, decrypted.ref(), message.reply_to);
+        if (reply != null) {
+            message.reply_to = reply;
+            message.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
         if (decrypted.media != null) {
             if (!SpiderMedia.applyIncoming(message, decrypted.media, decrypted.key, dialogId)) {
                 message.message = SpiderStrings.MEDIA_MISMATCH;
@@ -233,11 +238,13 @@ public final class Spidergram {
     }
 
     public static void onShortChatMessage(TLRPC.TL_updateShortChatMessage update) {
-        if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
+        if (update == null || !SpiderCodec.looksEncrypted(update.message)) {
             return;
         }
         long dialogId = -update.chat_id;
-        SpiderRelay.onTelegramCopy(update.message, dialogId, update.id);
+        if (onShortControl(update, dialogId, update.from_id)) {
+            return;
+        }
         long sender = update.from_id == -dialogId ? 0 : update.from_id;
         Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null || decrypted.body == null) {
@@ -245,6 +252,11 @@ public final class Spidergram {
         }
         SpiderMarks.mark(dialogId, update.id);
         Body body = decrypted.body;
+        TLRPC.MessageReplyHeader reply = replyFromRef(dialogId, body.ref, update.reply_to);
+        if (reply != null) {
+            update.reply_to = reply;
+            update.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
         update.message = body.text;
         update.entities = body.entities;
         if (body.entities.isEmpty()) {
@@ -254,27 +266,62 @@ public final class Spidergram {
         }
     }
 
+    /**
+     * What {@link #onMessage} does before decrypting, for the short updates of private chats and
+     * basic groups: Telegram builds the message right from the update, nothing reads it again.
+     * True if there is nothing left to decrypt.
+     */
+    private static boolean onShortControl(TLRPC.Updates update, long dialogId, long sender) {
+        int kind = SpiderCodec.kind(update.message);
+        if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
+            spiderTraffic.add(dialogId);
+            SpiderAuto.noteSpiderSender(dialogId, sender);
+        }
+        SpiderPush.noteEncrypted(dialogId, update.id);
+        SpiderRelay.onTelegramCopy(update.message, dialogId, update.id);
+        if (kind != SpiderCodec.CONTROL) {
+            return !SpiderKeys.hasAny();
+        }
+        if (SpiderAuto.hasAny()) {
+            TLRPC.TL_message m = new TLRPC.TL_message();
+            m.id = update.id;
+            m.date = update.date;
+            m.out = update.out;
+            m.message = update.message;
+            String shown = SpiderAuto.onControl(m, dialogId, sender);
+            if (shown != null) {
+                update.message = shown;
+                update.entities = new ArrayList<>();
+                update.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+            }
+        }
+        return true;
+    }
+
     /** Private chats: the short update Telegram sends for a plain text message. */
     public static void onShortMessage(TLRPC.TL_updateShortMessage update) {
-        if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
+        if (update == null || !SpiderCodec.looksEncrypted(update.message)) {
             return;
         }
         long dialogId = update.user_id;
         if (!isSupportedDialog(dialogId)) {
             return;
         }
-        SpiderRelay.onTelegramCopy(update.message, dialogId, update.id);
-        if (SpiderCodec.kind(update.message) != SpiderCodec.VERSION) {
-            return; // key exchange: the full message is fetched and handled
-        }
         long sender = update.out ? SpiderAuto.uidOf(dialogId) : dialogId;
+        if (onShortControl(update, dialogId, sender)) {
+            return;
+        }
         Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null || decrypted.body == null) {
             return;
         }
         SpiderMarks.mark(dialogId, update.id);
-        SpiderPush.noteEncrypted(dialogId, update.id);
         Body body = decrypted.body;
+        TLRPC.MessageReplyHeader reply = replyFromRef(dialogId, body.ref, update.reply_to);
+        if (reply != null) {
+            update.reply_to = reply;
+            update.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
         update.message = body.text;
         update.entities = body.entities;
         if (body.entities.isEmpty()) {
@@ -312,6 +359,38 @@ public final class Spidergram {
         SpiderMedia.Descriptor media;
         SpiderKeys.Key key;
         boolean expired;
+
+        Ref ref() {
+            return body != null ? body.ref : media != null ? media.ref : null;
+        }
+    }
+
+    /**
+     * A message that answers one Telegram has no id for (it went through the backup channel only)
+     * names it inside the ciphertext. Returns the reply header for this phone, or null if there is
+     * nothing to add.
+     */
+    private static TLRPC.MessageReplyHeader replyFromRef(long dialogId, Ref ref, TLRPC.MessageReplyHeader old) {
+        if (ref == null || ref.wireId == null) {
+            return null;
+        }
+        boolean topicOnly = old != null && old.forum_topic && old.reply_to_top_id == 0;
+        if (old != null && old.reply_to_msg_id != 0 && !topicOnly) {
+            return null; // Telegram knows what it answers
+        }
+        int id = SpiderRelay.localIdForWire(dialogId, SpiderControl.toHex(ref.wireId));
+        if (id == 0) {
+            return null;
+        }
+        TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
+        header.reply_to_msg_id = id;
+        header.flags |= 16;
+        if (topicOnly) {
+            header.forum_topic = true;
+            header.reply_to_top_id = old.reply_to_msg_id;
+            header.flags |= 8 | 2;
+        }
+        return header;
     }
 
     private static Decrypted decrypt(String text, long dialogId, long senderId, byte context) {
@@ -367,6 +446,75 @@ public final class Spidergram {
     }
 
     // ---- outgoing -------------------------------------------------------------------------------
+
+    private static <V> java.util.Map<Long, V> recent() {
+        return java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<Long, V>() {
+            @Override
+            protected boolean removeEldestEntry(java.util.Map.Entry<Long, V> eldest) {
+                return size() > 300;
+            }
+        });
+    }
+
+    /** Ciphertext our messages went out as, by random_id, until Telegram gives them their id. */
+    private static final java.util.Map<Long, String> sentWires = recent();
+    /** What our messages answer, by random_id, where Telegram's own reply id cannot say it. */
+    private static final java.util.Map<Long, Ref> replyRefs = recent();
+
+    /** SpiderRelay: what this message answers has to be named inside the ciphertext (null = it has not). */
+    static void noteReply(long randomId, Ref ref) {
+        if (randomId == 0) {
+            return;
+        }
+        if (ref != null) {
+            replyRefs.put(randomId, ref);
+        } else {
+            replyRefs.remove(randomId);
+        }
+    }
+
+    private static void noteWire(long randomId, String wire) {
+        if (randomId == 0) {
+            return;
+        }
+        if (wire != null) {
+            sentWires.put(randomId, wire);
+        } else {
+            sentWires.remove(randomId);
+        }
+    }
+
+    /** SendMessagesHelper: true if this message of ours left the phone encrypted. */
+    public static boolean leftEncrypted(TLRPC.Message message) {
+        return message != null && message.random_id != 0 && sentWires.containsKey(message.random_id);
+    }
+
+    /**
+     * SendMessagesHelper: Telegram has our message and it has its server id now. In private chats
+     * Telegram's answer carries no text, so nothing was decrypted on the way and this is the only
+     * place where the message can get its lock. Key-exchange messages get their readable text.
+     */
+    public static void onSent(org.telegram.messenger.MessageObject object, TLRPC.Message message) {
+        if (message == null || message.id <= 0) {
+            return;
+        }
+        try {
+            String wire = message.random_id == 0 ? null : sentWires.remove(message.random_id);
+            if (wire != null) {
+                long dialogId = org.telegram.messenger.MessageObject.getDialogId(message);
+                SpiderMarks.mark(dialogId, message.id);
+                SpiderRelay.onTelegramCopy(wire, dialogId, message.id);
+            }
+            if (SpiderCodec.kind(message.message) == SpiderCodec.CONTROL) {
+                onMessage(message);
+                if (object != null && object.messageOwner == message && SpiderCodec.kind(message.message) != SpiderCodec.CONTROL) {
+                    object.applyNewText();
+                }
+            }
+        } catch (Throwable e) {
+            FileLog.e(e); // the message is sent, whatever happens here
+        }
+    }
 
     /**
      * Encrypts the text fields of a request bound for an encrypted chat. Returns the action that
@@ -442,6 +590,7 @@ public final class Spidergram {
         final long dialogId = DialogIdOf.input(r.peer);
         final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
+            noteWire(r.random_id, null);
             return null;
         }
         if (r.rich_message != null) {
@@ -454,8 +603,9 @@ public final class Spidergram {
         boolean relay = sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         String wire = relay ? SpiderRelay.reuse(r.random_id, key) : null;
         if (wire == null) {
-            wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
+            wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, replyRefs.get(r.random_id), maxMessageChars(account));
         }
+        noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
         if (relay) {
             SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
         }
@@ -478,9 +628,11 @@ public final class Spidergram {
         final long dialogId = DialogIdOf.input(r.peer);
         final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to);
         if (key == null) {
+            noteWire(r.random_id, null);
             checkNotForeign(r.media);
             return null;
         }
+        final Ref ref = replyRefs.get(r.random_id);
         long sender = outgoingSender(account, dialogId, r.send_as);
         Restore restore = new Restore();
         stripQuote(r.reply_to, restore);
@@ -496,7 +648,9 @@ public final class Spidergram {
             SpiderMedia.Descriptor d = inlineDescriptor(r.media);
             d.caption = r.message == null ? "" : r.message;
             d.entities = r.entities == null ? new ArrayList<>() : r.entities;
+            d.ref = ref;
             String wire = sealMedia(key, sender, d, maxMessageChars(account));
+            noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
             if (relay) {
                 SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire);
             }
@@ -505,7 +659,9 @@ public final class Spidergram {
         Attachment a = wireAttachment(r.media, restore);
         a.descriptor.caption = r.message == null ? "" : r.message;
         a.descriptor.entities = r.entities == null ? new ArrayList<>() : r.entities;
+        a.descriptor.ref = ref;
         String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
+        noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
         if (relay) {
             // A copy of the encrypted file for those who cannot reach Telegram right now.
             SpiderRelay.onSealedMedia(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire, sentOf(r.media));
@@ -542,6 +698,7 @@ public final class Spidergram {
             Attachment a = wireAttachment(single.media, restore);
             a.descriptor.caption = single.message == null ? "" : single.message;
             a.descriptor.entities = single.entities == null ? new ArrayList<>() : single.entities;
+            a.descriptor.ref = replyRefs.get(single.random_id);
             String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
             if (sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null) {
                 SpiderRelay.onSealedMedia(account, dialogId, key, single.random_id, relayTopic(account, dialogId, r.reply_to), replyToId(r.reply_to), wire, sentOf(single.media));
@@ -619,6 +776,7 @@ public final class Spidergram {
                     a.descriptor.entities = previous.entities;
                 }
             }
+            a.descriptor.ref = editRef(dialogId, r.id);
             String wire = sealMedia(key, sender, a.descriptor, maxCaptionChars(account));
             final TLRPC.InputMedia media = r.media;
             final String message = r.message;
@@ -644,6 +802,7 @@ public final class Spidergram {
             // New caption of an encrypted attachment: the caption carries the file key, so re-seal it all.
             attachment.caption = r.message == null ? "" : r.message;
             attachment.entities = r.entities == null ? new ArrayList<>() : r.entities;
+            attachment.ref = editRef(dialogId, r.id);
             String wire = sealMedia(key, sender, attachment, maxCaptionChars(account));
             final String message = r.message;
             final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -660,7 +819,7 @@ public final class Spidergram {
         if (TextUtils.isEmpty(r.message)) {
             return null;
         }
-        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, editRef(dialogId, r.id), maxMessageChars(account));
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
@@ -686,7 +845,7 @@ public final class Spidergram {
         final TLRPC.InputMedia media = r.media;
         final org.telegram.tgnet.tl.TL_iv.TL_inputRichMessage rich = r.rich_message;
         if (!TextUtils.isEmpty(r.message)) {
-            r.message = seal(key, SpiderCodec.CONTEXT_DRAFT, 0, r.message, r.entities, Integer.MAX_VALUE);
+            r.message = seal(key, SpiderCodec.CONTEXT_DRAFT, 0, r.message, r.entities, null, Integer.MAX_VALUE);
         }
         r.entities = new ArrayList<>();
         r.media = null;
@@ -756,37 +915,49 @@ public final class Spidergram {
 
     /**
      * A reply to a message shown from the backup channel: that message has no id on Telegram, so
-     * the reply goes out as a plain message in the same topic. Changed for good (also for resends).
+     * Telegram sees a message without a reply in the same topic, and what it answers is named
+     * inside the ciphertext ({@link Ref}). Changed for good (also for resends).
      */
     private static void dropGhostReplies(TLObject request) {
         if (request instanceof TLRPC.TL_messages_sendMessage) {
             TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
-            r.reply_to = withoutGhost(r.reply_to);
+            r.reply_to = withoutGhost(DialogIdOf.input(r.peer), r.reply_to);
             if (r.reply_to == null) {
                 r.flags &= ~1;
             }
         } else if (request instanceof TLRPC.TL_messages_sendMedia) {
             TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
-            r.reply_to = withoutGhost(r.reply_to);
+            r.reply_to = withoutGhost(DialogIdOf.input(r.peer), r.reply_to);
             if (r.reply_to == null) {
                 r.flags &= ~1;
             }
         } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
             TLRPC.TL_messages_sendMultiMedia r = (TLRPC.TL_messages_sendMultiMedia) request;
-            r.reply_to = withoutGhost(r.reply_to);
+            r.reply_to = withoutGhost(DialogIdOf.input(r.peer), r.reply_to);
             if (r.reply_to == null) {
                 r.flags &= ~1;
+            }
+        } else if (request instanceof TLRPC.TL_messages_saveDraft) {
+            // The reply object belongs to the draft kept on this phone: it stays as it is there.
+            TLRPC.TL_messages_saveDraft r = (TLRPC.TL_messages_saveDraft) request;
+            if (r.reply_to instanceof TLRPC.TL_inputReplyToMessage && r.reply_to.reply_to_msg_id < 0) {
+                r.reply_to = null;
             }
         }
     }
 
-    private static TLRPC.InputReplyTo withoutGhost(TLRPC.InputReplyTo replyTo) {
+    private static TLRPC.InputReplyTo withoutGhost(long dialogId, TLRPC.InputReplyTo replyTo) {
         if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage)) {
             return replyTo;
         }
         TLRPC.TL_inputReplyToMessage r = (TLRPC.TL_inputReplyToMessage) replyTo;
         if (r.reply_to_msg_id >= 0) {
             return replyTo;
+        }
+        int telegramId = SpiderRelay.redirected(dialogId, r.reply_to_msg_id);
+        if (telegramId > 0) {
+            r.reply_to_msg_id = telegramId; // its Telegram copy has come in the meantime
+            return r;
         }
         if ((r.flags & 1) != 0 && r.top_msg_id > 0) {
             r.reply_to_msg_id = r.top_msg_id; // stays in its topic
@@ -825,7 +996,7 @@ public final class Spidergram {
      * it is not encrypted here or the channel cannot carry it (then Telegram's path decides).
      */
     static RelayDraft draftMediaForRelay(int account, TLRPC.InputPeer peer, TLRPC.InputReplyTo replyTo, TLRPC.InputPeer sendAs,
-                                         TLRPC.InputMedia media, String caption, ArrayList<TLRPC.MessageEntity> entities) {
+                                         TLRPC.InputMedia media, String caption, ArrayList<TLRPC.MessageEntity> entities, long randomId) {
         if (media == null) {
             return null;
         }
@@ -868,6 +1039,7 @@ public final class Spidergram {
             }
             d.caption = caption == null ? "" : caption;
             d.entities = entities == null ? new ArrayList<>() : entities;
+            d.ref = replyRefs.get(randomId);
             draft.wire = sealMedia(key, sender, d, maxChars);
         } catch (Blocked e) {
             return null;
@@ -925,7 +1097,7 @@ public final class Spidergram {
         String wire = SpiderRelay.reuse(r.random_id, key);
         if (wire == null) {
             try {
-                wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxMessageChars(account));
+                wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, replyRefs.get(r.random_id), maxMessageChars(account));
             } catch (Blocked e) {
                 return null;
             }
@@ -952,6 +1124,18 @@ public final class Spidergram {
         }
     });
 
+    /** What messages being edited answer, if that is named inside the ciphertext: the edit names it again. */
+    private static final java.util.Map<String, Ref> editRefs = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Ref>() {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<String, Ref> eldest) {
+            return size() > 64;
+        }
+    });
+
+    private static Ref editRef(long dialogId, int messageId) {
+        return editRefs.get(dialogId + ":" + messageId);
+    }
+
     /** SendMessagesHelper: an edit of this message is about to be sent. */
     public static void noteEdit(org.telegram.messenger.MessageObject messageObject) {
         if (messageObject == null || messageObject.messageOwner == null || !isSupportedDialog(messageObject.getDialogId())) {
@@ -959,6 +1143,13 @@ public final class Spidergram {
         }
         long dialogId = messageObject.getDialogId();
         editTopics.put(dialogId + ":" + messageObject.getId(), normalizeTopic(messageObject.currentAccount, dialogId, messageObject.getTopicId()));
+        TLRPC.MessageReplyHeader reply = messageObject.messageOwner.reply_to;
+        Ref ref = reply != null && reply.reply_to_msg_id < 0 ? SpiderRelay.refOfLocal(dialogId, reply.reply_to_msg_id) : null;
+        if (ref != null) {
+            editRefs.put(dialogId + ":" + messageObject.getId(), ref);
+        } else {
+            editRefs.remove(dialogId + ":" + messageObject.getId());
+        }
     }
 
     /** An edit is encrypted if the message was, and otherwise if its topic encrypts. */
@@ -999,8 +1190,8 @@ public final class Spidergram {
         r.flags = r.entities.isEmpty() ? r.flags & ~8 : r.flags | 8;
     }
 
-    private static String seal(SpiderKeys.Key key, byte context, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, int maxChars) throws Blocked {
-        byte[] body = Body.pack(text, entities);
+    private static String seal(SpiderKeys.Key key, byte context, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, Ref ref, int maxChars) throws Blocked {
+        byte[] body = Body.pack(text, entities, ref);
         if (body.length > SpiderCodec.MAX_BODY_BYTES) {
             throw new Blocked("too_long");
         }
@@ -1012,7 +1203,7 @@ public final class Spidergram {
     }
 
     private static void sealCaption(final TLRPC.TL_messages_sendMedia r, SpiderKeys.Key key, long sender, int maxChars, Restore restore) throws Blocked {
-        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, maxChars);
+        String wire = seal(key, SpiderCodec.CONTEXT_MESSAGE, sender, r.message, r.entities, replyRefs.get(r.random_id), maxChars);
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final int flags = r.flags;
@@ -1243,7 +1434,7 @@ public final class Spidergram {
     }
 
     /** The chat a message belongs to as this phone sees it: a group, or the other person of a private chat. */
-    private static long dialogOf(TLRPC.Message message) {
+    static long dialogOf(TLRPC.Message message) {
         long id = chatDialogId(message.peer_id);
         if (id != 0 || message.peer_id == null || message.peer_id.user_id == 0) {
             return id;
@@ -1343,10 +1534,41 @@ public final class Spidergram {
         }
     }
 
+    /**
+     * What a message answers, for the cases where Telegram's message id does not work: the answered
+     * message went through the backup channel only (named by its wire id), or the answer itself goes
+     * through the backup channel in a private chat or basic group, where every phone has its own
+     * message ids (named by its author and Telegram's time, which are the same everywhere).
+     */
+    static final class Ref {
+        final byte[] wireId;
+        final long sender;
+        final int date;
+
+        private Ref(byte[] wireId, long sender, int date) {
+            this.wireId = wireId;
+            this.sender = sender;
+            this.date = date;
+        }
+
+        static Ref wire(byte[] wireId) {
+            return wireId == null || wireId.length != SpiderRelayCodec.WIRE_ID_BYTES ? null : new Ref(wireId, 0, 0);
+        }
+
+        static Ref time(long sender, int date) {
+            return sender == 0 || date <= 0 ? null : new Ref(null, sender, date);
+        }
+    }
+
     /** Plaintext inside the envelope: the text and its formatting, in Telegram's own TL encoding. */
     static final class Body {
+        /** Marks the optional part after the formatting (builds before spider.15 do not read that far). */
+        private static final int REF_WIRE = 0x53505231;
+        private static final int REF_TIME = 0x53505232;
+
         final String text;
         final ArrayList<TLRPC.MessageEntity> entities;
+        Ref ref;
 
         private Body(String text, ArrayList<TLRPC.MessageEntity> entities) {
             this.text = text;
@@ -1357,7 +1579,7 @@ public final class Spidergram {
             return new Body(text, new ArrayList<>());
         }
 
-        static byte[] pack(String text, ArrayList<TLRPC.MessageEntity> entities) {
+        static byte[] pack(String text, ArrayList<TLRPC.MessageEntity> entities, Ref ref) {
             ArrayList<TLRPC.MessageEntity> clean = new ArrayList<>();
             if (entities != null) {
                 for (TLRPC.MessageEntity e : entities) {
@@ -1379,6 +1601,14 @@ public final class Spidergram {
             SerializedData data = new SerializedData();
             data.writeString(text == null ? "" : text);
             Vector.serialize(data, clean);
+            if (ref != null && ref.wireId != null) {
+                data.writeInt32(REF_WIRE);
+                data.writeByteArray(ref.wireId);
+            } else if (ref != null) {
+                data.writeInt32(REF_TIME);
+                data.writeInt64(ref.sender);
+                data.writeInt32(ref.date);
+            }
             byte[] bytes = data.toByteArray();
             data.cleanup();
             return bytes;
@@ -1399,7 +1629,17 @@ public final class Spidergram {
                     }
                     entities.add(e);
                 }
-                return new Body(text, entities);
+                Body body = new Body(text, entities);
+                if (data.remaining() >= 16) {
+                    int type = data.readInt32(true);
+                    if (type == REF_WIRE) {
+                        body.ref = Ref.wire(data.readByteArray(true));
+                    } else if (type == REF_TIME) {
+                        long sender = data.readInt64(true);
+                        body.ref = Ref.time(sender, data.readInt32(true));
+                    }
+                }
+                return body;
             } finally {
                 data.cleanup();
             }

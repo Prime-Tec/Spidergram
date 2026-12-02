@@ -5075,7 +5075,7 @@ public class ChatActivity extends BaseFragment implements
                             chatMode != 0 && chatMode != MODE_QUICK_REPLIES && chatMode != MODE_SUGGESTIONS && (chatMode != MODE_SAVED || threadMessageId != getUserConfig().getClientUserId()) ||
                             threadMessageObjects != null && threadMessageObjects.contains(message) ||
                             getMessageType(message) == 1 && (message.getDialogId() == mergeDialogId || message.needDrawBluredPreview()) ||
-                            currentEncryptedChat == null && message.getId() < 0 ||
+                            currentEncryptedChat == null && message.getId() < 0 && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(message) ||
                             currentChat != null && ChatObject.isForum(currentChat) && !allowReplyOnOpenTopic ||
                             hasTextSelection() ||
                             message.isEphemeral() && message.isOut()
@@ -17756,6 +17756,16 @@ public class ChatActivity extends BaseFragment implements
             query = true;
         }
 
+        if (query && id < 0 && currentEncryptedChat == null && !MessageObject.isEphemeralMessageId(id)) {
+            // Spidergram: a message of this phone only (backup channel), Telegram cannot load the place
+            // around it. Go to the Telegram message next to it instead.
+            org.telegram.messenger.spidergram.SpiderRelay.findNeighbour(currentAccount, dialog_id, id, near -> {
+                if (near != 0 && getParentActivity() != null && !isFinished) {
+                    scrollToMessageId(near, fromMessageId, false, loadIndex, forceScroll, 0);
+                }
+            });
+            return;
+        }
         if (query) {
             if (isThreadChat() && id == threadMessageId) {
                 scrollToThreadMessage = true;
@@ -19779,7 +19789,7 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat == null) {
             if (messageObject.isEditing()) {
                 return -1;
-            } else if (messageObject.getId() <= 0 && messageObject.isOut()) {
+            } else if (messageObject.getId() <= 0 && messageObject.isOut() && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(messageObject)) {
                 if (messageObject.isSendError()) {
                     if (!messageObject.isMediaEmpty()) {
                         return 0;
@@ -31934,7 +31944,7 @@ public class ChatActivity extends BaseFragment implements
         if (message.isExpiredStory() || chatMode == MODE_SCHEDULED || threadMessageObjects != null && threadMessageObjects.contains(message) ||
                 message.isSponsored() || type == 1 && message.getDialogId() == mergeDialogId ||
                 message.messageOwner.action instanceof TLRPC.TL_messageActionSecureValuesSent ||
-                currentEncryptedChat == null && message.getId() < 0 ||
+                currentEncryptedChat == null && message.getId() < 0 && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(message) ||
                 bottomChannelButtonsLayout != null && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE && !(bottomOverlayChatWaitsReply && selectedObject != null && (MessageObject.getTopicId(currentAccount, selectedObject.messageOwner, ChatObject.isForum(currentChat)) != 0 || ChatObject.isMonoForum(currentChat) && canSendMessageToTopic(selectedObject) || selectedObject.wasJustSent))) {
             allowChatActions = false;
         }
@@ -46614,7 +46624,7 @@ public class ChatActivity extends BaseFragment implements
             message.isSponsored() || type == 1 && message.getDialogId() == mergeDialogId ||
             message.messageOwner.action instanceof TLRPC.TL_messageActionSecureValuesSent ||
             isEphemeral ||
-            currentEncryptedChat == null && message.getId() < 0 ||
+            currentEncryptedChat == null && message.getId() < 0 && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(message) ||
             bottomChannelButtonsLayout != null && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE && !(bottomOverlayChatWaitsReply && selectedObject != null && (MessageObject.getTopicId(currentAccount, selectedObject.messageOwner, ChatObject.isForum(currentChat)) != 0 || ChatObject.isMonoForum(currentChat) && canSendMessageToTopic(selectedObject) || selectedObject.wasJustSent))) {
             allowChatActions = false;
         }
@@ -47032,6 +47042,7 @@ public class ChatActivity extends BaseFragment implements
                     }
                 }
                 final boolean canForward = !selectedObject.isSponsored()
+                    && !org.telegram.messenger.spidergram.SpiderRelay.viaRelay(selectedObject)
                     && !isQuickRepliesOrWelcomeMessagesMode()
                     && chatMode != MODE_SCHEDULED
                     && (!selectedObject.needDrawBluredPreview() || selectedObject.hasExtendedMediaPreview())

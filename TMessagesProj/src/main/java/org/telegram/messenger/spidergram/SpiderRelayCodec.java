@@ -34,6 +34,8 @@ final class SpiderRelayCodec {
     private static final byte VERSION_1 = 1;
     static final byte TYPE_MESSAGE = 1;
     static final byte TYPE_CONTROL = 2;
+    /** The sender deletes messages that only exist here: the envelope is their wire ids in a row. */
+    static final byte TYPE_DELETE = 3;
 
     /** The message never goes to Telegram: this item is its only copy, keep it. */
     static final int FLAG_RELAY_ONLY = 1;
@@ -195,7 +197,7 @@ final class SpiderRelayCodec {
         if (length <= 0 || length > MAX_ENVELOPE || raw.length != b.position() + length + SIG_BYTES) {
             return null;
         }
-        if (item.type != TYPE_MESSAGE && item.type != TYPE_CONTROL) {
+        if (item.type != TYPE_MESSAGE && item.type != TYPE_CONTROL && item.type != TYPE_DELETE) {
             return null;
         }
         item.envelope = new byte[length];

@@ -9629,6 +9629,10 @@ public class MessagesController extends BaseController implements NotificationCe
                         toSend.add(mid);
                     }
                 }
+                if (mode == ChatActivity.MODE_DEFAULT && encryptedChat == null && toSend.size() != messages.size()) {
+                    // Spidergram: messages that went through the backup channel only.
+                    org.telegram.messenger.spidergram.SpiderRelay.onDelete(currentAccount, dialogId, messages, forAll);
+                }
             }
             if (scheduled) {
                 getMessagesStorage().markMessagesAsDeleted(dialogId, messages, true, false, ChatActivity.MODE_SCHEDULED, 0);
@@ -9664,6 +9668,9 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         if (cacheOnly) {
             return;
+        }
+        if (taskId == 0 && mode == ChatActivity.MODE_DEFAULT && encryptedChat == null && !DialogObject.isEncryptedDialog(dialogId) && toSend.isEmpty()) {
+            return; // Spidergram: Telegram has none of them, there is nothing to ask it for
         }
 
         long newTaskId;

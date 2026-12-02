@@ -30,6 +30,10 @@ final class SpiderStrings {
     static final String LOCK_STATE_OFF_CHAT = "Устройство подтверждено, но в этом чате шифрование выключено. Нажмите на замок, чтобы включить.";
     static final String LOCK_STATE_WAIT = "Ждём, пока это устройство подтвердит админ (в личке — собеседник). До этого ваши сообщения уходят без шифрования.\n\n"
             + "У вас могут спросить этот код: сверяйте его голосом или вживую, не в этом чате.";
+    static final String RELAY_STATE_OK = "Запасной канал: на связи (ответ %s).";
+    static final String RELAY_STATE_ERROR = "Запасной канал не отвечает: %1$s. Последний ответ: %2$s.";
+    static final String RELAY_STATE_NEVER = "не было";
+    static final String RELAY_STATE_UNKNOWN = "Запасной канал: ещё не проверялся.";
     static final String LOCK_SETTINGS = "Настройки";
     static final String DEVICES_SHORT = "Устройства";
     static final String AUTO_JOINED = "Spidergram подключился к шифрованию этого чата";

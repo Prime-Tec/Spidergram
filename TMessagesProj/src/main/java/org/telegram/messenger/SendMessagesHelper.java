@@ -8406,8 +8406,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             existFlags = msgObj.getMediaExistanceFlags();
                             newMsgObj.local_id = newMsgObj.id = res.id;
                             newMsgObj.date = res.date;
-                            if (!org.telegram.messenger.spidergram.Spidergram.isEncrypted(MessageObject.getDialogId(newMsgObj))) {
-                                // Spidergram: the server only saw ciphertext, keep the local formatting.
+                            if (!org.telegram.messenger.spidergram.Spidergram.leftEncrypted(newMsgObj)) {
+                                // Spidergram: if the server only saw ciphertext, the local formatting stays.
                                 newMsgObj.entities = res.entities;
                             }
                             newMsgObj.out = res.out;
@@ -8423,6 +8423,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             if ((res.media instanceof TLRPC.TL_messageMediaGame || res.media instanceof TLRPC.TL_messageMediaInvoice) && !TextUtils.isEmpty(res.message)) {
                                 newMsgObj.message = res.message;
                             }
+                            org.telegram.messenger.spidergram.Spidergram.onSent(msgObj, newMsgObj); // the lock, key-exchange texts
                             if (!newMsgObj.entities.isEmpty()) {
                                 newMsgObj.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
                             }
@@ -8569,6 +8570,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 updateMediaPaths(msgObj, message, message.id, originalPath, false, params);
                                 existFlags = msgObj.getMediaExistanceFlags();
                                 newMsgObj.id = message.id;
+                                if (!currentSchedule && !scheduled) {
+                                    org.telegram.messenger.spidergram.Spidergram.onSent(msgObj, newMsgObj);
+                                }
                             } else {
                                 isSentError = true;
                                 existFlags = 0;
