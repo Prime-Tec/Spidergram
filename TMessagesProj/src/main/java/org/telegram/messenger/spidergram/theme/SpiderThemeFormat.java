@@ -22,8 +22,9 @@ import java.util.Set;
 
 /**
  * The theme.json of a .spidertheme file: data only, no code of the app. Plain Java, so that the same
- * rules can be checked on a computer. The format is described in Tools/spidertheme/SPIDERTHEME.md; a
- * field that is read here has to be described there and checked in Tools/spidertheme/spidertheme.py.
+ * rules can be checked on a computer. The format is described in SPIDERTHEME.md of the kit for
+ * AI agents (TMessagesProj_AppStandalone/src/main/assets/spidertheme, the app hands it out itself); a
+ * field that is read here has to be described there and checked in its spidertheme.py.
  */
 public final class SpiderThemeFormat {
 
