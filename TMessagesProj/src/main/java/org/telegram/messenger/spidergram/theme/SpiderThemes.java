@@ -6,6 +6,7 @@
 package org.telegram.messenger.spidergram.theme;
 
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
 import android.os.Build;
 import android.text.Spannable;
@@ -645,6 +646,20 @@ public final class SpiderThemes {
                     }
                     break;
             }
+        }
+        long pixels = 0;
+        for (String name : m.textures) {
+            final BitmapFactory.Options size = new BitmapFactory.Options();
+            size.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(new File(dir, name).getPath(), size);
+            if (Math.max(size.outWidth, size.outHeight) > SpiderThemeFormat.MAX_TEXTURE_SIDE) {
+                throw new SpiderThemeFormat.ThemeException("«" + name + "»: " + size.outWidth + "×" + size.outHeight + ", а картинки пузырей и иконки бывают до "
+                        + SpiderThemeFormat.MAX_TEXTURE_SIDE + " пикселей по большей стороне");
+            }
+            pixels += (long) size.outWidth * size.outHeight;
+        }
+        if (pixels > SpiderThemeFormat.MAX_TEXTURE_PIXELS) {
+            throw new SpiderThemeFormat.ThemeException("Картинки пузырей и иконки вместе больше " + SpiderThemeFormat.MAX_TEXTURE_PIXELS / 1_000_000 + " млн пикселей");
         }
         for (SpiderThemeFormat.Look look : m.looks) {
             checkShaders(dir, look.in, notes);

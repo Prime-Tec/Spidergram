@@ -230,6 +230,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
     private int createNewThemeRow;
     private int spiderThemesRow;
     private int spiderImportRow;
+    private int spiderGuideRow;
     private int lastShadowRow;
     @Keep
     private int stickersRow;
@@ -719,6 +720,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
         createNewThemeRow = -1;
         spiderThemesRow = -1;
         spiderImportRow = -1;
+        spiderGuideRow = -1;
 
         appIconHeaderRow = -1;
         appIconSelectorRow = -1;
@@ -767,6 +769,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
             createNewThemeRow = rowCount++;
             spiderImportRow = rowCount++;
             spiderThemesRow = rowCount++;
+            spiderGuideRow = rowCount++;
             lastShadowRow = rowCount++;
         } else if (currentType == THEME_TYPE_BASIC) {
             textSizeHeaderRow = rowCount++;
@@ -779,6 +782,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
             themeListRow2 = rowCount++;
             spiderImportRow = rowCount++;
             spiderThemesRow = rowCount++;
+            spiderGuideRow = rowCount++;
             themeInfoRow = rowCount++;
 
             bubbleRadiusHeaderRow = rowCount++;
@@ -1610,6 +1614,8 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                 updateSunTime(null, true);
             } else if (position == spiderImportRow) {
                 org.telegram.messenger.spidergram.theme.SpiderThemeImport.pick(this);
+            } else if (position == spiderGuideRow) {
+                presentFragment(new org.telegram.messenger.spidergram.theme.SpiderThemeGuideActivity());
             } else if (position == spiderThemesRow) {
                 presentFragment(new org.telegram.messenger.spidergram.theme.SpiderThemesActivity(0));
             } else if (position == createNewThemeRow) {
@@ -2820,7 +2826,11 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                     } else if (position == spiderThemesRow) {
                         cell.setSubtitle(null);
                         cell.setColors(Theme.key_windowBackgroundWhiteBlueText4, Theme.key_windowBackgroundWhiteBlueText4);
-                        cell.setTextAndIcon(org.telegram.messenger.spidergram.theme.SpiderThemesActivity.TITLE, R.drawable.msg_theme, false);
+                        cell.setTextAndIcon(org.telegram.messenger.spidergram.theme.SpiderThemesActivity.TITLE, R.drawable.msg_theme, true);
+                    } else if (position == spiderGuideRow) {
+                        cell.setSubtitle(null);
+                        cell.setColors(Theme.key_windowBackgroundWhiteBlueText4, Theme.key_windowBackgroundWhiteBlueText4);
+                        cell.setTextAndIcon(org.telegram.messenger.spidergram.theme.SpiderThemeGuideActivity.TITLE, R.drawable.msg_info, false);
                     } else if (position == liteModeRow) {
                         cell.setColors(Theme.key_dialogIcon, Theme.key_windowBackgroundWhiteBlackText);
                         cell.setTextAndIcon(getString(R.string.LiteMode), R.drawable.msg2_animations, true);
@@ -2915,7 +2925,7 @@ public class ThemeActivity extends BaseFragment implements NotificationCenter.No
                 return TYPE_THEME_ACCENT_LIST;
             } else if (position == bubbleRadiusRow) {
                 return TYPE_BUBBLE_RADIUS;
-            } else if (position == backgroundRow || position == editThemeRow || position == createNewThemeRow || position == spiderImportRow || position == spiderThemesRow ||
+            } else if (position == backgroundRow || position == editThemeRow || position == createNewThemeRow || position == spiderImportRow || position == spiderThemesRow || position == spiderGuideRow ||
                         position == liteModeRow || position == stickersRow || position == speechRow) {
                 return TYPE_TEXT_PREFERENCE;
             } else if (position == swipeGestureRow) {

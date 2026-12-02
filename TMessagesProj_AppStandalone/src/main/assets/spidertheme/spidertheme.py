@@ -28,6 +28,7 @@ LIMITS = {'json': 256 << 10, 'glsl': 64 << 10, 'agsl': 64 << 10, 'attheme': MB, 
           'ttf': 6 * MB, 'otf': 6 * MB, 'mp4': MAX_UNPACKED, 'webm': MAX_UNPACKED,
           'jpg': 12 * MB, 'jpeg': 12 * MB, 'png': 12 * MB, 'webp': 12 * MB}
 ICONS = ('send', 'attach', 'emoji', 'keyboard', 'voice', 'video', 'check', 'checkRead', 'halfCheck', 'share', 'reply', 'go', 'error')
+TEXTURE_SIDE, TEXTURE_PIXELS = 1024, 8_000_000
 IGNORED = {'.git', '.DS_Store', 'Thumbs.db', '__pycache__'}
 
 
@@ -148,12 +149,18 @@ class Node:
             raise ThemeError(f'{self.at(key)}: нужен список цветов, от {low} до {high}')
         return [color(f'{self.at(key)}[{i}]', x) for i, x in enumerate(v)]
 
+    def texture(self, name):
+        """Картинка пузыря или иконка: остаётся в памяти, поэтому её размер ограничен."""
+        if name is not None:
+            self.files[name] = 'texture'
+        return name
+
     def _file(self, where, name, extensions):
         if name not in self.files:
             raise ThemeError(f'{where}: в архиве нет файла «{name}»')
         if ext(name) not in extensions:
             raise ThemeError(f'{where}: нужен файл {", ".join(extensions)}, а не «{name}»')
-        self.files[name] = True
+        self.files[name] = self.files.get(name) or True
         return name
 
     def file(self, key, *extensions):
@@ -225,7 +232,7 @@ def check_fill(n):
             n.numbers('center', None, 2, -1, 2)
             n.number('radius', 1, .05, 4)
     elif kind == 'image':
-        n.need('file', 'png', 'webp', 'jpg', 'jpeg')
+        n.texture(n.need('file', 'png', 'webp', 'jpg', 'jpeg'))
         mode = n.choice('mode', 'tile', 'tile', 'stretch', 'cover', 'nineslice')
         n.number('scale', 1, .05, 8)
         n.bool('smooth', True)
@@ -234,7 +241,7 @@ def check_fill(n):
             raise ThemeError(f'{n.path}: для nineslice нужно "slice": [слева, сверху, справа, снизу] в пикселях картинки')
     else:
         n.need('file', 'agsl')
-        n.file('texture', 'png', 'webp', 'jpg', 'jpeg')
+        n.texture(n.file('texture', 'png', 'webp', 'jpg', 'jpeg'))
         if not n.has('fallback'):
             raise ThemeError(f'{n.path}: нужен цвет "fallback" для Android до 13, где шейдеров в пузырях нет')
         plain = n.color('fallback', None)
@@ -487,6 +494,7 @@ def check_manifest(text, files, warnings):
                 name = icons.file(key, 'png', 'webp')
             if name is None:
                 raise ThemeError(f'icons.{key}: нужен файл png или webp')
+            icons.texture(name)
     s = n.child('spacing')
     if s:
         s.number('message', 0, 0, 24)
@@ -584,6 +592,45 @@ def check_signature(name, data):
             raise ThemeError(f'«{name}»: {w}×{h} пикселей, слишком много')
 
 
+def image_size(data):
+    """(ширина, высота) png, jpeg или webp; None, если не разобрать"""
+    if data[:4] == b'\x89PNG':
+        return struct.unpack('>II', data[16:24])
+    if data[:2] == b'\xff\xd8':
+        i = 2
+        while i + 9 < len(data) and data[i] == 0xFF:
+            mark, size = data[i + 1], struct.unpack('>H', data[i + 2:i + 4])[0]
+            if 0xC0 <= mark <= 0xCF and mark not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack('>HH', data[i + 5:i + 9])
+                return w, h
+            i += 2 + size
+        return None
+    if data[8:12] == b'WEBP':
+        kind = data[12:16]
+        if kind == b'VP8X':
+            return int.from_bytes(data[24:27], 'little') + 1, int.from_bytes(data[27:30], 'little') + 1
+        if kind == b'VP8L':
+            bits = int.from_bytes(data[21:25], 'little')
+            return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+        if kind == b'VP8 ':
+            w, h = struct.unpack('<HH', data[26:30])
+            return w & 0x3FFF, h & 0x3FFF
+    return None
+
+
+def check_textures(files, used):
+    pixels = 0
+    for name, how in used.items():
+        size = image_size(files[name]) if how == 'texture' else None
+        if not size:
+            continue
+        if max(size) > TEXTURE_SIDE:
+            raise ThemeError(f'«{name}»: {size[0]}×{size[1]}, а картинки пузырей и иконки бывают до {TEXTURE_SIDE} пикселей по большей стороне')
+        pixels += size[0] * size[1]
+    if pixels > TEXTURE_PIXELS:
+        raise ThemeError(f'Картинки пузырей и иконки вместе больше {TEXTURE_PIXELS // 1_000_000} млн пикселей')
+
+
 def check_shaders(files, warnings):
     tool = shutil.which('glslangValidator') or shutil.which('glslang')
     for name, data in files.items():
@@ -637,6 +684,7 @@ def check(path):
     check_files(files)
     used = {name: name == 'theme.json' for name in files}
     root = check_manifest(files['theme.json'].decode('utf-8-sig'), used, warnings)
+    check_textures(files, used)
     check_shaders(files, warnings)
     for name, was in used.items():
         if not was and ext(name) not in ('txt', 'md'):

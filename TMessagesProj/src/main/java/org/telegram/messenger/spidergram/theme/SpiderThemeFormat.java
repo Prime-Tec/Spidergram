@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,6 +43,9 @@ public final class SpiderThemeFormat {
     public static final int MAX_CLIPS = 64;
     public static final int MAX_VARIANTS = 12;
     public static final int MAX_LAYERS = 6;
+    /** Pictures of bubbles and icons stay in memory while the chat is open. */
+    public static final int MAX_TEXTURE_SIDE = 1024;
+    public static final long MAX_TEXTURE_PIXELS = 8_000_000;
 
     private static final Set<String> EXTENSIONS = new HashSet<>(Arrays.asList(
             "json", "attheme", "txt", "md", "jpg", "jpeg", "png", "webp", "mp4", "webm", "glsl", "agsl", "ttf", "otf"));
@@ -85,6 +89,8 @@ public final class SpiderThemeFormat {
         public final Map<String, Icon> icons = new LinkedHashMap<>();
         public float gap;
         public float gapNear;
+        /** The pictures of the bubbles and the icons. */
+        public final Set<String> textures = new LinkedHashSet<>();
         /** Fields that are not part of the format: most often a typo. */
         public final List<String> warnings = new ArrayList<>();
     }
@@ -320,7 +326,27 @@ public final class SpiderThemeFormat {
             spacing.done();
         }
         node.done();
+        for (Look look : m.looks) {
+            addTextures(m, look.in);
+            addTextures(m, look.out);
+        }
+        for (Icon icon : m.icons.values()) {
+            m.textures.add(icon.file);
+        }
         return m;
+    }
+
+    private static void addTextures(Manifest m, Bubble b) {
+        if (b == null) {
+            return;
+        }
+        for (Fill fill : b.fills) {
+            if ("image".equals(fill.type)) {
+                m.textures.add(fill.file);
+            } else if (fill.texture != null) {
+                m.textures.add(fill.texture);
+            }
+        }
     }
 
     private static Background background(Node n) throws ThemeException {

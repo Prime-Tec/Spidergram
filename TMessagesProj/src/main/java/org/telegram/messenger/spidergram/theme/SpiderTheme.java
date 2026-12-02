@@ -234,7 +234,8 @@ public final class SpiderTheme {
         if (pictures.containsKey(name)) {
             return pictures.get(name);
         }
-        Bitmap bitmap = decode(file(name), 1024, 1024);
+        // Textures and icons are small (checked at import) and read whole: "slice" counts their pixels.
+        Bitmap bitmap = decode(file(name), Integer.MAX_VALUE, Integer.MAX_VALUE);
         pictures.put(name, bitmap);
         return bitmap;
     }
@@ -255,6 +256,7 @@ public final class SpiderTheme {
             }
             options.inJustDecodeBounds = false;
             options.inScaled = false;
+            options.inMutable = true; // the wallpaper is darkened in place, without a second copy in memory
             return BitmapFactory.decodeFile(file.getPath(), options);
         } catch (Throwable e) {
             FileLog.e(e);
@@ -327,7 +329,7 @@ public final class SpiderTheme {
                         float k = Math.min(1, 480f / Math.max(bitmap.getWidth(), bitmap.getHeight()));
                         bitmap = Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(bitmap.getWidth() * k)), Math.max(1, Math.round(bitmap.getHeight() * k)), true);
                     }
-                    Bitmap result = bitmap.copy(Bitmap.Config.ARGB_8888, true);
+                    Bitmap result = bitmap.isMutable() && bitmap.getConfig() == Bitmap.Config.ARGB_8888 ? bitmap : bitmap.copy(Bitmap.Config.ARGB_8888, true);
                     if (b.blur > 0) {
                         Utilities.stackBlurBitmap(result, Math.max(1, Math.round(b.blur)));
                     }

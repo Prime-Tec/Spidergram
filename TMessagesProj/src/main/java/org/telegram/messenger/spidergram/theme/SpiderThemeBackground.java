@@ -55,6 +55,8 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
     private final Runnable onClip;
     private final TextureView texture;
 
+    /** The chat is on the screen. */
+    private boolean wanted;
     private boolean playing;
     private boolean failed;
     private float dim;
@@ -101,6 +103,29 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
     }
 
     void play() {
+        wanted = true;
+        if (getVisibility() == VISIBLE) {
+            start();
+        }
+    }
+
+    void pause() {
+        wanted = false;
+        stop();
+    }
+
+    /** Also while something in the chat (the list of found messages) covers the background, nothing is drawn. */
+    @Override
+    public void setVisibility(int visibility) {
+        super.setVisibility(visibility);
+        if (visibility != VISIBLE) {
+            stop();
+        } else if (wanted) {
+            start();
+        }
+    }
+
+    private void start() {
         removeCallbacks(release);
         if (playing || failed) {
             return;
@@ -113,7 +138,7 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
         }
     }
 
-    void pause() {
+    private void stop() {
         if (!playing) {
             return;
         }
@@ -152,7 +177,8 @@ final class SpiderThemeBackground extends FrameLayout implements TextureView.Sur
 
     private void showFrames() {
         if (texture.getAlpha() < 1) {
-            texture.animate().alpha(1).setDuration(220).setUpdateListener(a -> invalidate()).start();
+            texture.animate().alpha(1).setDuration(220).setUpdateListener(a -> invalidate())
+                    .withEndAction(() -> texture.setOpaque(true)).start(); // nothing shines through any more: no blending
         }
     }
 

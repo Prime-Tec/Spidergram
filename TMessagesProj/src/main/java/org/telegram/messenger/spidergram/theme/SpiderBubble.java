@@ -17,6 +17,7 @@ import android.graphics.Region;
 import android.os.Build;
 
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.SharedConfig;
 import org.telegram.ui.ActionBar.MessageDrawable;
 
 import java.util.Random;
@@ -75,6 +76,8 @@ public final class SpiderBubble {
 
     private static Style style(SpiderTheme theme, SpiderThemeFormat.Bubble spec) {
         final float density = AndroidUtilities.density;
+        // Blurred edges are the dearest part of a bubble; a weak phone does without them.
+        final boolean blurs = SharedConfig.getDevicePerformanceClass() != SharedConfig.PERFORMANCE_CLASS_LOW;
         Style s = new Style();
         s.spec = spec;
         s.fills = new SpiderFill[spec.fills.size()];
@@ -94,11 +97,11 @@ public final class SpiderBubble {
             if (spec.stroke.dash != null) {
                 s.stroke.setPathEffect(new DashPathEffect(new float[]{spec.stroke.dash[0] * density, spec.stroke.dash[1] * density}, 0));
             }
-            if (spec.stroke.glow > 0) {
+            if (spec.stroke.glow > 0 && blurs) {
                 s.stroke.setShadowLayer(spec.stroke.glow * density, 0, 0, spec.stroke.glowColor);
             }
         }
-        if (spec.shadow != null) {
+        if (spec.shadow != null && blurs) {
             s.shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
             s.shadow.setColor(s.fills[0].plainColor() | 0xff000000);
             s.shadow.setShadowLayer(spec.shadow.blur * density, spec.shadow.dx * density, spec.shadow.dy * density, spec.shadow.color);

@@ -18,11 +18,15 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MediaController;
+import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.R;
+import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
+import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.BasePermissionsActivity;
 import org.telegram.ui.Components.BulletinFactory;
+import org.telegram.ui.Components.MarkdownParser;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -32,13 +36,14 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 /**
- * The instruction for an AI agent with its checking script and examples. It is a part of the app (assets/spidertheme),
+ * The instruction for an AI agent with its checking script and the list of colors. It is a part of the app (assets/spidertheme),
  * so it always describes the format this version reads.
  */
 final class SpiderThemeKit {
 
     private static final String ASSETS = "spidertheme";
     private static final String NAME = "spidertheme-kit.zip";
+    private static final String README = "SPIDERTHEME.md";
 
     private SpiderThemeKit() {
     }
@@ -87,23 +92,58 @@ final class SpiderThemeKit {
         }
     }
 
+    /** Opens the instruction as Telegram opens a markdown file from a chat. */
+    static void read(BaseFragment fragment) {
+        final int account = fragment.getCurrentAccount();
+        Utilities.globalQueue.postRunnable(() -> {
+            try {
+                final File file = new File(AndroidUtilities.getCacheDir(), README);
+                try (InputStream in = ApplicationLoader.applicationContext.getAssets().open(ASSETS + "/" + README)) {
+                    AndroidUtilities.copyFile(in, file);
+                }
+                final TLRPC.TL_message message = new TLRPC.TL_message();
+                message.message = "";
+                message.id = 1;
+                message.date = (int) (System.currentTimeMillis() / 1000);
+                message.peer_id = new TLRPC.TL_peerUser();
+                message.from_id = new TLRPC.TL_peerUser();
+                message.peer_id.user_id = message.from_id.user_id = UserConfig.getInstance(account).getClientUserId();
+                message.dialog_id = message.peer_id.user_id;
+                message.attachPath = file.getPath();
+                message.media = new TLRPC.TL_messageMediaDocument();
+                message.media.document = new TLRPC.TL_document();
+                message.media.document.file_reference = new byte[0];
+                message.media.document.mime_type = "text/markdown";
+                message.media.document.size = file.length();
+                final TLRPC.TL_documentAttributeFilename name = new TLRPC.TL_documentAttributeFilename();
+                name.file_name = README;
+                message.media.document.attributes.add(name);
+                final MessageObject object = new MessageObject(account, message, false, false);
+                final TLRPC.WebPage page = MarkdownParser.fromDocument(object);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (page != null && fragment.getParentActivity() != null) {
+                        fragment.createArticleViewer(false).open(object, page);
+                    }
+                });
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
     private static File build() throws IOException {
         final File file = new File(AndroidUtilities.getCacheDir(), NAME);
         final AssetManager assets = ApplicationLoader.applicationContext.getAssets();
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(file))) {
-            add(assets, ASSETS, zip);
+            final String[] names = assets.list(ASSETS);
+            for (String name : names == null ? new String[0] : names) {
+                add(assets, ASSETS + "/" + name, zip);
+            }
         }
         return file;
     }
 
     private static void add(AssetManager assets, String path, ZipOutputStream zip) throws IOException {
-        final String[] children = assets.list(path);
-        if (children != null && children.length > 0) {
-            for (String child : children) {
-                add(assets, path + "/" + child, zip);
-            }
-            return;
-        }
         zip.putNextEntry(new ZipEntry(path));
         try (InputStream in = assets.open(path)) {
             final byte[] buffer = new byte[16 << 10];

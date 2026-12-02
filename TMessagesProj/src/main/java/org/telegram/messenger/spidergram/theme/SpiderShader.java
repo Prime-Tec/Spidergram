@@ -14,9 +14,11 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.opengl.GLUtils;
+import android.os.Process;
 import android.os.SystemClock;
 
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.SharedConfig;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -52,10 +54,16 @@ final class SpiderShader {
     private final float[] channelSizes = new float[12];
     /** The driver reads the corners from here at every frame. */
     private FloatBuffer corners;
+    private static final String[] UNIFORMS = {"iResolution", "iTime", "iTimeDelta", "iFrameRate", "iFrame", "iMouse", "iDate", "iChannelResolution", "iScroll", "iMessage", "iDim"};
+    private final int[] places = new int[UNIFORMS.length];
     private int frame;
     private float lastTime;
 
     private SpiderShader() {
+    }
+
+    private static boolean isWeakPhone() {
+        return SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_LOW;
     }
 
     // ---- EGL --------------------------------------------------------------------------------------
@@ -175,6 +183,7 @@ final class SpiderShader {
             flipped.recycle();
             GLES20.glUniform1i(at("iChannel" + i), i);
         }
+        findUniforms();
         return null;
     }
 
@@ -182,23 +191,36 @@ final class SpiderShader {
         return GLES20.glGetUniformLocation(program, name);
     }
 
+    /** Asked for once: in every frame it would cost more than setting the values. */
+    private void findUniforms() {
+        for (int i = 0; i < UNIFORMS.length; i++) {
+            places[i] = at(UNIFORMS[i]);
+        }
+    }
+
     private void draw(int width, int height, float time, float fps, float scroll, float sinceIn, float sinceOut, float dim) {
         GLES20.glViewport(0, 0, width, height);
-        GLES20.glUniform3f(at("iResolution"), width, height, 1);
-        GLES20.glUniform1f(at("iTime"), time);
-        GLES20.glUniform1f(at("iTimeDelta"), Math.max(0, time - lastTime));
-        GLES20.glUniform1f(at("iFrameRate"), fps);
-        GLES20.glUniform1i(at("iFrame"), frame++);
-        GLES20.glUniform4f(at("iMouse"), 0, 0, 0, 0);
-        Calendar now = Calendar.getInstance();
-        GLES20.glUniform4f(at("iDate"), now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH),
-                now.get(Calendar.HOUR_OF_DAY) * 3600 + now.get(Calendar.MINUTE) * 60 + now.get(Calendar.SECOND) + now.get(Calendar.MILLISECOND) / 1000f);
-        GLES20.glUniform3fv(at("iChannelResolution"), 4, channelSizes, 0);
-        GLES20.glUniform1f(at("iScroll"), scroll);
-        GLES20.glUniform2f(at("iMessage"), sinceIn, sinceOut);
-        GLES20.glUniform1f(at("iDim"), dim);
+        GLES20.glUniform3f(places[0], width, height, 1);
+        GLES20.glUniform1f(places[1], time);
+        GLES20.glUniform1f(places[2], Math.max(0, time - lastTime));
+        GLES20.glUniform1f(places[3], fps);
+        GLES20.glUniform1i(places[4], frame++);
+        GLES20.glUniform4f(places[5], 0, 0, 0, 0);
+        if (places[6] >= 0) {
+            setDate(places[6]);
+        }
+        GLES20.glUniform3fv(places[7], 4, channelSizes, 0);
+        GLES20.glUniform1f(places[8], scroll);
+        GLES20.glUniform2f(places[9], sinceIn, sinceOut);
+        GLES20.glUniform1f(places[10], dim);
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
         lastTime = time;
+    }
+
+    private static void setDate(int place) {
+        final Calendar now = Calendar.getInstance();
+        GLES20.glUniform4f(place, now.get(Calendar.YEAR), now.get(Calendar.MONTH), now.get(Calendar.DAY_OF_MONTH),
+                now.get(Calendar.HOUR_OF_DAY) * 3600 + now.get(Calendar.MINUTE) * 60 + now.get(Calendar.SECOND) + now.get(Calendar.MILLISECOND) / 1000f);
     }
 
     // ---- one frame at import ----------------------------------------------------------------------
@@ -292,7 +314,7 @@ final class SpiderShader {
             this.theme = theme;
             this.played = played;
             this.listener = listener;
-            this.scale = theme.manifest.background.scale;
+            this.scale = theme.manifest.background.scale * (isWeakPhone() ? .7f : 1f);
             this.dim = theme.manifest.background.dim;
         }
 
@@ -334,7 +356,10 @@ final class SpiderShader {
         public void run() {
             final SpiderThemeFormat.Background b = theme.manifest.background;
             final SpiderShader s = new SpiderShader();
-            final long period = 1000 / b.fps;
+            // Messages come first: scrolling must not wait for the background.
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT + Process.THREAD_PRIORITY_LESS_FAVORABLE);
+            final int fps = isWeakPhone() ? Math.min(b.fps, 20) : b.fps;
+            final long period = 1000 / fps;
             try {
                 window.setDefaultBufferSize(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
                 s.open(window, 0, 0);
@@ -375,7 +400,7 @@ final class SpiderShader {
                     EGL14.eglQuerySurface(s.display, s.surface, EGL14.EGL_WIDTH, real, 0);
                     EGL14.eglQuerySurface(s.display, s.surface, EGL14.EGL_HEIGHT, real, 1);
                     final long start = SystemClock.elapsedRealtime();
-                    s.draw(real[0], real[1], time, b.fps, scroll * scale, since(lastIn, start), since(lastOut, start), dim);
+                    s.draw(real[0], real[1], time, fps, scroll * scale, since(lastIn, start), since(lastOut, start), dim);
                     GLES20.glFinish();
                     final long took = SystemClock.elapsedRealtime() - start;
                     if (!EGL14.eglSwapBuffers(s.display, s.surface)) {
