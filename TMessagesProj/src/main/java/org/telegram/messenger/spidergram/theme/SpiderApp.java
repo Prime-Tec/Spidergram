@@ -133,6 +133,10 @@ final class SpiderApp {
         synchronized (SpiderApp.class) {
             wanted = !key.isEmpty() && load(key);
             dark = loadedDark;
+            if (key.isEmpty()) {
+                loadedKey = null; // without a theme paint() is not even called
+                loaded = null;
+            }
         }
         if (!wanted) {
             final Theme.ThemeInfo before = restore();
