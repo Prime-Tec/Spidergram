@@ -287,7 +287,7 @@ public final class SpiderMedia {
 
     static String makeMarker(SpiderKeys.Key key, long id, byte[] fileKey, long plainSize, long cipherSize) {
         byte[] body = ByteBuffer.allocate(8 + 8 + 8 + SpiderFile.KEY_BYTES).putLong(id).putLong(plainSize).putLong(cipherSize).put(fileKey).array();
-        return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, key.dialogId, 0, body);
+        return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0, body);
     }
 
     private static FileKey openMarker(String marker, long id) {
@@ -304,7 +304,7 @@ public final class SpiderMedia {
             return NO_KEY;
         }
         try {
-            byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, key.dialogId, 0);
+            byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0);
             if (body.length != 24 + SpiderFile.KEY_BYTES) {
                 return NO_KEY;
             }

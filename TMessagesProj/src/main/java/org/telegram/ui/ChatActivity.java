@@ -4413,7 +4413,7 @@ public class ChatActivity extends BaseFragment implements
             if (searchItem != null) {
                 headerItem.lazilyAddSubItem(search, R.drawable.msg_search, LocaleController.getString(R.string.Search));
             }
-            if (currentChat != null && currentEncryptedChat == null && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
+            if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
                 // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
             }

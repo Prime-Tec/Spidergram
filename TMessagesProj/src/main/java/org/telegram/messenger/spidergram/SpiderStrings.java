@@ -28,8 +28,8 @@ final class SpiderStrings {
     static final String LOCK_STATE_ON = "Устройство подтверждено, ваши сообщения здесь шифруются.";
     static final String LOCK_STATE_OFF_TOPIC = "Устройство подтверждено, но в этой теме шифрование выключено. Нажмите на замок, чтобы включить.";
     static final String LOCK_STATE_OFF_CHAT = "Устройство подтверждено, но в этом чате шифрование выключено. Нажмите на замок, чтобы включить.";
-    static final String LOCK_STATE_WAIT = "Ждём, пока админ подтвердит это устройство. До этого ваши сообщения уходят без шифрования.\n\n"
-            + "Админ может спросить у вас этот код: сверьте его голосом или вживую, не в этом чате.";
+    static final String LOCK_STATE_WAIT = "Ждём, пока это устройство подтвердит админ (в личке — собеседник). До этого ваши сообщения уходят без шифрования.\n\n"
+            + "У вас могут спросить этот код: сверяйте его голосом или вживую, не в этом чате.";
     static final String LOCK_SETTINGS = "Настройки";
     static final String DEVICES_SHORT = "Устройства";
     static final String AUTO_JOINED = "Spidergram подключился к шифрованию этого чата";
@@ -39,14 +39,14 @@ final class SpiderStrings {
     static final String SCREEN_TITLE = "Шифрование";
     static final String SCREEN_ON = "Шифрование включено";
     static final String SCREEN_ON_SUB = "ключ сменится через %d дн. · %d %s";
-    static final String SCREEN_WAIT = "Ждём ключ группы";
-    static final String SCREEN_WAIT_SUB = "его пришлёт другой админ, когда подтвердит это устройство";
+    static final String SCREEN_WAIT = "Ждём ключ чата";
+    static final String SCREEN_WAIT_SUB = "его пришлёт другой участник, когда подтвердит это устройство";
     static final String SCREEN_LEGACY = "Ключ из старой версии";
     static final String SCREEN_LEGACY_SUB = "создан вручную, сам не меняется";
     static final String SCREEN_OFF = "Шифрование выключено";
     static final String SCREEN_OFF_SUB = "сообщения в этом чате идут обычным текстом";
-    static final String SCREEN_OFF_INFO = "Spidergram у участников подключится сам: рядом со скрепкой появится замок. "
-            + "Новые устройства подтверждают админы. Участники без Spidergram увидят вместо текста 🔒 и свёрнутые иероглифы.";
+    static final String SCREEN_OFF_INFO = "Spidergram у собеседников подключится сам: рядом со скрепкой появится замок. "
+            + "Новые устройства подтверждают админы (в личке — оба собеседника). Без Spidergram вместо текста видно 🔒 и свёрнутые иероглифы.";
     static final String SCREEN_PENDING = "Ждёт подтверждения";
     static final String SCREEN_PENDING_INFO = "Код сверяйте голосом или вживую, не в этом чате: у владельца он открывается долгим нажатием на замок у скрепки.";
     static final String SCREEN_NEW_DEVICE = " · новое устройство";
@@ -70,24 +70,24 @@ final class SpiderStrings {
 
     static final String STATUS_NONE = "В этом чате шифрования нет.\n\n"
             + "Включите его, и Spidergram у участников подключится сам: рядом со скрепкой появится замок. "
-            + "Новые устройства подтверждают админы.\n\n"
-            + "Участники без Spidergram увидят вместо текста 🔒 и свёрнутые иероглифы.";
+            + "Новые устройства подтверждают админы (в личке — оба собеседника).\n\n"
+            + "Без Spidergram вместо текста видно 🔒 и свёрнутые иероглифы.";
     static final String STATUS_LEGACY = "В этом чате есть ключ из старой версии Spidergram, созданный вручную.\n\n"
             + "Включите шифрование, чтобы ключи раздавались и менялись сами.";
     static final String STATUS_AUTO_ON = "Шифрование включено.\n"
-            + "Ключ группы от %s, сменится через %d дн. или раньше, если кто-то выйдет из чата.\n"
+            + "Ключ чата от %s, сменится через %d дн. или раньше, если кто-то выйдет из чата.\n"
             + "Устройств со Spidergram в чате: %d.";
-    static final String STATUS_AUTO_WAIT = "Шифрование включено. Ждём ключ группы: он придёт, когда другой админ "
+    static final String STATUS_AUTO_WAIT = "Шифрование включено. Ждём ключ чата: он придёт, когда другой участник "
             + "подтвердит это устройство и будет в сети.\nУстройств со Spidergram в чате: %d.";
     static final String STATUS_KEEP = "\nКлючи старше 90 дней удаляются сами.";
     static final String STATUS_PENDING = "\nЖдут подтверждения: %d (см. «Устройства и коды»).";
     static final String EXPIRED = "🔒 Spidergram: сообщение старше 90 дней, его ключ удалён по сроку хранения";
     static final String ENABLE_AUTO = "Включить шифрование в чате";
     static final String ROTATE_NOW = "Сменить ключ сейчас";
-    static final String CREATE_GROUP_KEY = "Не ждать: создать новый ключ группы";
+    static final String CREATE_GROUP_KEY = "Не ждать: создать новый ключ чата";
     static final String DISABLE_AUTO = "Отключить автообмен ключами";
     static final String ENABLED = "Шифрование включено. Spidergram у участников подключится сам";
-    static final String ROTATE_NOW_CONFIRM = "Будет создан новый ключ группы и разослан всем участникам со Spidergram. Старые сообщения останутся читаемыми.";
+    static final String ROTATE_NOW_CONFIRM = "Будет создан новый ключ чата и разослан всем участникам со Spidergram. Старые сообщения останутся читаемыми.";
     static final String DISABLE_AUTO_CONFIRM = "Spidergram на этом устройстве перестанет отвечать на запросы ключей и менять ключ по расписанию. Имеющиеся ключи останутся.";
     static final String DELETE = "Удалить ключи этого чата";
     static final String DELETE_CONFIRM = "Ключи этого чата будут удалены с устройства. Уже расшифрованные сообщения останутся в кэше, "
@@ -98,21 +98,21 @@ final class SpiderStrings {
     static final String CONTROL_ANNOUNCE = "🔑 Spidergram: подтверждённое устройство подключилось к шифрованию. Код %s";
     static final String CONTROL_ANNOUNCE_SELF = "🔑 Spidergram: это устройство подключилось к шифрованию";
     static final String CONTROL_ANNOUNCE_PENDING = "🔑 Spidergram: новое устройство ждёт подтверждения, код %s. "
-            + "Ключей оно не получит, пока его не подтвердит админ.";
+            + "Ключей оно не получит, пока его не подтвердит админ (в личке — собеседник).";
     static final String CONTROL_ANNOUNCE_MY_ACCOUNT = "⚠️ Spidergram: новое устройство в ВАШЕМ аккаунте, код %s. "
             + "Если это вы, подтвердите его в окне, которое появится в этом чате. "
             + "Если не вы, ваш аккаунт Telegram в чужих руках: отклоните устройство и завершите чужие сеансы в настройках Telegram.";
     static final String CONTROL_ANNOUNCE_REJECTED = "⛔ Spidergram: отклонённое устройство снова просит ключ, ему не ответят. Код %s";
-    static final String CONTROL_KEYS = "🔑 Spidergram: ключ группы разослан (%d устр.)";
-    static final String CONTROL_KEYS_MINE = "🔑 Spidergram: получен ключ группы";
-    static final String CONTROL_KEYS_HELD = "🔑 Spidergram: пришёл ключ группы от неподтверждённого устройства. "
+    static final String CONTROL_KEYS = "🔑 Spidergram: ключ чата разослан (%d устр.)";
+    static final String CONTROL_KEYS_MINE = "🔑 Spidergram: получен ключ чата";
+    static final String CONTROL_KEYS_HELD = "🔑 Spidergram: пришёл ключ чата от неподтверждённого устройства. "
             + "Он не используется, пока вы не подтвердите отправителя.";
     static final String CONTROL_VOUCH = "✅ Spidergram: подтверждено устройство: %s, код %s";
     static final String CONTROL_VOUCH_ME = "✅ Spidergram: это устройство подтверждено";
     static final String CONTROL_VOUCH_MY_ACCOUNT = "⚠️ Spidergram: подтверждено новое устройство в вашем аккаунте, код %s. "
             + "Если оно не ваше, отклоните его: долгое нажатие на замок у скрепки → Устройства.";
     static final String CONTROL_REJECT = "⛔ Spidergram: отклонено устройство: %s, код %s.";
-    static final String CONTROL_REJECT_ME = "⛔ Spidergram: это устройство отклонено участником чата. Новые ключи группы ему не выдаются.";
+    static final String CONTROL_REJECT_ME = "⛔ Spidergram: это устройство отклонено участником чата. Новые ключи чата ему не выдаются.";
     static final String CONTROL_FORGED = "⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано";
     static final String CONTROL_KEY_CHANGED = "⚠️ Spidergram: у этого устройства сменились ключи, сообщение проигнорировано. "
             + "Если участник не переустанавливал Spidergram, сверьте коды устройств.";
@@ -130,7 +130,7 @@ final class SpiderStrings {
     static final String DEVICE_PENDING = "Ждёт подтверждения. Ключей не получает.";
     static final String DEVICE_PENDING_OWNER = "Ждёт подтверждения от самого владельца с его старого устройства. Ключей не получает.";
     static final String DEVICE_REJECTED = "Отклонено. Ключей не получает, его ключи не принимаются.";
-    static final String DEVICE_ADMINS_DECIDE = "\n\nНовые устройства подтверждают админы чата.";
+    static final String DEVICE_ADMINS_DECIDE = "\n\nНовые устройства подтверждают админы чата (в личке — оба собеседника).";
     static final String APPROVE = "Подтвердить";
     static final String REJECT = "Отклонить";
     static final String LATER = "Позже";
@@ -146,7 +146,7 @@ final class SpiderStrings {
             + "Если не вы, ваш аккаунт Telegram в чужих руках: нажмите «Отклонить» и завершите чужие сеансы в настройках Telegram.";
     static final String APPROVE_CONFIRM = "Сверили код %s с владельцем? После подтверждения устройство получит ключи чата, "
             + "а все участники увидят ваше подтверждение.";
-    static final String REJECT_CONFIRM = "Устройство больше не получит ключей, а если оно уже было подтверждено, ключ группы сразу сменится. "
+    static final String REJECT_CONFIRM = "Устройство больше не получит ключей, а если оно уже было подтверждено, ключ чата сразу сменится. "
             + "Что оно уже успело прочитать, вернуть нельзя. Отклонение окончательное, его увидят все участники.";
     static final String REJECT_ALSO = "\n\nВместе с ним потеряют подтверждение (их придётся подтвердить заново): %s.";
     static final String APPROVE_OWNER = "У владельца (%s) уже есть подтверждённое устройство. Новое должен подтвердить он сам со старого "

@@ -182,6 +182,31 @@ public final class SpiderAuto {
         }
     }
 
+    /**
+     * The user id this phone uses in a chat (the account that joined it), or the current account's
+     * if it has not joined yet. A private chat's wire id is made from it.
+     */
+    static long uidOf(long dialogId) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st != null && st.uid != 0) {
+                return st.uid;
+            }
+        }
+        long uid = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();
+        if (uid != 0) {
+            return uid;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig config = UserConfig.getInstance(a);
+            if (config.isClientActivated()) {
+                return config.getClientUserId();
+            }
+        }
+        return 0;
+    }
+
     /** Null if this device does not take part in the chat's key exchange (it cannot sign for it). */
     static Self self(long dialogId) {
         ensureLoaded();
@@ -346,7 +371,7 @@ public final class SpiderAuto {
             any = true;
             save();
         }
-        send(account, dialogId, SpiderControl.announce(me, dialogId, SpiderKeys.now()));
+        send(account, dialogId, SpiderControl.announce(me, Spidergram.wireChatId(dialogId), SpiderKeys.now()));
         if (firstKey) {
             rotate(account, dialogId);
         } else if (SpiderKeys.hasKeys(dialogId)) {
@@ -366,7 +391,7 @@ public final class SpiderAuto {
 
     /** A Spidergram message from this person was seen in this chat (any thread). */
     static void noteSpiderSender(long dialogId, long userId) {
-        if (dialogId >= 0 || userId <= 0) {
+        if (dialogId == 0 || userId <= 0 || Spidergram.isMyUser(userId)) {
             return;
         }
         boolean added;
@@ -425,6 +450,10 @@ public final class SpiderAuto {
 
     /** True if this person is the creator or an admin of the chat, as far as the app knows. */
     static boolean isChatAdmin(int account, long dialogId, long uid) {
+        if (dialogId > 0) {
+            // A private chat: both people manage it.
+            return uid == dialogId || uid == UserConfig.getInstance(account).getClientUserId();
+        }
         try {
             MessagesController controller = MessagesController.getInstance(account);
             long chatId = -dialogId;
@@ -483,7 +512,7 @@ public final class SpiderAuto {
             if (target.userId != uid && trust.ownerHasOtherTrusted(deviceKey)) {
                 return "owner";
             }
-            byte[] raw = SpiderControl.vouchBytes(me, dialogId, target, SpiderControl.VERDICT_APPROVE, SpiderKeys.now());
+            byte[] raw = SpiderControl.vouchBytes(me, Spidergram.wireChatId(dialogId), target, SpiderControl.VERDICT_APPROVE, SpiderKeys.now());
             SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
             if (v == null) {
                 return "gone";
@@ -513,7 +542,7 @@ public final class SpiderAuto {
             if (st == null || me == null || target == null || deviceKey.equals(me.bundle.key())) {
                 return;
             }
-            byte[] raw = SpiderControl.vouchBytes(me, dialogId, target, SpiderControl.VERDICT_REJECT, SpiderKeys.now());
+            byte[] raw = SpiderControl.vouchBytes(me, Spidergram.wireChatId(dialogId), target, SpiderControl.VERDICT_REJECT, SpiderKeys.now());
             SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
             if (v == null) {
                 return;
@@ -564,7 +593,7 @@ public final class SpiderAuto {
             if ((keys.isEmpty() || st.needAnnounce) && now - st.announcedAt > REANNOUNCE_GAP) {
                 st.announcedAt = now;
                 st.needAnnounce = false;
-                announce = SpiderControl.announce(me, dialogId, now);
+                announce = SpiderControl.announce(me, Spidergram.wireChatId(dialogId), now);
                 save();
             }
             if (!keys.isEmpty() && st.rotate && st.rotateSince > 0 && keys.get(0).created + 600 >= st.rotateSince) {
@@ -605,7 +634,7 @@ public final class SpiderAuto {
                     }
                 }
             }
-            texts = recipients.isEmpty() ? new ArrayList<String>() : SpiderControl.keys(me, dialogId, key.created, key.secret, key.keyId, recipients);
+            texts = recipients.isEmpty() ? new ArrayList<String>() : SpiderControl.keys(me, Spidergram.wireChatId(dialogId), key.created, key.secret, key.keyId, recipients);
             for (SpiderControl.Bundle b : recipients) {
                 st.served.add(servedKey(key.keyId, b));
             }
@@ -640,7 +669,7 @@ public final class SpiderAuto {
             int account = accountFor(st.uid);
             if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
                 SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
-                if (a == null || a.chatId != dialogId || a.bundle.userId != senderId) {
+                if (a == null || a.chatId != Spidergram.wireChatId(dialogId) || a.bundle.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
                 if (!pin(a.bundle)) {
@@ -668,7 +697,7 @@ public final class SpiderAuto {
                 }
             } else if (raw[1] == SpiderControl.TYPE_KEYS) {
                 SpiderControl.Keys k = SpiderControl.parseKeys(raw, me);
-                if (k == null || k.chatId != dialogId || k.sender.userId != senderId) {
+                if (k == null || k.chatId != Spidergram.wireChatId(dialogId) || k.sender.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
                 if (!pin(k.sender)) {
@@ -705,7 +734,7 @@ public final class SpiderAuto {
                 shown = received ? SpiderStrings.CONTROL_KEYS_MINE : held ? SpiderStrings.CONTROL_KEYS_HELD : String.format(SpiderStrings.CONTROL_KEYS, k.recipients.size());
             } else if (raw[1] == SpiderControl.TYPE_VOUCH) {
                 SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
-                if (v == null || v.chatId != dialogId || v.userId != senderId) {
+                if (v == null || v.chatId != Spidergram.wireChatId(dialogId) || v.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
                 SpiderControl.Bundle author = devices.get(v.key());
@@ -909,7 +938,7 @@ public final class SpiderAuto {
                 }
                 List<SpiderControl.Bundle> one = new ArrayList<>();
                 one.add(bundle);
-                texts.addAll(SpiderControl.keys(me, dialogId, key.created, key.secret, key.keyId, one));
+                texts.addAll(SpiderControl.keys(me, Spidergram.wireChatId(dialogId), key.created, key.secret, key.keyId, one));
                 st.served.add(sk);
             }
             if (!texts.isEmpty()) {

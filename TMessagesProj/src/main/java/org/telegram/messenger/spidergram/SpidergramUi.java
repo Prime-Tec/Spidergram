@@ -53,6 +53,12 @@ public final class SpidergramUi {
         if (!Spidergram.isSupportedDialog(dialogId)) {
             return false;
         }
+        if (dialogId > 0) {
+            // A private chat: either person turns encryption on (not with bots or service accounts).
+            TLRPC.User user = MessagesController.getInstance(account).getUser(dialogId);
+            return user != null && !user.bot && !user.deleted && !org.telegram.messenger.UserObject.isUserSelf(user)
+                    && !org.telegram.messenger.UserObject.isService(user.id) && !org.telegram.messenger.UserObject.isReplyUser(user);
+        }
         TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-dialogId);
         return chat != null && (chat.creator || ChatObject.hasAdminRights(chat));
     }

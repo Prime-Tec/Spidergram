@@ -50301,6 +50301,7 @@ public class TLRPC {
             if (hasFlag(flags, FLAG_25)) {
                 ttl_period = stream.readInt32(exception);
             }
+            org.telegram.messenger.spidergram.Spidergram.onShortMessage(this);
         }
 
         public void serializeToStream(OutputSerializedData stream) {

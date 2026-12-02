@@ -36,8 +36,9 @@ import java.util.ArrayList;
  * for that serialization and restored afterwards, so retries re-encrypt from the original text.
  * Anything that would carry readable text and cannot be encrypted is refused (fail closed).
  *
- * Only basic groups and supergroups (incl. forums) are supported: in private chats the two sides
- * see different peer ids, which this format does not handle yet.
+ * Groups (basic, supergroups, forums) and private chats are supported. In a private chat the two
+ * sides see different peer ids, so what goes into the encrypted data is an id both of them compute
+ * from the pair of user ids ({@link #wireChatId}).
  */
 public final class Spidergram {
 
@@ -75,7 +76,37 @@ public final class Spidergram {
     }
 
     public static boolean isSupportedDialog(long dialogId) {
-        return dialogId < 0;
+        if (dialogId < 0) {
+            return true;
+        }
+        // A private chat with someone else (not Saved Messages, not a secret chat).
+        return dialogId > 0 && !org.telegram.messenger.DialogObject.isEncryptedDialog(dialogId) && !isMyUser(dialogId);
+    }
+
+    static boolean isMyUser(long userId) {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig config = UserConfig.getInstance(a);
+            if (config.isClientActivated() && config.getClientUserId() == userId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The chat id that goes into encrypted data and key-exchange messages: a group's own id; for a
+     * private chat an id made from both user ids, the same on both sides (never a real peer id).
+     */
+    public static long wireChatId(long dialogId) {
+        if (dialogId <= 0) {
+            return dialogId;
+        }
+        long self = SpiderAuto.uidOf(dialogId);
+        long a = Math.min(self, dialogId);
+        long b = Math.max(self, dialogId);
+        byte[] h = SpiderControl.sha256("spidergram/private-chat/1".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                java.nio.ByteBuffer.allocate(16).putLong(a).putLong(b).array());
+        return java.nio.ByteBuffer.wrap(h).getLong() & 0x3FFFFFFFFFFFFFFFL | 0x4000000000000000L;
     }
 
     /**
@@ -130,7 +161,7 @@ public final class Spidergram {
         }
         if (!SpiderCodec.looksEncrypted(message.message)) {
             if (message.media != null && (message.media.photo != null || message.media.document != null)) {
-                long dialogId = chatDialogId(message.peer_id);
+                long dialogId = dialogOf(message);
                 if (dialogId != 0) {
                     // An attachment decrypted earlier and read back from the database: keep it editable.
                     SpiderMedia.onMessageRead(dialogId, message);
@@ -138,10 +169,11 @@ public final class Spidergram {
             }
             return;
         }
-        long dialogId = chatDialogId(message.peer_id);
+        long dialogId = dialogOf(message);
         if (dialogId == 0) {
             return;
         }
+        long from = senderOf(message, dialogId);
         // Encrypted on the wire: whatever it turns into below, it must not ring.
         SpiderPush.noteEncrypted(dialogId, message.id);
         // The Telegram copy is here: a copy shown from the backup channel can go.
@@ -152,13 +184,13 @@ public final class Spidergram {
         }
         if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
             // Somebody here uses Spidergram: if an admin turned encryption on, this device joins when the chat opens.
-            SpiderAuto.noteSpiderSender(dialogId, DialogIdOf.peer(message.from_id));
+            SpiderAuto.noteSpiderSender(dialogId, from);
         }
         if (!SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return;
         }
         if (kind == SpiderCodec.CONTROL) {
-            String shown = SpiderAuto.onControl(message, dialogId, DialogIdOf.peer(message.from_id));
+            String shown = SpiderAuto.onControl(message, dialogId, from);
             if (shown != null) {
                 message.message = shown;
                 message.entities = new ArrayList<>();
@@ -166,7 +198,7 @@ public final class Spidergram {
             }
             return;
         }
-        Decrypted decrypted = decrypt(message.message, dialogId, senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
+        Decrypted decrypted = decrypt(message.message, dialogId, dialogId > 0 ? from : senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null) {
             return;
         }
@@ -212,6 +244,36 @@ public final class Spidergram {
             return; // a short update has no room for an attachment; the full message shows it
         }
         SpiderMarks.mark(dialogId, update.id);
+        Body body = decrypted.body;
+        update.message = body.text;
+        update.entities = body.entities;
+        if (body.entities.isEmpty()) {
+            update.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        } else {
+            update.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        }
+    }
+
+    /** Private chats: the short update Telegram sends for a plain text message. */
+    public static void onShortMessage(TLRPC.TL_updateShortMessage update) {
+        if (update == null || !SpiderCodec.looksEncrypted(update.message) || !SpiderKeys.hasAny()) {
+            return;
+        }
+        long dialogId = update.user_id;
+        if (!isSupportedDialog(dialogId)) {
+            return;
+        }
+        SpiderRelay.onTelegramCopy(update.message, dialogId, update.id);
+        if (SpiderCodec.kind(update.message) != SpiderCodec.VERSION) {
+            return; // key exchange: the full message is fetched and handled
+        }
+        long sender = update.out ? SpiderAuto.uidOf(dialogId) : dialogId;
+        Decrypted decrypted = decrypt(update.message, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
+        if (decrypted == null || decrypted.body == null) {
+            return;
+        }
+        SpiderMarks.mark(dialogId, update.id);
+        SpiderPush.noteEncrypted(dialogId, update.id);
         Body body = decrypted.body;
         update.message = body.text;
         update.entities = body.entities;
@@ -273,7 +335,7 @@ public final class Spidergram {
             return null;
         }
         try {
-            SpiderCodec.Opened opened = SpiderCodec.openAny(envelope, key.aeadKey, context, key.dialogId, senderId);
+            SpiderCodec.Opened opened = SpiderCodec.openAny(envelope, key.aeadKey, context, wireChatId(key.dialogId), senderId);
             Decrypted d = new Decrypted();
             d.key = key;
             if (opened.media) {
@@ -295,7 +357,7 @@ public final class Spidergram {
 
     private static Body open(SpiderCodec.Envelope envelope, SpiderKeys.Key key, byte context, long senderId) {
         try {
-            return Body.unpack(SpiderCodec.open(envelope, key.aeadKey, context, key.dialogId, senderId));
+            return Body.unpack(SpiderCodec.open(envelope, key.aeadKey, context, wireChatId(key.dialogId), senderId));
         } catch (SpiderCrypto.AuthenticationException e) {
             return null;
         } catch (Throwable e) {
@@ -942,7 +1004,7 @@ public final class Spidergram {
         if (body.length > SpiderCodec.MAX_BODY_BYTES) {
             throw new Blocked("too_long");
         }
-        String wire = SpiderCodec.seal(key.aeadKey, key.keyId, context, key.dialogId, senderId, body);
+        String wire = SpiderCodec.seal(key.aeadKey, key.keyId, context, wireChatId(key.dialogId), senderId, body);
         if (wire.length() > maxChars) {
             throw new Blocked("too_long");
         }
@@ -968,7 +1030,7 @@ public final class Spidergram {
         for (int attempt = 0; attempt < 2; attempt++) {
             byte[] body = d.pack();
             if (body.length <= SpiderCodec.MAX_BODY_BYTES) {
-                String wire = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_MESSAGE, key.dialogId, senderId, body, true);
+                String wire = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_MESSAGE, wireChatId(key.dialogId), senderId, body, true);
                 if (wire.length() <= maxChars) {
                     return wire;
                 }
@@ -1178,6 +1240,28 @@ public final class Spidergram {
     private static long senderId(TLRPC.Peer from, long dialogId) {
         long id = DialogIdOf.peer(from);
         return id == dialogId ? 0 : id;
+    }
+
+    /** The chat a message belongs to as this phone sees it: a group, or the other person of a private chat. */
+    private static long dialogOf(TLRPC.Message message) {
+        long id = chatDialogId(message.peer_id);
+        if (id != 0 || message.peer_id == null || message.peer_id.user_id == 0) {
+            return id;
+        }
+        // Telegram's own rule (MessageObject.getDialogId): outgoing -> the peer, incoming -> the sender.
+        long dialogId = message.from_id == null || message.out ? message.peer_id.user_id : DialogIdOf.peer(message.from_id);
+        return dialogId > 0 && isSupportedDialog(dialogId) ? dialogId : 0;
+    }
+
+    /** Who wrote a message: in a private chat always a person; in a group as before (0 = the group itself). */
+    private static long senderOf(TLRPC.Message message, long dialogId) {
+        if (dialogId < 0) {
+            return DialogIdOf.peer(message.from_id);
+        }
+        if (message.from_id != null && message.from_id.user_id != 0) {
+            return message.from_id.user_id;
+        }
+        return message.out ? SpiderAuto.uidOf(dialogId) : dialogId;
     }
 
     private static long chatDialogId(TLRPC.Peer peer) {
