@@ -184,7 +184,7 @@ public final class SpidergramUi {
         return label;
     }
 
-    private static boolean wasEncrypted(MessageObject message) {
+    static boolean wasEncrypted(MessageObject message) {
         if (message == null || message.messageOwner == null || message.scheduled) {
             return false;
         }

@@ -2296,6 +2296,7 @@ public class ViewPagerFixed extends FrameLayout {
                     MessagesController.DialogFilter filter = filters.get(a);
                     req.order.add(filters.get(a).id);
                 }
+                org.telegram.messenger.spidergram.SpiderPremium.serverOrder(UserConfig.selectedAccount, req.order);
                 ConnectionsManager.getInstance(UserConfig.selectedAccount).sendRequest(req, (response, error) -> {
 
                 });

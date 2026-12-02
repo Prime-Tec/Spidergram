@@ -687,7 +687,7 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
         folderTagsPosition = items.size();
         showTagsRow = items.size();
         items.add(ItemInner.asCheck(LocaleController.getString(R.string.FolderShowTags)));
-        items.add(ItemInner.asShadow(!getUserConfig().isPremium() ? AndroidUtilities.replaceSingleTag(LocaleController.getString(R.string.FolderShowTagsInfoPremium), Theme.key_windowBackgroundWhiteBlueHeader, AndroidUtilities.REPLACING_TAG_TYPE_LINKBOLD, () -> {
+        items.add(ItemInner.asShadow(!org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) ? AndroidUtilities.replaceSingleTag(LocaleController.getString(R.string.FolderShowTagsInfoPremium), Theme.key_windowBackgroundWhiteBlueHeader, AndroidUtilities.REPLACING_TAG_TYPE_LINKBOLD, () -> {
             presentFragment(new PremiumPreviewFragment("settings"));
         }) : LocaleController.getString(R.string.FolderShowTagsInfo)));
 
@@ -724,6 +724,7 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
             MessagesController.DialogFilter filter = filters.get(a);
             req.order.add(filter.id);
         }
+        org.telegram.messenger.spidergram.SpiderPremium.serverOrder(currentAccount, req.order);
         getConnectionsManager().sendRequest(req, (response, error) -> {
             if (done != null) {
                 AndroidUtilities.runOnUIThread(done);
@@ -797,8 +798,18 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
                 return;
             }
             if (item.viewType == VIEW_TYPE_CHECK) {
-                if (!getUserConfig().isPremium()) {
+                if (!org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount)) {
                     showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_FOLDER_TAGS, true));
+                    return;
+                }
+                if (org.telegram.messenger.spidergram.SpiderPremium.folderTagsAreLocal(currentAccount)) {
+                    getMessagesController().setFolderTags(!getMessagesController().folderTags);
+                    if (getMessagesController().folderTags) {
+                        org.telegram.messenger.spidergram.SpiderPremium.colorFolders(currentAccount);
+                    }
+                    ((TextCheckCell) view).setChecked(getMessagesController().folderTags);
+                    adapter.notifyItemRangeChanged(filtersSectionStart, filtersSectionEnd - filtersSectionStart);
+                    getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
                     return;
                 }
                 TLRPC.TL_messages_toggleDialogFilterTags req = new TLRPC.TL_messages_toggleDialogFilterTags();
@@ -1200,7 +1211,7 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
                 case VIEW_TYPE_CHECK: {
                     TextCheckCell cell = (TextCheckCell) holder.itemView;
                     cell.setTextAndCheck(item.text, getMessagesController().folderTags, divider);
-                    cell.setCheckBoxIcon(!getUserConfig().isPremium() ? R.drawable.permission_locked : 0);
+                    cell.setCheckBoxIcon(!org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) ? R.drawable.permission_locked : 0);
                     break;
                 }
                 case VIEW_TYPE_FILTER_SUGGESTION: {
@@ -1293,7 +1304,7 @@ public class FiltersSetupActivity extends BaseFragment implements NotificationCe
         };
 
         private void resetDefaultPosition() {
-            if (UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {
+            if (org.telegram.messenger.spidergram.SpiderPremium.unlocked(UserConfig.selectedAccount)) {
                 return;
             }
             ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();

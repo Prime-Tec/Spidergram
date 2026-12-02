@@ -3516,7 +3516,7 @@ public class MessagesStorage extends BaseController {
                             changed = true;
                             filter.title_noanimate= newFilter.title_noanimate;
                         }
-                        final int color = (newFilter.flags & 134217728) != 0 ? newFilter.color : -1;
+                        final int color = org.telegram.messenger.spidergram.SpiderPremium.folderColor(currentAccount, filter.color, (newFilter.flags & 134217728) != 0 ? newFilter.color : -1);
                         if (filter.color != color) {
                             filter.color = color;
                             changed = true;
@@ -3777,6 +3777,7 @@ public class MessagesStorage extends BaseController {
             anythingChanged = true;
         }
         boolean orderChanged = false;
+        org.telegram.messenger.spidergram.SpiderPremium.restoreOrder(currentAccount, filtersOrder);
         for (int a = 0, N = dialogFilters.size(); a < N; a++) {
             MessagesController.DialogFilter filter = dialogFilters.get(a);
             int order = filtersOrder.indexOf(filter.id);
@@ -3863,6 +3864,7 @@ public class MessagesStorage extends BaseController {
 
     public void saveDialogFiltersOrder() {
         ArrayList<MessagesController.DialogFilter> filtersFinal = new ArrayList<>(getMessagesController().dialogFilters);
+        org.telegram.messenger.spidergram.SpiderPremium.rememberOrder(currentAccount, filtersFinal);
         storageQueue.postRunnable(() -> {
             dialogFilters.clear();
             dialogFiltersMap.clear();

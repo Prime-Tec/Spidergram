@@ -142,12 +142,12 @@ public class LogoutActivity extends BaseFragment {
                         }
                     }
                 }
-                if (!UserConfig.hasPremiumOnAccounts()) {
+                if (!org.telegram.messenger.spidergram.SpiderPremium.unlockedOnAccounts()) {
                     freeAccounts -= (UserConfig.MAX_ACCOUNT_COUNT - UserConfig.MAX_ACCOUNT_DEFAULT_COUNT);
                 }
                 if (freeAccounts > 0 && availableAccount != null) {
                     presentFragment(new LoginActivity(availableAccount));
-                } else if (!UserConfig.hasPremiumOnAccounts()) {
+                } else if (!org.telegram.messenger.spidergram.SpiderPremium.unlockedOnAccounts()) {
                     LimitReachedBottomSheet limitReachedBottomSheet = new LimitReachedBottomSheet(this, getContext(), TYPE_ACCOUNTS, currentAccount, null);
                     showDialog(limitReachedBottomSheet);
                 }

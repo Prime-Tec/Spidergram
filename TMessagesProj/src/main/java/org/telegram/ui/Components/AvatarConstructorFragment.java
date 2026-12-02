@@ -537,7 +537,7 @@ public class AvatarConstructorFragment extends BaseFragment {
     }
 
     private boolean isLocked() {
-        if (UserConfig.getInstance(currentAccount).isPremium()) return false;
+        if (org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount)) return false;
         if (previewView.backgroundGradient != null && previewView.backgroundGradient.premium || previewView.isCustomGradient) {
             return true;
         }
@@ -1064,12 +1064,12 @@ public class AvatarConstructorFragment extends BaseFragment {
                     if (holder.getItemViewType() == VIEW_TYPE_GRADIENT) {
                         view.setCustom(false);
                         final BackgroundGradient gradient = gradients.get(position);
-                        view.setLocked(gradient.premium && !UserConfig.getInstance(currentAccount).isPremium());
+                        view.setLocked(gradient.premium && !org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount));
                         view.setGradient(gradient);
                         view.setSelectedInternal(selectedItemId == gradients.get(position).stableId, true);
                     } else {
                         view.setCustom(true);
-                        view.setLocked(!UserConfig.getInstance(currentAccount).isPremium());
+                        view.setLocked(!org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount));
                         view.setGradient(customSelectedGradient);
                         view.setSelectedInternal(selectedItemId == 1, true);
                     }

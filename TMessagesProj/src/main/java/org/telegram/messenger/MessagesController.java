@@ -2673,7 +2673,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 });
             } else if (response instanceof TLRPC.TL_messages_dialogFilters) {
                 TLRPC.TL_messages_dialogFilters res = (TLRPC.TL_messages_dialogFilters) response;
-                if (folderTags != res.tags_enabled) {
+                if (folderTags != res.tags_enabled && !org.telegram.messenger.spidergram.SpiderPremium.folderTagsAreLocal(currentAccount)) {
                     setFolderTags(res.tags_enabled);
                     AndroidUtilities.runOnUIThread(() -> {
                         getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
@@ -24662,7 +24662,7 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public boolean isStoryQualityFullOnAccount() {
-        return getUserConfig().isPremium() && storyQualityFull;
+        return org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) && storyQualityFull;
     }
 
     public static boolean isStoryQualityFull() {

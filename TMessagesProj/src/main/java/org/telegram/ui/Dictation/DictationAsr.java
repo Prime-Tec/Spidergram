@@ -1280,12 +1280,13 @@ public final class DictationAsr {
      */
     /** {@link #nativeDecode}, null on an OutOfMemoryError (a long message): this transcription fails, not the app. */
     private static float[] decodeSafely(String path) {
+        float[] pcm = null;
         try {
-            return nativeDecode(path);
+            pcm = nativeDecode(path);
         } catch (Throwable e) {
             Log.e(TAG, "tinyasr: decode failed", e);
-            return null;
         }
+        return pcm != null ? pcm : org.telegram.messenger.spidergram.SpiderAudio.decode(path); // a round video: .mp4
     }
 
     public static Runnable transcribeFile(String path, Route route, FileListener listener) {

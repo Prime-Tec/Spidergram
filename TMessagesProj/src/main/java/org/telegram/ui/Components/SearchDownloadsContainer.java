@@ -759,7 +759,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
     }
 
     public void checkItemsFloodWait() {
-        if (UserConfig.getInstance(currentAccount).isPremium()) return;
+        if (org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount)) return;
         if (recyclerListView == null) return;
         for (int i = 0; i < recyclerListView.getChildCount(); ++i) {
             try {
@@ -788,7 +788,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             return;
         }
         ConnectionsManager.lastPremiumFloodWaitShown = now;
-        if (UserConfig.getInstance(currentAccount).isPremium() || MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
+        if (org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) || MessagesController.getInstance(currentAccount).premiumFeaturesBlocked()) {
             return;
         }
 

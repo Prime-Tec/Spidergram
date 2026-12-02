@@ -313,7 +313,15 @@ public class EmojiView extends FrameLayout implements
 
     private boolean allowEmojisForNonPremium;
     public void allowEmojisForNonPremium(boolean allow) {
+        if (allowEmojisForNonPremium == allow) {
+            return;
+        }
         allowEmojisForNonPremium = allow;
+        AndroidUtilities.runOnUIThread(() -> { // the locks on the packs: the lock of an encrypted chat was switched
+            if (emojiAdapter != null) {
+                emojiAdapter.notifyDataSetChanged();
+            }
+        });
     }
 
     public void setShouldDrawBackground(boolean shouldDrawBackground) {
@@ -663,7 +671,7 @@ public class EmojiView extends FrameLayout implements
         @Override
         public boolean needSend(int contentType) {
             if (contentType == ContentPreviewViewer.CONTENT_TYPE_EMOJI) {
-                return fragment instanceof ChatActivity && ((ChatActivity) fragment).canSendMessage() && (UserConfig.getInstance(UserConfig.selectedAccount).isPremium() || ((ChatActivity) fragment).getCurrentUser() != null && UserObject.isUserSelf(((ChatActivity) fragment).getCurrentUser()));
+                return fragment instanceof ChatActivity && ((ChatActivity) fragment).canSendMessage() && (UserConfig.getInstance(UserConfig.selectedAccount).isPremium() || org.telegram.messenger.spidergram.SpiderPremium.sealedChat(fragment) || ((ChatActivity) fragment).getCurrentUser() != null && UserObject.isUserSelf(((ChatActivity) fragment).getCurrentUser()));
             }
             return true;
         }
@@ -2345,7 +2353,7 @@ public class EmojiView extends FrameLayout implements
                     return;
                 }
                 StickerEmojiCell cell = (StickerEmojiCell) view;
-                if (cell.getSticker() != null && MessageObject.isPremiumSticker(cell.getSticker()) && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
+                if (cell.getSticker() != null && MessageObject.isPremiumSticker(cell.getSticker()) && !allowEmojisForNonPremium && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
                     ContentPreviewViewer.getInstance().showMenuFor(cell);
                     return;
                 }

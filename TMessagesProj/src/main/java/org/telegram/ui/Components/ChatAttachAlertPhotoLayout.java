@@ -1650,7 +1650,7 @@ public class ChatAttachAlertPhotoLayout extends ChatAttachAlert.AttachAlertLayou
                     if (previewView.backgroundGradient.color4 != 0) {
                         emojiMarkup.background_colors.add(previewView.backgroundGradient.color4);
                     }
-                    photoEntry.emojiMarkup = emojiMarkup;
+                    photoEntry.emojiMarkup = org.telegram.messenger.spidergram.SpiderPremium.avatarMarkup(parentAlert.currentAccount, previewView.isCustomGradient || previewView.backgroundGradient.premium, emojiMarkup);
                 } else if (previewView.document != null) {
                     TLRPC.TL_videoSizeStickerMarkup emojiMarkup = new TLRPC.TL_videoSizeStickerMarkup();
                     emojiMarkup.sticker_id = previewView.document.id;
@@ -1665,7 +1665,7 @@ public class ChatAttachAlertPhotoLayout extends ChatAttachAlert.AttachAlertLayou
                     if (previewView.backgroundGradient.color4 != 0) {
                         emojiMarkup.background_colors.add(previewView.backgroundGradient.color4);
                     }
-                    photoEntry.emojiMarkup = emojiMarkup;
+                    photoEntry.emojiMarkup = org.telegram.messenger.spidergram.SpiderPremium.avatarMarkup(parentAlert.currentAccount, previewView.isCustomGradient || previewView.backgroundGradient.premium, emojiMarkup);
                 }
 
                 photoEntry.editedInfo = new VideoEditedInfo();
