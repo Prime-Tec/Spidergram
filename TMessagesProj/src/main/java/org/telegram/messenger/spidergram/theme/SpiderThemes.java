@@ -51,6 +51,7 @@ import java.util.zip.ZipInputStream;
 public final class SpiderThemes {
 
     private static final String PREF = "spiderThemes";
+    private static final String PREF_INSTALLED = "spiderThemesInstalled";
     /** The chat stands a theme for so long: it is not the reason the app dies. */
     private static final long GUARD_MS = 8000;
     private static final int GUARD_LIMIT = 3;
@@ -251,12 +252,16 @@ public final class SpiderThemes {
             if (broken.contains(key)) {
                 return null;
             }
+            final int before = guardCount(key);
             try {
+                writeGuard(key, before + 1);
                 theme = SpiderTheme.load(new File(folder(), key));
             } catch (Throwable e) {
                 FileLog.e(e);
                 broken.add(key);
                 return null;
+            } finally {
+                writeGuard(key, before);
             }
             loaded.put(key, theme);
             for (Iterator<String> it = loaded.keySet().iterator(); loaded.size() > KEEP; ) {
@@ -282,16 +287,15 @@ public final class SpiderThemes {
         return new File(folder(), "guard");
     }
 
-    /** A chat with this theme has just been shown. */
+    /** A chat with this theme is about to be drawn: written at once, the app may not live to do it later. */
     static void guardStart(String key) {
-        Utilities.globalQueue.postRunnable(() -> {
-            int count = 0;
-            String[] last = readGuard();
-            if (last != null && last[0].equals(key)) {
-                count = Integer.parseInt(last[1]);
-            }
-            writeGuard(key + " " + (count + 1));
-        });
+        writeGuard(key, guardCount(key) + 1);
+    }
+
+    /** How many times in a row the app has ended with this theme on the screen. */
+    private static int guardCount(String key) {
+        String[] last = readGuard();
+        return last != null && last[0].equals(key) ? Integer.parseInt(last[1]) : 0;
     }
 
     /** The chat was closed or has lived long enough. */
@@ -317,9 +321,13 @@ public final class SpiderThemes {
         }
     }
 
-    private static void writeGuard(String text) {
+    private static void writeGuard(String key, int count) {
+        if (count == 0) {
+            guardFile().delete();
+            return;
+        }
         try (FileOutputStream out = new FileOutputStream(guardFile())) {
-            out.write(text.getBytes("UTF-8"));
+            out.write((key + " " + count).getBytes("UTF-8"));
         } catch (IOException e) {
             FileLog.e(e);
         }
@@ -346,24 +354,32 @@ public final class SpiderThemes {
 
     // ---- text -------------------------------------------------------------------------------------
 
+    /** The text of a message as it was without the theme. */
+    public static void withoutFont(MessageObject message) {
+        strip(message.messageText);
+        strip(message.caption);
+    }
+
+    private static void strip(CharSequence text) {
+        if (text instanceof Spannable) {
+            final Spannable s = (Spannable) text;
+            for (SpiderFontSpan old : s.getSpans(0, s.length(), SpiderFontSpan.class)) {
+                s.removeSpan(old);
+            }
+        }
+    }
+
     /** Puts the font of the chat's theme on the text of a message; only called while a theme is in use. */
     public static CharSequence withFont(MessageObject message, CharSequence text) {
         if (TextUtils.isEmpty(text) || message == null) {
             return text;
         }
-        Spannable result = text instanceof Spannable ? (Spannable) text : null;
-        if (result != null) {
-            for (SpiderFontSpan old : result.getSpans(0, result.length(), SpiderFontSpan.class)) {
-                result.removeSpan(old);
-            }
-        }
-        SpiderTheme theme = forDialog(message.getDialogId());
+        strip(text);
+        final SpiderTheme theme = forDialog(message.getDialogId());
         if (theme == null || !theme.hasFont()) {
             return text;
         }
-        if (result == null) {
-            result = new SpannableString(text);
-        }
+        final Spannable result = text instanceof Spannable ? (Spannable) text : new SpannableString(text);
         result.setSpan(new SpiderFontSpan(theme), 0, result.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return result;
     }
@@ -387,6 +403,18 @@ public final class SpiderThemes {
                 sum += new File(dir, name).length();
             }
             this.size = sum;
+        }
+    }
+
+    /** Whether any theme is installed; known without looking at the disk. */
+    public static boolean hasInstalled() {
+        return MessagesController.getGlobalMainSettings().getBoolean(PREF_INSTALLED, false);
+    }
+
+    private static void noteInstalled() {
+        final boolean any = !installed().isEmpty();
+        if (any != hasInstalled()) {
+            MessagesController.getGlobalMainSettings().edit().putBoolean(PREF_INSTALLED, any).apply();
         }
     }
 
@@ -431,7 +459,10 @@ public final class SpiderThemes {
             }
         }
         onChanged();
-        Utilities.globalQueue.postRunnable(() -> wipe(new File(folder(), key)));
+        Utilities.globalQueue.postRunnable(() -> {
+            wipe(new File(folder(), key));
+            noteInstalled();
+        });
     }
 
     private static void wipe(File file) {
@@ -494,6 +525,7 @@ public final class SpiderThemes {
             result.theme = new Installed(target);
             result.updated = !replaced.isEmpty();
             replace(replaced, key);
+            noteInstalled();
             return result;
         } catch (IOException e) {
             throw new SpiderThemeFormat.ThemeException("Файл темы не читается: " + e.getMessage());

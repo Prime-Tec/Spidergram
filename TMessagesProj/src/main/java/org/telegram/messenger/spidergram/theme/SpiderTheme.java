@@ -173,9 +173,9 @@ public final class SpiderTheme {
         // A light or dark theme does not depend on the colors the phone's owner has now.
         final SparseIntArray base = "dark".equals(manifest.base) ? Theme.getThemeFileValues(null, "night.attheme", null) : new SparseIntArray();
         final SparseIntArray fallback = Theme.getFallbackKeys();
-        final int count = Theme.getDefaultColors().length;
-        final int[] all = new int[count];
-        for (int k = 0; k < count; k++) {
+        final int[] defaults = Theme.getDefaultColors();
+        final int[] all = new int[defaults.length];
+        for (int k = 0; k < all.length; k++) {
             final int other = fallback.get(k, -1);
             if (own.indexOfKey(k) >= 0) {
                 all[k] = own.get(k);
@@ -186,7 +186,8 @@ public final class SpiderTheme {
             } else if (other >= 0 && base.indexOfKey(other) >= 0) {
                 all[k] = base.get(other);
             } else {
-                all[k] = Theme.getDefaultColor(k);
+                // Colors without a value (the background of service messages) stay empty: the chat works them out itself.
+                all[k] = defaults[k] == 0 && other >= 0 ? Theme.getDefaultColor(other) : defaults[k];
             }
         }
         table = all;

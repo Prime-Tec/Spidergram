@@ -83,7 +83,7 @@ public final class SpiderThemeSession {
         resumed = true;
         SpiderThemes.guardStart(theme.key);
         AndroidUtilities.runOnUIThread(guard, SpiderThemes.guardTime());
-        if (background != null) {
+        if (background != null && LiteMode.isEnabled(LiteMode.FLAG_CHAT_BACKGROUND)) {
             background.play();
         }
         if (theme.manifest.looks.size() > 1 && theme.manifest.switchEvery > 0) {
@@ -168,12 +168,16 @@ public final class SpiderThemeSession {
 
     // ---- changing the theme -----------------------------------------------------------------------
 
-    /** The chat comes to the screen: has another theme been chosen for it meanwhile? */
-    public static void sync(ChatActivity chat) {
-        final SpiderTheme now = chat.getSpiderTheme();
-        if (now == null && !SpiderThemes.active()) {
-            return;
+    /** The chat comes to the screen: another theme may have been chosen for it meanwhile. */
+    public static void onChatResumed(ChatActivity chat) {
+        if (chat.getSpiderTheme() != null || SpiderThemes.active()) {
+            // not in the middle of showing the chat
+            AndroidUtilities.runOnUIThread(() -> sync(chat));
         }
+    }
+
+    private static void sync(ChatActivity chat) {
+        final SpiderTheme now = chat.getSpiderTheme();
         final SpiderTheme next = SpiderThemes.forDialog(chat.getDialogId());
         if (now == next || now != null && next != null && now.key.equals(next.key)) {
             return;

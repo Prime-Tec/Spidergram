@@ -27,6 +27,7 @@ import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.BottomSheet;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Stories.recorder.ButtonWithCounterView;
@@ -285,12 +286,22 @@ public final class SpiderThemeImport {
 
     private static void apply(BaseFragment fragment, long dialogId, SpiderThemes.Installed theme) {
         final String before = dialogId == 0 ? SpiderThemes.forAll() : SpiderThemes.forChat(dialogId);
-        SpiderThemes.use(dialogId, theme.key);
-        SpiderThemesActivity.onChosen(fragment);
-        BulletinFactory.of(fragment).createSimpleBulletin(R.raw.contact_check, "Тема «" + theme.manifest.name + "» включена", "Отменить", () -> {
-            SpiderThemes.use(dialogId, before);
-            SpiderThemesActivity.onChosen(fragment);
-        }).show();
+        choose(fragment, dialogId, theme.key);
+        // An open chat is built anew with the theme; the message comes after that.
+        AndroidUtilities.runOnUIThread(() -> {
+            if (fragment.getParentActivity() != null && !fragment.isPaused()) {
+                BulletinFactory.of(fragment).createSimpleBulletin(R.raw.contact_check, "Тема «" + theme.manifest.name + "» включена", "Отменить", () -> choose(fragment, dialogId, before)).show();
+            }
+        }, 500);
+    }
+
+    private static void choose(BaseFragment fragment, long dialogId, String key) {
+        SpiderThemes.use(dialogId, key);
+        if (fragment instanceof SpiderThemesActivity) {
+            ((SpiderThemesActivity) fragment).reload();
+        } else if (fragment instanceof ChatActivity) {
+            SpiderThemeSession.onChatResumed((ChatActivity) fragment);
+        }
     }
 
     static void askDelete(BaseFragment fragment, SpiderThemes.Installed theme) {
@@ -299,12 +310,13 @@ public final class SpiderThemeImport {
         builder.setMessage("Удалить «" + theme.manifest.name + "» с телефона? Чаты с ней вернутся к оформлению Telegram.");
         builder.setPositiveButton("Удалить", (dialog, which) -> {
             SpiderThemes.delete(theme.key);
-            AndroidUtilities.runOnUIThread(() -> SpiderThemesActivity.onChosen(fragment), 100);
+            if (fragment instanceof SpiderThemesActivity) {
+                AndroidUtilities.runOnUIThread(((SpiderThemesActivity) fragment)::reload, 150);
+            }
         });
         builder.setNegativeButton("Отмена", null);
-        AlertDialog dialog = builder.create();
-        fragment.showDialog(dialog);
-        dialog.redPositive();
+        builder.makeRed(AlertDialog.BUTTON_POSITIVE);
+        fragment.showDialog(builder.create());
     }
 
     private static TextView text(Context context, String value, int size, boolean bold, int color, Theme.ResourcesProvider colors) {

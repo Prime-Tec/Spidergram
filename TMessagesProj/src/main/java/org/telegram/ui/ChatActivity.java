@@ -1577,6 +1577,7 @@ public class ChatActivity extends BaseFragment implements
         themeDelegate.setSpiderTheme(theme);
         for (MessageObject message : new ArrayList<>(messages)) {
             if (message != null) {
+                org.telegram.messenger.spidergram.theme.SpiderThemes.withoutFont(message);
                 message.resetLayout(); // laid out with another font
             }
         }
@@ -4476,8 +4477,8 @@ public class ChatActivity extends BaseFragment implements
                 // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
             }
-            if (chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.theme.SpiderThemes.active()) {
-                // Spidergram: only for those who use custom themes
+            if (chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.theme.SpiderThemes.hasInstalled()) {
+                // Spidergram: only for those who have custom themes
                 headerItem.lazilyAddSubItem(spider_theme, R.drawable.msg_colors, org.telegram.messenger.spidergram.theme.SpiderThemesActivity.MENU);
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
@@ -30830,7 +30831,7 @@ public class ChatActivity extends BaseFragment implements
         if (spiderSession != null) {
             spiderSession.onResume();
         }
-        org.telegram.messenger.spidergram.theme.SpiderThemeSession.sync(this);
+        org.telegram.messenger.spidergram.theme.SpiderThemeSession.onChatResumed(this);
         checkShowBlur(false);
         activityResumeTime = System.currentTimeMillis();
         if (wasPaused && currentUser != null && currentUser.bot && chatMode == MODE_DEFAULT) {
@@ -44327,21 +44328,23 @@ public class ChatActivity extends BaseFragment implements
         }
 
         private void setSpiderTheme(org.telegram.messenger.spidergram.theme.SpiderTheme theme) {
-            spiderTheme = isCompactMode() ? null : theme;
-            if (spiderTheme != null) {
-                applySpiderTheme();
-                return;
+            spiderTheme = null;
+            if (theme == null || theme.wallpaper() == null) {
+                // back to what Telegram shows here; a theme without a background is put over that
+                backgroundDrawable = null;
+                currentPaints.clear();
+                currentDrawables.clear();
+                if (chatTheme != null || wallpaper != null) {
+                    setupChatTheme(chatTheme, wallpaper, false, true);
+                } else {
+                    currentColor = Theme.getServiceMessageColor();
+                    initServiceMessageColors(Theme.getCachedWallpaperNonBlocking());
+                    updateCompactResources();
+                }
             }
-            // back to what Telegram shows here
-            backgroundDrawable = null;
-            currentPaints.clear();
-            currentDrawables.clear();
-            if (chatTheme != null || wallpaper != null) {
-                setupChatTheme(chatTheme, wallpaper, false, true);
-            } else {
-                currentColor = Theme.getServiceMessageColor();
-                initServiceMessageColors(Theme.getCachedWallpaperNonBlocking());
-                updateCompactResources();
+            if (theme != null && !isCompactMode()) {
+                spiderTheme = theme;
+                applySpiderTheme();
             }
         }
 
@@ -44613,6 +44616,9 @@ public class ChatActivity extends BaseFragment implements
         private void setupChatTheme(EmojiThemes chatTheme, TLRPC.WallPaper wallPaper, boolean withAnimation, boolean createNewResources) {
             if (parentThemeDelegate != null) return;
 
+            if (spiderTheme != null) {
+                backgroundDrawable = null; // the wallpaper of the custom theme is not Telegram's to reuse
+            }
             this.chatTheme = chatTheme;
             this.wallpaper = wallPaper;
 

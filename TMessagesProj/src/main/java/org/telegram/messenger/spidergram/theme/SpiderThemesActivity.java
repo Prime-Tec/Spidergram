@@ -10,7 +10,6 @@ import android.content.Intent;
 import android.view.View;
 
 import org.telegram.messenger.R;
-import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.Components.RecyclerListView;
 import org.telegram.ui.Components.UItem;
 import org.telegram.ui.Components.UniversalAdapter;
@@ -37,12 +36,6 @@ public class SpiderThemesActivity extends UniversalFragment {
 
     public SpiderThemesActivity(long dialogId) {
         this.dialogId = dialogId;
-    }
-
-    static void onChosen(BaseFragment fragment) {
-        if (fragment instanceof SpiderThemesActivity) {
-            ((SpiderThemesActivity) fragment).reload();
-        }
     }
 
     void reload() {

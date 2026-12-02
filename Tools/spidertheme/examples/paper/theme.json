@@ -1,0 +1,85 @@
+{
+  "format": 1,
+  "id": "example-paper",
+  "name": "Блокнот",
+  "author": "Spidergram",
+  "description": "Пример попроще: неподвижный фон, пузыри как нарисованные от руки. Почти ничего не весит.",
+  "base": "light",
+  "colors": {
+    "chat_messageTextIn": "#2B2A33",
+    "chat_messageTextOut": "#2B2A33",
+    "chat_messageLinkIn": "#1F5FA8",
+    "chat_messageLinkOut": "#1F5FA8",
+    "chat_inTimeText": "#8A8577",
+    "chat_outTimeText": "#8C7A3F",
+    "chat_outSentCheck": "#8C7A3F",
+    "chat_outSentCheckRead": "#3F7A4A",
+    "chat_outSentClock": "#8C7A3F",
+    "chat_inReplyLine": "#C4573A",
+    "chat_inReplyNameText": "#C4573A",
+    "chat_outReplyLine": "#8C5A14",
+    "chat_outReplyNameText": "#8C5A14"
+  },
+  "background": {
+    "type": "image",
+    "file": "squared.png",
+    "parallax": true
+  },
+  "bubbles": {
+    "in": {
+      "fill": "#FFFDF7",
+      "shape": "round",
+      "radius": 14,
+      "tail": "triangle",
+      "wobble": {
+        "form": "sketch",
+        "amplitude": 1.2,
+        "length": 34,
+        "seed": 3
+      },
+      "stroke": {
+        "color": "#2B2A33",
+        "width": 1.6
+      },
+      "shadow": {
+        "color": "#30000000",
+        "blur": 3,
+        "dx": 1.5,
+        "dy": 2.5
+      }
+    },
+    "out": {
+      "fill": {
+        "type": "linear",
+        "colors": [
+          "#FFF0A8",
+          "#FFE37A"
+        ],
+        "angle": 160
+      },
+      "shape": "round",
+      "radius": 14,
+      "tail": "triangle",
+      "wobble": {
+        "form": "sketch",
+        "amplitude": 1.2,
+        "length": 34,
+        "seed": 8
+      },
+      "stroke": {
+        "color": "#2B2A33",
+        "width": 1.6
+      },
+      "shadow": {
+        "color": "#30000000",
+        "blur": 3,
+        "dx": -1.5,
+        "dy": 2.5
+      }
+    }
+  },
+  "spacing": {
+    "message": 5,
+    "near": 3
+  }
+}
