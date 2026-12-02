@@ -55,6 +55,21 @@ public final class SpiderThemeFormat {
             "send", "attach", "emoji", "keyboard", "voice", "video",
             "check", "checkRead", "halfCheck", "share", "reply", "go", "error"));
 
+    /**
+     * Menus and windows over the chat. Telegram paints some of their parts in the colors of the chat and others in
+     * those of the app; with two different themes that gave white letters on white. They keep the app's colors.
+     */
+    private static final String[] NOT_CHAT = {"actionBarDefaultSubmenu", "dialog", "undo_", "chat_attach", "groupcreate_", "player_", "picker_", "voipgroup_"};
+
+    public static boolean isChatColor(String name) {
+        for (String prefix : NOT_CHAT) {
+            if (name.startsWith(prefix)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private SpiderThemeFormat() {
     }
 

@@ -156,7 +156,8 @@ public final class SpiderThemes {
 
     /**
      * @param dialogId 0: all chats
-     * @param key      "" for no custom theme, null (one chat only) to be like all the others
+     * @param key      "" for no custom theme (for all chats: also not in those that have chosen one of their own),
+     *                 null (one chat only) to be like all the others
      */
     public static void use(long dialogId, String key) {
         active();
@@ -169,6 +170,9 @@ public final class SpiderThemes {
             }
             if (dialogId == 0) {
                 c.all = key == null ? "" : key;
+                if (c.all.isEmpty()) {
+                    c.chats.clear();
+                }
             } else if (key == null) {
                 c.chats.remove(dialogId);
             } else {
@@ -185,11 +189,42 @@ public final class SpiderThemes {
         onChanged();
     }
 
-    /** One of Telegram's own themes was chosen: the custom one for all chats is over. */
+    /** One of Telegram's own themes was chosen: the custom ones are over, in every chat. */
     public static void onTelegramThemeChosen() {
-        if (active() && !forAll().isEmpty()) {
+        if (active()) {
             use(0, "");
         }
+    }
+
+    /** How many chats have a theme of their own. */
+    static int ownCount() {
+        active();
+        int count = 0;
+        final Choice c = choice;
+        if (c != null) {
+            for (String key : c.chats.values()) {
+                count += key.isEmpty() ? 0 : 1;
+            }
+        }
+        return count;
+    }
+
+    /** What is chosen now, to come back to it. */
+    static Object snapshot() {
+        active();
+        return choice;
+    }
+
+    static void restore(Object snapshot) {
+        synchronized (SpiderThemes.class) {
+            final Choice c = new Choice();
+            if (snapshot != null) {
+                c.all = ((Choice) snapshot).all;
+                c.chats.putAll(((Choice) snapshot).chats);
+            }
+            save(c);
+        }
+        onChanged();
     }
 
     /** The same for one chat, whose sheet with Telegram's themes is just closing. */
@@ -509,6 +544,11 @@ public final class SpiderThemes {
             for (String name : SpiderTheme.unknownColors(manifest)) {
                 result.notes.add("colors." + name + ": такого цвета в Telegram нет, пропущено");
             }
+            for (String name : manifest.colors.keySet()) {
+                if (!SpiderThemeFormat.isChatColor(name)) {
+                    result.notes.add("colors." + name + ": меню и окна поверх чата остаются в цветах Telegram, пропущено");
+                }
+            }
             checkContents(temp, manifest, result.notes);
 
             final File target = new File(folder(), key);
@@ -680,8 +720,18 @@ public final class SpiderThemes {
                 video.setDataSource(new File(dir, b.file).getPath());
                 String length = video.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 duration = length == null ? 0 : Long.parseLong(length);
-                long at = b.clips.isEmpty() ? 0 : b.clips.get(0).start;
-                poster = video.getFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST);
+                // The first frame is often black or blurred: the clearest of a few from the beginning.
+                final long from = b.clips.isEmpty() ? 0 : b.clips.get(0).start;
+                double best = -1;
+                for (int i = 0; i < 5; i++) {
+                    final long at = from + i * 1500L;
+                    final Bitmap frame = i > 0 && at >= duration ? null : video.getFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST);
+                    final double detail = frame == null ? -1 : detail(frame);
+                    if (detail > best) {
+                        best = detail;
+                        poster = frame;
+                    }
+                }
             } catch (RuntimeException e) {
                 FileLog.e(e);
             } finally {
@@ -714,6 +764,22 @@ public final class SpiderThemes {
                 poster.compress(Bitmap.CompressFormat.JPEG, 90, out);
             }
         }
+    }
+
+    /** How much there is to see in a picture: the sum of the differences between neighbours. */
+    private static double detail(Bitmap frame) {
+        final Bitmap small = Bitmap.createScaledBitmap(frame, 48, 48, true);
+        double sum = 0;
+        int before = 0;
+        for (int y = 0; y < 48; y++) {
+            for (int x = 0; x < 48; x++) {
+                final int color = small.getPixel(x, y);
+                final int light = (color >> 16 & 255) + (color >> 8 & 255) + (color & 255);
+                sum += x == 0 ? 0 : Math.abs(light - before);
+                before = light;
+            }
+        }
+        return sum;
     }
 
     private static void checkShaders(File dir, SpiderThemeFormat.Bubble b, List<String> notes) throws SpiderThemeFormat.ThemeException, IOException {

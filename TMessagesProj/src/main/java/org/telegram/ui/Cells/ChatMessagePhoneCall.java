@@ -182,7 +182,7 @@ class ChatMessagePhoneCall {
             } else {
                 icon = Theme.chat_msgCallDownGreenDrawable;
             }
-            phone = cell.isDrawSelectionBackground() ? Theme.chat_msgInCallSelectedDrawable[idx] : Theme.chat_msgInCallDrawable[idx];
+            phone = cell.isDrawSelectionBackground() ? cell.getSharedIcon(Theme.chat_msgInCallSelectedDrawable[idx], Theme.key_chat_inInstantSelected) : cell.getSharedIcon(Theme.chat_msgInCallDrawable[idx], Theme.key_chat_inInstant);
         }
 
         if (cell.currentMessageObject.isOutOwner()) {

@@ -2183,6 +2183,16 @@ public class Theme {
             return Theme.chat_animatedEmojiTextColorFilter;
         }
 
+        /** Spidergram: a chat with a custom theme, whose colors have nothing to do with those of the app. */
+        default boolean hasCustomTheme() {
+            return false;
+        }
+
+        /** Spidergram: an icon that all chats share, in the color of this one if it has a custom theme. */
+        default Drawable getSharedIcon(Drawable shared, int colorKey) {
+            return shared;
+        }
+
         /** A chat's provider answers for its dialog, see SharedConfig#isCompactMode(int, long). */
         default boolean isCompactMode() {
             return SharedConfig.compactMode;

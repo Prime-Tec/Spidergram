@@ -104,9 +104,11 @@ public class SpiderThemesActivity extends UniversalFragment {
             String name = SpiderThemes.isBroken(t.key) ? t.manifest.name + " (выключена: из-за неё закрывалось приложение)" : t.manifest.name;
             items.add(UItem.asRadio(ID_THEME + i, name).setChecked(t.key.equals(chosen)));
         }
+        final int own = dialogId == 0 ? SpiderThemes.ownCount() : 0;
         items.add(UItem.asShadow("Долгое нажатие на тему: предпросмотр и удаление.\n\n"
+                + (own == 0 ? "" : "Чатов, где тема выбрана отдельно: " + own + ". «Без своей темы» выключит её и там.\n\n")
                 + "Без своей темы Spidergram ничего из неё не держит в памяти и не рисует. "
-                + "Если выбрать обычную тему в «Настройках чатов», своя тема для всех чатов выключится сама."));
+                + "Если выбрать обычную тему в «Настройках чатов», свои темы выключатся во всех чатах."));
 
         if (SpiderThemes.active() && SpiderThemes.backgroundProblem != null) {
             items.add(UItem.asButton(ID_PROBLEM, R.drawable.msg_info, "Почему фон не движется?").red());

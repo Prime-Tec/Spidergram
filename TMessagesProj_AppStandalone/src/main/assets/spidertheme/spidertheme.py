@@ -29,6 +29,7 @@ LIMITS = {'json': 256 << 10, 'glsl': 64 << 10, 'agsl': 64 << 10, 'attheme': MB, 
           'jpg': 12 * MB, 'jpeg': 12 * MB, 'png': 12 * MB, 'webp': 12 * MB}
 ICONS = ('send', 'attach', 'emoji', 'keyboard', 'voice', 'video', 'check', 'checkRead', 'halfCheck', 'share', 'reply', 'go', 'error')
 TEXTURE_SIDE, TEXTURE_PIXELS = 1024, 8_000_000
+NOT_CHAT = ('actionBarDefaultSubmenu', 'dialog', 'undo_', 'chat_attach', 'groupcreate_', 'player_', 'picker_', 'voipgroup_')
 IGNORED = {'.git', '.DS_Store', 'Thumbs.db', '__pycache__'}
 
 
@@ -429,7 +430,9 @@ def check_manifest(text, files, warnings):
                 own[key] = colors.color(key, None)
     known = known_colors()
     for key in own:
-        if known and key not in known:
+        if key.startswith(NOT_CHAT):
+            warnings.append(f'colors.{key}: меню и окна поверх чата остаются в цветах Telegram, приложение это пропустит')
+        elif known and key not in known:
             near = [k for k in known if k.lower() == key.lower()]
             warnings.append(f'colors.{key}: такого цвета в Telegram нет' + (f', есть {near[0]}' if near else ''))
 

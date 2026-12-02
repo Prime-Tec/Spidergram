@@ -262,7 +262,7 @@ class ChatMessageAudio {
             if (cell.currentMessageObject.isOutOwner()) {
                 menuDrawable = cell.getThemedDrawable(cell.isDrawSelectionBackground() ? Theme.key_drawable_msgOutMenuSelected : Theme.key_drawable_msgOutMenu);
             } else {
-                menuDrawable = cell.isDrawSelectionBackground() ? Theme.chat_msgInMenuSelectedDrawable : Theme.chat_msgInMenuDrawable;
+                menuDrawable = cell.isDrawSelectionBackground() ? cell.getSharedIcon(Theme.chat_msgInMenuSelectedDrawable, Theme.key_chat_inMenuSelected) : cell.getSharedIcon(Theme.chat_msgInMenuDrawable, Theme.key_chat_inMenu);
             }
             cell.setDrawableBounds(menuDrawable, cell.otherX = (int) buttonX + cell.backgroundWidth - dp(cell.currentMessageObject.type == MessageObject.TYPE_TEXT ? 58 : 48) - dp(cell.hasLinkPreview ? 18 : 0), cell.otherY = (int) buttonY - dp(2));
             if (cell.transitionParams.animateChangeProgress != 1f && cell.transitionParams.animateShouldDrawMenuDrawable) {

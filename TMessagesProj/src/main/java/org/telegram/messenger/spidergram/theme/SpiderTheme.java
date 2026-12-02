@@ -41,6 +41,7 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,6 +64,9 @@ public final class SpiderTheme {
 
     private final SparseIntArray own = new SparseIntArray();
     private int[] table;
+    /** The colors of menus and windows over the chat: not of this theme. */
+    private boolean[] foreign;
+    private final Map<Drawable, Drawable> tinted = new IdentityHashMap<>();
     private final Map<String, Bitmap> pictures = new HashMap<>();
     private final SpiderBubble in;
     private final SpiderBubble out;
@@ -151,6 +155,12 @@ public final class SpiderTheme {
                 own.put(k, e.getValue());
             }
         }
+        for (int i = own.size() - 1; i >= 0; i--) {
+            String name = ThemeColors.getStringName(own.keyAt(i));
+            if (name == null || !SpiderThemeFormat.isChatColor(name)) {
+                own.removeAt(i);
+            }
+        }
         if (!manifest.looks.isEmpty()) {
             SpiderThemeFormat.Look first = manifest.looks.get(0);
             if (first.in != null) {
@@ -165,6 +175,12 @@ public final class SpiderTheme {
                 own.put(Theme.key_chat_outBubbleGradient2, 0);
                 own.put(Theme.key_chat_outBubbleGradient3, 0);
                 own.put(Theme.key_chat_outBubbleGradientAnimated, 0);
+            }
+            if (first.in != null) {
+                complete("chat_in", own.get(Theme.key_chat_inBubble), Theme.key_chat_messageTextIn, Theme.key_chat_messageLinkIn, Theme.key_chat_inReplyNameText, Theme.key_chat_inTimeText);
+            }
+            if (first.out != null) {
+                complete("chat_out", own.get(Theme.key_chat_outBubble), Theme.key_chat_messageTextOut, Theme.key_chat_messageLinkOut, Theme.key_chat_outReplyNameText, Theme.key_chat_outTimeText);
             }
         }
         if ("app".equals(manifest.base)) {
@@ -185,12 +201,133 @@ public final class SpiderTheme {
                 all[k] = own.get(other);
             } else if (other >= 0 && base.indexOfKey(other) >= 0) {
                 all[k] = base.get(other);
+            } else if (!isChatColor(k)) {
+                all[k] = 0; // never asked for, see hasColor
             } else {
                 // Colors without a value (the background of service messages) stay empty: the chat works them out itself.
                 all[k] = defaults[k] == 0 && other >= 0 ? Theme.getDefaultColor(other) : defaults[k];
             }
         }
+        foreign = new boolean[all.length];
+        for (int k = 0; k < all.length; k++) {
+            foreign[k] = !isChatColor(k);
+        }
         table = all;
+    }
+
+    /**
+     * Telegram's colors inside a bubble are made for its own green, blue or white bubbles: on another one they get lost
+     * (a white file icon in a white circle) or look foreign (blue captions on red). Whatever the author has not set is
+     * made from the bubble, its text and the one accent the author did choose.
+     */
+    private void complete(String side, int bubbleColor, int textKey, int linkKey, int nameKey, int timeKey) {
+        final int bubble = bubbleColor | 0xff000000;
+        if (own.indexOfKey(textKey) < 0) {
+            own.put(textKey, ColorUtils.calculateLuminance(bubble) > .4 ? 0xff16181c : 0xffffffff);
+        }
+        final int text = ColorUtils.compositeColors(own.get(textKey), bubble);
+        int accent = own.indexOfKey(nameKey) >= 0 ? own.get(nameKey) : own.indexOfKey(linkKey) >= 0 ? own.get(linkKey) : text;
+        accent = ColorUtils.compositeColors(accent, bubble);
+        if (ColorUtils.calculateContrast(accent, bubble) < 2.5) {
+            accent = text;
+        }
+        int quiet = own.indexOfKey(timeKey) >= 0 ? ColorUtils.compositeColors(own.get(timeKey), bubble) : ColorUtils.blendARGB(text, bubble, .32f);
+        if (ColorUtils.calculateContrast(quiet, bubble) < 2.2) {
+            quiet = ColorUtils.blendARGB(text, bubble, .25f);
+        }
+        putIfMissing(linkKey, accent);
+        final int count = Theme.getDefaultColors().length;
+        for (int k = 0; k < count; k++) {
+            final String name = own.indexOfKey(k) >= 0 ? null : ThemeColors.getStringName(k);
+            if (name == null || !name.startsWith(side) || name.length() == side.length() || !Character.isUpperCase(name.charAt(side.length()))) {
+                continue;
+            }
+            // The selected state looks like the usual one: the whole bubble changes its color then.
+            switch (name.substring(side.length()).replace("Selected", "")) {
+                case "FileNameText":
+                case "AudioTitleText":
+                case "ContactNameText":
+                case "ForwardedNameText":
+                case "ViaBotNameText":
+                case "PsaNameText":
+                case "SiteNameText":
+                case "ReplyNameText":
+                case "ReplyLine":
+                case "PreviewLine":
+                case "PreviewInstantText":
+                case "Quote":
+                case "Instant":
+                case "SentCheckRead":
+                case "SpokenWord":
+                case "Loader":
+                case "ContactBackground":
+                case "AudioSeekbarFill":
+                case "VoiceSeekbarFill":
+                case "ReactionButtonBackground":
+                case "ReactionButtonText":
+                case "TextSelectionCursor":
+                    own.put(k, accent);
+                    break;
+                case "MediaIcon":
+                case "ContactIcon":
+                case "AudioProgress":
+                case "FileProgress":
+                    own.put(k, bubble); // these lie on a circle of the accent color
+                    break;
+                case "TimeText":
+                case "FileInfoText":
+                case "AudioPerfomerText":
+                case "AudioDurationText":
+                case "ContactPhoneText":
+                case "VenueInfoText":
+                case "ReplyMediaMessageText":
+                case "AdminText":
+                case "Views":
+                case "Menu":
+                case "SentCheck":
+                case "SentClock":
+                case "ArticleDetailsArrow":
+                    own.put(k, quiet);
+                    break;
+                case "ReplyMessageText":
+                    own.put(k, text);
+                    break;
+                case "AudioSeekbar":
+                case "AudioCacheSeekbar":
+                case "VoiceSeekbar":
+                case "Divider":
+                case "TableBorder":
+                case "ArticleDetailsLine":
+                case "ArticleCodeScrollbar":
+                    own.put(k, ColorUtils.setAlphaComponent(text, 0x48));
+                    break;
+                case "FileBackground":
+                case "TableBackground":
+                case "ArticleCodeBackground":
+                case "ArticleCodeScrollbarBackground":
+                case "BubbleLocationPlaceholder":
+                    own.put(k, ColorUtils.setAlphaComponent(text, 0x18));
+                    break;
+                case "CodeBackground":
+                    // an opaque color for incoming messages (Telegram thins it itself), a thin one for outgoing
+                    own.put(k, "chat_in".equals(side) ? text : ColorUtils.setAlphaComponent(text, 0x18));
+                    break;
+                case "TextSelectionHighlight":
+                case "LinkSelectBackground":
+                    own.put(k, ColorUtils.setAlphaComponent(accent, 0x44));
+                    break;
+            }
+        }
+        // "TextSelected" of a chosen reaction lost its "Selected" above: it stands on the accent color
+        final int chosen = ThemeColors.stringKeyToInt(side + "ReactionButtonTextSelected");
+        if (chosen >= 0 && !manifest.colors.containsKey(side + "ReactionButtonTextSelected")) {
+            own.put(chosen, bubble);
+        }
+    }
+
+    private static boolean isChatColor(int k) {
+        final String name = ThemeColors.getStringName(k);
+        return name != null && SpiderThemeFormat.isChatColor(name);
     }
 
     private void putIfMissing(int k, int color) {
@@ -206,7 +343,7 @@ public final class SpiderTheme {
     }
 
     public boolean hasColor(int k) {
-        return table != null ? k >= 0 && k < table.length : own.indexOfKey(k) >= 0;
+        return table != null ? k >= 0 && k < table.length && !foreign[k] : own.indexOfKey(k) >= 0;
     }
 
     public int color(int k) {
@@ -215,6 +352,24 @@ public final class SpiderTheme {
 
     public boolean isDark() {
         return "app".equals(manifest.base) ? Theme.isCurrentThemeDark() : "dark".equals(manifest.base);
+    }
+
+    /** Telegram has one set of icons for the incoming messages of all chats, in the colors of the app: a copy in the theme's. */
+    public Drawable tinted(Drawable shared, int colorKey) {
+        if (shared == null || !hasColor(colorKey)) {
+            return shared;
+        }
+        Drawable copy = tinted.get(shared);
+        if (copy == null) {
+            final Drawable.ConstantState state = shared.getConstantState();
+            if (state == null) {
+                return shared;
+            }
+            copy = state.newDrawable().mutate();
+            Theme.setDrawableColor(copy, color(colorKey));
+            tinted.put(shared, copy);
+        }
+        return copy;
     }
 
     /** The names in "colors" that Telegram does not know. */

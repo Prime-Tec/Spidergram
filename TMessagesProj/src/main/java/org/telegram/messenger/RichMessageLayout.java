@@ -7857,7 +7857,7 @@ public class RichMessageLayout {
             if (layoutHasOptions) {
                 final Drawable menuDrawable = root.isOut()
                     ? root.getThemedDrawable(Theme.key_drawable_msgOutMenu)
-                    : Theme.chat_msgInMenuDrawable;
+                    : root.resourcesProvider != null ? root.resourcesProvider.getSharedIcon(Theme.chat_msgInMenuDrawable, Theme.key_chat_inMenu) : Theme.chat_msgInMenuDrawable;
                 final int menuX = getMenuX();
                 final int menuY = dp(7);
                 menuDrawable.setBounds(menuX, menuY, menuX + menuDrawable.getIntrinsicWidth(), menuY + menuDrawable.getIntrinsicHeight());
@@ -8172,7 +8172,7 @@ public class RichMessageLayout {
             if (canShowOptions()) {
                 final Drawable menuDrawable = root.isOut()
                     ? root.getThemedDrawable(Theme.key_drawable_msgOutMenu)
-                    : Theme.chat_msgInMenuDrawable;
+                    : root.resourcesProvider != null ? root.resourcesProvider.getSharedIcon(Theme.chat_msgInMenuDrawable, Theme.key_chat_inMenu) : Theme.chat_msgInMenuDrawable;
                 final int menuX = getMenuX();
                 final int menuY = dp(7);
                 menuDrawable.setBounds(menuX, menuY, menuX + menuDrawable.getIntrinsicWidth(), menuY + menuDrawable.getIntrinsicHeight());

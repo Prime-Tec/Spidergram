@@ -1578,6 +1578,9 @@ public class ChatActivity extends BaseFragment implements
         for (MessageObject message : new ArrayList<>(messages)) {
             if (message != null) {
                 org.telegram.messenger.spidergram.theme.SpiderThemes.withoutFont(message);
+                if (message.richLayout != null) {
+                    message.richLayout.setResourcesProvider(theme == null ? null : themeDelegate);
+                }
                 message.resetLayout(); // laid out with another font
             }
         }
@@ -44413,6 +44416,16 @@ public class ChatActivity extends BaseFragment implements
         @Override
         public int getCurrentColor(int key) {
             return getCurrentColor(key, false);
+        }
+
+        @Override
+        public boolean hasCustomTheme() {
+            return spiderTheme != null;
+        }
+
+        @Override
+        public Drawable getSharedIcon(Drawable shared, int colorKey) {
+            return spiderTheme == null ? shared : spiderTheme.tinted(shared, colorKey);
         }
 
         public int getCurrentColor(int key, boolean ignoreAnimation) {

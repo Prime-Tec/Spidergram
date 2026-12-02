@@ -71,7 +71,11 @@
 
 ## colors
 
-Имена те же, что в .attheme. Полный список с цветами обеих основ лежит в `colors.json` (`"имя": [светлая, тёмная]`). Действуют внутри чатов с этой темой. Самые важные:
+Имена те же, что в .attheme. Полный список с цветами обеих основ лежит в `colors.json` (`"имя": [светлая, тёмная]`). Действуют внутри чатов с этой темой.
+
+**Не задавай всё подряд.** Цвета внутри пузырей (`chat_in…`, `chat_out…`), которых нет в `colors`, приложение само делает из цвета пузыря, его текста и одного акцента. Акцент — это `chat_inReplyNameText` и `chat_outReplyNameText`: из него получаются имена, названия файлов, кнопки, полосы голосовых. Обычно хватает текста, акцента, времени, поля ввода и шапки. Меню и окна поверх чата (`actionBarDefaultSubmenu…`, `dialog…`, `undo_…`, `chat_attach…`) остаются в цветах Telegram.
+
+Самые важные:
 
 | Имя | Что красит |
 |---|---|
@@ -79,8 +83,7 @@
 | `chat_messageLinkIn`, `chat_messageLinkOut` | ссылки |
 | `chat_inTimeText`, `chat_outTimeText` | время |
 | `chat_outSentCheck`, `chat_outSentCheckRead`, `chat_outSentClock` | галочки и часики |
-| `chat_inReplyLine`, `chat_inReplyNameText`, `chat_inReplyMessageText` | ответ во входящем |
-| `chat_outReplyLine`, `chat_outReplyNameText`, `chat_outReplyMessageText` | ответ в исходящем |
+| `chat_inReplyNameText`, `chat_outReplyNameText` | **акцент**: имена, файлы, кнопки, полосы |
 | `chat_messagePanelBackground`, `chat_messagePanelText`, `chat_messagePanelHint`, `chat_messagePanelCursor` | поле ввода |
 | `chat_messagePanelSend` | кнопка отправки |
 | `glass_defaultIcon`, `glass_defaultText` | иконки и подписи на стеклянных панелях |

@@ -289,18 +289,21 @@ public final class SpiderThemeImport {
     }
 
     private static void apply(BaseFragment fragment, long dialogId, SpiderThemes.Installed theme) {
-        final String before = dialogId == 0 ? SpiderThemes.forAll() : SpiderThemes.forChat(dialogId);
-        choose(fragment, dialogId, theme.key);
+        final Object before = SpiderThemes.snapshot();
+        SpiderThemes.use(dialogId, theme.key);
+        onChosen(fragment);
         // An open chat is built anew with the theme; the message comes after that.
         AndroidUtilities.runOnUIThread(() -> {
             if (fragment.getParentActivity() != null && !fragment.isPaused()) {
-                BulletinFactory.of(fragment).createSimpleBulletin(R.raw.contact_check, "Тема «" + theme.manifest.name + "» включена", "Отменить", () -> choose(fragment, dialogId, before)).show();
+                BulletinFactory.of(fragment).createSimpleBulletin(R.raw.contact_check, "Тема «" + theme.manifest.name + "» включена", "Отменить", () -> {
+                    SpiderThemes.restore(before);
+                    onChosen(fragment);
+                }).show();
             }
         }, 500);
     }
 
-    private static void choose(BaseFragment fragment, long dialogId, String key) {
-        SpiderThemes.use(dialogId, key);
+    private static void onChosen(BaseFragment fragment) {
         if (fragment instanceof SpiderThemesActivity) {
             ((SpiderThemesActivity) fragment).reload();
         } else if (fragment instanceof ChatActivity) {

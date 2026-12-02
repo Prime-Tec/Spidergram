@@ -5956,6 +5956,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         if (currentMessageObject != null) {
             currentMessageObject.animateComments = false;
             if (currentMessageObject.richLayout != null) {
+                if (resourcesProvider != null && resourcesProvider.hasCustomTheme()) {
+                    currentMessageObject.richLayout.setResourcesProvider(resourcesProvider);
+                }
                 currentMessageObject.richLayout.attach(this);
             }
         }
@@ -7249,6 +7252,10 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 if (messageObject.type == MessageObject.TYPE_ARTICLE) {
                     if (messageObject.richLayout == null) {
                         messageObject.richLayout = new RichMessageLayout(messageObject, maxWidth, null);
+                    }
+                    if (resourcesProvider != null && resourcesProvider.hasCustomTheme()) {
+                        // Telegram draws rich messages in the colors of the app
+                        messageObject.richLayout.setResourcesProvider(resourcesProvider);
                     }
                     if (isCellAttachedToWindow()) {
                         messageObject.richLayout.attach(this);
@@ -13288,12 +13295,12 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 Theme.chat_docNamePaint.setColor(Theme.adaptHue(getThemedColor(Theme.key_chat_inFileNameText), linkLine.getColor()));
                 Theme.chat_infoPaint.setColor(Theme.adaptHue(getThemedColor(isDrawSelectionBackground() ? Theme.key_chat_inFileInfoSelectedText : Theme.key_chat_inFileInfoText), linkLine.getColor()));
                 Theme.chat_docBackPaint.setColor(Theme.adaptHue(getThemedColor(isDrawSelectionBackground() ? Theme.key_chat_inFileBackgroundSelected : Theme.key_chat_inFileBackground), linkLine.getColor()));
-                menuDrawable = isDrawSelectionBackground() ? Theme.chat_msgInMenuSelectedDrawable : Theme.chat_msgInMenuDrawable;
+                menuDrawable = isDrawSelectionBackground() ? getSharedIcon(Theme.chat_msgInMenuSelectedDrawable, Theme.key_chat_inMenuSelected) : getSharedIcon(Theme.chat_msgInMenuDrawable, Theme.key_chat_inMenu);
             } else {
                 Theme.chat_docNamePaint.setColor(getThemedColor(Theme.key_chat_inFileNameText));
                 Theme.chat_infoPaint.setColor(getThemedColor(isDrawSelectionBackground() ? Theme.key_chat_inFileInfoSelectedText : Theme.key_chat_inFileInfoText));
                 Theme.chat_docBackPaint.setColor(getThemedColor(isDrawSelectionBackground() ? Theme.key_chat_inFileBackgroundSelected : Theme.key_chat_inFileBackground));
-                menuDrawable = isDrawSelectionBackground() ? Theme.chat_msgInMenuSelectedDrawable : Theme.chat_msgInMenuDrawable;
+                menuDrawable = isDrawSelectionBackground() ? getSharedIcon(Theme.chat_msgInMenuSelectedDrawable, Theme.key_chat_inMenuSelected) : getSharedIcon(Theme.chat_msgInMenuDrawable, Theme.key_chat_inMenu);
             }
 
             float x;
@@ -22154,7 +22161,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 }
             } else {
                 if (!currentMessageObject.isOutOwner()) {
-                    repliesDrawable = drawSelectionBackground ? Theme.chat_msgInRepliesSelectedDrawable : Theme.chat_msgInRepliesDrawable;
+                    repliesDrawable = drawSelectionBackground ? getSharedIcon(Theme.chat_msgInRepliesSelectedDrawable, Theme.key_chat_inViewsSelected) : getSharedIcon(Theme.chat_msgInRepliesDrawable, Theme.key_chat_inViews);
                 } else {
                     repliesDrawable = getThemedDrawable(drawSelectionBackground ? Theme.key_drawable_msgOutRepliesSelected : Theme.key_drawable_msgOutReplies);
                 }
@@ -22230,7 +22237,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 }
             } else {
                 if (!currentMessageObject.isOutOwner()) {
-                    viewsDrawable = drawSelectionBackground ? Theme.chat_msgInViewsSelectedDrawable : Theme.chat_msgInViewsDrawable;
+                    viewsDrawable = drawSelectionBackground ? getSharedIcon(Theme.chat_msgInViewsSelectedDrawable, Theme.key_chat_inViewsSelected) : getSharedIcon(Theme.chat_msgInViewsDrawable, Theme.key_chat_inViews);
                 } else {
                     viewsDrawable = getThemedDrawable(drawSelectionBackground ? Theme.key_drawable_msgOutViewsSelected : Theme.key_drawable_msgOutViews);
                 }
@@ -22301,7 +22308,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 }
             } else {
                 if (!currentMessageObject.isOutOwner()) {
-                    pinnedDrawable = drawSelectionBackground ? Theme.chat_msgInPinnedSelectedDrawable : Theme.chat_msgInPinnedDrawable;
+                    pinnedDrawable = drawSelectionBackground ? getSharedIcon(Theme.chat_msgInPinnedSelectedDrawable, Theme.key_chat_inViewsSelected) : getSharedIcon(Theme.chat_msgInPinnedDrawable, Theme.key_chat_inViews);
                 } else {
                     pinnedDrawable = getThemedDrawable(drawSelectionBackground ? Theme.key_drawable_msgOutPinnedSelected : Theme.key_drawable_msgOutPinned);
                 }
@@ -23951,6 +23958,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
 
     public int getThemedColor(int key) {
         return Theme.getColor(key, resourcesProvider);
+    }
+
+    /** Spidergram: see Theme.ResourcesProvider#getSharedIcon. */
+    Drawable getSharedIcon(Drawable shared, int colorKey) {
+        return resourcesProvider != null ? resourcesProvider.getSharedIcon(shared, colorKey) : shared;
     }
 
     Drawable getThemedDrawable(String key) {
