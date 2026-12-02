@@ -5236,7 +5236,8 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         parentHeight = parentH;
         backgroundHeight = parentH;
 
-        if (currentMessageObject != null && (hasGradientService() && currentMessageObject.shouldDrawWithoutBackground()) || currentBackgroundDrawable != null && currentBackgroundDrawable.getGradientShader() != null) {
+        if (currentMessageObject != null && (hasGradientService() && currentMessageObject.shouldDrawWithoutBackground()) || currentBackgroundDrawable != null && (currentBackgroundDrawable.getGradientShader() != null
+                || currentBackgroundDrawable.spiderBubble != null && currentBackgroundDrawable.spiderBubble.followsScreen())) {
             invalidate();
         }
     }

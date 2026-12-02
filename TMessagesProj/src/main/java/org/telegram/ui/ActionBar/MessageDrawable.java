@@ -106,8 +106,56 @@ public class MessageDrawable extends Drawable {
     private float overrideRounding;
     public boolean forceInvalidatePath;
 
+    /** Spidergram: the bubble of a custom chat theme. Always null without one: the bubble is drawn as it always was. */
+    public org.telegram.messenger.spidergram.theme.SpiderBubble spiderBubble;
+    private org.telegram.messenger.spidergram.theme.SpiderBubble.Cache spiderCache;
+
     public MessageDrawable(int type, boolean out, boolean selected) {
         this(type, out, selected, null);
+    }
+
+    /** Spidergram: the cases in which a custom theme paints this bubble. */
+    private boolean isSpiderBubble() {
+        return !renderingBackgroundCache && currentType != TYPE_PREVIEW && overrideRoundRadius == 0 && overrideRounding <= 0 && overrideColor == null;
+    }
+
+    private org.telegram.messenger.spidergram.theme.SpiderBubble.Cache getSpiderCache(PathDrawParams params) {
+        if (params != null) {
+            if (params.spiderCache == null) {
+                params.spiderCache = new org.telegram.messenger.spidergram.theme.SpiderBubble.Cache();
+            }
+            return params.spiderCache;
+        }
+        if (spiderCache == null) {
+            spiderCache = new org.telegram.messenger.spidergram.theme.SpiderBubble.Cache();
+        }
+        return spiderCache;
+    }
+
+    /** Telegram's own outline with another radius. */
+    public void buildPath(Path path, int radius, int nearRadius) {
+        final Rect bounds = getBounds();
+        generatePath(path, bounds, dp(2), radius, dp(6), nearRadius, Math.max(bounds.top, 0), true, true, true);
+    }
+
+    public boolean hasTail() {
+        return currentType == TYPE_TEXT;
+    }
+
+    public boolean isTopNear() {
+        return isTopNear;
+    }
+
+    public boolean isBottomNear() {
+        return isBottomNear;
+    }
+
+    public boolean hasButtonsBelow() {
+        return botButtonsBottom;
+    }
+
+    public int getBackgroundHeight() {
+        return currentBackgroundHeight;
     }
 
     public MessageDrawable(int type, boolean out, boolean selected, Theme.ResourcesProvider resourcesProvider) {
@@ -472,7 +520,7 @@ public class MessageDrawable extends Drawable {
     }
 
     public Drawable getShadowDrawable() {
-        if (isCrossfadeBackground || isCompact()) {
+        if (isCrossfadeBackground || isCompact() || spiderBubble != null) {
             return null;
         }
         if (gradientShader == null && !isSelected && crossfadeFromDrawable == null) {
@@ -587,6 +635,10 @@ public class MessageDrawable extends Drawable {
         if (!isOut && isCompact() && !renderingBackgroundCache) {
             return;
         }
+        if (spiderBubble != null && isSpiderBubble() && (paintToUse == null || pathDrawCacheParams != null)
+                && spiderBubble.draw(canvas, this, getSpiderCache(pathDrawCacheParams), paintToUse, alpha)) {
+            return;
+        }
         Rect bounds = getBounds();
         if (paintToUse == null && paint.getStyle() == Paint.Style.FILL && gradientShader == null && overrideRoundRadius == 0 && overrideRounding <= 0) {
             Drawable background = getBackgroundDrawable();
@@ -659,6 +711,12 @@ public class MessageDrawable extends Drawable {
     }
 
     public Path makePath(PathDrawParams pathDrawCacheParams) {
+        if (spiderBubble != null && isSpiderBubble()) {
+            final Path outline = spiderBubble.outline(this, getSpiderCache(pathDrawCacheParams));
+            if (outline != null) {
+                return outline;
+            }
+        }
         Rect bounds = getBounds();
         int padding = dp(2);
         int rad;
@@ -889,6 +947,7 @@ public class MessageDrawable extends Drawable {
 
     public static class PathDrawParams {
         Path path = new Path();
+        org.telegram.messenger.spidergram.theme.SpiderBubble.Cache spiderCache;
         Rect lastRect = new Rect();
         boolean lastDrawFullTop;
         boolean lastDrawFullBottom;

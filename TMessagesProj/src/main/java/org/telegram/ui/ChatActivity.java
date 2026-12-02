@@ -1558,6 +1558,58 @@ public class ChatActivity extends BaseFragment implements
         return new ThemeDelegate();
     }
 
+    /** Spidergram: what a custom theme runs in this chat; null without one. */
+    private org.telegram.messenger.spidergram.theme.SpiderThemeSession spiderSession;
+
+    public org.telegram.messenger.spidergram.theme.SpiderTheme getSpiderTheme() {
+        return themeDelegate == null || parentThemeDelegate != null ? null : themeDelegate.spiderTheme;
+    }
+
+    /** Another custom theme (or none) was chosen for this chat: its views are built anew, as after a change of Telegram's theme. */
+    public void setSpiderTheme(org.telegram.messenger.spidergram.theme.SpiderTheme theme) {
+        if (themeDelegate == null || parentThemeDelegate != null || isFinished || theme != null && isCompactMode()) {
+            return;
+        }
+        if (spiderSession != null) {
+            spiderSession.destroy();
+            spiderSession = null;
+        }
+        themeDelegate.setSpiderTheme(theme);
+        for (MessageObject message : new ArrayList<>(messages)) {
+            if (message != null) {
+                message.resetLayout(); // laid out with another font
+            }
+        }
+        if (parentLayout == null || fragmentView == null) {
+            return;
+        }
+        if (chatLayoutManager != null && chatListView != null) {
+            scrollToPositionOnRecreate = chatLayoutManager.findFirstVisibleItemPosition();
+            RecyclerListView.Holder holder = (RecyclerListView.Holder) chatListView.findViewHolderForAdapterPosition(scrollToPositionOnRecreate);
+            if (holder != null) {
+                scrollToOffsetOnRecreate = chatListView.getMeasuredHeight() - holder.itemView.getBottom() - chatListView.getPaddingBottom();
+            } else {
+                scrollToPositionOnRecreate = -1;
+            }
+        }
+        parentLayout.rebuildFragments(parentLayout.getLastFragment() == this ? INavigationLayout.REBUILD_FLAG_REBUILD_LAST : 0);
+    }
+
+    /** The moving background stands between the wallpaper and everything else. */
+    private int getSpiderViews() {
+        return spiderSession != null && spiderSession.getView() != null ? 1 : 0;
+    }
+
+    private void attachSpiderTheme() {
+        if (spiderSession != null) {
+            spiderSession.destroy();
+            spiderSession = null;
+        }
+        if (getSpiderTheme() != null && contentView != null && chatListView != null) {
+            spiderSession = new org.telegram.messenger.spidergram.theme.SpiderThemeSession(this, getSpiderTheme(), contentView, contentView.backgroundView, chatListView, chatActivityEnterView);
+        }
+    }
+
     public void updateMessages(ArrayList<MessageObject> messageObjects, boolean replace) {
         for (int i = 0; i < messageObjects.size(); i++) {
             chatAdapter.updateRowWithMessageObject(messageObjects.get(i), false, replace);
@@ -1732,6 +1784,7 @@ public class ChatActivity extends BaseFragment implements
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
     private final static int spider_encryption = 90;
+    private final static int spider_theme = 91;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -3348,6 +3401,10 @@ public class ChatActivity extends BaseFragment implements
     public void onFragmentDestroy() {
         TranscribeButton.stopLocal(dialog_id); // [DICTATION] on-device transcriptions of this chat's voice messages
         super.onFragmentDestroy();
+        if (spiderSession != null) {
+            spiderSession.destroy();
+            spiderSession = null;
+        }
         if (messageMetricsView != null) {
             messageMetricsView.finish();
         }
@@ -4003,6 +4060,8 @@ public class ChatActivity extends BaseFragment implements
                     getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of("/settings", dialog_id, null, null, null, false, null, null, null, true, 0, 0, null, false));
                 } else if (id == search) {
                     openSearchWithText(isSupportedTags() ? "" : null);
+                } else if (id == spider_theme) {
+                    presentFragment(new org.telegram.messenger.spidergram.theme.SpiderThemesActivity(dialog_id));
                 } else if (id == spider_encryption) {
                     org.telegram.messenger.spidergram.SpidergramUi.show(ChatActivity.this, dialog_id);
                 } else if (id == translate) {
@@ -4416,6 +4475,10 @@ public class ChatActivity extends BaseFragment implements
             if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
                 // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
+            }
+            if (chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.theme.SpiderThemes.active()) {
+                // Spidergram: only for those who use custom themes
+                headerItem.lazilyAddSubItem(spider_theme, R.drawable.msg_colors, org.telegram.messenger.spidergram.theme.SpiderThemesActivity.MENU);
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
                 RLottieDrawable drawable = new RLottieDrawable(R.raw.boosts, dp(24), dp(24));
@@ -9053,6 +9116,8 @@ public class ChatActivity extends BaseFragment implements
 
         onBottomItemsVisibilityChanged();
         ViewCompat.setOnApplyWindowInsetsListener(fragmentView, this::onApplyWindowInsets);
+        attachSpiderTheme();
+
         Timer.finish(t);
 
         if (restoreVoiceRecording) {
@@ -12686,7 +12751,7 @@ public class ChatActivity extends BaseFragment implements
             parent = null;
         }
         if (parent == null) {
-            contentView.addView(videoPlayerContainer, 1, new FrameLayout.LayoutParams(AndroidUtilities.roundPlayingMessageSize(isSideMenued(), isCompactMode()), AndroidUtilities.roundPlayingMessageSize(isSideMenued(), isCompactMode())));
+            contentView.addView(videoPlayerContainer, 1 + getSpiderViews(), new FrameLayout.LayoutParams(AndroidUtilities.roundPlayingMessageSize(isSideMenued(), isCompactMode()), AndroidUtilities.roundPlayingMessageSize(isSideMenued(), isCompactMode())));
         }
         videoPlayerContainer.setTag(null);
         aspectRatioFrameLayout.setDrawingReady(false);
@@ -18394,7 +18459,7 @@ public class ChatActivity extends BaseFragment implements
             // the topics panel pushes the chat to the left
             // the wallpaper and its top and bottom fades stay: they show behind the panel's rounded corners;
             // the chat's menu stays too: it is opened over the panel, from its button
-            final float push = child != topicsPanel && child != backgroundView && child != chatActivityFadeView && !(child instanceof SimpleActionBarMenuOverlay) ? getTopicsPanelPush() : 0;
+            final float push = child != topicsPanel && child != backgroundView && (spiderSession == null || child != spiderSession.getView()) && child != chatActivityFadeView && !(child instanceof SimpleActionBarMenuOverlay) ? getTopicsPanelPush() : 0;
             if (push <= 0) {
                 return drawChildUnpushed(canvas, child, drawingTime);
             }
@@ -19083,6 +19148,7 @@ public class ChatActivity extends BaseFragment implements
 
         private boolean isFullSizeIgnoreInsetsChild(View child) {
             return child != null && (child == backgroundView
+                || spiderSession != null && child == spiderSession.getView()
                 || child == blurredView || child == searchViewPager
                 || child == fireworksOverlay || child == chatActivityFadeView
                 || child == messagesSearchListContainer
@@ -19547,6 +19613,9 @@ public class ChatActivity extends BaseFragment implements
         }
 
         protected boolean getNewDrawableMotion() {
+            if (themeDelegate.spiderTheme != null && themeDelegate.spiderTheme.wallpaper() != null) {
+                return themeDelegate.isWallpaperMotion();
+            }
             if (themeDelegate.wallpaper == null) {
                 return super.getNewDrawableMotion();
             }
@@ -19841,7 +19910,7 @@ public class ChatActivity extends BaseFragment implements
                             if (messageObject.getDocument() != null && !messageObject.isMusic()) {
                                 String mime = messageObject.getDocument().mime_type;
                                 if (mime != null) {
-                                    if (messageObject.getDocumentName().toLowerCase().endsWith("attheme")) {
+                                    if (messageObject.getDocumentName().toLowerCase().endsWith("attheme") || org.telegram.messenger.spidergram.theme.SpiderThemeImport.isTheme(messageObject)) {
                                         return 10;
                                     } else if (mime.endsWith("/xml")) {
                                         return 5;
@@ -30758,6 +30827,10 @@ public class ChatActivity extends BaseFragment implements
     public void onResume() {
         super.onResume();
         org.telegram.messenger.spidergram.SpidergramUi.onChatResumed(this);
+        if (spiderSession != null) {
+            spiderSession.onResume();
+        }
+        org.telegram.messenger.spidergram.theme.SpiderThemeSession.sync(this);
         checkShowBlur(false);
         activityResumeTime = System.currentTimeMillis();
         if (wasPaused && currentUser != null && currentUser.bot && chatMode == MODE_DEFAULT) {
@@ -30984,6 +31057,9 @@ public class ChatActivity extends BaseFragment implements
     @Override
     public void onPause() {
         super.onPause();
+        if (spiderSession != null) {
+            spiderSession.onPause();
+        }
         scrolling = false;
         if (scrimPopupWindow != null) {
             scrimPopupWindow.setPauseNotifications(false);
@@ -33616,7 +33692,7 @@ public class ChatActivity extends BaseFragment implements
             emptyViewContainer = new FrameLayout(getContext());
 //            emptyViewContainer.setOnTouchListener((v, event) -> true);
             emptyViewContainer.setVisibility(View.INVISIBLE);
-            contentView.addView(emptyViewContainer, 3, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER));
+            contentView.addView(emptyViewContainer, 3 + getSpiderViews(), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER));
         } else {
             emptyViewContainer.removeAllViews();
         }
@@ -34560,7 +34636,9 @@ public class ChatActivity extends BaseFragment implements
                     }
                 }
                 if (locFile != null) {
-                    if (locFile.getName().toLowerCase().endsWith("attheme")) {
+                    if (org.telegram.messenger.spidergram.theme.SpiderThemeImport.isTheme(selectedObject)) {
+                        org.telegram.messenger.spidergram.theme.SpiderThemeImport.open(this, locFile, dialog_id);
+                    } else if (locFile.getName().toLowerCase().endsWith("attheme")) {
                         Theme.ThemeInfo themeInfo = Theme.applyThemeFile(locFile, selectedObject.getDocumentName(), null, true);
                         if (themeInfo != null) {
                             presentFragment(new ThemePreviewActivity(themeInfo));
@@ -42748,6 +42826,10 @@ public class ChatActivity extends BaseFragment implements
                     presentFragment(fragment);
                 }
             } else if (message.type == MessageObject.TYPE_FILE || message.type == MessageObject.TYPE_TEXT) {
+                if (org.telegram.messenger.spidergram.theme.SpiderThemeImport.isTheme(message)) {
+                    org.telegram.messenger.spidergram.theme.SpiderThemeImport.open(ChatActivity.this, message, dialog_id);
+                    return;
+                }
                 if (message.getDocumentName().toLowerCase().endsWith("attheme")) {
                     File locFile = null;
                     if (message.messageOwner.attachPath != null && message.messageOwner.attachPath.length() != 0) {
@@ -44185,6 +44267,9 @@ public class ChatActivity extends BaseFragment implements
          */
         @Override
         public boolean isDark() {
+            if (spiderTheme != null) {
+                return spiderTheme.isDark();
+            }
             return currentColors != null && currentColors.size() > 0 ? isDark : Theme.isCurrentThemeDark();
         }
 
@@ -44197,7 +44282,7 @@ public class ChatActivity extends BaseFragment implements
         private boolean ownCompactResources;
 
         private void updateCompactResources() {
-            if (parentThemeDelegate != null || chatTheme != null || wallpaper != null) return;
+            if (parentThemeDelegate != null || chatTheme != null || wallpaper != null || spiderTheme != null) return;
             final boolean own = isCompactMode() && !SharedConfig.compactMode;
             if (!own && !ownCompactResources) return;
             ownCompactResources = own;
@@ -44216,6 +44301,49 @@ public class ChatActivity extends BaseFragment implements
 
         MessageDrawable animatingMessageDrawable;
         MessageDrawable animatingMessageMediaDrawable;
+
+        /** Spidergram: the custom theme of this chat. Always null without one, and then none of the code for it runs. */
+        private org.telegram.messenger.spidergram.theme.SpiderTheme spiderTheme;
+
+        /** The bubbles, icons and wallpaper of the custom theme take the place of Telegram's in this chat only. */
+        private void applySpiderTheme() {
+            if (parentThemeDelegate != null) return;
+            ownCompactResources = false;
+            if (ApplicationLoader.applicationContext != null) {
+                Theme.createChatResources(ApplicationLoader.applicationContext, false);
+            }
+            if (spiderTheme.wallpaper() != null) {
+                backgroundDrawable = spiderTheme.wallpaper();
+            }
+            final Drawable behind = getWallpaperDrawable();
+            currentColor = AndroidUtilities.calcDrawableColor(behind)[0];
+            currentPaints.clear();
+            currentDrawables.clear();
+            initDrawables();
+            initPaints();
+            spiderTheme.dress(currentDrawables);
+            initServiceMessageColors(behind);
+            updateServiceMessageColor(1f);
+        }
+
+        private void setSpiderTheme(org.telegram.messenger.spidergram.theme.SpiderTheme theme) {
+            spiderTheme = isCompactMode() ? null : theme;
+            if (spiderTheme != null) {
+                applySpiderTheme();
+                return;
+            }
+            // back to what Telegram shows here
+            backgroundDrawable = null;
+            currentPaints.clear();
+            currentDrawables.clear();
+            if (chatTheme != null || wallpaper != null) {
+                setupChatTheme(chatTheme, wallpaper, false, true);
+            } else {
+                currentColor = Theme.getServiceMessageColor();
+                initServiceMessageColors(Theme.getCachedWallpaperNonBlocking());
+                updateCompactResources();
+            }
+        }
 
         ThemeDelegate() {
             isDark = Theme.getActiveTheme().isDark();
@@ -44236,6 +44364,12 @@ public class ChatActivity extends BaseFragment implements
             } else {
                 AndroidUtilities.runOnUIThread(() -> NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetNewTheme, false, true, true));
             }
+            if (org.telegram.messenger.spidergram.theme.SpiderThemes.active() && !isCompactMode()) {
+                spiderTheme = org.telegram.messenger.spidergram.theme.SpiderThemes.forDialog(dialog_id);
+                if (spiderTheme != null) {
+                    applySpiderTheme();
+                }
+            }
         }
 
         @Override
@@ -44245,6 +44379,9 @@ public class ChatActivity extends BaseFragment implements
                 if (index >= 0) {
                     return animatingColors.valueAt(index);
                 }
+            }
+            if (spiderTheme != null && spiderTheme.hasColor(key)) {
+                return spiderTheme.color(key);
             }
             if (ownCompactResources) {
                 final Integer compactColor = Theme.getCompactColor(key, this);
@@ -44276,6 +44413,9 @@ public class ChatActivity extends BaseFragment implements
         }
 
         public int getCurrentColor(int key, boolean ignoreAnimation) {
+            if (spiderTheme != null && spiderTheme.hasColor(key)) {
+                return spiderTheme.color(key);
+            }
             if (chatTheme == null && backgroundDrawable == null) {
                 return Theme.getColor(key);
             }
@@ -44304,7 +44444,7 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public void applyServiceShaderMatrix(int w, int h, float translationX, float translationY) {
-            if (backgroundDrawable == null || serviceBitmap == null || serviceShader == null) {
+            if (backgroundDrawable == null && spiderTheme == null || serviceBitmap == null || serviceShader == null) {
                 ChatActionCell.ThemeDelegate.super.applyServiceShaderMatrix(w, h, translationX, translationY);
             } else {
                 if (useSourceShader) {
@@ -44317,7 +44457,7 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public int getCurrentColor() {
-            return backgroundDrawable != null || ownCompactResources ? currentColor : Theme.currentColor;
+            return backgroundDrawable != null || ownCompactResources || spiderTheme != null ? currentColor : Theme.currentColor;
         }
 
         public boolean isGiftTheme() {
@@ -44327,7 +44467,7 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public boolean hasGradientService() {
-            return backgroundDrawable != null || ownCompactResources ? serviceShader != null : Theme.hasGradientService();
+            return backgroundDrawable != null || ownCompactResources || spiderTheme != null ? serviceShader != null : Theme.hasGradientService();
         }
 
         @Override
@@ -44337,7 +44477,7 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public Paint getPaint(String paintKey) {
-            return chatTheme != null || backgroundDrawable != null || ownCompactResources ? currentPaints.get(paintKey) : null;
+            return chatTheme != null || backgroundDrawable != null || ownCompactResources || spiderTheme != null ? currentPaints.get(paintKey) : null;
         }
 
         public boolean isThemeChangeAvailable(boolean canEdit) {
@@ -44358,6 +44498,9 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public boolean isWallpaperMotion() {
+            if (spiderTheme != null && spiderTheme.wallpaper() != null) {
+                return spiderTheme.manifest.background.parallax;
+            }
             return chatTheme != null ? false : Theme.isWallpaperMotion();
         }
 
@@ -44594,6 +44737,9 @@ public class ChatActivity extends BaseFragment implements
                     initServiceMessageColors(backgroundDrawable);
                     updateServiceMessageColor(1f);
                 }
+            }
+            if (spiderTheme != null) {
+                applySpiderTheme(); // the custom theme stays over whatever Telegram has set up
             }
         }
 
@@ -45008,7 +45154,7 @@ public class ChatActivity extends BaseFragment implements
         }
         if (contentView.getBackgroundImage() == null || AndroidUtilities.isTablet()) {
             // compact mode starts with its plain background, a chat drawn by the pull-down transition never swaps it in
-            final Drawable drawable = isCompactMode() ? contentView.getCompactBackground() : Theme.getCachedWallpaper();
+            final Drawable drawable = isCompactMode() ? contentView.getCompactBackground() : themeDelegate.spiderTheme != null ? themeDelegate.getWallpaperDrawable() : Theme.getCachedWallpaper();
             contentView.setBackgroundImage(drawable, !isCompactMode() && Theme.isWallpaperMotion());
         }
     }
@@ -47488,6 +47634,9 @@ public class ChatActivity extends BaseFragment implements
         final boolean visible = animatorSearchResultAsListVisibility.getFloatValue() < 1
             || searchViewPager != null && searchViewPager.getPositionAnimated() > 0;
         contentView.backgroundView.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        if (spiderSession != null && spiderSession.getView() != null) {
+            spiderSession.getView().setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
+        }
     }
 
     private void checkUi_chatListViewVisible() {
@@ -48070,6 +48219,9 @@ public class ChatActivity extends BaseFragment implements
         if (contentView.backgroundView != null) {
             clipBoundsTmp.set(0, topClip, contentView.getMeasuredWidth(), contentView.getMeasuredHeight() - bottomClip);
             contentView.backgroundView.setClipBounds(clipBoundsTmp);
+            if (spiderSession != null && spiderSession.getView() != null) {
+                spiderSession.getView().setClipBounds(clipBoundsTmp);
+            }
         }
         if (chatListView != null) {
             clipBoundsTmp.set(0, topClip, contentView.getMeasuredWidth(), contentView.getMeasuredHeight() - bottomClip);

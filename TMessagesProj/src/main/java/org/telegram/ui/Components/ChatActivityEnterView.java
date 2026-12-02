@@ -8099,6 +8099,9 @@ public class ChatActivityEnterView extends FrameLayout implements
         messageEditText.setSingleLine(false);
         messageEditText.setMaxLines(6);
         messageEditText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
+        if (spiderTheme != null && spiderTheme.textFont() != null) {
+            messageEditText.setTypeface(spiderTheme.textFont());
+        }
         messageEditText.setGravity(Gravity.BOTTOM);
         messageEditText.setPadding(0, dp(9), 0, dp(10));
         messageEditText.setBackgroundDrawable(null);
@@ -14125,6 +14128,41 @@ public class ChatActivityEnterView extends FrameLayout implements
         return result;
     }
 
+    /** Spidergram: the custom theme of this chat; null without one. */
+    private org.telegram.messenger.spidergram.theme.SpiderTheme spiderTheme;
+
+    public void setSpiderTheme(org.telegram.messenger.spidergram.theme.SpiderTheme theme) {
+        spiderTheme = theme;
+        if (attachButton != null && attachButton.getDrawable() != null) {
+            attachButton.setImageDrawable(org.telegram.messenger.spidergram.theme.SpiderThemeSession.icon(theme, "attach", attachButton.getDrawable()));
+        }
+        if (sendButton != null) {
+            sendButton.setSpiderTheme(theme);
+        }
+        if (emojiButton != null) {
+            emojiButton.spiderIcons = spiderIcons(theme, new String[]{"emoji", "keyboard"}, ChatActivityEnterViewAnimatedIconView.State.SMILE, ChatActivityEnterViewAnimatedIconView.State.KEYBOARD);
+            emojiButton.invalidate();
+        }
+        if (audioVideoSendButton != null) {
+            audioVideoSendButton.spiderIcons = spiderIcons(theme, new String[]{"voice", "video"}, ChatActivityEnterViewAnimatedIconView.State.VOICE, ChatActivityEnterViewAnimatedIconView.State.VIDEO);
+            audioVideoSendButton.invalidate();
+        }
+        if (messageEditText != null && theme.textFont() != null) {
+            messageEditText.setTypeface(theme.textFont());
+        }
+    }
+
+    private static java.util.Map<ChatActivityEnterViewAnimatedIconView.State, Drawable> spiderIcons(org.telegram.messenger.spidergram.theme.SpiderTheme theme, String[] names, ChatActivityEnterViewAnimatedIconView.State... states) {
+        final java.util.HashMap<ChatActivityEnterViewAnimatedIconView.State, Drawable> icons = new java.util.HashMap<>();
+        for (int i = 0; i < names.length; i++) {
+            final Drawable icon = theme.icon(names[i], dp(24), dp(24));
+            if (icon != null) {
+                icons.put(states[i], icon);
+            }
+        }
+        return icons.isEmpty() ? null : icons;
+    }
+
     public ImageView getAttachButton() {
         return attachButton;
     }
@@ -18990,6 +19028,18 @@ public class ChatActivityEnterView extends FrameLayout implements
         public void setLocked(boolean locked) {
             if (this.locked == locked) return;
             this.locked = locked;
+            invalidate();
+        }
+
+        /** Spidergram: the paper plane of a custom chat theme. */
+        public void setSpiderTheme(org.telegram.messenger.spidergram.theme.SpiderTheme theme) {
+            if (resId != R.drawable.send_plane_24) {
+                return;
+            }
+            drawable = org.telegram.messenger.spidergram.theme.SpiderThemeSession.icon(theme, "send", drawable);
+            inactiveDrawable = org.telegram.messenger.spidergram.theme.SpiderThemeSession.icon(theme, "send", inactiveDrawable);
+            drawableInverse = org.telegram.messenger.spidergram.theme.SpiderThemeSession.icon(theme, "send", drawableInverse);
+            drawableColor = inactiveDrawableColor = drawableInverseColor = 0;
             invalidate();
         }
 

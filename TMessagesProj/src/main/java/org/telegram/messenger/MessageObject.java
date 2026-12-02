@@ -9059,6 +9059,9 @@ public class MessageObject {
             paint = Theme.chat_msgTextPaint;
         }
 
+        if (org.telegram.messenger.spidergram.theme.SpiderThemes.active()) {
+            messageText = org.telegram.messenger.spidergram.theme.SpiderThemes.withFont(this, messageText);
+        }
         CharSequence text = messageText;
         try {
             textLayoutOriginalWidth = maxWidth;
@@ -9510,6 +9513,9 @@ public class MessageObject {
         }
 
         public TextLayoutBlocks(MessageObject messageObject, @NonNull CharSequence text, TextPaint textPaint, int width) {
+            if (org.telegram.messenger.spidergram.theme.SpiderThemes.active()) {
+                text = org.telegram.messenger.spidergram.theme.SpiderThemes.withFont(messageObject, text);
+            }
             this.text = text;
             textWidth = 0;
             boolean noforwards = messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.noforwards;

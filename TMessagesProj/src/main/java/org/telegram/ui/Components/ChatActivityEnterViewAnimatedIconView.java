@@ -16,6 +16,8 @@ import java.util.Map;
 public class ChatActivityEnterViewAnimatedIconView extends RLottieImageView {
     private State currentState;
     private TransitState animatingState;
+    /** Spidergram: the pictures of a custom chat theme for some of the states; null without one. */
+    public Map<State, Drawable> spiderIcons;
     private final int sizeDp;
 
     private boolean formatMode;
@@ -108,8 +110,23 @@ public class ChatActivityEnterViewAnimatedIconView extends RLottieImageView {
         return formatMode;
     }
 
+    private boolean drawSpiderIcon(Canvas canvas) {
+        final Drawable icon = formatMode ? null : spiderIcons.get(currentState);
+        if (icon == null) {
+            return false;
+        }
+        final int size = AndroidUtilities.dp(24) / 2, cx = getWidth() / 2, cy = getHeight() / 2;
+        icon.setBounds(cx - size, cy - size, cx + size, cy + size);
+        icon.setColorFilter(getColorFilter());
+        icon.draw(canvas);
+        return true;
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
+        if (spiderIcons != null && drawSpiderIcon(canvas)) {
+            return;
+        }
         final float p = formatProgress.set(formatMode);
         final float cx = getWidth() / 2f, cy = getHeight() / 2f;
         if (p < 1) {

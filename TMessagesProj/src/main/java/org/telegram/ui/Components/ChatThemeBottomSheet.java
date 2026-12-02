@@ -1144,6 +1144,7 @@ public class ChatThemeBottomSheet extends BottomSheet implements NotificationCen
             }
             ChatThemeController.getInstance(currentAccount).clearWallpaper(chatActivity.getDialogId(), false);
             ChatThemeController.getInstance(currentAccount).setDialogTheme(chatActivity.getDialogId(), tlChatTheme, true);
+            org.telegram.messenger.spidergram.theme.SpiderThemes.onTelegramThemeChosen(chatActivity.getDialogId());
             TLRPC.WallPaper wallpaper = hasChanges() ? null : themeDelegate.getCurrentWallpaper();
             final ThemeRevealView reveal = forceDark != originalIsDark ? captureChatForReveal() : null;
             if (!chatTheme.showAsDefaultStub) {

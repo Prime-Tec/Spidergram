@@ -108,6 +108,9 @@ public class DefaultThemesPreviewCell extends LinearLayout implements Theme.Colo
                 }
             }
 
+            if (currentType != ThemeActivity.THEME_TYPE_NIGHT) {
+                org.telegram.messenger.spidergram.theme.SpiderThemes.onTelegramThemeChosen();
+            }
             Theme.switchThemeWithReveal(info, false, accentId, view);
 
             selectedPosition = position;
