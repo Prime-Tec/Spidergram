@@ -9536,6 +9536,18 @@ public class MessagesStorage extends BaseController {
                 }
             } else {
                 boolean withEphemeralMessages = false;
+                // Spidergram: the chat has messages that only this phone knows, they are placed by their date
+                final org.telegram.messenger.spidergram.SpiderHistory spider = org.telegram.messenger.spidergram.SpiderHistory.of(database, dialogId, threadMessageId, mode);
+                if (spider != null) {
+                    if (load_type == LOAD_AROUND_MESSAGE && spider.to(max_id)) {
+                        messageMaxId = max_id_query = spider.near;
+                    } else {
+                        final int edge = spider.edge(load_type, max_id, minDate);
+                        if (edge != max_id) {
+                            max_id = messageMaxId = max_id_query = max_id_override = edge;
+                        }
+                    }
+                }
 
                 if (!DialogObject.isEncryptedDialog(dialogId)) {
                     if (load_type == LOAD_AROUND_MESSAGE && minDate == 0) {
@@ -9727,6 +9739,9 @@ public class MessagesStorage extends BaseController {
                         }
                         cursor.dispose();
                         cursor = null;
+                        if (spider != null) {
+                            last_message_id = spider.last();
+                        }
 
                         if (load_type == LOAD_AROUND_DATE && offset_date != 0) {
                             int startMid;
@@ -9791,7 +9806,8 @@ public class MessagesStorage extends BaseController {
                         }
 
 
-                        boolean containMessage = max_id_query != 0;
+                        final boolean spiderTarget = spider != null && spider.target != 0;
+                        boolean containMessage = max_id_query != 0 || spiderTarget;
                         if (containMessage) {
                             if (threadMessageId != 0) {
                                 cursor = database.queryFinalized(String.format(Locale.US, "SELECT start FROM messages_holes_topics WHERE uid = %d AND topic_id = %d AND start < %d AND end > %d", dialogId, threadMessageId, max_id_query, max_id_query));
@@ -9810,9 +9826,9 @@ public class MessagesStorage extends BaseController {
                             int holeMessageMaxId = 0;
                             int holeMessageMinId = 1;
                             if (threadMessageId != 0) {
-                                cursor = database.queryFinalized(String.format(Locale.US, "SELECT start FROM messages_holes_topics WHERE uid = %d AND topic_id = %d AND start >= %d ORDER BY start ASC LIMIT 1", dialogId, threadMessageId, max_id_query));
+                                cursor = database.queryFinalized(String.format(Locale.US, "SELECT start FROM messages_holes_topics WHERE uid = %d AND topic_id = %d AND start >= %d ORDER BY start ASC LIMIT 1", dialogId, threadMessageId, spiderTarget ? Math.max(2, max_id_query) : max_id_query));
                             } else {
-                                cursor = database.queryFinalized(String.format(Locale.US, "SELECT start FROM messages_holes WHERE uid = %d AND start >= %d ORDER BY start ASC LIMIT 1", dialogId, max_id_query));
+                                cursor = database.queryFinalized(String.format(Locale.US, "SELECT start FROM messages_holes WHERE uid = %d AND start >= %d ORDER BY start ASC LIMIT 1", dialogId, spiderTarget ? Math.max(2, max_id_query) : max_id_query));
                             }
                             if (cursor.next()) {
                                 holeMessageMaxId = cursor.intValue(0);
@@ -9829,7 +9845,12 @@ public class MessagesStorage extends BaseController {
                             }
                             cursor.dispose();
                             cursor = null;
-                            if (holeMessageMaxId != 0 || holeMessageMinId != 1) {
+                            if (spider != null) {
+                                final String spiderRows = spider.around(messageMaxId, holeMessageMinId, holeMessageMaxId, count_query);
+                                if (spiderRows != null) {
+                                    cursor = database.queryFinalized(messageSelect + " WHERE m.uid = " + dialogId + (threadMessageId != 0 ? " AND m.topic_id = " + threadMessageId : "") + spiderRows);
+                                }
+                            } else if (holeMessageMaxId != 0 || holeMessageMinId != 1) {
                                 if (holeMessageMaxId == 0) {
                                     holeMessageMaxId = 1000000000;
                                 }
@@ -9864,7 +9885,10 @@ public class MessagesStorage extends BaseController {
                                 cursor = null;
                                 if (existingUnreadCount == count_unread) {
                                     unreadCountIsLocal = true;
-                                    if (threadMessageId != 0) {
+                                    final String spiderRows = spider != null ? spider.around(messageMaxId, 1, 0, count_query) : null;
+                                    if (spiderRows != null) {
+                                        cursor = database.queryFinalized(messageSelect + " WHERE m.uid = " + dialogId + (threadMessageId != 0 ? " AND m.topic_id = " + threadMessageId : "") + spiderRows);
+                                    } else if (threadMessageId != 0) {
                                         cursor = database.queryFinalized(String.format(Locale.US, "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.topic_id = %d AND m.mid <= %d ORDER BY m.date DESC, m.mid DESC LIMIT %d) UNION " +
                                                 "SELECT * FROM (" + messageSelect + " WHERE m.uid = %d AND m.topic_id = %d AND m.mid > %d ORDER BY m.date ASC, m.mid ASC LIMIT %d)", dialogId, threadMessageId, messageMaxId, count_query / 2, dialogId, threadMessageId, messageMaxId, count_query / 2));
                                     } else {
@@ -9886,7 +9910,13 @@ public class MessagesStorage extends BaseController {
                         }
                         cursor.dispose();
                         cursor = null;
-                        if (threadMessageId != 0) {
+                        if (spider != null) {
+                            last_message_id = spider.last();
+                            final String spiderRows = spider.after(messageMaxId, minDate, holeMessageId, count_query);
+                            if (spiderRows != null) {
+                                cursor = database.queryFinalized(messageSelect + " WHERE m.uid = " + dialogId + (threadMessageId != 0 ? " AND m.topic_id = " + threadMessageId : "") + spiderRows);
+                            }
+                        } else if (threadMessageId != 0) {
                             if (holeMessageId != 0) {
                                 cursor = database.queryFinalized(String.format(Locale.US, "" + messageSelect + " WHERE m.uid = %d AND m.topic_id = %d AND m.date >= %d AND m.mid > %d AND m.mid <= %d ORDER BY m.date ASC, m.mid ASC LIMIT %d", dialogId, threadMessageId, minDate, messageMaxId, holeMessageId, count_query));
                             } else {
@@ -10212,7 +10242,7 @@ public class MessagesStorage extends BaseController {
                     }
                 }
 
-                Collections.sort(res.messages, (lhs, rhs) -> {
+                if (spider == null || !org.telegram.messenger.spidergram.SpiderHistory.sort(res.messages)) Collections.sort(res.messages, (lhs, rhs) -> {
                     if (MessageObject.isEphemeralMessageId(lhs.id) || MessageObject.isEphemeralMessageId(rhs.id)) {
                         if (lhs.date > rhs.date) {
                             return -1;
@@ -10271,13 +10301,13 @@ public class MessagesStorage extends BaseController {
                     }
 
                     if ((load_type == 3 || load_type == 4 || load_type == 2 && queryFromServer && !unreadCountIsLocal) && !res.messages.isEmpty()) {
-                        if (!(minId <= max_id_query && maxId >= max_id_query)) {
+                        if (!(minId <= max_id_query && maxId >= max_id_query) && (spider == null || spider.target == 0)) {
                             usersToLoad.clear();
                             chatsToLoad.clear();
                             res.messages.clear();
                         }
                     }
-                    if ((load_type == 4 || load_type == 3) && res.messages.size() == 1) {
+                    if ((load_type == 4 || load_type == 3) && res.messages.size() == 1 && (spider == null || spider.target == 0)) {
                         res.messages.clear();
                     }
                 }

@@ -2899,30 +2899,6 @@ public final class SpiderRelay {
         return viaRelay(message);
     }
 
-    /** ChatActivity: a message of this phone only is not loaded; calls back with a Telegram message next to it (or 0). */
-    public static void findNeighbour(int account, long dialogId, int msgId, org.telegram.messenger.Utilities.Callback<Integer> done) {
-        final MessagesStorage storage = MessagesStorage.getInstance(account);
-        storage.getStorageQueue().postRunnable(() -> {
-            int id = 0;
-            org.telegram.SQLite.SQLiteCursor cursor = null;
-            try {
-                cursor = storage.getDatabase().queryFinalized("SELECT mid FROM messages_v2 WHERE uid = " + dialogId + " AND mid > 0 AND date <= (SELECT date FROM messages_v2 WHERE uid = " + dialogId
-                        + " AND mid = " + msgId + ") ORDER BY date DESC, mid DESC LIMIT 1");
-                if (cursor.next()) {
-                    id = cursor.intValue(0);
-                }
-            } catch (Throwable e) {
-                FileLog.e(e);
-            } finally {
-                if (cursor != null) {
-                    cursor.dispose();
-                }
-            }
-            final int found = id;
-            AndroidUtilities.runOnUIThread(() -> done.run(found));
-        });
-    }
-
     // ---- local ids and wire ids -------------------------------------------------------------------
 
     /** The Telegram id of a copy that was shown from the mailbox first, or 0. */
