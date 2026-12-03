@@ -168,6 +168,8 @@ final class SpiderRelayCodec {
     static final class Live {
         /** Telegram cannot be reached there: typing has to be told through this channel. */
         static final int NO_TELEGRAM = 1;
+        /** Not to be shown as online: that is hidden from the people of this chat (see SpiderQuiet). */
+        static final int QUIET = 2;
 
         long userId;
         long deviceId;
@@ -178,6 +180,10 @@ final class SpiderRelayCodec {
 
         boolean noTelegram() {
             return (flags & NO_TELEGRAM) != 0;
+        }
+
+        boolean quiet() {
+            return (flags & QUIET) != 0;
         }
     }
 

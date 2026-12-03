@@ -14439,11 +14439,13 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (value == null) {
                     value = 0;
                 }
-                if (d.read_inbox_max_id > d.top_message) {
-                    d.read_inbox_max_id = d.top_message;
-                }
-                if (value > d.top_message) {
-                    value = d.top_message;
+                if (d.top_message > 0) { // Spidergram: the last message may be one of the backup channel, its id says nothing here
+                    if (d.read_inbox_max_id > d.top_message) {
+                        d.read_inbox_max_id = d.top_message;
+                    }
+                    if (value > d.top_message) {
+                        value = d.top_message;
+                    }
                 }
                 dialogs_read_inbox_max.put(d.id, Math.max(value, d.read_inbox_max_id));
 
@@ -15009,11 +15011,11 @@ public class MessagesController extends BaseController implements NotificationCe
                     TLRPC.Dialog dialog = dialogs_dict.get(dialogId);
                     if (dialog != null) {
                         int prevCount = dialog.unread_count;
-                        if (countDiff == 0 || maxPositiveId >= dialog.top_message) {
+                        if (countDiff == 0 || dialog.top_message > 0 && maxPositiveId >= dialog.top_message) {
                             dialog.unread_count = 0;
                         } else {
-                            dialog.unread_count = Math.max(dialog.unread_count - countDiff, 0);
-                            if (maxPositiveId != Integer.MIN_VALUE && dialog.unread_count > dialog.top_message - maxPositiveId) {
+                            dialog.unread_count = Math.max(dialog.unread_count - countDiff, 0); // Spidergram: the storage corrects it if the last message has no id of Telegram
+                            if (dialog.top_message > 0 && maxPositiveId != Integer.MIN_VALUE && dialog.unread_count > dialog.top_message - maxPositiveId) {
                                 dialog.unread_count = dialog.top_message - maxPositiveId;
                             }
                         }
@@ -23912,7 +23914,7 @@ public class MessagesController extends BaseController implements NotificationCe
         if (d == null) {
             return 0;
         }
-        int unreadCount = d.unread_count;
+        int unreadCount = d.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(d.id, 0); // Spidergram: with those of the backup channel
         TLRPC.Chat chatLocal = getChat(-d.id);
         if (chatLocal != null && (chatLocal.forum || chatLocal.monoforum)) {
             unreadCount = topicsController.getForumUnreadCount(-d.id)[0];

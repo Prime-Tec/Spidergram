@@ -388,6 +388,7 @@ public final class SpiderRelay {
             wake();
             if (SpiderKeys.hasAny()) {
                 SpiderPack.warmUp();
+                SpiderGallery.recountOnce();
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -441,6 +442,11 @@ public final class SpiderRelay {
         List<Long> dialogs = SpiderKeys.dialogsWithKeys();
         if (dialogs.isEmpty()) {
             return;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (UserConfig.getInstance(a).isClientActivated() && ConnectionsManager.getInstance(a).getConnectionState() == ConnectionsManager.ConnectionStateConnected) {
+                SpiderQuiet.refresh(a);
+            }
         }
         long open = SpidergramUi.openDialogId();
         boolean chatOpen = !background && open != 0 && SpiderKeys.hasKeys(open);
@@ -2004,6 +2010,10 @@ public final class SpiderRelay {
 
     /** Without Telegram, the others are told now and then that this person has the chat open. */
     private static void sayHere(long dialogId) {
+        SpiderAuto.Self self = SpiderAuto.self(dialogId);
+        if (self == null || SpiderQuiet.quiet(self.account, dialogId)) {
+            return;
+        }
         long now = System.currentTimeMillis();
         synchronized (here) {
             Long before = liveSent.get(dialogId + ":here");
@@ -2028,7 +2038,7 @@ public final class SpiderRelay {
             SpiderRelayCodec.Live live = new SpiderRelayCodec.Live();
             live.userId = self.uid;
             live.deviceId = self.identity.bundle.deviceId;
-            live.flags = noTelegram ? SpiderRelayCodec.Live.NO_TELEGRAM : 0;
+            live.flags = (noTelegram ? SpiderRelayCodec.Live.NO_TELEGRAM : 0) | (SpiderQuiet.quiet(self.account, dialogId) ? SpiderRelayCodec.Live.QUIET : 0);
             live.action = action;
             live.topicId = topicId;
             byte[] relayKey = SpiderRelayCodec.relayKey(keys.get(0).secret);
@@ -2085,11 +2095,13 @@ public final class SpiderRelay {
             if (!news) {
                 continue;
             }
-            org.telegram.tgnet.tl.TL_update.TL_updateUserStatus status = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
-            status.user_id = live.userId;
-            status.status = new TLRPC.TL_userStatusOnline();
-            status.status.expires = serverNow - age + HERE_SECONDS;
-            updates.add(status);
+            if (!live.quiet()) {
+                org.telegram.tgnet.tl.TL_update.TL_updateUserStatus status = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
+                status.user_id = live.userId;
+                status.status = new TLRPC.TL_userStatusOnline();
+                status.status.expires = serverNow - age + HERE_SECONDS;
+                updates.add(status);
+            }
             if (live.action > 0 && age <= TYPING_SECONDS) {
                 TLRPC.Update typing = typing(self.account, dialogId, live);
                 if (typing != null) {
@@ -2836,6 +2848,47 @@ public final class SpiderRelay {
     /** MessagesStorage: a message of the mailbox, which Telegram's unread counters do not know. */
     public static boolean isLocal(TLRPC.Message message) {
         return message != null && message.id < 0 && SpiderMarks.isEncrypted(MessageObject.getDialogId(message), message.id);
+    }
+
+    /** The same for an id of this phone. */
+    public static boolean isLocalId(long dialogId, int id) {
+        return id < 0 && SpiderMarks.isEncrypted(dialogId, id);
+    }
+
+    /**
+     * MessagesStorage, before it reads the list of chats (storage queue): where the newest message is one of the
+     * backup channel, the chat has it as its last one. Telegram's servers, whose word the list takes, do not know it.
+     */
+    public static void freshenDialogs(int account, org.telegram.SQLite.SQLiteDatabase database) {
+        if (!SpiderKeys.hasAny()) {
+            return;
+        }
+        for (long dialogId : SpiderKeys.dialogsWithKeys()) {
+            org.telegram.SQLite.SQLiteCursor cursor = null;
+            try {
+                cursor = database.queryFinalized("SELECT last_mid, date FROM dialogs WHERE did = " + dialogId);
+                if (!cursor.next()) {
+                    continue;
+                }
+                int lastId = cursor.intValue(0);
+                int lastDate = cursor.intValue(1);
+                cursor.dispose();
+                cursor = database.queryFinalized("SELECT mid, date FROM messages_v2 WHERE uid = " + dialogId + " AND date > " + lastDate + " AND mid < 0 AND send_state = 0 ORDER BY date DESC, mid ASC LIMIT 1");
+                if (cursor.next() && cursor.intValue(0) != lastId && isLocalId(dialogId, cursor.intValue(0))) {
+                    int id = cursor.intValue(0);
+                    int date = cursor.intValue(1);
+                    cursor.dispose();
+                    cursor = null;
+                    database.executeFast("UPDATE dialogs SET last_mid = " + id + ", date = " + date + ", last_mid_group = NULL WHERE did = " + dialogId).stepThis().dispose();
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        }
     }
 
     /** Such a message when it is complete: it can be answered, copied and deleted like any other. */

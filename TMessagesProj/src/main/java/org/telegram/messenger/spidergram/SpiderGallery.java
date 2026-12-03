@@ -38,6 +38,7 @@ public final class SpiderGallery {
     private static final int STEP = 100;
     /** How many times the servers are asked on for one page of «Files» while nothing but other encrypted things comes. */
     private static final int MAX_STEPS = 15;
+    private static final int FEW_STEPS = 3;
     private static final long WAIT_MS = 10_000;
     private static final int MANY = 3000;
 
@@ -365,10 +366,11 @@ public final class SpiderGallery {
                     }
                 }
                 boolean end = last == 0 || res.getClass() == TLRPC.TL_messages_messages.class;
-                if (r.add_offset < 0 || end || type != MediaDataController.MEDIA_FILE || found.size() >= Math.max(1, limit / 2)) {
+                steps++;
+                if (r.add_offset < 0 || end || type != MediaDataController.MEDIA_FILE || found.size() >= Math.max(1, this.limit / 2) || !found.isEmpty() && steps >= FEW_STEPS) {
                     finish(end, false);
-                } else if (++steps >= MAX_STEPS) {
-                    finish(found.isEmpty(), false);
+                } else if (steps >= MAX_STEPS) {
+                    finish(true, false);
                 } else {
                     next(last, 0, STEP);
                 }
@@ -390,10 +392,11 @@ public final class SpiderGallery {
                     older(out, end || alone, alone);
                 }
                 SpiderSearch.people(account, out, users, chats);
+                out.count = total + uncounted(account, dialogId, r.top_msg_id, alone)[type];
             } catch (Throwable e) {
                 FileLog.e(e);
             }
-            out.count = Math.max(total, out.messages.size());
+            out.count = Math.max(out.count, out.messages.size());
             Utilities.stageQueue.postRunnable(() -> done.run(out, null));
         }
 
@@ -563,6 +566,35 @@ public final class SpiderGallery {
         p.filters = r.filters;
         ConnectionsManager.getInstance(account).sendRequest(p, finish, ConnectionsManager.RequestFlagFailOnServerErrors);
         Utilities.stageQueue.postRunnable(() -> finish.run(null, null), WAIT_MS);
+    }
+
+    private static final String PREF_RECOUNTED = "galleryRecounted";
+
+    /** Once after the update: earlier versions kept the servers' numbers, the app is to ask for them again. */
+    static void recountOnce() {
+        try {
+            if (SpiderKeys.prefs().getBoolean(PREF_RECOUNTED, false)) {
+                return;
+            }
+            SpiderKeys.prefs().edit().putBoolean(PREF_RECOUNTED, true).apply();
+            for (long dialogId : SpiderKeys.dialogsWithKeys()) {
+                SpiderAuto.Self self = SpiderAuto.self(dialogId);
+                if (self == null) {
+                    continue;
+                }
+                MessagesStorage storage = MessagesStorage.getInstance(self.account);
+                storage.getStorageQueue().postRunnable(() -> {
+                    try {
+                        storage.getDatabase().executeFast("UPDATE media_counts_v2 SET old = 1 WHERE uid = " + dialogId).stepThis().dispose();
+                        storage.getDatabase().executeFast("UPDATE media_counts_topics SET old = 1 WHERE uid = " + dialogId).stepThis().dispose();
+                    } catch (Throwable e) {
+                        FileLog.e(e);
+                    }
+                });
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
     }
 
     /** The marks of the fast scroll: places in the servers' list, which is shorter than the one shown. */
