@@ -7732,8 +7732,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             getMessagesStorage().updateMessageStateAndId(newMsgObj.random_id, MessageObject.getPeerId(newMsgObj.peer_id), mid, mid, date, false, 0, 0);
             AndroidUtilities.runOnUIThread(() -> {
-                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
-                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
+                // -1: whether its file is on this phone has to be looked up, nothing has been moved
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, -1, false);
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, -1, false);
                 processSentMessage(mid);
                 removeFromSendingMessages(mid, false);
             });

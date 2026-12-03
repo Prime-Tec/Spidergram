@@ -6304,7 +6304,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                     (dialog.unread_mentions_count > 0 ? (1 << 19) : 0) +
                     (dialog.unread_poll_votes_count > 0 ? (1 << 21) : 0) +
                     (org.telegram.messenger.spidergram.SpiderBadge.shows(currentDialogId) ? (1L << 40) : 0) +
-                    ((long) org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentDialogId, isTopic ? getTopicId() : 0) << 42);
+                    (message != null && message.getId() < 0 && message.isOut() ? message.isSending() ? 1L << 41 : message.isUnread() ? 2L << 41 : 3L << 41 : 0) +
+                    ((long) org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentDialogId, isTopic ? getTopicId() : 0) << 43);
 
             if (isForumCell()) {
                 int[] f = MessagesController.getInstance(currentAccount).getTopicsController().getForumUnreadCount(-currentDialogId);

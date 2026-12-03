@@ -36,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -534,7 +535,7 @@ public final class SpiderRelay {
         return any;
     }
 
-    static boolean telegramDown(int account) {
+    public static boolean telegramDown(int account) {
         int state = ConnectionsManager.getInstance(account).getConnectionState();
         return state != ConnectionsManager.ConnectionStateConnected && state != ConnectionsManager.ConnectionStateUpdating;
     }
@@ -1405,7 +1406,39 @@ public final class SpiderRelay {
             Integer n = topics.get(l.topicId);
             topics.put(l.topicId, n == null ? 1 : n + 1);
         }
+        Map<Long, Map<Long, Integer>> before = unread;
         unread = next;
+        HashSet<Long> changed = new HashSet<>(before.keySet());
+        changed.addAll(next.keySet());
+        for (final long dialogId : changed) {
+            if (before.containsKey(dialogId) != next.containsKey(dialogId)) {
+                queue.postRunnable(() -> {
+                    SpiderAuto.Self self = SpiderAuto.self(dialogId);
+                    if (self != null) {
+                        MessagesStorage.getInstance(self.account).updateSpiderUnread(dialogId);
+                    }
+                });
+            }
+        }
+    }
+
+    /** The chats with unread messages that Telegram knows nothing about. */
+    public static ArrayList<Long> unreadDialogs() {
+        return new ArrayList<>(unread.keySet());
+    }
+
+    /** Newest first. The phone's own ids, for messages that Telegram does not have, count down. */
+    static int newerFirst(int dateA, int idA, int dateB, int idB) {
+        if (dateA != dateB) {
+            return Integer.compare(dateB, dateA);
+        }
+        if (idA < 0 && idB < 0) {
+            return Integer.compare(idA, idB);
+        }
+        if (idA < 0 != idB < 0) {
+            return idA < 0 ? -1 : 1;
+        }
+        return Integer.compare(idB, idA);
     }
 
     /**
