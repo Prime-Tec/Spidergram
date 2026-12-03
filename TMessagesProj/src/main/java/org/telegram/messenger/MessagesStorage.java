@@ -2612,7 +2612,7 @@ public class MessagesStorage extends BaseController {
                     }
                 }
                 if (!DialogObject.isEncryptedDialog(dialogId)) {
-                    if (dialog.read_inbox_max_id > dialog.top_message) {
+                    if (dialog.top_message > 0 && dialog.read_inbox_max_id > dialog.top_message) {
                         dialog.read_inbox_max_id = 0;
                     }
                 }
@@ -2943,6 +2943,12 @@ public class MessagesStorage extends BaseController {
                 }
             }
             cursor.dispose();
+            final ArrayList<Long> spiderUnread = org.telegram.messenger.spidergram.SpiderRelay.unreadDialogs(); // Spidergram: unread because of the backup channel
+            for (int a = 0; a < spiderUnread.size(); a++) {
+                if (isForum(spiderUnread.get(a), FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                    forumUnreadCount.put(spiderUnread.get(a), 1);
+                }
+            }
 /*
             LongSparseIntArray monoForumUnreadCount = new LongSparseIntArray();
             cursor = database.queryFinalized("SELECT DISTINCT forumChatId FROM saved_dialogs WHERE unread_count > 0");
@@ -2955,7 +2961,8 @@ public class MessagesStorage extends BaseController {
             cursor.dispose();
 */
             cursor = database.queryFinalized("SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count > 0 OR flags > 0 UNION ALL " +
-                    "SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count_i > 0");
+                    "SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count_i > 0" +
+                    (spiderUnread.isEmpty() ? "" : " UNION ALL SELECT did, folder_id, 1, 0 FROM dialogs WHERE unread_count <= 0 AND flags <= 0 AND unread_count_i <= 0 AND did IN (" + TextUtils.join(",", spiderUnread) + ")"));
             while (cursor.next()) {
                 int folderId = cursor.intValue(1);
                 long did = cursor.longValue(0);
@@ -6357,7 +6364,76 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    /**
+     * Spidergram: whether a chat has unread messages of the backup channel has changed. Telegram's counts do
+     * not know them, but for the badges of the folders and of the list such a chat is unread like any other.
+     */
+    public void updateSpiderUnread(long dialogId) {
+        storageQueue.postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = database.queryFinalized("SELECT unread_count, flags, unread_count_i FROM dialogs WHERE did = " + dialogId);
+                if (!cursor.next()) {
+                    return;
+                }
+                boolean known = cursor.intValue(0) > 0 || cursor.intValue(1) != 0;
+                boolean mentions = cursor.intValue(2) > 0;
+                cursor.dispose();
+                cursor = null;
+                if (isForum(dialogId, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                    cursor = database.queryFinalized("SELECT topic_id FROM topics WHERE did = " + dialogId + " AND (unread_count > 0 OR unread_mentions > 0) LIMIT 1");
+                    known = cursor.next();
+                    cursor.dispose();
+                    cursor = null;
+                    mentions = false;
+                }
+                boolean unread = org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogId, 0) > 0;
+                if (known || unread == (dialogsWithUnread.indexOfKey(dialogId) >= 0) || mentions && !unread) {
+                    if (!known && mentions && !unread) {
+                        dialogsWithUnread.remove(dialogId); // still counted, for the tag
+                    }
+                    return;
+                }
+                LongSparseIntArray changed = new LongSparseIntArray(1);
+                changed.put(dialogId, unread ? 1 : 0);
+                updateFiltersReadCounter(changed, null, !unread);
+                AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE));
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        });
+    }
+
+    /** Spidergram: leaves out what is counted already (or still) because of messages of the backup channel. */
+    private LongSparseIntArray withoutSpiderUnread(LongSparseIntArray dialogs) {
+        LongSparseIntArray out = null;
+        for (int a = 0; dialogs != null && a < dialogs.size(); a++) {
+            long did = dialogs.keyAt(a);
+            if (org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0 && dialogsWithUnread.indexOfKey(did) >= 0) {
+                if (out == null) {
+                    out = new LongSparseIntArray();
+                    for (int b = 0; b < dialogs.size(); b++) {
+                        out.put(dialogs.keyAt(b), dialogs.valueAt(b));
+                    }
+                }
+                out.delete(did);
+            }
+        }
+        return out == null ? dialogs : out;
+    }
+
     private void updateFiltersReadCounter(LongSparseIntArray dialogsToUpdate, LongSparseIntArray dialogsToUpdateMentions, boolean read) throws Exception {
+        dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate);
+        for (int a = 0; read && dialogsToUpdateMentions != null && a < dialogsToUpdateMentions.size(); a++) {
+            final long did = dialogsToUpdateMentions.keyAt(a);
+            if (dialogsToUpdateMentions.valueAt(a) == 0 && dialogsWithMentions.indexOfKey(did) >= 0 && dialogsWithUnread.indexOfKey(did) < 0 && org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0) {
+                dialogsWithUnread.put(did, 1); // Spidergram: counted for its tag so far, from now on for the messages of the backup channel
+            }
+        }
         if ((dialogsToUpdate == null || dialogsToUpdate.size() == 0) && (dialogsToUpdateMentions == null || dialogsToUpdateMentions.size() == 0)) {
             return;
         }
@@ -8470,6 +8546,7 @@ public class MessagesStorage extends BaseController {
                 int unreadCount = 0;
                 long last_mid = 0;
                 int prevUnreadCount = 0;
+                boolean spiderLast = false;
                 cursor = database.queryFinalized("SELECT unread_count, inbox_max, last_mid FROM dialogs WHERE did = " + dialogId);
                 if (cursor.next()) {
                     prevUnreadCount = unreadCount = cursor.intValue(0);
@@ -8485,6 +8562,22 @@ public class MessagesStorage extends BaseController {
                 if (!DialogObject.isEncryptedDialog(dialogId)) {
                     currentMaxId = Math.max(currentMaxId, maxPositiveId);
 
+                    if (last_mid < 0) {
+                        // Spidergram: the last message is one of the backup channel. Its place and its state are not Telegram's:
+                        // it is ticked off first, so that only the others are counted, and compared is the last one of the others.
+                        state = database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = ? AND mid < 0 AND read_state IN(0,2) AND out = 0");
+                        state.requery();
+                        state.bindLong(1, dialogId);
+                        state.step();
+                        state.dispose();
+                        cursor = database.queryFinalized("SELECT max(mid) FROM messages_v2 WHERE uid = " + dialogId + " AND mid > 0");
+                        if (cursor.next()) {
+                            last_mid = cursor.intValue(0);
+                        }
+                        cursor.dispose();
+                        cursor = null;
+                        spiderLast = true;
+                    }
                     state = database.executeFast("UPDATE messages_v2 SET read_state = read_state | 1 WHERE uid = ? AND mid <= ? AND read_state IN(0,2) AND out = 0");
                     state.requery();
                     state.bindLong(1, dialogId);
@@ -8555,6 +8648,11 @@ public class MessagesStorage extends BaseController {
 
                 if (isForum(dialogId, FORUM_TYPE_DIRECT | FORUM_TYPE_CHAT_TABS | FORUM_TYPE_BOT)) {
                     updateTopicsWithReadFromAllInternal(dialogId, oldMaxId, currentMaxId);
+                }
+                if (spiderLast && prevUnreadCount != unreadCount) {
+                    final LongSparseIntArray spiderCounts = new LongSparseIntArray(1);
+                    spiderCounts.put(dialogId, unreadCount);
+                    storageQueue.postRunnable(() -> getMessagesController().processDialogsUpdateRead(spiderCounts, null)); // after markDialogAsRead has taken its own guess off
                 }
 
                 //TODO topics maybe read all topics when all messages read
@@ -12541,7 +12639,7 @@ public class MessagesStorage extends BaseController {
                         }
                     }
 
-                    if (!(message.action instanceof TLRPC.TL_messageActionHistoryClear) && (!MessageObject.isOut(message) || message.from_scheduled || topicId != 0) && (message.id > 0 || MessageObject.isUnread(message)) && !(isForum(message.dialog_id, FORUM_TYPE_CHAT) && topicId == 0)) {
+                    if (!(message.action instanceof TLRPC.TL_messageActionHistoryClear) && (!MessageObject.isOut(message) || message.from_scheduled || topicId != 0) && (message.id > 0 || MessageObject.isUnread(message) && !org.telegram.messenger.spidergram.SpiderRelay.isLocal(message)) && !(isForum(message.dialog_id, FORUM_TYPE_CHAT) && topicId == 0)) {
                         int currentMaxId = dialogsReadMax.get(message.dialog_id, -1);
                         if (currentMaxId == -1) {
                             cursor = database.queryFinalized("SELECT inbox_max FROM dialogs WHERE did = " + message.dialog_id);
@@ -12869,6 +12967,32 @@ public class MessagesStorage extends BaseController {
                             count += mentionsIdsMap.size();
                             mentionCounts.put(dialogId, count);
                         }
+                    }
+                }
+
+                for (int b = 0, N2 = dialogMentionsIdsMap.size(); b < N2; b++) {
+                    // Spidergram: messages of the backup channel are not among the unread ones counted above, the tags in them count.
+                    long dialogId = dialogMentionsIdsMap.keyAt(b);
+                    if (messageIdsMap.indexOfKey(dialogId) >= 0) {
+                        continue;
+                    }
+                    ArrayList<Integer> ids = dialogMentionsIdsMap.valueAt(b);
+                    for (int i = ids.size() - 1; i >= 0; i--) {
+                        if (ids.get(i) >= 0) {
+                            ids.remove(i);
+                        }
+                    }
+                    if (ids.isEmpty()) {
+                        continue;
+                    }
+                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT mid FROM messages_v2 WHERE mid IN(%s) AND uid = %d", TextUtils.join(",", ids), dialogId));
+                    while (cursor.next()) {
+                        ids.remove((Integer) cursor.intValue(0));
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    if (!ids.isEmpty()) {
+                        mentionCounts.put(dialogId, Math.max(0, mentionCounts.get(dialogId, -1)) + ids.size());
                     }
                 }
 
@@ -13318,7 +13442,9 @@ public class MessagesStorage extends BaseController {
 
                     dids.add(key);
                     if (exists) {
-                        if (message == null || (DialogObject.isEncryptedDialog(key) ? message.date > dialog_date : message.id >= last_mid) || message.send_state != 0 && (message.flags & TLRPC.MESSAGE_FLAG_EDITED) == 0) {
+                        // Spidergram: a message of the backup channel has its place by its date, its id says nothing.
+                        final boolean spiderByDate = message != null && (message.id < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocal(message) || last_mid < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocalId(key, last_mid));
+                        if (message == null || (DialogObject.isEncryptedDialog(key) ? message.date > dialog_date : spiderByDate ? message.date >= dialog_date : message.id >= last_mid) || message.send_state != 0 && (message.flags & TLRPC.MESSAGE_FLAG_EDITED) == 0) {
                             state_dialogs_update.requery();
                             state_dialogs_update.bindInteger(1, message != null && (!doNotUpdateDialogDate || dialog_date == 0) ? message.date : dialog_date);
                             state_dialogs_update.bindInteger(2, old_unread_count + unread_count);
@@ -15547,7 +15673,7 @@ public class MessagesStorage extends BaseController {
                     addUsersAndChatsFromMessage(message, usersToLoad, chatsToLoad, null);
                 }
                 if (!DialogObject.isEncryptedDialog(dialogId)) {
-                    if (dialog.read_inbox_max_id > dialog.top_message) {
+                    if (dialog.top_message > 0 && dialog.read_inbox_max_id > dialog.top_message) {
                         dialog.read_inbox_max_id = 0;
                     }
                 }
@@ -17301,6 +17427,9 @@ public class MessagesStorage extends BaseController {
                 LongSparseArray<ArrayList<Integer>> dialogReplyMessagesIds = new LongSparseArray<>();
                 ArrayList<Integer> foldersToLoad = new ArrayList<>(2);
                 foldersToLoad.add(folderId);
+                if (offset == 0) {
+                    org.telegram.messenger.spidergram.SpiderRelay.freshenDialogs(currentAccount, database); // Spidergram: the last message may be one of the backup channel
+                }
                 for (int a = 0; a < foldersToLoad.size(); a++) {
                     int fid = foldersToLoad.get(a);
                     int off;
@@ -17421,7 +17550,7 @@ public class MessagesStorage extends BaseController {
                         }
 
                         if (!DialogObject.isEncryptedDialog(dialogId)) {
-                            if (dialog.read_inbox_max_id > dialog.top_message) {
+                            if (dialog.top_message > 0 && dialog.read_inbox_max_id > dialog.top_message) {
                                 dialog.read_inbox_max_id = 0;
                             }
                         }
@@ -18350,7 +18479,7 @@ public class MessagesStorage extends BaseController {
                 if (cursor.next()) {
                     int lastMid = cursor.intValue(0);
                     int inboxMax = cursor.intValue(1);
-                    if (inboxMax > lastMid) {
+                    if (lastMid > 0 && inboxMax > lastMid) {
                         max = 0;
                     } else {
                         max = inboxMax;
@@ -18383,7 +18512,7 @@ public class MessagesStorage extends BaseController {
                     if (cursor.next()) {
                         int lastMid = cursor.intValue(0);
                         int inboxMax = cursor.intValue(1);
-                        if (inboxMax > lastMid) {
+                        if (lastMid > 0 && inboxMax > lastMid) {
                             max[0] = 0;
                         } else {
                             max[0] = inboxMax;

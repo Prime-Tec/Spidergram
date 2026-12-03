@@ -997,6 +997,7 @@ public class NotificationsController extends BaseController implements Notificat
 
     private int addToPopupMessages(ArrayList<MessageObject> popupArrayAdd, MessageObject messageObject, long dialogId, boolean isChannel, SharedPreferences preferences) {
         if (messageObject.isStoryReactionPush) return 0;
+        if (org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null) return 0; // Spidergram: the pop-up shows the text
         int popup = 0;
         if (!DialogObject.isEncryptedDialog(dialogId)) {
             if (preferences.getBoolean("custom_" + dialogId, false)) {
@@ -1149,7 +1150,10 @@ public class NotificationsController extends BaseController implements Notificat
                     continue;
                 }
                 if (org.telegram.messenger.spidergram.SpiderPush.isSilent(messageObject)) {
-                    // Spidergram: messages that arrived encrypted never ring.
+                    // Spidergram: encrypted messages ring only if the settings say so.
+                    if (!isFcm && messageObject.getDialogId() == openedDialogId && ApplicationLoader.isScreenOn && org.telegram.messenger.spidergram.SpiderPush.soundsInChat(messageObject)) {
+                        playInChatSound();
+                    }
                     continue;
                 }
                 if (messageObject.isStoryPush) {
@@ -1432,6 +1436,30 @@ public class NotificationsController extends BaseController implements Notificat
             }
             if (countDownLatch != null) {
                 countDownLatch.countDown();
+            }
+        });
+    }
+
+    /** Spidergram: a message came over the backup channel; Telegram's unread counters will not bring its notification. */
+    public void processSpiderMessage(MessageObject messageObject) {
+        ArrayList<MessageObject> list = new ArrayList<>();
+        list.add(messageObject);
+        processNewMessages(list, true, false, null);
+        notificationsQueue.postRunnable(() -> {
+            if (!pushMessages.contains(messageObject)) {
+                return; // muted, or its chat is on the screen
+            }
+            long dialogId = messageObject.getDialogId();
+            Integer count = pushDialogs.get(dialogId);
+            if (!getMessagesController().isForum(dialogId) || count == null || count == 0) {
+                total_unread_count++;
+            }
+            pushDialogs.put(dialogId, count == null ? 1 : count + 1);
+            delayedPushMessages.clear();
+            showOrUpdateNotification(true);
+            notifyCheck = false;
+            if (showBadgeNumber) {
+                setBadge(getTotalAllUnreadCount());
             }
         });
     }
@@ -1879,6 +1907,15 @@ public class NotificationsController extends BaseController implements Notificat
     public String getShortStringForMessage(MessageObject messageObject, String[] userName, boolean[] preview) {
         if (AndroidUtilities.needShowPasscode() || SharedConfig.isWaitingForPasscodeEnter) {
             return LocaleController.getString(R.string.NotificationHiddenMessage);
+        }
+        final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject);
+        if (spiderText != null) {
+            // Spidergram: what an encrypted message says stays in the app.
+            if (preview != null) {
+                preview[0] = false;
+            }
+            userName[0] = getMessagesController().getPeerName(messageObject.getSenderId());
+            return spiderText;
         }
         long dialogId = messageObject.messageOwner.dialog_id;
         long chat_id = messageObject.messageOwner.peer_id.chat_id != 0 ? messageObject.messageOwner.peer_id.chat_id : messageObject.messageOwner.peer_id.channel_id;
@@ -2578,6 +2615,18 @@ public class NotificationsController extends BaseController implements Notificat
         }
         if (messageObject.isStoryPush || messageObject.isStoryMentionPush) {
             return "!" + messageObject.messageOwner.message;
+        }
+        final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject);
+        if (spiderText != null) {
+            // Spidergram: what an encrypted message says stays in the app.
+            if (preview != null) {
+                preview[0] = false;
+            }
+            text[0] = true;
+            final String spiderSender = getMessagesController().getPeerName(messageObject.getSenderId());
+            return DialogObject.isChatDialog(messageObject.getDialogId())
+                    ? LocaleController.formatString(R.string.NotificationMessageGroupText, spiderSender, getMessagesController().getPeerName(messageObject.getDialogId()), spiderText)
+                    : LocaleController.formatString(R.string.NotificationMessageText, spiderSender, spiderText);
         }
         long dialogId = messageObject.messageOwner.dialog_id;
         long chatId = messageObject.messageOwner.peer_id.chat_id != 0 ? messageObject.messageOwner.peer_id.chat_id : messageObject.messageOwner.peer_id.channel_id;

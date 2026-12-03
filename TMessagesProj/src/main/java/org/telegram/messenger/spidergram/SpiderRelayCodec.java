@@ -21,7 +21,20 @@ import java.nio.charset.StandardCharsets;
  *           length(4) envelope sig(64)
  * v1 item = version(1)=1 type(1) userId(8) deviceId(8) date(8) topicId(8) replyTo(4) length(4) envelope sig(64)
  * sig     = Ed25519(device key, "spidergram/relay/1" || box || item without sig)
+ *
+ * v3      = version(1)=3 nonce(12) AES-256-GCM-SIV(itemKey, nonce, length(4) || v2 item || 0x00*, "spidergram/relay/3" || box)
+ * live    = nonce(12) AES-256-GCM-SIV(itemKey, nonce, userId(8) deviceId(8) flags(1) action(1) topicId(8) 0x00(6), "spidergram/relay-live/1" || box)
+ * itemKey = HKDF(group secret, "spidergram/1/relay-item")
  * </pre>
+ *
+ * A v2 item is readable for the server except for the text: who sent it, when, in which topic. v3 is
+ * the same item inside one more layer that only the chat's members can open, padded to a few sizes;
+ * the server learns that something was put into the box and how big it is. Everything that came with
+ * level 2 (who has read what, edits, reactions) exists only as v3; messages follow as soon as every
+ * device of the chat can read it (SpiderCaps).
+ *
+ * "live" is not kept in the log of the box: it says that somebody is typing or has the chat open right
+ * now. It has no signature (a member of the chat could pretend that another member is typing).
  *
  * The envelope is the very ciphertext that goes to Telegram (SpiderCodec bytes, before the CJK
  * wrapping), so the Telegram copy of a message is recognised by its wire text. Telegram vouches
@@ -36,8 +49,17 @@ final class SpiderRelayCodec {
     static final byte TYPE_CONTROL = 2;
     /** The sender deletes messages that only exist here: the envelope is their wire ids in a row. */
     static final byte TYPE_DELETE = 3;
-    /** This device has fetched messages that only exist here: the envelope is their wire ids in a row. */
+    /** Builds before spider.25: this device has fetched messages (the envelope is their wire ids in a row). */
     static final byte TYPE_ACK = 4;
+    /** The person has seen these messages: the envelope is their wire ids in a row. */
+    static final byte TYPE_READ = 5;
+    /** The sender changed the text of replyWire: the envelope is the new message, sealed like the first one. */
+    static final byte TYPE_EDIT = 6;
+    /** The reactions of this person to replyWire, all of them (none = taken back): see {@link #reactions}. */
+    static final byte TYPE_REACTION = 7;
+    /** The envelope is one byte: the level of this device's build (SpiderCaps). */
+    static final byte TYPE_HELLO = 8;
+    private static final byte TYPE_LAST = TYPE_HELLO;
 
     /** The message never goes to Telegram: this item is its only copy, keep it. */
     static final int FLAG_RELAY_ONLY = 1;
@@ -45,7 +67,9 @@ final class SpiderRelayCodec {
     static final int FLAG_REPLY_WIRE = 2;
     /** The attachment is an encrypted file in the object store, not on Telegram. */
     static final int FLAG_OBJECT = 4;
-    private static final int KNOWN_FLAGS = FLAG_RELAY_ONLY | FLAG_REPLY_WIRE | FLAG_OBJECT;
+    /** TYPE_READ: not only seen but played (voice and round video messages). */
+    static final int FLAG_CONTENT = 8;
+    private static final int KNOWN_FLAGS = FLAG_RELAY_ONLY | FLAG_REPLY_WIRE | FLAG_OBJECT | FLAG_CONTENT;
 
     static final int KEY_BYTES = 32;
     static final int WIRE_ID_BYTES = 16;
@@ -82,6 +106,170 @@ final class SpiderRelayCodec {
 
         boolean relayOnly() {
             return (flags & FLAG_RELAY_ONLY) != 0;
+        }
+
+        boolean contentRead() {
+            return (flags & FLAG_CONTENT) != 0;
+        }
+    }
+
+    // ---- v3: the whole item is hidden from the server -------------------------------------------------
+
+    private static final byte VERSION_HIDDEN = 3;
+    private static final byte[] HIDDEN_LABEL = "spidergram/relay/3".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] LIVE_LABEL = "spidergram/relay-live/1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] ITEM_KEY_LABEL = "spidergram/1/relay-item".getBytes(StandardCharsets.US_ASCII);
+
+    static byte[] itemKey(byte[] groupSecret) {
+        return SpiderCrypto.hkdf(groupSecret, null, ITEM_KEY_LABEL, KEY_BYTES);
+    }
+
+    static boolean isHidden(byte[] raw) {
+        return raw != null && raw.length > 0 && raw[0] == VERSION_HIDDEN;
+    }
+
+    /** Steps of 64 bytes up to 1 KB, then 1/16 each; small items (a reaction, a read mark) all look alike. */
+    private static int hiddenSize(int size) {
+        if (size <= 256) {
+            return 256;
+        }
+        int step = 64;
+        while (step * 16 < size) {
+            step *= 2;
+        }
+        return (size + step - 1) / step * step;
+    }
+
+    static byte[] hide(byte[] v2, byte[] relayKey, byte[] itemKey) {
+        byte[] nonce = SpiderCrypto.randomBytes(SpiderCrypto.NONCE_BYTES);
+        byte[] plain = ByteBuffer.allocate(hiddenSize(4 + v2.length)).putInt(v2.length).put(v2).array();
+        byte[] sealed = SpiderCrypto.aeadSeal(itemKey, nonce, plain, SpiderControl.concat(HIDDEN_LABEL, box(relayKey)));
+        return SpiderControl.concat(new byte[]{VERSION_HIDDEN}, nonce, sealed);
+    }
+
+    /** The item inside, or null if it is not for this key (or not intact). */
+    static byte[] unhide(byte[] raw, byte[] relayKey, byte[] itemKey) {
+        int head = 1 + SpiderCrypto.NONCE_BYTES;
+        if (!isHidden(raw) || raw.length < head + SpiderCrypto.TAG_BYTES + 4) {
+            return null;
+        }
+        try {
+            byte[] plain = SpiderCrypto.aeadOpen(itemKey, SpiderCodec.slice(raw, 1, SpiderCrypto.NONCE_BYTES), SpiderCodec.slice(raw, head, raw.length - head),
+                    SpiderControl.concat(HIDDEN_LABEL, box(relayKey)));
+            int length = ByteBuffer.wrap(plain).getInt();
+            return length <= 0 || length > plain.length - 4 ? null : SpiderCodec.slice(plain, 4, length);
+        } catch (SpiderCrypto.AuthenticationException e) {
+            return null;
+        }
+    }
+
+    // ---- live: typing and being here --------------------------------------------------------------------
+
+    static final class Live {
+        /** Telegram cannot be reached there: typing has to be told through this channel. */
+        static final int NO_TELEGRAM = 1;
+        /** Not to be shown as online: that is hidden from the people of this chat (see SpiderQuiet). */
+        static final int QUIET = 2;
+
+        long userId;
+        long deviceId;
+        int flags;
+        /** 0 = only here, otherwise 1 + the number of MessagesController.sendTyping's action. */
+        int action;
+        long topicId;
+
+        boolean noTelegram() {
+            return (flags & NO_TELEGRAM) != 0;
+        }
+
+        boolean quiet() {
+            return (flags & QUIET) != 0;
+        }
+    }
+
+    static byte[] sealLive(Live live, byte[] relayKey, byte[] itemKey) {
+        byte[] nonce = SpiderCrypto.randomBytes(SpiderCrypto.NONCE_BYTES);
+        byte[] plain = ByteBuffer.allocate(32).putLong(live.userId).putLong(live.deviceId).put((byte) live.flags).put((byte) live.action).putLong(live.topicId).array();
+        return SpiderControl.concat(nonce, SpiderCrypto.aeadSeal(itemKey, nonce, plain, SpiderControl.concat(LIVE_LABEL, box(relayKey))));
+    }
+
+    static Live openLive(byte[] raw, byte[] relayKey, byte[] itemKey) {
+        if (raw == null || raw.length != SpiderCrypto.NONCE_BYTES + 32 + SpiderCrypto.TAG_BYTES) {
+            return null;
+        }
+        try {
+            byte[] plain = SpiderCrypto.aeadOpen(itemKey, SpiderCodec.slice(raw, 0, SpiderCrypto.NONCE_BYTES),
+                    SpiderCodec.slice(raw, SpiderCrypto.NONCE_BYTES, raw.length - SpiderCrypto.NONCE_BYTES), SpiderControl.concat(LIVE_LABEL, box(relayKey)));
+            ByteBuffer b = ByteBuffer.wrap(plain);
+            Live live = new Live();
+            live.userId = b.getLong();
+            live.deviceId = b.getLong();
+            live.flags = b.get() & 0xff;
+            live.action = b.get() & 0xff;
+            live.topicId = b.getLong();
+            return live;
+        } catch (SpiderCrypto.AuthenticationException e) {
+            return null;
+        }
+    }
+
+    // ---- reactions ----------------------------------------------------------------------------------------
+
+    static final int MAX_REACTIONS = 8;
+
+    /** One reaction: an emoji, or the id of a custom one. */
+    static final class Reaction {
+        final String emoji;
+        final long document;
+
+        Reaction(String emoji, long document) {
+            this.emoji = emoji;
+            this.document = document;
+        }
+    }
+
+    /** count(1) ( 1 || length(1) || utf-8 | 2 || document(8) )* */
+    static byte[] packReactions(java.util.List<Reaction> list) {
+        ByteBuffer b = ByteBuffer.allocate(1 + MAX_REACTIONS * 66);
+        int n = Math.min(MAX_REACTIONS, list.size());
+        b.put((byte) n);
+        for (int i = 0; i < n; i++) {
+            Reaction r = list.get(i);
+            if (r.emoji != null) {
+                byte[] text = r.emoji.getBytes(StandardCharsets.UTF_8);
+                int length = Math.min(64, text.length);
+                b.put((byte) 1).put((byte) length).put(text, 0, length);
+            } else {
+                b.put((byte) 2).putLong(r.document);
+            }
+        }
+        return SpiderCodec.slice(b.array(), 0, b.position());
+    }
+
+    /** Null if malformed. */
+    static java.util.ArrayList<Reaction> reactions(byte[] envelope) {
+        try {
+            ByteBuffer b = ByteBuffer.wrap(envelope);
+            int n = b.get();
+            if (n < 0 || n > MAX_REACTIONS) {
+                return null;
+            }
+            java.util.ArrayList<Reaction> out = new java.util.ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                int kind = b.get();
+                if (kind == 1) {
+                    byte[] text = new byte[b.get() & 0x7f];
+                    b.get(text);
+                    out.add(new Reaction(new String(text, StandardCharsets.UTF_8), 0));
+                } else if (kind == 2) {
+                    out.add(new Reaction(null, b.getLong()));
+                } else {
+                    return null;
+                }
+            }
+            return out;
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 
@@ -206,7 +394,7 @@ final class SpiderRelayCodec {
         if (length <= 0 || length > MAX_ENVELOPE || raw.length != b.position() + length + SIG_BYTES) {
             return null;
         }
-        if (item.type < TYPE_MESSAGE || item.type > TYPE_ACK) {
+        if (item.type < TYPE_MESSAGE || item.type > TYPE_LAST) {
             return null;
         }
         item.envelope = new byte[length];

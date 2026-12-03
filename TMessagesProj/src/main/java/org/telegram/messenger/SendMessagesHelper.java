@@ -2247,6 +2247,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messages == null || messages.isEmpty()) {
             return 0;
         }
+        // Spidergram: an encrypted message is not copied by the server, it is sent on from here and stays encrypted.
+        final Integer spiderResult = org.telegram.messenger.spidergram.SpiderForward.intercept(currentAccount, messages, peer, forwardFromMyName, hideCaption, notify,
+                scheduleDate, scheduleRepeatPeriod, replyToTopMsg, video_timestamp, payStars, monoForumPeerId, suggestionParams);
+        if (spiderResult != null) {
+            return spiderResult;
+        }
         int sendResult = 0;
         long myId = getUserConfig().getClientUserId();
         boolean isChannel = false;
@@ -4605,7 +4611,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 if (parentObject == null && params != null && params.containsKey("parentObject")) {
                     parentObject = params.get("parentObject");
                 }
-                if (retryMessageObject.isForwarded() || params != null && params.containsKey("fwd_id")) {
+                if ((retryMessageObject.isForwarded() || params != null && params.containsKey("fwd_id")) && !org.telegram.messenger.spidergram.SpiderForward.isOurs(retryMessageObject)) {
                     type = 4;
                 } else {
                     if (retryMessageObject.isDice()) {
@@ -5043,6 +5049,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 newMsg.flags |= TLRPC.MESSAGE_FLAG_HAS_BOT_ID;
             }
             newMsg.params = params;
+            org.telegram.messenger.spidergram.SpiderForward.onNewMessage(newMsg); // «Переслано от ...» of an encrypted message
             if (retryMessageObject == null || !retryMessageObject.resendAsIs) {
                 if (quick_reply_shortcut != null) {
                     newMsg.date = 0;
@@ -7725,8 +7732,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             getMessagesStorage().updateMessageStateAndId(newMsgObj.random_id, MessageObject.getPeerId(newMsgObj.peer_id), mid, mid, date, false, 0, 0);
             AndroidUtilities.runOnUIThread(() -> {
-                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
-                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, 0, false);
+                // -1: whether its file is on this phone has to be looked up, nothing has been moved
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, -1, false);
+                getNotificationCenter().postNotificationName(NotificationCenter.messageReceivedByServer2, mid, mid, newMsgObj, newMsgObj.dialog_id, 0L, -1, false);
                 processSentMessage(mid);
                 removeFromSendingMessages(mid, false);
             });
@@ -9242,7 +9250,11 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     private void putToDelayedMessages(String location, DelayedMessage message) {
         if (message != null && message.sendEncryptedRequest == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, message.peer, spiderTopicOf(message))) {
             // Spidergram: this file goes to an encrypted chat (and a topic whose lock is closed), so its upload is encrypted.
-            org.telegram.messenger.spidergram.SpiderMedia.markUpload(location);
+            org.telegram.messenger.spidergram.SpiderMedia.markUpload(location, message.peer);
+        } else if (message != null && message.sendEncryptedRequest == null && (org.telegram.messenger.spidergram.SpiderForward.isOurs(message.obj)
+                || message.messageObjects != null && !message.messageObjects.isEmpty() && org.telegram.messenger.spidergram.SpiderForward.isOurs(message.messageObjects.get(0)))) {
+            // Spidergram: part of an encrypted message that is sent on into a chat without encryption.
+            org.telegram.messenger.spidergram.SpiderMedia.markForwardUpload(location);
         }
         ArrayList<DelayedMessage> arrayList = delayedMessages.get(location);
         if (arrayList == null) {
@@ -10851,7 +10863,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public static void prepareSendingText(AccountInstance accountInstance, CharSequence text, long dialogId, long topicId, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long effectId) {
         accountInstance.getMessagesStorage().getStorageQueue().postRunnable(() -> Utilities.stageQueue.postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
             CharSequence textFinal = getTrimmedString(text);
-            final int limit = org.telegram.messenger.spidergram.Spidergram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength());
+            final int limit = org.telegram.messenger.spidergram.Spidergram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength(), textFinal);
             if (textFinal != null && textFinal.length() != 0) {
                 int count = (int) Math.ceil(textFinal.length() / (float) limit);
                 MessageObject replyToMsg = null;

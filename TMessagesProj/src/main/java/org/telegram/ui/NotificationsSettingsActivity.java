@@ -140,6 +140,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
     private int contactJoinedRow;
     @Keep
     private int pinnedMessageRow;
+    private int spiderRow;
     private int otherSection2Row;
     private int otherSectionRow;
     private int badgeNumberSection;
@@ -212,6 +213,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
         eventsSectionRow = rowCount++;
         contactJoinedRow = rowCount++;
         pinnedMessageRow = rowCount++;
+        spiderRow = rowCount++;
         otherSection2Row = rowCount++;
 
         otherSectionRow = rowCount++;
@@ -779,6 +781,15 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                     updateVibrate = true;
                     adapter.notifyItemChanged(position);
                 }));
+            } else if (position == spiderRow) {
+                AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+                builder.setTitle(org.telegram.messenger.spidergram.SpiderPush.notifyTitle());
+                builder.setItems(org.telegram.messenger.spidergram.SpiderPush.notifyModes(), (dialog, which) -> {
+                    org.telegram.messenger.spidergram.SpiderPush.setNotifyMode(which);
+                    adapter.notifyItemChanged(position);
+                });
+                builder.setNegativeButton(getString("Cancel", R.string.Cancel), null);
+                showDialog(builder.create());
             } else if (position == repeatRow) {
                 AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
                 builder.setTitle(getString("RepeatNotifications", R.string.RepeatNotifications));
@@ -1025,7 +1036,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                     } else if (position == contactJoinedRow) {
                         checkCell.setTextAndCheck(getString("ContactJoined", R.string.ContactJoined), preferences.getBoolean("EnableContactJoined", true), true);
                     } else if (position == pinnedMessageRow) {
-                        checkCell.setTextAndCheck(getString("PinnedMessages", R.string.PinnedMessages), preferences.getBoolean("PinnedMessages", true), false);
+                        checkCell.setTextAndCheck(getString("PinnedMessages", R.string.PinnedMessages), preferences.getBoolean("PinnedMessages", true), true);
                     } else if (position == androidAutoAlertRow) {
                         checkCell.setTextAndCheck("Android Auto", preferences.getBoolean("EnableAutoNotifications", false), true);
                     } else if (position == notificationsServiceRow) {
@@ -1191,6 +1202,9 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                         }
                         textCell.setTextAndValue(getString("RepeatNotifications", R.string.RepeatNotifications), value, updateRepeatNotifications, false);
                         updateRepeatNotifications = false;
+                    } else if (position == spiderRow) {
+                        final CharSequence[] modes = org.telegram.messenger.spidergram.SpiderPush.notifyModes();
+                        textCell.setTextAndValue(org.telegram.messenger.spidergram.SpiderPush.notifyTitle(), modes[org.telegram.messenger.spidergram.SpiderPush.notifyMode()], true, false);
                     }
                     break;
                 }

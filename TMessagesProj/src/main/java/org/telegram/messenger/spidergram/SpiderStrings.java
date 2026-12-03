@@ -159,6 +159,16 @@ final class SpiderStrings {
     static final String APPROVED = "Устройство подтверждено";
     static final String REJECTED_DONE = "Устройство отклонено";
 
+    // ---- notifications (Telegram settings)
+
+    static final String NOTIFY_TITLE = "Шифрованные сообщения";
+    static final String NOTIFY_NEVER = "Никогда";
+    static final String NOTIFY_ABOUT_ME = "Теги и ответы";
+    static final String NOTIFY_ALL = "Все, без текста";
+    static final String NOTIFY_TEXT = "🔒 Шифрованное сообщение";
+    static final String NOTIFY_TEXT_TAG = "🔒 Отметил(а) вас в шифрованном сообщении";
+    static final String NOTIFY_TEXT_REPLY = "🔒 Ответил(а) вам шифрованным сообщением";
+
     // ---- updates (Telegram settings)
 
     static final String CHECK_UPDATES = "Обновления Spidergram";
@@ -171,7 +181,8 @@ final class SpiderStrings {
     static final String CONTINUE = "Продолжить";
 
     static final String MEDIA_MISMATCH = "⚠️ Spidergram: вложение не совпадает со своим зашифрованным описанием и не показано";
-    static final String RELAY_STORAGE_FULL = "Spidergram: хранилище запасного канала заполнено (1 ГБ), файл не отправлен. Старые файлы удаляются через 14 дней; пока отправьте его с Telegram";
+    static final String RELAY_STORAGE_FULL = "Spidergram: хранилище запасного канала заполнено файлами последнего часа, этот не отправлен. Место освободится само, попробуйте позже или отправьте его с Telegram";
+    static final String QUOTE_LEFT_OUT = "Spidergram: цитата из зашифрованного сообщения не отправлена, потому что этот чат не шифруется";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 
     static String blocked(String reason) {
@@ -179,6 +190,10 @@ final class SpiderStrings {
             return "Spidergram: этот тип вложения (опрос, список задач, игра, файл по ссылке) нельзя зашифровать, сообщение не отправлено";
         } else if ("media_plain".equals(reason)) {
             return "Spidergram: файл не был зашифрован при загрузке, сообщение не отправлено. Отправьте его ещё раз";
+        } else if ("forward_key".equals(reason)) {
+            return "Spidergram: на этом телефоне больше нет ключей чата, откуда сообщение, поэтому зашифровать пересылку нечем. Сообщение не отправлено";
+        } else if ("relay_media".equals(reason)) {
+            return "Spidergram: у сообщения, которое ушло запасным каналом, можно изменить текст, но не файл. Отправьте новый файл отдельно";
         } else if ("live_location".equals(reason)) {
             return "Spidergram: трансляцию геопозиции нельзя зашифровать, отправьте обычную геометку";
         } else if ("spider_elsewhere".equals(reason)) {

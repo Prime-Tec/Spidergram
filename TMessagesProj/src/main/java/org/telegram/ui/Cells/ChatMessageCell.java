@@ -7904,7 +7904,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             documentAttach = document;
                             isSmallImage = smallImage = false;
                             documentAttachType = DOCUMENT_ATTACH_TYPE_WALLPAPER;
-                            String str = AndroidUtilities.formatFileSize(documentAttach.size);
+                            String str = AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach));
                             durationWidth = (int) Math.ceil(Theme.chat_durationPaint.measureText(str));
                             videoInfoLayout = new StaticLayout(str, Theme.chat_durationPaint, durationWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false);
                         } else if (drawInstantViewType == 7) {
@@ -11318,7 +11318,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             if (!messageObject.needDrawBluredPreview()) {
                 updatePlayingMessageProgress();
                 String str;
-                str = String.format("%s", AndroidUtilities.formatFileSize(documentAttach.size));
+                str = String.format("%s", AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)));
                 docTitleWidth = (int) Math.ceil(Theme.chat_infoPaint.measureText(str));
                 docTitleLayout = new StaticLayout(str, Theme.chat_infoPaint, docTitleWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false);
             }
@@ -11372,7 +11372,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 infoWidth = (int) Math.ceil(Theme.chat_infoPaint.measureText(str));
                 infoLayout = new StaticLayout(str, Theme.chat_infoPaint, infoWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false);
 
-                str = String.format("%s", AndroidUtilities.formatFileSize(documentAttach.size));
+                str = String.format("%s", AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)));
                 docTitleWidth = (int) Math.ceil(Theme.chat_infoPaint.measureText(str));
                 docTitleLayout = new StaticLayout(str, Theme.chat_infoPaint, docTitleWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false);
             }
@@ -11402,8 +11402,8 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                 docTitleOffsetX = 0;
             }
 
-            String str = AndroidUtilities.formatFileSize(documentAttach.size) + " " + FileLoader.getDocumentExtension(documentAttach);
-            infoWidth = Math.min(maxWidth - dp(30), (int) Math.ceil(Theme.chat_infoPaint.measureText("000.0 mm / " + AndroidUtilities.formatFileSize(documentAttach.size))));
+            String str = AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)) + " " + FileLoader.getDocumentExtension(documentAttach);
+            infoWidth = Math.min(maxWidth - dp(30), (int) Math.ceil(Theme.chat_infoPaint.measureText("000.0 mm / " + AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)))));
             CharSequence str2 = TextUtils.ellipsize(str, Theme.chat_infoPaint, infoWidth, TextUtils.TruncateAt.END);
             try {
                 if (infoWidth < 0) {

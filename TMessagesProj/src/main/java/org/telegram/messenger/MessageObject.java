@@ -10522,7 +10522,7 @@ public class MessageObject {
     }
 
     public boolean canSetReaction() {
-        if (isEphemeral() || org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) {
+        if (isEphemeral()) {
             return false;
         }
         if (messageOwner instanceof TLRPC.TL_messageService)
@@ -11988,14 +11988,13 @@ public class MessageObject {
 
     public boolean canForwardMessage() {
         if (isQuickReply()) return false;
-        if (org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) return false; // Telegram does not have it
         if (type == TYPE_GIFT_STARS || type == TYPE_GIFT_THEME_UPDATE || type == TYPE_SUGGEST_BIRTHDAY || type == TYPE_GIFT_OFFER || type == TYPE_SHARING_OFFER || type == TYPE_COMMUNITY_CHANGED) return false;
         return !(messageOwner instanceof TLRPC.TL_message_secret) && !needDrawBluredPreview() && !isLiveLocation() && type != MessageObject.TYPE_PHONE_CALL && !isSponsored() && !messageOwner.noforwards;
     }
 
     public boolean canEditMedia() {
-        if (isSecretMedia() || isEphemeralAndNotWelcome()) {
-            return false;
+        if (isSecretMedia() || isEphemeralAndNotWelcome() || messageOwner.id < 0 && org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) {
+            return false; // Spidergram: without a Telegram id only the text can be changed
         } else if (getMedia(messageOwner) instanceof TLRPC.TL_messageMediaPhoto) {
             return true;
         } else if (getMedia(messageOwner) instanceof TLRPC.TL_messageMediaDocument) {
@@ -12011,7 +12010,7 @@ public class MessageObject {
     }
 
     public static boolean canEditMessageAnytime(int currentAccount, TLRPC.Message message, TLRPC.Chat chat) {
-        if (message == null || message.peer_id == null || getMedia(message) != null && (isRoundVideoDocument(getMedia(message).document) || isStickerDocument(getMedia(message).document) || isAnimatedStickerDocument(getMedia(message).document, true)) || message.action != null && !(message.action instanceof TLRPC.TL_messageActionEmpty) || isForwardedMessage(message) || message.via_bot_id != 0 || message.id < 0) {
+        if (message == null || message.peer_id == null || getMedia(message) != null && (isRoundVideoDocument(getMedia(message).document) || isStickerDocument(getMedia(message).document) || isAnimatedStickerDocument(getMedia(message).document, true)) || message.action != null && !(message.action instanceof TLRPC.TL_messageActionEmpty) || isForwardedMessage(message) || message.via_bot_id != 0 || message.id < 0 && !org.telegram.messenger.spidergram.SpiderRelay.canEdit(message)) {
             return false;
         }
         if (message.from_id instanceof TLRPC.TL_peerUser && message.from_id.user_id == message.peer_id.user_id && message.from_id.user_id == UserConfig.getInstance(currentAccount).getClientUserId() && !isLiveLocationMessage(message)) {
@@ -12057,7 +12056,7 @@ public class MessageObject {
         if (chat != null && (chat.left || chat.kicked) && (!chat.megagroup || !chat.has_link)) {
             return false;
         }
-        if (message == null || message.peer_id == null || message.action != null && !(message.action instanceof TLRPC.TL_messageActionEmpty) || isForwardedMessage(message) || message.via_bot_id != 0 || message.id < 0) {
+        if (message == null || message.peer_id == null || message.action != null && !(message.action instanceof TLRPC.TL_messageActionEmpty) || isForwardedMessage(message) || message.via_bot_id != 0 || message.id < 0 && !org.telegram.messenger.spidergram.SpiderRelay.canEdit(message)) {
             return false;
         }
         final TLRPC.MessageMedia media = getMedia(message);

@@ -6,9 +6,17 @@
 # read and write, and the database never stores k itself. Every item is signed by the sending device
 # inside the ciphertext envelope; this server cannot forge or read anything, only drop or delay it.
 #
-#   POST {"op":"send","k":b64,"d":b64}                      -> {"seq":n}
-#   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}]}],"more":bool}
+#   POST {"op":"send","k":b64,"d":b64[,"ttl":days]}         -> {"seq":n}
+#   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}],"live":[[age,b64],...]}],"more":bool}
+#   POST {"op":"live","k":b64,"dev":hex,"d":b64}             -> {"ok":true}
 #   POST {"op":"ping"}                                       -> {"ok":true}
+#
+# "live" is for what matters only now (somebody is typing, somebody has the chat open): an encrypted
+# record of 60 bytes per device, handed out with its age for a minute and a half and then forgotten.
+# The records sit in the row of the box, which every poll reads anyway, so watching them costs nothing.
+#
+# Every database operation counts: the free tier is 1M request units a month. A poll of n quiet boxes
+# reads n rows and nothing else.
 #
 # Waking phones whose app is closed: a device registers its push address (a Firebase token of
 # Spidergram's own project) with the boxes it reads, and whoever has just posted a message that only
@@ -24,6 +32,11 @@
 # the mailbox item). The bucket is never public: chunks go in and out through this function, which
 # uses its service account's token.
 #
+# Nothing ever fills up: when the bucket is four fifths full the oldest files make room for new ones,
+# days before their time (the function may not delete, so it overwrites them with nothing; the bucket's
+# lifecycle rule clears the empty ones away). The database does the same by itself: the more of its 1 GB
+# is used, the sooner old items expire (_tidy).
+#
 #   POST ?op=put&o=<32 hex>&n=<chunk>   body = raw bytes      -> {"ok":true}   (507 = storage full)
 #   POST ?op=get&o=<32 hex>&n=<chunk>                         -> raw bytes     (404 = gone)
 
@@ -32,9 +45,13 @@ import datetime
 import hashlib
 import json
 import os
+import random
 import re
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
 import ydb
@@ -44,11 +61,22 @@ MAX_ITEM = 16 * 1024      # bytes of one item (a text message is at most ~7 KB)
 MAX_BOXES = 8             # boxes per poll
 MAX_ITEMS = 100           # items per poll answer
 KEY_BYTES = 32
-ITEM_TTL = "P90D"         # = SpiderKeys.KEEP_SECONDS: older messages cannot be decrypted anyway
+ITEM_DAYS = 90            # = SpiderKeys.KEEP_SECONDS: older messages cannot be decrypted anyway
 BUCKET = os.environ.get("MEDIA_BUCKET", "spidergram-media-k7q2x9")
 CHUNK_MAX = 2 * 1024 * 1024
 MAX_CHUNKS = 1024         # 2 GB per file at most
 _OBJECT = re.compile(r"^[0-9a-f]{32}$")
+MB = 1024 * 1024
+MEDIA_HIGH = 800 * MB     # of the bucket's 1 GB: from here on the oldest files go ...
+MEDIA_LOW = 550 * MB      # ... until this much is left
+MEDIA_KEEP = 3600         # seconds in which a file is safe whatever happens
+MEDIA_CHECK = 12          # one upload in so many looks how full the bucket is
+
+LIVE_BYTES = 60           # one encrypted "live" record
+LIVE_SECONDS = 90         # how long it is handed out
+LIVE_RECORD = 8 + 4 + LIVE_BYTES   # device, time, record
+LIVE_RECORDS = 28         # the newest ones that are kept (2 KB, so a write stays cheap)
+TIDY_CHECK = 300          # one message in so many looks how full the database is
 
 PUSH_RELAY = os.environ.get("PUSH_RELAY", "https://spidergram-push.spidergram.workers.dev/p/")
 SUB_TTL = "P30D"          # a phone registers again every few days
@@ -75,26 +103,63 @@ def _get_pool():
 
 
 def _ensure_schema(pool):
+    """Only when a query has found something missing: these statements are not free, and functions start often."""
     global _schema_ready
     if _schema_ready:
         return
     pool.execute_with_retries(
-        "CREATE TABLE IF NOT EXISTS boxes (box String NOT NULL, last Uint64, PRIMARY KEY (box))"
+        "CREATE TABLE IF NOT EXISTS boxes (box String NOT NULL, last Uint64, live String, PRIMARY KEY (box))"
     )
+    try:
+        pool.execute_with_retries("ALTER TABLE boxes ADD COLUMN live String")
+    except Exception:
+        pass  # it has it
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS items (box String NOT NULL, seq Uint64 NOT NULL, ts Timestamp, d String, "
-        "PRIMARY KEY (box, seq)) WITH (TTL = Interval(\"%s\") ON ts)" % ITEM_TTL
+        "PRIMARY KEY (box, seq)) WITH (TTL = Interval(\"P%dD\") ON ts)" % ITEM_DAYS
     )
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS subs (box String NOT NULL, dev String NOT NULL, token String, ts Timestamp, "
         "woke Timestamp, PRIMARY KEY (box, dev)) WITH (TTL = Interval(\"%s\") ON ts)" % SUB_TTL
     )
-    try:
-        # Messages that went through the mailbox only live here as long as their keys (90 days).
-        pool.execute_with_retries("ALTER TABLE items SET (TTL = Interval(\"%s\") ON ts)" % ITEM_TTL)
-    except Exception as e:
-        print("relay: ttl not changed: %r" % (e,))
     _schema_ready = True
+
+
+_MISSING = re.compile(r"Cannot find table|Member not found|not exist|Unknown column|No such column", re.I)
+
+
+def _run(pool, fn, req):
+    try:
+        return fn(pool, req)
+    except ydb.issues.Error as e:
+        if not _MISSING.search(str(e)):
+            raise
+        _ensure_schema(pool)
+        return fn(pool, req)
+
+
+def _keep_items(pool, days):
+    pool.execute_with_retries("ALTER TABLE items SET (TTL = Interval(\"P%dD\") ON ts)" % days)
+
+
+def _tidy(pool):
+    """The fuller the database (1 GB), the shorter items are kept; YDB deletes the old ones in the background."""
+    try:
+        rs = pool.execute_with_retries("SELECT SUM(DataSize) AS size FROM `.sys/partition_stats`")
+        size = int(rs[0].rows[0].size or 0)
+        if size > 850 * MB:
+            days = 14
+        elif size > 700 * MB:
+            days = 45
+        elif size > 500 * MB:
+            return
+        else:
+            days = ITEM_DAYS
+        if days != ITEM_DAYS:
+            print("relay: database %d MB, items are kept %d days" % (size // MB, days))
+        _keep_items(pool, days)
+    except Exception as e:
+        print("relay tidy: %r" % (e,))
 
 
 def _box(k_b64):
@@ -107,17 +172,25 @@ def _box(k_b64):
 SEND = """
 DECLARE $box AS String;
 DECLARE $d AS String;
+DECLARE $older AS Interval;
 $last = (SELECT last FROM boxes WHERE box = $box);
 $seq = COALESCE($last, 0ul) + 1ul;
 UPSERT INTO boxes (box, last) VALUES ($box, $seq);
-UPSERT INTO items (box, seq, ts, d) VALUES ($box, $seq, CurrentUtcTimestamp(), $d);
+UPSERT INTO items (box, seq, ts, d) VALUES ($box, $seq, CurrentUtcTimestamp() - $older, $d);
 SELECT $seq AS seq;
 """
 
 LAST = """
 DECLARE $boxes AS List<String>;
-SELECT box, last FROM boxes WHERE box IN $boxes;
+SELECT box, last, live FROM boxes WHERE box IN $boxes;
 """
+
+LIVE = """
+DECLARE $box AS String;
+DECLARE $rec AS String;
+$old = (SELECT live FROM boxes WHERE box = $box);
+UPSERT INTO boxes (box, live) VALUES ($box, $rec || COALESCE(SUBSTRING($old, 0u, %du), ""));
+""" % ((LIVE_RECORDS - 1) * LIVE_RECORD)
 
 POLL = """
 DECLARE $req AS List<Struct<box: String, after: Uint64>>;
@@ -139,9 +212,11 @@ def _send(pool, req):
     d = base64.b64decode(req["d"], validate=True)
     if not 0 < len(d) <= MAX_ITEM:
         return 413, {"error": "size"}
+    days = min(ITEM_DAYS, max(1, int(req.get("ttl") or ITEM_DAYS)))
     params = {
         "$box": (box, ydb.PrimitiveType.String),
         "$d": (d, ydb.PrimitiveType.String),
+        "$older": (datetime.timedelta(days=ITEM_DAYS - days), ydb.PrimitiveType.Interval),
     }
 
     def callee(tx):
@@ -154,8 +229,42 @@ def _send(pool, req):
                     seq = int(row.seq)
             return seq
 
-    seq = pool.retry_tx_sync(callee)
+    try:
+        seq = pool.retry_tx_sync(callee)
+    except ydb.issues.Error as e:
+        if re.search(r"space|quota|storage", str(e), re.I):
+            _keep_items(pool, 7)  # full after all: the old ones go now, the sender tries again
+            print("relay: database full: %r" % (e,))
+        raise
+    if random.randrange(TIDY_CHECK) == 0:
+        _tidy(pool)
     return 200, {"seq": seq}
+
+
+def _live(pool, req):
+    box = _box(req["k"])
+    dev = req.get("dev") or ""
+    d = base64.b64decode(req["d"], validate=True)
+    if not _DEV.match(dev) or len(d) != LIVE_BYTES:
+        return 400, {"error": "live"}
+    rec = bytes.fromhex(dev) + int(time.time()).to_bytes(4, "big") + d
+    pool.execute_with_retries(LIVE, {"$box": (box, ydb.PrimitiveType.String), "$rec": (rec, ydb.PrimitiveType.String)})
+    return 200, {"ok": True}
+
+
+def _live_records(live, now):
+    """[[age, b64], ...]: the newest record of every device that is still worth something."""
+    out = []
+    seen = set()
+    for at in range(0, len(live or b"") - LIVE_RECORD + 1, LIVE_RECORD):
+        dev = live[at:at + 8]
+        age = max(0, now - int.from_bytes(live[at + 8:at + 12], "big"))
+        if age > LIVE_SECONDS:
+            break  # newest first: the rest is older still
+        if dev not in seen:
+            seen.add(dev)
+            out.append([age, base64.b64encode(live[at + 12:at + LIVE_RECORD]).decode("ascii")])
+    return out
 
 
 def _poll(pool, req):
@@ -173,10 +282,14 @@ def _poll(pool, req):
     index = {box: i for i, box in enumerate(boxes)}
     rs = pool.execute_with_retries(LAST, {"$boxes": (boxes, ydb.ListType(ydb.PrimitiveType.String))})
     lasts = {row.box: int(row.last or 0) for row in rs[0].rows}
+    now = int(time.time())
+    lives = {row.box: _live_records(row.live, now) for row in rs[0].rows}
     req_rows = []
     for i, box in enumerate(boxes):
         last = lasts.get(box, 0)
         out[i]["last"] = last
+        if lives.get(box):
+            out[i]["live"] = lives[box]
         # A cursor past the end means the box was reset: the client starts over (it skips duplicates).
         after = afters[i] if afters[i] <= last else 0
         if last > after:
@@ -307,6 +420,64 @@ def _chunk_url(q):
     return "https://storage.yandexcloud.net/%s/m/%s/%d" % (BUCKET, o, n)
 
 
+_S3 = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+
+
+def _storage(token, method, path, data=None):
+    req = urllib.request.Request(
+        "https://storage.yandexcloud.net/%s%s" % (BUCKET, path), data=data, method=method,
+        headers={"X-YaCloud-SubjectToken": token, "Content-Type": "application/octet-stream"},
+    )
+    with urllib.request.urlopen(req, timeout=25) as r:
+        return r.read()
+
+
+def _files(token):
+    """The stored files, oldest first: [newest change (unix), size, [chunk keys]]."""
+    files = {}
+    more = ""
+    for _ in range(30):
+        root = ET.fromstring(_storage(token, "GET", "?list-type=2&prefix=m%2F&max-keys=1000" + more))
+        for c in root.iter(_S3 + "Contents"):
+            size = int(c.findtext(_S3 + "Size") or 0)
+            key = c.findtext(_S3 + "Key") or ""
+            if size == 0 or key.count("/") != 2:
+                continue  # an emptied one
+            changed = datetime.datetime.strptime((c.findtext(_S3 + "LastModified") or "")[:19], "%Y-%m-%dT%H:%M:%S")
+            f = files.setdefault(key.split("/")[1], [0, 0, []])
+            f[0] = max(f[0], int(changed.replace(tzinfo=datetime.timezone.utc).timestamp()))
+            f[1] += size
+            f[2].append(key)
+        token2 = root.findtext(_S3 + "NextContinuationToken")
+        if not token2:
+            break
+        more = "&continuation-token=" + urllib.parse.quote(token2, safe="")
+    return sorted(files.values())
+
+
+def _make_room(token, full):
+    """Empties the oldest files if the bucket is nearly full; True if there is more room than before."""
+    files = _files(token)
+    total = sum(f[1] for f in files)
+    if total <= MEDIA_HIGH and not full:
+        return False
+    keep = min(MEDIA_LOW, total * 2 // 3) if full else MEDIA_LOW
+    now = time.time()
+    keys = []
+    before = total
+    for changed, size, chunks in files:
+        if total <= keep or now - changed < MEDIA_KEEP or len(keys) > 400:
+            break
+        keys += chunks
+        total -= size
+    if not keys:
+        return False
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        list(ex.map(lambda k: _storage(token, "PUT", "/" + k, b""), keys))
+    print("relay: storage %d MB -> %d MB, %d chunks emptied" % (before // MB, total // MB, len(keys)))
+    return True
+
+
 def _media(op, event, context, q):
     url = _chunk_url(q)
     token = _token(context)
@@ -320,22 +491,34 @@ def _media(op, event, context, q):
         if not 0 < len(data) <= CHUNK_MAX:
             return _reply(413, {"error": "size"})
         headers["Content-Type"] = "application/octet-stream"
-        req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
-    else:
-        req = urllib.request.Request(url, method="GET", headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            payload = r.read()
-    except urllib.error.HTTPError as e:
-        detail = e.read()[:300]
-        if e.code == 404:
-            return _reply(404, {"error": "gone"})
-        if b"uota" in detail or e.code == 507:
-            return _reply(507, {"error": "full"})
-        print("relay media %s %d %r" % (op, e.code, detail))
-        return _reply(503, {"error": "storage"})
+    for attempt in (1, 2):
+        req = urllib.request.Request(url, data=data if op == "put" else None, method="PUT" if op == "put" else "GET", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                payload = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:300]
+            if e.code == 404:
+                return _reply(404, {"error": "gone"})
+            if op == "put" and (b"MaxSize" in detail or b"uota" in detail or e.code == 507):
+                try:
+                    if attempt == 1 and _make_room(token, True):
+                        continue
+                except Exception as x:
+                    print("relay: no room made: %r" % (x,))
+                return _reply(507, {"error": "full"})
+            print("relay media %s %d %r" % (op, e.code, detail))
+            return _reply(503, {"error": "storage"})
     if op == "put":
+        if random.randrange(MEDIA_CHECK) == 0:
+            try:
+                _make_room(token, False)
+            except Exception as e:
+                print("relay: storage not checked: %r" % (e,))
         return _reply(200, {"ok": True})
+    if not payload:
+        return _reply(404, {"error": "gone"})  # emptied to make room
     return {
         "statusCode": 200,
         "headers": {"Content-Type": "application/octet-stream", "Cache-Control": "no-store"},
@@ -358,12 +541,10 @@ def handler(event, context):
         op = req.get("op")
         if op == "ping":
             return _reply(200, {"ok": True})
-        ops = {"send": _send, "poll": _poll, "reg": _reg, "wake": _wake}
+        ops = {"send": _send, "poll": _poll, "live": _live, "reg": _reg, "wake": _wake}
         if op not in ops:
             return _reply(400, {"error": "op"})
-        pool = _get_pool()
-        _ensure_schema(pool)
-        code, obj = ops[op](pool, req)
+        code, obj = _run(_get_pool(), ops[op], req)
         return _reply(code, obj)
     except (ValueError, KeyError, TypeError) as e:
         return _reply(400, {"error": "bad request"})
