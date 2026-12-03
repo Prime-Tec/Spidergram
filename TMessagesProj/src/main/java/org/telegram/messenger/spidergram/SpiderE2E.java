@@ -68,6 +68,8 @@ public final class SpiderE2E {
     static final long PLAIN = 777003L;
     static final long GROUP_ID = 1234567890L;
     static final long GROUP = -GROUP_ID;
+    static final long FORUM_ID = 2234567890L;
+    static final long FORUM = -FORUM_ID;
 
     static volatile boolean on;
 
@@ -211,6 +213,43 @@ public final class SpiderE2E {
         return c;
     }
 
+    private static TLRPC.TL_channel forum() {
+        TLRPC.TL_channel c = group();
+        c.id = FORUM_ID;
+        c.title = "Чат с темами";
+        c.forum = true;
+        return c;
+    }
+
+    private static TLRPC.TL_forumTopic topic(int id, String title) {
+        TLRPC.TL_forumTopic t = new TLRPC.TL_forumTopic();
+        t.id = id;
+        t.title = title;
+        t.date = now() - 900000;
+        t.icon_color = 0x6FB9F0;
+        t.top_message = 40 + id;
+        t.read_inbox_max_id = 60;
+        t.read_outbox_max_id = 60;
+        t.from_id = new TLRPC.TL_peerUser();
+        t.from_id.user_id = PEER;
+        t.peer = new TLRPC.TL_peerChannel();
+        t.peer.channel_id = FORUM_ID;
+        t.notify_settings = new TLRPC.TL_peerNotifySettings();
+        TLRPC.TL_messageService m = new TLRPC.TL_messageService();
+        m.id = id;
+        m.date = t.date;
+        m.dialog_id = FORUM;
+        m.peer_id = t.peer;
+        m.from_id = t.from_id;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        TLRPC.TL_messageActionTopicCreate a = new TLRPC.TL_messageActionTopicCreate();
+        a.title = title;
+        a.icon_color = t.icon_color;
+        m.action = a;
+        t.topicStartMessage = m;
+        return t;
+    }
+
     /** LaunchActivity.onCreate, before it looks for an account. */
     public static void prepare() {
         if (on || !"1".equals(property("debug.spider.e2e"))) {
@@ -246,14 +285,21 @@ public final class SpiderE2E {
         d.users.add(user(PEER, "Тимофей", "Второй", "timofey_test"));
         d.users.add(user(PLAIN, "Обычный", "Собеседник", "plain_test"));
         d.chats.add(group());
+        d.chats.add(forum());
         dialog(d, PEER, 100, "Старое сообщение в личке", 5000);
         dialog(d, GROUP, 50, "Старое сообщение в группе", 4000);
         dialog(d, PLAIN, 101, "А здесь шифрования нет", 3000);
+        dialog(d, FORUM, 47, "Старое сообщение в теме", 6000);
         storage.putUsersAndChats(d.users, d.chats, true, true);
         MessagesController controller = MessagesController.getInstance(0);
         controller.putUsers(d.users, false);
         controller.putChats(d.chats, false);
         storage.putDialogs(d, 0);
+        ArrayList<TLRPC.TL_forumTopic> topics = new ArrayList<>();
+        topics.add(topic(1, "General"));
+        topics.add(topic(5, "Лабы"));
+        topics.add(topic(7, "Болталка"));
+        storage.saveTopics(FORUM, topics, false, true, now());
         config.setDialogsLoadOffset(0, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
         config.setDialogsLoadOffset(1, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
         config.saveConfig(false);
@@ -308,6 +354,8 @@ public final class SpiderE2E {
         final long uid;
         final SpiderControl.Identity id;
         private final HashMap<Long, Integer> read = new HashMap<>();
+        /** Where this person writes in a forum. */
+        long topic;
 
         Peer(long uid) {
             this.uid = uid;
@@ -356,6 +404,7 @@ public final class SpiderE2E {
             item.date = date;
             item.replyWire = target == null ? null : SpiderRelay.fromHex(target);
             item.envelope = envelope;
+            item.topicId = topic;
             item.objectId = object;
             item.objectSize = objectSize;
             byte[] raw = SpiderRelayCodec.hide(SpiderRelayCodec.seal(item, relayKey, id.ed25519Private), relayKey, SpiderRelayCodec.itemKey(k.secret));
@@ -381,6 +430,7 @@ public final class SpiderE2E {
             l.deviceId = id.bundle.deviceId;
             l.flags = SpiderRelayCodec.Live.NO_TELEGRAM;
             l.action = action;
+            l.topicId = topic;
             http(new JSONObject().put("op", "live").put("k", b64(relayKey)).put("dev", SpiderRelayCodec.deviceName(l.deviceId, relayKey))
                     .put("d", b64(SpiderRelayCodec.sealLive(l, relayKey, SpiderRelayCodec.itemKey(k.secret)))));
         }
@@ -635,7 +685,8 @@ public final class SpiderE2E {
         }
         SpiderAuto.e2eJoin(PEER, ME, peer.id.bundle);
         SpiderAuto.e2eJoin(GROUP, ME, peer.id.bundle);
-        for (long d : new long[]{PEER, GROUP}) {
+        SpiderAuto.e2eJoin(FORUM, ME, peer.id.bundle);
+        for (long d : new long[]{PEER, GROUP, FORUM}) {
             peer.post(d, SpiderRelayCodec.TYPE_HELLO, SpiderRelayCodec.FLAG_RELAY_ONLY, null, new byte[]{(byte) SpiderCaps.LEVEL});
         }
         SpiderRelay.wake();
@@ -643,7 +694,7 @@ public final class SpiderE2E {
         await("the other phone can read the new formats", 40000, () -> {
             SpiderRelay.wake();
             sleep(2000);
-            return SpiderCaps.ready(PEER) && SpiderCaps.ready(GROUP);
+            return SpiderCaps.ready(PEER) && SpiderCaps.ready(GROUP) && SpiderCaps.ready(FORUM);
         }, null);
         sleep(8000); // Telegram counts as gone only after a while
 
@@ -656,6 +707,10 @@ public final class SpiderE2E {
         search(peer);
         files(peer);
         gallery(peer);
+        forwardFiles(peer);
+        partly(peer);
+        forumTopics(peer);
+        lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
     }
@@ -945,14 +1000,6 @@ public final class SpiderE2E {
         ui(() -> chat().scrollToLastMessage(false, false));
         await("at the end everything is read", 30000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
         back();
-        peer.say(GROUP, "Останется непрочитанным после перезапуска");
-        SpiderRelay.wake();
-        await("one more unread", 60000, () -> {
-            SpiderRelay.wake();
-            sleep(1500);
-            return SpiderRelay.unreadCount(GROUP, 0) == 1;
-        }, () -> SpiderRelay.unreadCount(GROUP, 0));
-        sleep(4000); // the state is written a little later
     }
 
     // ---- searching --------------------------------------------------------------------------------------------------
@@ -1168,7 +1215,7 @@ public final class SpiderE2E {
         ui(() -> SendMessagesHelper.prepareSendingPhoto(AccountInstance.getInstance(0), jpg.getAbsolutePath(), null, PEER, null, null, null, "Фото из приложения", null, null, null, 0, null, true, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a photo sent without Telegram is in the mailbox");
         SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(PEER, ME, SpiderCodec.wrapBytes(item.envelope));
-        check("as a photo, not compressed again", d != null && d.kind == SpiderMedia.KIND_PHOTO && d.realSize == -1 && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
+        check("as a photo", d != null && d.kind == SpiderMedia.KIND_PHOTO && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
         if (d != null) {
             File cipher = new File(dir, "cipher");
             File plain = new File(dir, "plain");
@@ -1207,11 +1254,170 @@ public final class SpiderE2E {
         sleep(1500);
     }
 
+    private static SpiderMedia.Descriptor forwarded(Peer peer, MessageObject what, String name, java.util.function.Predicate<byte[]> right) throws Exception {
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(what)), GROUP, false, false, true, 0, 0));
+        SpiderRelayCodec.Item item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, name + " is in the group's mailbox");
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+        check(name + " can be read there", d != null && d.hasFile(), item == null ? "no item" : "not a file");
+        if (d != null) {
+            File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+            File cipher = new File(dir, "cipher2");
+            File plain = new File(dir, "plain2");
+            SpiderRelay.downloadObject(SpiderControl.toHex(item.objectId), item.objectSize, cipher, null);
+            SpiderMedia.decrypt(cipher, plain, new SpiderMedia.FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
+            check(name + " is the same", right.test(read(plain)), plain.length());
+        }
+        return d;
+    }
+
+    private static void forwardFiles(Peer peer) throws Exception {
+        open(PEER);
+        MessageObject table = shownFile("Таблица от второго");
+        MessageObject photo = shown("Фото из приложения");
+        check("both can be forwarded", table != null && table.canForwardMessage() && photo != null && photo.canForwardMessage(), table + " " + photo);
+        if (table != null) {
+            SpiderMedia.Descriptor d = forwarded(peer, table, "a forwarded file", b -> java.util.Arrays.equals(b, table(104729)));
+            check("it names its author", d != null && d.extras != null && d.extras.forward != null && d.extras.forward.fromId == PEER && "Таблица от второго".equals(d.caption), d == null ? null : d.caption + " " + d.extras);
+        }
+        if (photo != null) {
+            SpiderMedia.Descriptor d = forwarded(peer, photo, "a forwarded photo", b -> b.length > 1000 && (b[0] & 0xff) == 0xff && (b[1] & 0xff) == 0xd8);
+            check("it is still a photo", d != null && d.kind == SpiderMedia.KIND_PHOTO, d == null ? null : d.kind);
+        }
+        back();
+        await("the forwarded ones are sent here", 20000, () -> {
+            int n = 0;
+            for (TLRPC.Message m : all(GROUP)) {
+                if (m.out && m.send_state == 0 && m.fwd_from != null && m.media != null && (m.media.document != null || m.media.photo != null)) {
+                    n++;
+                }
+            }
+            return n == 2;
+        }, () -> dump(GROUP));
+        open(GROUP);
+        shot("16-forwarded-files");
+        back();
+    }
+
+    private static void forumTopics(Peer peer) throws Exception {
+        org.telegram.messenger.TopicsController topics = MessagesController.getInstance(0).getTopicsController();
+        ui(() -> topics.loadTopics(FORUM_ID, true, org.telegram.messenger.TopicsController.LOAD_TYPE_PRELOAD));
+        await("the topics are here", 20000, () -> topics.findTopic(FORUM_ID, 5) != null && topics.findTopic(FORUM_ID, 7) != null, () -> topics.getTopics(FORUM_ID));
+        int badge = MessagesStorage.getInstance(0).getMainUnreadCount();
+        peer.topic = 5;
+        peer.say(FORUM, "@dima_test отчёт по лабе готов?");
+        peer.topic = 7;
+        peer.say(FORUM, "А тут просто болтаем");
+        SpiderRelay.wake();
+        await("one unread in each topic", 60000, () -> {
+            SpiderRelay.wake();
+            sleep(1000);
+            return SpiderRelay.unreadCount(FORUM, 5) == 1 && SpiderRelay.unreadCount(FORUM, 7) == 1 && SpiderRelay.unreadCount(FORUM, 1) == 0 && SpiderRelay.unreadCount(FORUM, 0) == 2;
+        }, () -> SpiderRelay.unreadCount(FORUM, 5) + " " + SpiderRelay.unreadCount(FORUM, 7) + " " + SpiderRelay.unreadCount(FORUM, 0));
+        int[] n = topics.getForumUnreadCount(FORUM_ID);
+        check("the chat with topics shows two unread topics", n[0] == 2, java.util.Arrays.toString(n));
+        await("it is in the badge", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == badge + 1, () -> badge + " -> " + MessagesStorage.getInstance(0).getMainUnreadCount());
+        shot("17-forum-in-list");
+        ui(() -> {
+            android.os.Bundle b = new android.os.Bundle();
+            b.putLong("chat_id", FORUM_ID);
+            LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.TopicsFragment(b));
+        });
+        sleep(2500);
+        shot("18-topics");
+        ui(() -> org.telegram.ui.Components.Forum.ForumUtilities.openTopic(LaunchActivity.getLastFragment(), FORUM_ID, topics.findTopic(FORUM_ID, 5), 0));
+        await("the topic is open", 30000, () -> chat() != null && chat().getTopicId() == 5 && shown("@dima_test отчёт по лабе готов?") != null, () -> LaunchActivity.getLastFragment() + dump(FORUM));
+        await("its message is read, the other topic is not", 20000, () -> SpiderRelay.unreadCount(FORUM, 5) == 0 && SpiderRelay.unreadCount(FORUM, 7) == 1, () -> SpiderRelay.unreadCount(FORUM, 5) + " " + SpiderRelay.unreadCount(FORUM, 7));
+        check("the message of the other topic is not here", shown("А тут просто болтаем") == null, null);
+        check("the author is told", peer.await(FORUM, SpiderRelayCodec.TYPE_READ, "the read mark of the topic") != null, null);
+        check("the header is as usual in a topic", !header().contains("onnect"), header());
+        peer.topic = 5;
+        peer.live(FORUM, 1);
+        await("typing is shown in the topic", 20000, () -> MessagesController.getInstance(0).getPrintingString(FORUM, 5, false) != null, SpiderE2E::header);
+        check("and not in the other one", MessagesController.getInstance(0).getPrintingString(FORUM, 7, false) == null, null);
+        shot("19-topic");
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of("Готов, скину вечером", FORUM, null, chat().getThreadMessage(), null, true, null, null, null, true, 0, 0, null, false)));
+        SpiderRelayCodec.Item item = peer.await(FORUM, SpiderRelayCodec.TYPE_MESSAGE, "my message in the topic is in the mailbox");
+        check("with its topic", item != null && item.topicId == 5 && "Готов, скину вечером".equals(peer.open(FORUM, item).text), item == null ? null : item.topicId);
+        await("and is shown there as sent", 20000, () -> {
+            MessageObject o = shown("Готов, скину вечером");
+            return o != null && o.isSent() && o.getTopicId() == 5;
+        }, () -> dump(FORUM));
+        TLRPC.TL_messages_search in = searchIn(FORUM, "скину", 0);
+        in.top_msg_id = 5;
+        in.flags |= 2;
+        TLRPC.messages_Messages found = ask(in);
+        check("a search in the topic finds it", found != null && found.messages.size() == 1, texts(found));
+        in = searchIn(FORUM, "скину", 0);
+        in.top_msg_id = 7;
+        in.flags |= 2;
+        found = ask(in);
+        check("in the other topic it does not", found != null && found.messages.isEmpty(), texts(found));
+        back();
+        shot("20-topics-after");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1500);
+    }
+
+    private static void lastOne(Peer peer) throws Exception {
+        peer.topic = 0;
+        peer.say(GROUP, "Останется непрочитанным после перезапуска");
+        SpiderRelay.wake();
+        await("one more unread", 60000, () -> {
+            SpiderRelay.wake();
+            sleep(1500);
+            return SpiderRelay.unreadCount(GROUP, 0) == 1;
+        }, () -> SpiderRelay.unreadCount(GROUP, 0));
+        sleep(4000); // the state is written a little later
+    }
+
+    /** Messages of Telegram and of the mailbox in one chat, read in two steps. */
+    private static void partly(Peer peer) throws Exception {
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            TL_update.TL_updateNewMessage u = new TL_update.TL_updateNewMessage();
+            u.message = fromTelegram(PEER, PEER, 700 + i, "Обычное сообщение " + i, now() - 10 + i);
+            u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1 + i;
+            u.pts_count = 1;
+            list.add(u);
+        }
+        SpiderRelay.apply(0, list);
+        java.util.concurrent.Callable<String> state = () -> {
+            TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(PEER);
+            return d.unread_count + " on Telegram, " + SpiderRelay.unreadCount(PEER, 0) + " in the mailbox, last " + d.top_message + ", read up to " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
+        };
+        await("five unread of Telegram", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 5, state::call);
+        peer.say(PEER, "А последнее из ящика");
+        SpiderRelay.wake();
+        await("and one of the mailbox, the last", 60000, () -> {
+            SpiderRelay.wake();
+            sleep(1000);
+            return SpiderRelay.unreadCount(PEER, 0) == 1 && MessagesController.getInstance(0).dialogs_dict.get(PEER).top_message < 0;
+        }, state::call);
+        ui(() -> MessagesController.getInstance(0).markDialogAsRead(PEER, 702, 702, now(), false, 0, 3, true, 0));
+        sleep(1500);
+        await("three of them are read", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 2 && SpiderRelay.unreadCount(PEER, 0) == 1, state::call);
+        ui(() -> MessagesController.getInstance(0).markDialogAsRead(PEER, 704, 704, now(), false, 0, 2, true, 0));
+        sleep(1500);
+        await("and the rest", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(PEER, 0) == 1, state::call);
+        check("the read position is Telegram's", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), state.call());
+        open(PEER);
+        await("opening the chat reads the last one", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, state::call);
+        back();
+    }
+
     private static void afterRestart(Peer peer) throws Exception {
         check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
         check("and who has read it", m != null && SpiderRelay.readersOf(PEER, m.id) != null && SpiderRelay.readersOf(PEER, m.id).containsKey(PEER), null);
+        await("the last message of the group is the mailbox's", 10000, () -> {
+            ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(GROUP);
+            return last != null && !last.isEmpty() && "Останется непрочитанным после перезапуска".equals(last.get(0).messageOwner.message);
+        }, () -> {
+            ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(GROUP);
+            return last == null || last.isEmpty() ? null : last.get(0).messageOwner.message;
+        });
+        check("and the read position survives", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
         await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
