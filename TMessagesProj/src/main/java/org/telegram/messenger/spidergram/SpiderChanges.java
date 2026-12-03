@@ -63,7 +63,7 @@ public final class SpiderChanges {
     }
 
     /** What Telegram does not know about one message. */
-    private static final class Entry {
+    private static final class Known {
         final long dialogId;
         long touched;
         /** The newest text, still sealed; null if it was not edited. */
@@ -72,7 +72,7 @@ public final class SpiderChanges {
         long edited;
         final TreeMap<Long, Reacted> reactions = new TreeMap<>();
 
-        Entry(long dialogId) {
+        Known(long dialogId) {
             this.dialogId = dialogId;
         }
 
@@ -85,9 +85,9 @@ public final class SpiderChanges {
     private static boolean loaded;
     private static boolean saveQueued;
     /** By the message's wire id. */
-    private static final LinkedHashMap<String, Entry> entries = new LinkedHashMap<String, Entry>(64, 0.75f, false) {
+    private static final LinkedHashMap<String, Known> entries = new LinkedHashMap<String, Known>(64, 0.75f, false) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Entry> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<String, Known> eldest) {
             return size() > MAX;
         }
     };
@@ -97,11 +97,11 @@ public final class SpiderChanges {
 
     // ---- what Telegram does not know ----------------------------------------------------------------
 
-    private static Entry entry(String id, long dialogId) {
+    private static Known known(String id, long dialogId) {
         ensureLoaded();
-        Entry e = entries.get(id);
+        Known e = entries.get(id);
         if (e == null) {
-            entries.put(id, e = new Entry(dialogId));
+            entries.put(id, e = new Known(dialogId));
         }
         e.touched = SpiderKeys.now();
         return e;
@@ -109,7 +109,7 @@ public final class SpiderChanges {
 
     static void rememberEdit(long dialogId, String id, long editor, String wire, long date) {
         synchronized (lock) {
-            Entry e = entry(id, dialogId);
+            Known e = known(id, dialogId);
             if (e.wire == null || e.edited <= date) {
                 e.wire = wire;
                 e.editor = editor;
@@ -121,7 +121,7 @@ public final class SpiderChanges {
 
     static void rememberReaction(long dialogId, String id, long userId, ArrayList<SpiderRelayCodec.Reaction> list, long date) {
         synchronized (lock) {
-            Entry e = entry(id, dialogId);
+            Known e = known(id, dialogId);
             Reacted before = e.reactions.get(userId);
             if (before == null || before.date <= date) {
                 e.reactions.put(userId, new Reacted(date, list));
@@ -133,7 +133,7 @@ public final class SpiderChanges {
     static void forgetEdit(String id) {
         synchronized (lock) {
             ensureLoaded();
-            Entry e = entries.get(id);
+            Known e = entries.get(id);
             if (e == null || e.wire == null) {
                 return;
             }
@@ -148,7 +148,7 @@ public final class SpiderChanges {
     static void forgetReaction(String id, long userId) {
         synchronized (lock) {
             ensureLoaded();
-            Entry e = entries.get(id);
+            Known e = entries.get(id);
             if (e == null || e.reactions.remove(userId) == null) {
                 return;
             }
@@ -175,7 +175,7 @@ public final class SpiderChanges {
         long editor;
         long edited;
         synchronized (lock) {
-            Entry e = entries.get(id);
+            Known e = entries.get(id);
             if (e == null || e.dialogId != dialogId) {
                 return;
             }
@@ -221,7 +221,7 @@ public final class SpiderChanges {
     private static boolean mergeReactions(String id, TLRPC.TL_messageReactions reactions) {
         boolean changed = false;
         synchronized (lock) {
-            Entry e = entries.get(id);
+            Known e = entries.get(id);
             if (e == null || e.reactions.isEmpty()) {
                 return false;
             }
@@ -547,7 +547,7 @@ public final class SpiderChanges {
                 if (o.optLong("t") < cutoff) {
                     continue;
                 }
-                Entry e = new Entry(o.getLong("d"));
+                Known e = new Known(o.getLong("d"));
                 e.touched = o.getLong("t");
                 if (o.has("w")) {
                     e.wire = o.getString("w");
@@ -588,8 +588,8 @@ public final class SpiderChanges {
             saveQueued = false;
             try {
                 JSONObject all = new JSONObject();
-                for (Map.Entry<String, Entry> m : entries.entrySet()) {
-                    Entry e = m.getValue();
+                for (Map.Entry<String, Known> m : entries.entrySet()) {
+                    Known e = m.getValue();
                     JSONObject o = new JSONObject().put("d", e.dialogId).put("t", e.touched);
                     if (e.wire != null) {
                         o.put("w", e.wire).put("u", e.editor).put("e", e.edited);

@@ -2643,7 +2643,7 @@ public final class SpiderRelay {
             deleted = msgId > 0 ? unwanted.get(id) : null;
         }
         if (deleted != null) {
-            dropTwin(dialogId, msgId, deleted);
+            dropTwin(id, dialogId, msgId, deleted);
         }
         if (!sealed.isEmpty()) {
             for (Iterator<Map.Entry<Long, Sealed>> it = sealed.entrySet().iterator(); it.hasNext(); ) {
@@ -2689,7 +2689,7 @@ public final class SpiderRelay {
     }
 
     /** The Telegram twin of a copy that was deleted here. */
-    private static void dropTwin(final long dialogId, final int msgId, boolean everywhere) {
+    private static void dropTwin(String id, final long dialogId, final int msgId, boolean everywhere) {
         SpiderAuto.Self self = SpiderAuto.self(dialogId);
         if (self == null) {
             return;
@@ -2700,7 +2700,7 @@ public final class SpiderRelay {
         }
         final int account = self.account;
         synchronized (lock) {
-            unwanted.put(SpiderRelay.seenWire.get(dialogId + ":" + msgId), false); // asked once
+            unwanted.put(id, false); // asked once
         }
         AndroidUtilities.runOnUIThread(() -> {
             ArrayList<Integer> ids = new ArrayList<>();
