@@ -6428,6 +6428,12 @@ public class MessagesStorage extends BaseController {
 
     private void updateFiltersReadCounter(LongSparseIntArray dialogsToUpdate, LongSparseIntArray dialogsToUpdateMentions, boolean read) throws Exception {
         dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate);
+        for (int a = 0; read && dialogsToUpdateMentions != null && a < dialogsToUpdateMentions.size(); a++) {
+            final long did = dialogsToUpdateMentions.keyAt(a);
+            if (dialogsToUpdateMentions.valueAt(a) == 0 && dialogsWithMentions.indexOfKey(did) >= 0 && dialogsWithUnread.indexOfKey(did) < 0 && org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0) {
+                dialogsWithUnread.put(did, 1); // Spidergram: counted for its tag so far, from now on for the messages of the backup channel
+            }
+        }
         if ((dialogsToUpdate == null || dialogsToUpdate.size() == 0) && (dialogsToUpdateMentions == null || dialogsToUpdateMentions.size() == 0)) {
             return;
         }
