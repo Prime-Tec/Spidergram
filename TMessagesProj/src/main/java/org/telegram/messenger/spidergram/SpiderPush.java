@@ -229,7 +229,7 @@ public final class SpiderPush {
             return false;
         }
         int mode = notifyMode();
-        return mode == NOTIFY_NEVER || isUnreadable(messageObject) || mode == NOTIFY_ABOUT_ME && !messageObject.messageOwner.mentioned;
+        return mode == NOTIFY_NEVER || SpiderRelay.cameBefore(messageObject.getDialogId(), messageObject.getId()) || isUnreadable(messageObject) || mode == NOTIFY_ABOUT_ME && !messageObject.messageOwner.mentioned;
     }
 
     /** An encrypted message of the chat on the screen: no notification, but the usual little sound. */
