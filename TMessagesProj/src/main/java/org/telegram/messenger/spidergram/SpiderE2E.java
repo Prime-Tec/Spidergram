@@ -41,6 +41,19 @@ import org.telegram.ui.Components.AnimatedTextView;
 import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
 import org.telegram.ui.LaunchActivity;
 
+import android.content.DialogInterface;
+import android.view.KeyEvent;
+import android.view.ViewGroup;
+import android.widget.TextView;
+import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MediaController;
+import org.telegram.messenger.R;
+import org.telegram.ui.ActionBar.AlertDialog;
+import org.telegram.ui.Cells.AudioPlayerCell;
+import org.telegram.ui.Components.AudioPlayerAlert;
+import org.telegram.ui.Components.RecyclerListView;
+import org.telegram.ui.Components.SpiderPlaylistsActivity;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -686,6 +699,8 @@ public final class SpiderE2E {
     public static void onWire(TLObject request) {
         if (on && request instanceof TLRPC.TL_messages_sendMessage) {
             wires.add(((TLRPC.TL_messages_sendMessage) request).message);
+        } else if (on && request instanceof TLRPC.TL_messages_reportMusicListen) {
+            listens.add(((TLRPC.TL_messages_reportMusicListen) request).id.id);
         }
     }
 
@@ -757,6 +772,7 @@ public final class SpiderE2E {
         forumTopics(peer);
         settings();
         jumps(peer);
+        music(peer);
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -1627,6 +1643,500 @@ public final class SpiderE2E {
         await("the long topic is read", 10000, () -> SpiderRelay.unreadCount(FORUM, JUMPS) == 0, () -> SpiderRelay.unreadCount(FORUM, JUMPS));
     }
 
+    // ---- music: personal playlists and the player -----------------------------------------------------------------------
+
+    private static final String LIST = "Дорожная";
+    private static final String OLD_LIST = "Старая";
+    private static final long CLOSED_ID = 3234567890L;
+
+    /** Reports of listening that would really go to Telegram. */
+    private static final CopyOnWriteArrayList<Long> listens = new CopyOnWriteArrayList<>();
+
+    /** A tone the player can really play. */
+    private static byte[] wav(int seconds) {
+        int rate = 8000, n = rate * seconds;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(44 + n * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes(StandardCharsets.US_ASCII)).putInt(36 + n * 2).put("WAVEfmt ".getBytes(StandardCharsets.US_ASCII))
+                .putInt(16).putShort((short) 1).putShort((short) 1).putInt(rate).putInt(rate * 2).putShort((short) 2).putShort((short) 16)
+                .put("data".getBytes(StandardCharsets.US_ASCII)).putInt(n * 2);
+        for (int i = 0; i < n; i++) {
+            b.putShort((short) (Math.sin(i * 0.3) * 3000));
+        }
+        return b.array();
+    }
+
+    private static TLRPC.TL_documentAttributeAudio musicAttribute(String title, int seconds) {
+        TLRPC.TL_documentAttributeAudio a = new TLRPC.TL_documentAttributeAudio();
+        a.duration = seconds;
+        a.title = title;
+        a.performer = "Паук";
+        a.flags |= 1 | 2;
+        return a;
+    }
+
+    private static TLRPC.TL_documentAttributeFilename fileName(String name) {
+        TLRPC.TL_documentAttributeFilename f = new TLRPC.TL_documentAttributeFilename();
+        f.file_name = name;
+        return f;
+    }
+
+    /** A track as if Telegram had delivered it, with its file already here. */
+    private static MessageObject song(long dialogId, int id, String title, int seconds, boolean protect) throws Exception {
+        TLRPC.TL_message m = message(dialogId, ME, id, "", now() - 5000 + id % 1000);
+        TLRPC.TL_document doc = new TLRPC.TL_document();
+        doc.id = 90000 + id;
+        doc.access_hash = 5;
+        doc.file_reference = new byte[]{1, 2, 3};
+        doc.dc_id = 2;
+        doc.date = now() - 5000;
+        doc.mime_type = "audio/x-wav";
+        byte[] body = wav(seconds);
+        doc.size = body.length;
+        doc.attributes.add(musicAttribute(title, seconds));
+        doc.attributes.add(fileName(title + ".wav"));
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = doc;
+        media.flags |= 1;
+        m.media = media;
+        m.noforwards = protect;
+        File at = FileLoader.getInstance(0).getPathToMessage(m);
+        at.getParentFile().mkdirs();
+        write(at, body);
+        ArrayList<TLRPC.Message> one = new ArrayList<>();
+        one.add(m);
+        MessagesStorage.getInstance(0).putMessages(one, false, true, true, 0, 0, 0);
+        return new MessageObject(0, m, false, true);
+    }
+
+    private static MessageObject playing() {
+        return MediaController.getInstance().getPlayingMessageObject();
+    }
+
+    private static boolean sounds(int id) {
+        MessageObject o = playing();
+        return o != null && o.getId() == id && !MediaController.getInstance().isMessagePaused();
+    }
+
+    private static String player() {
+        MessageObject o = playing();
+        return o == null ? "nothing plays" : o.getId() + " " + o.getMusicTitle() + " at " + o.audioProgressSec + " s, " + o.audioProgress
+                + (MediaController.getInstance().isMessagePaused() ? ", paused" : "");
+    }
+
+    /** The player counts what has been listened to when it pauses; stopping then sends it. */
+    private static void pauseAndStop() {
+        ui(() -> MediaController.getInstance().pauseMessage(playing()));
+        sleep(800);
+        stopMusic();
+    }
+
+    private static void stopMusic() {
+        ui(() -> MediaController.getInstance().cleanupPlayer(true, true));
+        sleep(1000);
+    }
+
+    private static <T> void collect(View v, Class<T> type, List<T> out) {
+        if (type.isInstance(v)) {
+            out.add(type.cast(v));
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collect(g.getChildAt(i), type, out);
+            }
+        }
+    }
+
+    private static void texts(View v, List<String> out) {
+        if (v == null || v.getVisibility() != View.VISIBLE) {
+            return;
+        }
+        CharSequence s = v instanceof TextView ? ((TextView) v).getText() : v instanceof SimpleTextView ? ((SimpleTextView) v).getText() : null;
+        if (s != null && s.length() > 0) {
+            out.add(s.toString());
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                texts(g.getChildAt(i), out);
+            }
+        }
+    }
+
+    /** Everything written in all the windows of the app, popups included. */
+    private static ArrayList<String> windowTexts() {
+        ArrayList<String> out = new ArrayList<>();
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                texts(root, out);
+            }
+        });
+        return out;
+    }
+
+    private static SpiderPlaylistsActivity screen() {
+        BaseFragment f = LaunchActivity.getLastFragment();
+        return f instanceof SpiderPlaylistsActivity ? (SpiderPlaylistsActivity) f : null;
+    }
+
+    private static RecyclerListView listOfScreen() {
+        ArrayList<RecyclerListView> out = new ArrayList<>();
+        collect(screen().getFragmentView(), RecyclerListView.class, out);
+        return out.get(0);
+    }
+
+    private static int rowsOfScreen() {
+        int[] n = {-1};
+        ui(() -> {
+            if (screen() != null) {
+                n[0] = listOfScreen().getAdapter().getItemCount();
+            }
+        });
+        return n[0];
+    }
+
+    private static ArrayList<String> screenTexts() {
+        ArrayList<String> out = new ArrayList<>();
+        ui(() -> {
+            if (screen() != null) {
+                texts(screen().getFragmentView(), out);
+            }
+        });
+        return out;
+    }
+
+    private static void closeScreens() {
+        for (int i = 0; i < 4 && screen() != null; i++) {
+            ui(() -> screen().finishFragment());
+            sleep(1200);
+        }
+    }
+
+    private static SpiderMusic.Playlist stored(String name) {
+        for (SpiderMusic.Playlist p : SpiderMusic.read(0)) {
+            if (name.equals(p.name)) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static String storedTracks(String name) {
+        SpiderMusic.Playlist p = stored(name);
+        if (p == null) {
+            return "no list";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (SpiderMusic.Track t : p.tracks) {
+            sb.append(" ").append(t.dialogId).append("/").append(t.messageId).append(t.isRelay() ? "r" : "").append(" kind ").append(t.peerKind);
+        }
+        return sb.toString();
+    }
+
+    private static AudioPlayerAlert alert() {
+        BaseFragment f = LaunchActivity.getLastFragment();
+        return f != null && f.getVisibleDialog() instanceof AudioPlayerAlert ? (AudioPlayerAlert) f.getVisibleDialog() : null;
+    }
+
+    /** What the menu button of this track's row in the player offers. */
+    private static ArrayList<String> rowMenu(int id, String picture) {
+        ArrayList<String> before = windowTexts();
+        boolean[] pressed = new boolean[1];
+        ui(() -> {
+            ArrayList<AudioPlayerCell> cells = new ArrayList<>();
+            collect(alert().getWindow().getDecorView(), AudioPlayerCell.class, cells);
+            for (AudioPlayerCell cell : cells) {
+                MessageObject o = cell.getMessageObject();
+                if (!pressed[0] && o != null && o.getId() == id && cell.getChildAt(0).getVisibility() == View.VISIBLE) {
+                    pressed[0] = true;
+                    cell.getChildAt(0).performClick();
+                }
+            }
+        });
+        sleep(1500);
+        ArrayList<String> after = windowTexts();
+        for (String s : before) {
+            after.remove(s);
+        }
+        check("the row of track " + id + " has its menu button", pressed[0], after);
+        if (picture != null) {
+            shot(picture);
+        }
+        String add = LocaleController.getString(R.string.SpiderPlaylistAdd);
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<String> in = new ArrayList<>();
+                texts(root, in);
+                if (in.contains(add)) {
+                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
+                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                }
+            }
+        });
+        sleep(1200);
+        check("and the menu closes", !windowTexts().contains(add), null);
+        return after;
+    }
+
+    private static boolean offersExport(List<String> menu) {
+        return menu.contains(LocaleController.getString(R.string.Forward)) || menu.contains(LocaleController.getString(R.string.ShareFile))
+                || menu.contains(LocaleController.getString(R.string.AudioSaveTo));
+    }
+
+    private static SpiderPlaylistResolver.Result[] resolve(SpiderMusic.Track... tracks) throws Exception {
+        SpiderPlaylistResolver.Result[][] got = new SpiderPlaylistResolver.Result[1][];
+        CountDownLatch done = new CountDownLatch(1);
+        ui(() -> SpiderPlaylistResolver.start(0, java.util.Arrays.asList(tracks), r -> {
+            got[0] = r;
+            done.countDown();
+        }));
+        done.await(30, TimeUnit.SECONDS);
+        return got[0];
+    }
+
+    private static String states(SpiderPlaylistResolver.Result[] r) {
+        if (r == null) {
+            return "no answer";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (SpiderPlaylistResolver.Result x : r) {
+            sb.append(" ").append(x.state);
+        }
+        return sb.toString();
+    }
+
+    /** One track in a chat's list that goes round, as in a filtered list. */
+    private static void oneTrack(MessageObject a) {
+        ArrayList<MessageObject> one = new ArrayList<>(Collections.singletonList(a));
+        ui(() -> MediaController.getInstance().setPlaylist(one, a, 0, false, null));
+        await("a track plays", 20000, () -> sounds(a.getId()) && playing().audioProgressSec >= 2, SpiderE2E::player);
+        ui(() -> MediaController.getInstance().playNextMessage());
+        await("«next» in a list of one track starts it again", 2000, () -> sounds(a.getId()) && playing().audioProgress < 0.2f, SpiderE2E::player);
+        await("and it plays", 10000, () -> sounds(a.getId()) && playing().audioProgressSec >= 2, SpiderE2E::player);
+        ui(() -> MediaController.getInstance().playPreviousMessage());
+        await("«previous» too", 2000, () -> sounds(a.getId()) && playing().audioProgress < 0.2f, SpiderE2E::player);
+        sleep(9000);
+        check("a looping list of one track goes round when it ends", sounds(a.getId()), player());
+        stopMusic();
+    }
+
+    private static void music(Peer peer) throws Exception {
+        MessageObject a = song(PLAIN, 901, "Первая", 6, false);
+        MessageObject b = song(PLAIN, 902, "Вторая", 6, false);
+        MessageObject c = song(PLAIN, 903, "Запретная", 6, true);
+        sleep(1500);
+        oneTrack(a);
+
+        SpiderMusic.Track ta = SpiderMusic.capture(a), tb = SpiderMusic.capture(b), tc = SpiderMusic.capture(c);
+        check("tracks can be saved", ta != null && tb != null && tc != null, a.isMusic() + " " + a.getDialogId());
+        ui(() -> SpiderMusic.edit(0, lists -> {
+            SpiderMusic.Playlist p = new SpiderMusic.Playlist(LIST);
+            p.tracks.add(ta);
+            p.tracks.add(tc);
+            return lists.add(p);
+        }));
+
+        // the list on its screen, while the catalogue adds a track behind its back
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(SpiderPlaylistsActivity.create(0, null)));
+        await("the playlists are listed", 10000, () -> rowsOfScreen() == 1 && screenTexts().contains(LIST), SpiderE2E::screenTexts);
+        ui(() -> listOfScreen().clickItem(null, 0));
+        sleep(1500);
+        await("the list shows its tracks", 20000, () -> screenTexts().contains("Первая") && screenTexts().contains("Запретная"), SpiderE2E::screenTexts);
+        String id = stored(LIST).id;
+        ui(() -> SpiderMusic.edit(0, lists -> {
+            SpiderMusic.find(lists, id).tracks.add(0, tb);
+            return true;
+        }));
+        ui(() -> listOfScreen().longClickItem(null, 2));
+        sleep(1000);
+        ui(() -> ((AlertDialog) screen().getVisibleDialog()).getButton(DialogInterface.BUTTON_POSITIVE).performClick());
+        sleep(1500);
+        check("removing a track keeps the one added meanwhile", stored(LIST).tracks.equals(java.util.Arrays.asList(tb, tc)), storedTracks(LIST));
+        await("and the screen shows what is stored", 20000, () -> rowsOfScreen() == 4 && screenTexts().contains("Вторая") && !screenTexts().contains("Первая"), SpiderE2E::screenTexts);
+        shot("30-playlist");
+
+        // playing the list
+        ui(() -> listOfScreen().clickItem(null, 0));
+        await("the playlist plays from its first track", 30000, () -> sounds(902) && MediaController.getInstance().isSpiderPersonalPlaylist(), SpiderE2E::player);
+        await("with the player open", 10000, () -> alert() != null, () -> LaunchActivity.getLastFragment().getVisibleDialog());
+        sleep(1500);
+        shot("31-player");
+        ArrayList<String> menu = rowMenu(902, "32-menu");
+        check("the menu of an ordinary track offers to forward it", menu.contains(LocaleController.getString(R.string.Forward)), menu);
+        menu = rowMenu(903, "33-menu-protected");
+        check("the menu of a protected track offers neither forwarding nor saving", menu.contains(LocaleController.getString(R.string.SpiderPlaylistAdd)) && !offersExport(menu), menu);
+        ui(() -> MediaController.getInstance().playNextMessage());
+        await("«next» goes to the second track", 10000, () -> sounds(903) && playing().audioProgressSec >= 1, SpiderE2E::player);
+        sleep(1000);
+        menu = rowMenu(902, null);
+        check("while a protected track plays, the others keep their menu", menu.contains(LocaleController.getString(R.string.Forward)), menu);
+        ui(() -> MediaController.getInstance().playNextMessage());
+        await("and round to the first", 10000, () -> sounds(902) && playing().audioProgressSec >= 2, SpiderE2E::player);
+        ui(() -> {
+            SpiderMusic.setMuted(c, true);
+            MediaController.getInstance().spiderMusicPreferencesChanged();
+            MediaController.getInstance().playNextMessage();
+        });
+        await("a skipped track is passed over", 2000, () -> sounds(902) && playing().audioProgress < 0.2f, SpiderE2E::player);
+        ui(() -> {
+            SpiderMusic.setMuted(c, false);
+            MediaController.getInstance().spiderMusicPreferencesChanged();
+            if (alert() != null) {
+                alert().dismiss();
+            }
+        });
+        sleep(1000);
+        stopMusic();
+        closeScreens();
+
+        MessageObject d = song(PLAIN, 904, "Короткая", 4, false);
+        sleep(1000);
+        ui(() -> MediaController.getInstance().setSpiderPersonalPlaylist(new ArrayList<>(Collections.singletonList(d)), d));
+        await("a short list plays", 20000, () -> sounds(904) && playing().audioProgressSec >= 1, SpiderE2E::player);
+        await("and stops at its end", 15000, () -> playing() == null || MediaController.getInstance().isMessagePaused(), SpiderE2E::player);
+        stopMusic();
+
+        // what Telegram is told about listening
+        listens.clear();
+        ui(() -> MediaController.getInstance().setPlaylist(new ArrayList<>(Collections.singletonList(a)), a, 0, false, null));
+        await("an ordinary track plays", 20000, () -> sounds(901) && playing().audioProgressSec >= 4, SpiderE2E::player);
+        pauseAndStop();
+        await("listening to it is reported, as Telegram does", 10000, () -> listens.contains(90901L), listens::toString);
+
+        // a song in an encrypted chat
+        File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        File sound = new File(dir, "song.wav");
+        write(sound, wav(8));
+        byte[] fileKey = SpiderCrypto.randomBytes(SpiderFile.KEY_BYTES);
+        SpiderMedia.Descriptor x = new SpiderMedia.Descriptor();
+        x.kind = SpiderMedia.KIND_DOCUMENT;
+        x.fileKey = fileKey;
+        x.plainSize = sound.length();
+        x.cipherSize = SpiderFile.encryptedLength(sound.length());
+        x.mime = "audio/x-wav";
+        x.attributes.add(musicAttribute("Тайная", 8));
+        x.attributes.add(fileName("Тайная.wav"));
+        String object;
+        try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(sound, fileKey)) {
+            object = SpiderRelay.uploadObject(enc, null);
+        }
+        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
+        open(PEER);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
+        MessageObject[] got = new MessageObject[1];
+        await("an encrypted song comes", 30000, () -> {
+            for (MessageObject o : new ArrayList<>(chat().messages)) {
+                if (o != null && o.isMusic()) {
+                    got[0] = o;
+                }
+            }
+            return got[0] != null;
+        }, () -> dump(PEER));
+        if (got[0] != null) {
+            ui(() -> FileLoader.getInstance(0).loadFile(got[0].getDocument(), got[0], FileLoader.PRIORITY_HIGH, 0));
+            await("it is downloaded and decrypted", 30000, () -> FileLoader.getInstance(0).getPathToMessage(got[0].messageOwner).isFile(), () -> dump(PEER));
+            sleep(1000);
+            listens.clear();
+            ui(() -> {
+                got[0].checkMediaExistance();
+                MediaController.getInstance().setPlaylist(new ArrayList<>(Collections.singletonList(got[0])), got[0], 0, false, null);
+            });
+            await("it plays", 20000, () -> sounds(got[0].getId()) && playing().audioProgressSec >= 4, SpiderE2E::player);
+            pauseAndStop();
+            sleep(2000);
+            check("nothing is reported about listening to it", listens.isEmpty(), listens);
+            SpiderMusic.Track te = SpiderMusic.capture(got[0]);
+            check("it can be kept in a playlist", te != null && te.isRelay(), got[0].getId());
+            if (te != null) {
+                ui(() -> SpiderMusic.edit(0, lists -> SpiderMusic.find(lists, id).tracks.add(te)));
+                SpiderPlaylistResolver.Result[] r = resolve(te);
+                check("and is found again from there", r != null && r[0].state == SpiderPlaylistResolver.State.READY, states(r));
+            }
+        }
+        await("the chat is read", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, null);
+        back();
+
+        // a protected channel that only the database knows, and an entry of the old format
+        TLRPC.TL_channel closed = group();
+        closed.id = CLOSED_ID;
+        closed.title = "Закрытый канал";
+        closed.megagroup = false;
+        closed.broadcast = true;
+        closed.creator = false;
+        closed.noforwards = true;
+        ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+        chats.add(closed);
+        MessagesStorage.getInstance(0).putUsersAndChats(null, chats, true, true);
+        song(-CLOSED_ID, 950, "Из закрытого", 4, false);
+        sleep(1500);
+        check("the channel is known only to the database", MessagesController.getInstance(0).getChat(CLOSED_ID) == null, null);
+        SpiderMusic.Track old = new SpiderMusic.Track(-CLOSED_ID, 950);
+        ui(() -> SpiderMusic.edit(0, lists -> {
+            SpiderMusic.Playlist p = new SpiderMusic.Playlist(OLD_LIST);
+            p.tracks.add(old);
+            return lists.add(p);
+        }));
+        SpiderPlaylistResolver.Result[] r = resolve(old);
+        check("a track of it is found", r != null && r[0].state == SpiderPlaylistResolver.State.READY, states(r));
+        check("and the player knows the channel is protected", MessagesController.getInstance(0).isPeerNoForwards(-CLOSED_ID), MessagesController.getInstance(0).getChat(CLOSED_ID));
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(SpiderPlaylistsActivity.create(0, null)));
+        await("both playlists are listed", 10000, () -> rowsOfScreen() == 2, SpiderE2E::screenTexts);
+        ui(() -> listOfScreen().clickItem(null, 1));
+        sleep(1500);
+        await("the old entry learns what kind of chat it is in", 20000, () -> !stored(OLD_LIST).tracks.get(0).lacksPeerMetadata(), () -> storedTracks(OLD_LIST));
+        sleep(3000);
+        check("and its row stays", screenTexts().contains("Из закрытого"), screenTexts());
+        closeScreens();
+        log("playlist: " + storedTracks(LIST));
+    }
+
+    private static void sql(String statement) {
+        CountDownLatch done = new CountDownLatch(1);
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.getStorageQueue().postRunnable(() -> {
+            try {
+                storage.getDatabase().executeFast(statement).stepThis().dispose();
+            } catch (Throwable e) {
+                Log.e(TAG, "sql", e);
+                check("sql", false, e);
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+    }
+
+    private static int saved(String name) {
+        return ApplicationLoader.applicationContext.getSharedPreferences(name, Context.MODE_PRIVATE).getAll().size();
+    }
+
+    private static void musicAfterRestart() throws Exception {
+        SpiderMusic.Playlist p = stored(LIST);
+        check("playlists survive a restart", p != null && p.tracks.size() == 3 && p.tracks.get(2).isRelay(), storedTracks(LIST));
+        if (p == null || p.tracks.size() != 3) {
+            return;
+        }
+        SpiderMusic.Track relay = p.tracks.get(2);
+        SpiderPlaylistResolver.Result[] r = resolve(p.tracks.toArray(new SpiderMusic.Track[0]));
+        check("and their tracks are found", states(r).equals(" READY READY READY"), states(r));
+        int local = relay.messageIdForAccount(0);
+        for (String table : new String[]{"messages_v2", "media_v4"}) {
+            sql("DELETE FROM " + table + " WHERE uid = " + PEER + " AND mid = " + local);
+        }
+        r = resolve(relay);
+        check("an encrypted song is still found when the chat's cache has lost it", r != null && r[0].state == SpiderPlaylistResolver.State.READY, local + states(r));
+        check("there is something to forget", saved("spider_music_" + ME) > 0 && saved("spider_music_relay_" + ME) > 0, saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME));
+        ui(() -> MessagesController.getInstance(0).performLogout(0));
+        await("logout takes the playlists with it", 20000, () -> saved("spider_music_" + ME) == 0 && saved("spider_music_relay_" + ME) == 0,
+                () -> saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME));
+        sleep(5000);
+        shot("39-logged-out");
+    }
+
     private static void lastOne(Peer peer) throws Exception {
         peer.topic = 0;
         peer.say(GROUP, "Останется непрочитанным после перезапуска");
@@ -1703,6 +2213,7 @@ public final class SpiderE2E {
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
+        musicAfterRestart();
         log("END");
     }
 }
