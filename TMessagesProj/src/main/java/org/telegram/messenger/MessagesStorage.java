@@ -8646,7 +8646,7 @@ public class MessagesStorage extends BaseController {
                 if (spiderLast && prevUnreadCount != unreadCount) {
                     final LongSparseIntArray spiderCounts = new LongSparseIntArray(1);
                     spiderCounts.put(dialogId, unreadCount);
-                    getMessagesController().processDialogsUpdateRead(spiderCounts, null);
+                    storageQueue.postRunnable(() -> getMessagesController().processDialogsUpdateRead(spiderCounts, null)); // after markDialogAsRead has taken its own guess off
                 }
 
                 //TODO topics maybe read all topics when all messages read
