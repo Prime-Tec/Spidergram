@@ -52,6 +52,8 @@ public final class SpiderCodec {
      * from, so the members of that chat (and nobody else) can read it there (see SpiderForward).
      */
     public static final byte CONTEXT_FORWARD = 4;
+    /** Local record of a backup-channel track that a personal playlist keeps (see SpiderMusic). */
+    public static final byte CONTEXT_PLAYLIST = 5;
 
     static final int HEADER_BYTES = 1 + 4 + SpiderCrypto.NONCE_BYTES;
     private static final byte[] AAD_LABEL = "spidergram/1".getBytes(StandardCharsets.US_ASCII);

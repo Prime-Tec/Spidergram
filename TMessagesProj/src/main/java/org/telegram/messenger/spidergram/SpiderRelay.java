@@ -2966,6 +2966,56 @@ public final class SpiderRelay {
         }
     }
 
+    /** Stable root identity for a local backup message, scoped to the current account and chat. */
+    static String playlistWireId(MessageObject message) {
+        if (message == null || !isMessage(message)) return null;
+        ensureLoaded();
+        long dialog = message.getDialogId();
+        synchronized (lock) {
+            String id = localWire.get(dialog + ":" + message.getId());
+            if (id == null) return null;
+            String root = rootOf(id);
+            Local local = locals.get(root);
+            return local != null && local.account == message.currentAccount && local.dialogId == dialog ? root : null;
+        }
+    }
+
+    /** 0 means no local or known Telegram copy. Never resurrect an untracked or deleted relay item. */
+    static int playlistMessageId(int account, long dialog, String wireId) {
+        ensureLoaded();
+        synchronized (lock) {
+            String id = rootOf(wireId);
+            Local local = locals.get(id);
+            if (local != null && local.account == account && local.dialogId == dialog) {
+                Integer redirected = redirects.get(dialog + ":" + local.msgId);
+                if (redirected != null && redirected > 0) return redirected;
+                return local.msgId;
+            }
+            Seen telegram = seen.get(id);
+            return telegram != null && telegram.dialogId == dialog ? Math.max(0, telegram.msgId) : 0;
+        }
+    }
+
+    static SpiderKeys.Key playlistKey(int account, long dialog, String wireId) {
+        ensureLoaded();
+        int keyId;
+        synchronized (lock) {
+            Local local = locals.get(rootOf(wireId));
+            if (local == null || local.account != account || local.dialogId != dialog) return null;
+            keyId = local.keyId;
+        }
+        SpiderKeys.Key key = SpiderKeys.byId(keyId);
+        return key != null && key.dialogId == dialog ? key : null;
+    }
+
+    private static final LinkedHashMap<String, Boolean> missingPlaylistObjects = lru(256);
+
+    static boolean playlistObjectGone(String object) {
+        synchronized (lock) {
+            return object != null && missingPlaylistObjects.containsKey(object);
+        }
+    }
+
     // ---- attachments in the channel's storage -----------------------------------------------------
 
     /** Bytes per stored chunk (the server takes at most 2 MiB per request). */
@@ -3044,8 +3094,14 @@ public final class SpiderRelay {
             for (int n = 0; n < chunks; n++) {
                 byte[] data = getChunk(objectHex, n);
                 long expected = Math.min(CHUNK, size - (long) n * CHUNK);
-                if (data == null || data.length != expected) {
-                    throw new java.io.IOException("chunk " + n + ": " + (data == null ? "gone" : data.length + " != " + expected));
+                if (data == null) {
+                    synchronized (lock) {
+                        missingPlaylistObjects.put(objectHex, true);
+                    }
+                    throw new java.io.FileNotFoundException("Relay chunk " + n + " gone");
+                }
+                if (data.length != expected) {
+                    throw new java.io.IOException("chunk " + n + ": " + data.length + " != " + expected);
                 }
                 os.write(data);
                 done += data.length;
