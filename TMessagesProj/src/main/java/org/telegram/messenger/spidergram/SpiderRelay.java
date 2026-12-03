@@ -2850,6 +2850,47 @@ public final class SpiderRelay {
         return message != null && message.id < 0 && SpiderMarks.isEncrypted(MessageObject.getDialogId(message), message.id);
     }
 
+    /** The same for an id of this phone. */
+    public static boolean isLocalId(long dialogId, int id) {
+        return id < 0 && SpiderMarks.isEncrypted(dialogId, id);
+    }
+
+    /**
+     * MessagesStorage, before it reads the list of chats (storage queue): where the newest message is one of the
+     * backup channel, the chat has it as its last one. Telegram's servers, whose word the list takes, do not know it.
+     */
+    public static void freshenDialogs(int account, org.telegram.SQLite.SQLiteDatabase database) {
+        if (!SpiderKeys.hasAny()) {
+            return;
+        }
+        for (long dialogId : SpiderKeys.dialogsWithKeys()) {
+            org.telegram.SQLite.SQLiteCursor cursor = null;
+            try {
+                cursor = database.queryFinalized("SELECT last_mid, date FROM dialogs WHERE did = " + dialogId);
+                if (!cursor.next()) {
+                    continue;
+                }
+                int lastId = cursor.intValue(0);
+                int lastDate = cursor.intValue(1);
+                cursor.dispose();
+                cursor = database.queryFinalized("SELECT mid, date FROM messages_v2 WHERE uid = " + dialogId + " AND date > " + lastDate + " AND mid < 0 AND send_state = 0 ORDER BY date DESC, mid ASC LIMIT 1");
+                if (cursor.next() && cursor.intValue(0) != lastId && isLocalId(dialogId, cursor.intValue(0))) {
+                    int id = cursor.intValue(0);
+                    int date = cursor.intValue(1);
+                    cursor.dispose();
+                    cursor = null;
+                    database.executeFast("UPDATE dialogs SET last_mid = " + id + ", date = " + date + ", last_mid_group = NULL WHERE did = " + dialogId).stepThis().dispose();
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        }
+    }
+
     /** Such a message when it is complete: it can be answered, copied and deleted like any other. */
     public static boolean isMessage(MessageObject message) {
         return viaRelay(message) && !message.isSendError();

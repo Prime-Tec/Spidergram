@@ -3699,7 +3699,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     }
                     final boolean unreadOnly = unreadOnlyFilter != null && getMessagesController().filterHidesRead(unreadOnlyFilter);
                     for (int i = 0; i < dialogs.size(); i++) {
-                        if (dialogs.get(i).unread_mark || dialogs.get(i).unread_count > 0) {
+                        if (dialogs.get(i).unread_mark || dialogs.get(i).unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogs.get(i).id, 0) > 0) {
                             hasUnread = true;
                         }
                     }
