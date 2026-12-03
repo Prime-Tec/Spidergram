@@ -388,6 +388,7 @@ public final class SpiderRelay {
             wake();
             if (SpiderKeys.hasAny()) {
                 SpiderPack.warmUp();
+                SpiderGallery.recountOnce();
             }
         } catch (Throwable e) {
             FileLog.e(e);
