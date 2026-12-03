@@ -443,6 +443,11 @@ public final class SpiderRelay {
         if (dialogs.isEmpty()) {
             return;
         }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (UserConfig.getInstance(a).isClientActivated() && ConnectionsManager.getInstance(a).getConnectionState() == ConnectionsManager.ConnectionStateConnected) {
+                SpiderQuiet.refresh(a);
+            }
+        }
         long open = SpidergramUi.openDialogId();
         boolean chatOpen = !background && open != 0 && SpiderKeys.hasKeys(open);
         long nowMs = System.currentTimeMillis();
@@ -2005,6 +2010,10 @@ public final class SpiderRelay {
 
     /** Without Telegram, the others are told now and then that this person has the chat open. */
     private static void sayHere(long dialogId) {
+        SpiderAuto.Self self = SpiderAuto.self(dialogId);
+        if (self == null || SpiderQuiet.quiet(self.account, dialogId)) {
+            return;
+        }
         long now = System.currentTimeMillis();
         synchronized (here) {
             Long before = liveSent.get(dialogId + ":here");
@@ -2029,7 +2038,7 @@ public final class SpiderRelay {
             SpiderRelayCodec.Live live = new SpiderRelayCodec.Live();
             live.userId = self.uid;
             live.deviceId = self.identity.bundle.deviceId;
-            live.flags = noTelegram ? SpiderRelayCodec.Live.NO_TELEGRAM : 0;
+            live.flags = (noTelegram ? SpiderRelayCodec.Live.NO_TELEGRAM : 0) | (SpiderQuiet.quiet(self.account, dialogId) ? SpiderRelayCodec.Live.QUIET : 0);
             live.action = action;
             live.topicId = topicId;
             byte[] relayKey = SpiderRelayCodec.relayKey(keys.get(0).secret);
@@ -2086,11 +2095,13 @@ public final class SpiderRelay {
             if (!news) {
                 continue;
             }
-            org.telegram.tgnet.tl.TL_update.TL_updateUserStatus status = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
-            status.user_id = live.userId;
-            status.status = new TLRPC.TL_userStatusOnline();
-            status.status.expires = serverNow - age + HERE_SECONDS;
-            updates.add(status);
+            if (!live.quiet()) {
+                org.telegram.tgnet.tl.TL_update.TL_updateUserStatus status = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
+                status.user_id = live.userId;
+                status.status = new TLRPC.TL_userStatusOnline();
+                status.status.expires = serverNow - age + HERE_SECONDS;
+                updates.add(status);
+            }
             if (live.action > 0 && age <= TYPING_SECONDS) {
                 TLRPC.Update typing = typing(self.account, dialogId, live);
                 if (typing != null) {
