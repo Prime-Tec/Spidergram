@@ -122,11 +122,8 @@ android {
     ndkVersion "27.2.12479018"
 
 
-    externalNativeBuild {
-        cmake {
-            path 'jni/CMakeLists.txt'
-        }
-    }
+    // Test branch only: the native libraries of the last release (e2e/libs.py).
+    sourceSets { main { jniLibs.srcDirs += ['e2e_libs'] } }
 
     // IWidgetEngine: the widget engine's isolated process (WidgetEngineService).
     buildFeatures {
@@ -158,18 +155,6 @@ android {
         buildConfigField "int", "SPIDERGRAM_API_ID", (System.getenv("SPIDERGRAM_API_ID") ?: "0")
         buildConfigField "String", "SPIDERGRAM_API_HASH", "\"" + (System.getenv("SPIDERGRAM_API_HASH") ?: "") + "\""
 
-        externalNativeBuild {
-            cmake {
-                version '3.22.1'
-                def cmakeArgs = ['-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23'] //, '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
-                if (System.getenv("SPIDERGRAM_CCACHE") == "1") {
-                    // Spidergram CI: reuse compiled native objects between GitHub Actions runs.
-                    cmakeArgs += ['-DCMAKE_C_COMPILER_LAUNCHER=ccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache']
-                }
-                arguments(*cmakeArgs)
-                targets 'tmessages.49', 'twidget'
-            }
-        }
     }
 
     buildTypes {

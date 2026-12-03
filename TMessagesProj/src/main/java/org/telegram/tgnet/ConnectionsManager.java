@@ -461,6 +461,7 @@ public class ConnectionsManager extends BaseController {
                         ? ((org.telegram.messenger.spidergram.Spidergram.Substitute) spiderRestore).wire : object;
                 buffer = new NativeByteBuffer(wireObject.getObjectSize());
                 wireObject.serializeToStream(buffer);
+                org.telegram.messenger.spidergram.SpiderE2E.onWire(wireObject);
             } finally {
                 if (spiderRestore != null) {
                     spiderRestore.run();

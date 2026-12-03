@@ -150,6 +150,39 @@ public final class SpiderAuto {
         public long approvedByUser;
     }
 
+    /** Test branch only: this phone and the others take part in the chat and trust each other. */
+    static void e2eJoin(long dialogId, long uid, SpiderControl.Bundle... others) {
+        ensureLoaded();
+        synchronized (lock) {
+            SpiderControl.Identity me = identities.get(uid);
+            if (me == null) {
+                me = SpiderControl.Identity.generate(uid);
+                identities.put(uid, me);
+            }
+            ChatState st = new ChatState(dialogId);
+            st.uid = uid;
+            st.announcedAt = SpiderKeys.now();
+            chats.put(dialogId, st);
+            devices.put(me.bundle.key(), me.bundle);
+            st.members.add(me.bundle.key());
+            for (SpiderControl.Bundle b : others) {
+                devices.put(b.key(), b);
+                st.members.add(b.key());
+            }
+            any = true;
+            for (SpiderControl.Bundle b : others) {
+                SpiderControl.Vouch v = SpiderControl.parseVouch(SpiderControl.vouchBytes(me, Spidergram.wireChatId(dialogId), b, SpiderControl.VERDICT_APPROVE, SpiderKeys.now()));
+                st.vouches.put(v.id(), v);
+            }
+            st.trustDirty = true;
+            save();
+        }
+        if (!SpiderKeys.hasKeys(dialogId)) {
+            SpiderKeys.generate(dialogId);
+        }
+        SpiderKeys.setSendEnabled(dialogId, true);
+    }
+
     // ---- queries --------------------------------------------------------------------------------
 
     public static boolean isAuto(long dialogId) {

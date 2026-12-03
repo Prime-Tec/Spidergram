@@ -74,7 +74,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class SpiderRelay {
 
-    static final String URL = "https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p";
+    static final String URL = "http://10.0.2.2:8099/";
 
     /** The open chat's mailbox without Telegram: while people write, some minutes later, and when it is quiet. */
     private static final long DOWN_FAST_MS = 3_000;

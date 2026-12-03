@@ -1,0 +1,939 @@
+/*
+ * Spidergram: end-to-end encryption for chosen Telegram group chats.
+ * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
+ */
+
+package org.telegram.messenger.spidergram;
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.service.notification.StatusBarNotification;
+import android.util.Base64;
+import android.util.Log;
+import android.view.View;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.telegram.SQLite.SQLiteCursor;
+import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessagesStorage;
+import org.telegram.messenger.SendMessagesHelper;
+import org.telegram.messenger.UserConfig;
+import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.NativeByteBuffer;
+import org.telegram.tgnet.SerializedData;
+import org.telegram.tgnet.TLObject;
+import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_update;
+import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.SimpleTextView;
+import org.telegram.ui.ChatActivity;
+import org.telegram.ui.Components.AnimatedTextView;
+import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
+import org.telegram.ui.LaunchActivity;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Test branch only. The app believes it is logged in, Telegram is unreachable, and the other people are
+ * made of code: they talk through the mailbox server like a second phone would.
+ */
+public final class SpiderE2E {
+
+    private static final String TAG = "E2E";
+    static final long ME = 777001L;
+    static final long PEER = 777002L;
+    static final long PLAIN = 777003L;
+    static final long GROUP_ID = 1234567890L;
+    static final long GROUP = -GROUP_ID;
+
+    static volatile boolean on;
+    private static int failed;
+    private static int passed;
+
+    private SpiderE2E() {
+    }
+
+    // ---- small tools -----------------------------------------------------------------------------------
+
+    private static String property(String name) {
+        try {
+            return (String) Class.forName("android.os.SystemProperties").getMethod("get", String.class).invoke(null, name);
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static SharedPreferences prefs() {
+        return ApplicationLoader.applicationContext.getSharedPreferences("e2e", Context.MODE_PRIVATE);
+    }
+
+    private static void log(String s) {
+        Log.i(TAG, s);
+    }
+
+    private static void check(String name, boolean ok, Object detail) {
+        if (ok) {
+            passed++;
+            log("PASS " + name);
+        } else {
+            failed++;
+            log("FAIL " + name + " :: " + detail);
+        }
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignore) {
+        }
+    }
+
+    private interface Test {
+        boolean get() throws Exception;
+    }
+
+    private interface Text {
+        Object get() throws Exception;
+    }
+
+    private static boolean await(String name, long ms, Test t, Text detail) {
+        long end = System.currentTimeMillis() + ms;
+        Throwable last = null;
+        while (System.currentTimeMillis() < end) {
+            try {
+                if (t.get()) {
+                    check(name, true, null);
+                    return true;
+                }
+            } catch (Throwable e) {
+                last = e;
+            }
+            sleep(150);
+        }
+        Object d;
+        try {
+            d = detail == null ? "timeout" : detail.get();
+        } catch (Throwable e) {
+            d = e;
+        }
+        check(name, false, d + (last == null ? "" : " last " + last));
+        return false;
+    }
+
+    private static void ui(Runnable r) {
+        CountDownLatch done = new CountDownLatch(1);
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                r.run();
+            } catch (Throwable e) {
+                Log.e(TAG, "ui", e);
+                check("ui code", false, e);
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            if (!done.await(30, TimeUnit.SECONDS)) {
+                check("ui thread answers", false, "30 s");
+            }
+        } catch (InterruptedException ignore) {
+        }
+    }
+
+    /** The script outside takes a picture of the screen and says so in a property. */
+    private static void shot(String name) {
+        sleep(1200);
+        log("SHOT " + name);
+        long end = System.currentTimeMillis() + 20000;
+        while (System.currentTimeMillis() < end && !name.equals(property("debug.spider.shot"))) {
+            sleep(200);
+        }
+    }
+
+    // ---- the account -----------------------------------------------------------------------------------------
+
+    private static TLRPC.TL_user user(long id, String first, String last, String username) {
+        TLRPC.TL_user u = new TLRPC.TL_user();
+        u.id = id;
+        u.access_hash = 1000 + id;
+        u.first_name = first;
+        u.last_name = last;
+        u.username = username;
+        u.status = new TLRPC.TL_userStatusOffline();
+        u.status.expires = now() - 7200;
+        u.flags |= 1 | 2 | 4 | 8 | 64;
+        return u;
+    }
+
+    private static int now() {
+        return (int) (System.currentTimeMillis() / 1000);
+    }
+
+    private static TLRPC.TL_channel group() {
+        TLRPC.TL_channel c = new TLRPC.TL_channel();
+        c.id = GROUP_ID;
+        c.title = "Паучий чат";
+        c.megagroup = true;
+        c.creator = true;
+        c.access_hash = 4242;
+        c.photo = new TLRPC.TL_chatPhotoEmpty();
+        c.date = now() - 1000000;
+        c.participants_count = 3;
+        c.flags |= 8192 | 131072;
+        return c;
+    }
+
+    /** LaunchActivity.onCreate, before it looks for an account. */
+    public static void prepare() {
+        if (on || !"1".equals(property("debug.spider.e2e"))) {
+            return;
+        }
+        on = true;
+        if (UserConfig.getInstance(0).isClientActivated()) {
+            return;
+        }
+        try {
+            login();
+        } catch (Throwable e) {
+            Log.e(TAG, "login", e);
+        }
+    }
+
+    private static void login() {
+        TLRPC.TL_user me = user(ME, "Дима", "Тестов", "dima_test");
+        me.self = true;
+        me.phone = "79990000001";
+        me.flags |= 16 | 1024;
+        ConnectionsManager.getInstance(0).setUserId(ME);
+        UserConfig config = UserConfig.getInstance(0);
+        config.clearConfig();
+        config.syncContacts = false;
+        config.setCurrentUser(me);
+        config.saveConfig(true);
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.cleanup(true);
+
+        TLRPC.TL_messages_dialogs d = new TLRPC.TL_messages_dialogs();
+        d.users.add(me);
+        d.users.add(user(PEER, "Тимофей", "Второй", "timofey_test"));
+        d.users.add(user(PLAIN, "Обычный", "Собеседник", "plain_test"));
+        d.chats.add(group());
+        dialog(d, PEER, 100, "Старое сообщение в личке", 5000);
+        dialog(d, GROUP, 50, "Старое сообщение в группе", 4000);
+        dialog(d, PLAIN, 101, "А здесь шифрования нет", 3000);
+        storage.putUsersAndChats(d.users, d.chats, true, true);
+        MessagesController controller = MessagesController.getInstance(0);
+        controller.putUsers(d.users, false);
+        controller.putChats(d.chats, false);
+        storage.putDialogs(d, 0);
+        config.setDialogsLoadOffset(0, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config.setDialogsLoadOffset(1, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config.saveConfig(false);
+        log("logged in");
+    }
+
+    private static TLRPC.TL_message message(long dialogId, long from, int id, String text, int date) {
+        TLRPC.TL_message m = new TLRPC.TL_message();
+        m.id = id;
+        m.date = date;
+        m.message = text;
+        m.dialog_id = dialogId;
+        if (dialogId > 0) {
+            m.peer_id = new TLRPC.TL_peerUser();
+            m.peer_id.user_id = dialogId;
+        } else {
+            m.peer_id = new TLRPC.TL_peerChannel();
+            m.peer_id.channel_id = -dialogId;
+        }
+        m.from_id = new TLRPC.TL_peerUser();
+        m.from_id.user_id = from;
+        m.out = from == ME;
+        m.media = new TLRPC.TL_messageMediaEmpty();
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID | TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+        return m;
+    }
+
+    private static void dialog(TLRPC.TL_messages_dialogs d, long id, int top, String text, int ago) {
+        TLRPC.TL_dialog x = new TLRPC.TL_dialog();
+        x.id = id;
+        if (id > 0) {
+            x.peer = new TLRPC.TL_peerUser();
+            x.peer.user_id = id;
+        } else {
+            x.peer = new TLRPC.TL_peerChannel();
+            x.peer.channel_id = -id;
+            x.pts = 1;
+            x.flags |= 1;
+        }
+        x.top_message = top;
+        x.read_inbox_max_id = top;
+        x.read_outbox_max_id = top;
+        x.notify_settings = new TLRPC.TL_peerNotifySettings();
+        x.last_message_date = now() - ago;
+        d.dialogs.add(x);
+        d.messages.add(message(id, id > 0 ? id : PEER, top, text, now() - ago));
+    }
+
+    // ---- the other phone ------------------------------------------------------------------------------------------
+
+    static final class Peer {
+        final long uid;
+        final SpiderControl.Identity id;
+        private final HashMap<Long, Integer> read = new HashMap<>();
+
+        Peer(long uid) {
+            this.uid = uid;
+            this.id = load(uid);
+        }
+
+        private static SpiderControl.Identity load(long uid) {
+            String s = prefs().getString("peer" + uid, null);
+            if (s != null) {
+                String[] p = s.split(",");
+                return new SpiderControl.Identity(new SpiderControl.Bundle(uid, Long.parseLong(p[0]), SpiderRelay.fromHex(p[1]), SpiderRelay.fromHex(p[2]), SpiderRelay.fromHex(p[3])),
+                        SpiderRelay.fromHex(p[4]), SpiderRelay.fromHex(p[5]), SpiderRelay.fromHex(p[6]));
+            }
+            SpiderControl.Identity x = SpiderControl.Identity.generate(uid);
+            prefs().edit().putString("peer" + uid, x.bundle.deviceId + "," + SpiderControl.toHex(x.bundle.ed25519) + "," + SpiderControl.toHex(x.bundle.x25519) + "," + SpiderControl.toHex(x.bundle.mlkem)
+                    + "," + SpiderControl.toHex(x.ed25519Private) + "," + SpiderControl.toHex(x.x25519Private) + "," + SpiderControl.toHex(x.mlkemPrivate)).commit();
+            return x;
+        }
+
+        private static SpiderKeys.Key key(long dialogId) {
+            return SpiderKeys.keys(dialogId).get(0);
+        }
+
+        String seal(long dialogId, String text, Spidergram.Ref ref, SpiderExtras extras) {
+            SpiderKeys.Key k = key(dialogId);
+            ArrayList<TLRPC.MessageEntity> none = new ArrayList<>();
+            return SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(dialogId), uid, Spidergram.Body.pack(text, none, ref, extras), false, true);
+        }
+
+        void post(long dialogId, byte type, int flags, String target, byte[] envelope) throws Exception {
+            post(dialogId, type, flags, target, envelope, now());
+        }
+
+        void post(long dialogId, byte type, int flags, String target, byte[] envelope, long date) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            byte[] relayKey = SpiderRelayCodec.relayKey(k.secret);
+            SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+            item.type = type;
+            item.flags = flags;
+            item.userId = uid;
+            item.deviceId = id.bundle.deviceId;
+            item.date = date;
+            item.replyWire = target == null ? null : SpiderRelay.fromHex(target);
+            item.envelope = envelope;
+            byte[] raw = SpiderRelayCodec.hide(SpiderRelayCodec.seal(item, relayKey, id.ed25519Private), relayKey, SpiderRelayCodec.itemKey(k.secret));
+            http(new JSONObject().put("op", "send").put("k", b64(relayKey)).put("d", b64(raw)));
+        }
+
+        /** Returns the wire id. */
+        String say(long dialogId, String text) throws Exception {
+            return say(dialogId, text, null, null, SpiderRelayCodec.FLAG_RELAY_ONLY);
+        }
+
+        String say(long dialogId, String text, Spidergram.Ref ref, SpiderExtras extras, int flags) throws Exception {
+            String wire = seal(dialogId, text, ref, extras);
+            post(dialogId, SpiderRelayCodec.TYPE_MESSAGE, flags, null, SpiderCodec.unwrapBytes(wire));
+            return SpiderRelayCodec.wireId(wire);
+        }
+
+        void live(long dialogId, int action) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            byte[] relayKey = SpiderRelayCodec.relayKey(k.secret);
+            SpiderRelayCodec.Live l = new SpiderRelayCodec.Live();
+            l.userId = uid;
+            l.deviceId = id.bundle.deviceId;
+            l.flags = SpiderRelayCodec.Live.NO_TELEGRAM;
+            l.action = action;
+            http(new JSONObject().put("op", "live").put("k", b64(relayKey)).put("dev", SpiderRelayCodec.deviceName(l.deviceId, relayKey))
+                    .put("d", b64(SpiderRelayCodec.sealLive(l, relayKey, SpiderRelayCodec.itemKey(k.secret)))));
+        }
+
+        private JSONObject poll(long dialogId, int after) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            JSONObject b = new JSONObject().put("k", b64(SpiderRelayCodec.relayKey(k.secret))).put("after", after);
+            return http(new JSONObject().put("op", "poll").put("boxes", new JSONArray().put(b))).getJSONArray("boxes").getJSONObject(0);
+        }
+
+        /** What this person's app is doing right now: the numbers of sendTyping + 1. */
+        List<Integer> seesLive(long dialogId) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            byte[] relayKey = SpiderRelayCodec.relayKey(k.secret);
+            List<Integer> out = new ArrayList<>();
+            JSONArray a = poll(dialogId, 1000000).optJSONArray("live");
+            for (int i = 0; a != null && i < a.length(); i++) {
+                SpiderRelayCodec.Live l = SpiderRelayCodec.openLive(Base64.decode(a.getJSONArray(i).getString(1), Base64.NO_WRAP), relayKey, SpiderRelayCodec.itemKey(k.secret));
+                if (l != null && l.userId == ME) {
+                    out.add(l.action);
+                }
+            }
+            return out;
+        }
+
+        private final ArrayList<SpiderRelayCodec.Item> inbox = new ArrayList<>();
+
+        /** The newest item of this type that the app has posted into the chat's mailbox and that has not been asked for yet. */
+        SpiderRelayCodec.Item next(long dialogId, byte type) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            byte[] relayKey = SpiderRelayCodec.relayKey(k.secret);
+            Integer after = read.get(dialogId);
+            JSONObject box = poll(dialogId, after == null ? 0 : after);
+            JSONArray a = box.getJSONArray("items");
+            for (int i = 0; i < a.length(); i++) {
+                byte[] raw = Base64.decode(a.getJSONObject(i).getString("d"), Base64.NO_WRAP);
+                if (SpiderRelayCodec.isHidden(raw)) {
+                    raw = SpiderRelayCodec.unhide(raw, relayKey, SpiderRelayCodec.itemKey(k.secret));
+                }
+                SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
+                read.put(dialogId, a.getJSONObject(i).getInt("s"));
+                if (item == null || item.userId != ME) {
+                    continue;
+                }
+                if (!SpiderRelayCodec.verify(raw, relayKey, SpiderAuto.self(dialogId).identity.bundle.ed25519)) {
+                    check("signature of item " + item.type, false, "bad");
+                }
+                inbox.add(item);
+            }
+            for (int i = 0; i < inbox.size(); i++) {
+                if (inbox.get(i).type == type) {
+                    return inbox.remove(i);
+                }
+            }
+            return null;
+        }
+
+        SpiderRelayCodec.Item await(long dialogId, byte type, String name) {
+            SpiderRelayCodec.Item[] got = new SpiderRelayCodec.Item[1];
+            SpiderE2E.await(name, 30000, () -> (got[0] = next(dialogId, type)) != null, null);
+            return got[0];
+        }
+
+        Spidergram.Body open(long dialogId, SpiderRelayCodec.Item item) throws Exception {
+            SpiderKeys.Key k = key(dialogId);
+            SpiderCodec.Envelope e = SpiderCodec.parse(SpiderCodec.wrapBytes(item.envelope));
+            return Spidergram.Body.unpack(SpiderCodec.open(e, k.aeadKey, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(dialogId), item.userId));
+        }
+    }
+
+    private static String b64(byte[] b) {
+        return Base64.encodeToString(b, Base64.NO_WRAP);
+    }
+
+    private static JSONObject http(JSONObject o) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(SpiderRelay.URL).openConnection();
+        c.setRequestMethod("POST");
+        c.setDoOutput(true);
+        c.getOutputStream().write(o.toString().getBytes(StandardCharsets.UTF_8));
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        try (InputStream in = c.getInputStream()) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) {
+                buf.write(b, 0, n);
+            }
+        }
+        return new JSONObject(new String(buf.toByteArray(), StandardCharsets.UTF_8));
+    }
+
+    // ---- looking into the app --------------------------------------------------------------------------------------
+
+    private static TLRPC.Message[] all(long dialogId) {
+        ArrayList<TLRPC.Message> out = new ArrayList<>();
+        CountDownLatch done = new CountDownLatch(1);
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.getStorageQueue().postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized("SELECT data, read_state, send_state, mid FROM messages_v2 WHERE uid = " + dialogId + " ORDER BY date ASC");
+                while (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    TLRPC.Message m = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    m.readAttachPath(data, ME);
+                    data.reuse();
+                    MessageObject.setUnreadFlags(m, cursor.intValue(1));
+                    m.send_state = cursor.intValue(2);
+                    m.id = cursor.intValue(3);
+                    m.dialog_id = dialogId;
+                    out.add(m);
+                }
+            } catch (Throwable e) {
+                Log.e(TAG, "all", e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                done.countDown();
+            }
+        });
+        try {
+            done.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+        return out.toArray(new TLRPC.Message[0]);
+    }
+
+    private static TLRPC.Message find(long dialogId, String text) {
+        for (TLRPC.Message m : all(dialogId)) {
+            if (text.equals(m.message)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static String dump(long dialogId) {
+        StringBuilder sb = new StringBuilder();
+        for (TLRPC.Message m : all(dialogId)) {
+            sb.append("\n    ").append(m.id).append(m.out ? " out " : " in ").append(m.unread ? "unread " : "read ").append("st").append(m.send_state).append(" «")
+                    .append(m.message == null ? "null" : m.message.substring(0, Math.min(40, m.message.length()))).append("»");
+        }
+        return sb.toString();
+    }
+
+    private static ChatActivity chat() {
+        BaseFragment f = LaunchActivity.getLastFragment();
+        return f instanceof ChatActivity ? (ChatActivity) f : null;
+    }
+
+    private static MessageObject shown(String text) {
+        ChatActivity c = chat();
+        if (c == null) {
+            return null;
+        }
+        for (MessageObject o : new ArrayList<>(c.messages)) {
+            if (o != null && o.messageOwner != null && text.equals(o.messageOwner.message)) {
+                return o;
+            }
+        }
+        return null;
+    }
+
+    private static String header() {
+        ChatActivity c = chat();
+        View v = c == null || c.getAvatarContainer() == null ? null : c.getAvatarContainer().getSubtitleTextView();
+        CharSequence s = v instanceof SimpleTextView ? ((SimpleTextView) v).getText() : v instanceof AnimatedTextView ? ((AnimatedTextView) v).getText() : null;
+        return s == null ? "null" : s.toString();
+    }
+
+    private static void open(long dialogId) {
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(dialogId)));
+        await("chat " + dialogId + " opened", 30000, () -> chat() != null && chat().getDialogId() == dialogId && !chat().messages.isEmpty(), () -> LaunchActivity.getLastFragment());
+        sleep(1500);
+    }
+
+    private static void back() {
+        ui(() -> {
+            ChatActivity c = chat();
+            if (c != null) {
+                c.finishFragment();
+            }
+        });
+        sleep(1500);
+    }
+
+    private static void send(long dialogId, String text, MessageObject replyTo, ChatActivity.ReplyQuote quote) {
+        ui(() -> {
+            SendMessagesHelper.SendMessageParams p = SendMessagesHelper.SendMessageParams.of(text, dialogId, replyTo, null, null, true, null, null, null, true, 0, 0, null, false);
+            p.replyQuote = quote;
+            SendMessagesHelper.getInstance(0).sendMessage(p);
+        });
+    }
+
+    private static String notifications() {
+        StringBuilder sb = new StringBuilder();
+        NotificationManager nm = (NotificationManager) ApplicationLoader.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE);
+        for (StatusBarNotification n : nm.getActiveNotifications()) {
+            Notification x = n.getNotification();
+            sb.append("[").append(x.extras.getCharSequence(Notification.EXTRA_TITLE)).append(" | ").append(x.extras.getCharSequence(Notification.EXTRA_TEXT))
+                    .append(" | ").append(x.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)).append("]");
+        }
+        return sb.toString();
+    }
+
+    /** ConnectionsManager: the text that really goes to Telegram. */
+    private static final CopyOnWriteArrayList<String> wires = new CopyOnWriteArrayList<>();
+
+    public static void onWire(TLObject request) {
+        if (on && request instanceof TLRPC.TL_messages_sendMessage) {
+            wires.add(((TLRPC.TL_messages_sendMessage) request).message);
+        }
+    }
+
+    /** A message as it comes from Telegram's servers. */
+    private static TLRPC.Message fromTelegram(long dialogId, long from, int id, String text, int date) {
+        SerializedData out = new SerializedData();
+        message(dialogId, from, id, text, date).serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        TLRPC.Message m = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        m.unread = from != ME;
+        return m;
+    }
+
+    // ---- the walk -------------------------------------------------------------------------------------------------------
+
+    private static boolean started;
+
+    public static void start() {
+        if (on && !started) {
+            started = true;
+            new Thread(() -> {
+                try {
+                    run();
+                } catch (Throwable e) {
+                    Log.e(TAG, "run", e);
+                    check("no exception", false, e);
+                }
+                log("DONE passed " + passed + " failed " + failed);
+            }, "e2e").start();
+        }
+    }
+
+    private static void run() throws Exception {
+        boolean second = prefs().getBoolean("second", false);
+        await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
+        await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);
+        Peer peer = new Peer(PEER);
+        if (second) {
+            afterRestart(peer);
+            return;
+        }
+        SpiderAuto.e2eJoin(PEER, ME, peer.id.bundle);
+        SpiderAuto.e2eJoin(GROUP, ME, peer.id.bundle);
+        for (long d : new long[]{PEER, GROUP}) {
+            peer.post(d, SpiderRelayCodec.TYPE_HELLO, SpiderRelayCodec.FLAG_RELAY_ONLY, null, new byte[]{(byte) SpiderCaps.LEVEL});
+        }
+        SpiderRelay.wake();
+        check("the hello of this phone is in the mailbox", peer.await(PEER, SpiderRelayCodec.TYPE_HELLO, "hello") != null, null);
+        await("the other phone can read the new formats", 40000, () -> {
+            SpiderRelay.wake();
+            sleep(2000);
+            return SpiderCaps.ready(PEER) && SpiderCaps.ready(GROUP);
+        }, null);
+        sleep(8000); // Telegram counts as gone only after a while
+
+        listAndNotifications(peer);
+        privateChat(peer);
+        forwards(peer);
+        telegramTwins(peer);
+        longText(peer);
+        manyInGroup(peer);
+        prefs().edit().putBoolean("second", true).commit();
+        log("RESTART");
+    }
+
+    private static void listAndNotifications(Peer peer) throws Exception {
+        peer.say(PEER, "Привет! Это пришло без Telegram");
+        peer.say(PEER, "Ссылка https://example.com/паук и тег #паук");
+        peer.say(GROUP, "@dima_test глянь сюда, это секрет");
+        SpiderRelay.wake();
+        await("two unread in the private chat", 60000, () -> SpiderRelay.unreadCount(PEER, 0) == 2, () -> SpiderRelay.unreadCount(PEER, 0));
+        await("one unread in the group", 60000, () -> SpiderRelay.unreadCount(GROUP, 0) == 1, () -> SpiderRelay.unreadCount(GROUP, 0));
+        TLRPC.Message link = find(PEER, "Ссылка https://example.com/паук и тег #паук");
+        check("links and hashtags are marked", link != null && link.entities.size() == 2, link == null ? null : link.entities);
+        await("the tag is counted", 20000, () -> {
+            TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(GROUP);
+            return d != null && d.unread_mentions_count == 1 && d.unread_count == 0;
+        }, () -> {
+            TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(GROUP);
+            return d == null ? null : d.unread_mentions_count + " mentions, " + d.unread_count + " unread";
+        });
+        await("the tag rings", 20000, () -> notifications().contains("Отметил"), SpiderE2E::notifications);
+        check("but says nothing of the text", !notifications().contains("секрет"), notifications());
+        check("the private messages do not ring", !notifications().contains("Привет"), notifications());
+        shot("01-list");
+    }
+
+    private static void privateChat(Peer peer) throws Exception {
+        open(PEER);
+        await("the header is as usual", 20000, () -> !header().contains("onnect") && !header().contains("etwork") && !header().equals("null"), SpiderE2E::header);
+        log("header: " + header());
+        await("seen, so nothing is unread", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, () -> SpiderRelay.unreadCount(PEER, 0));
+        SpiderRelayCodec.Item readItem = peer.await(PEER, SpiderRelayCodec.TYPE_READ, "the sender is told that it was read");
+        check("both messages are named in it", readItem != null && readItem.envelope.length == 2 * SpiderRelayCodec.WIRE_ID_BYTES, readItem == null ? null : readItem.envelope.length);
+        shot("02-private");
+
+        // typing, both ways
+        peer.live(PEER, 1);
+        await("«печатает» is shown", 20000, () -> MessagesController.getInstance(0).getPrintingString(PEER, 0, false) != null, SpiderE2E::header);
+        shot("03-typing");
+        ui(() -> MessagesController.getInstance(0).sendTyping(PEER, 0, 0, 0));
+        await("my typing reaches the other phone", 15000, () -> peer.seesLive(PEER).contains(1), () -> peer.seesLive(PEER));
+        await("the person is online", 5000, () -> {
+            TLRPC.User u = MessagesController.getInstance(0).getUser(PEER);
+            return u.status.expires > now();
+        }, null);
+
+        // sending, the second tick
+        send(PEER, "Ответ из приложения без VPN", null, null);
+        SpiderRelayCodec.Item mine = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "my message is in the mailbox");
+        Spidergram.Body body = mine == null ? null : peer.open(PEER, mine);
+        check("and can be read there", body != null && "Ответ из приложения без VPN".equals(body.text), body == null ? null : body.text);
+        String mineId = SpiderRelayCodec.wireId(SpiderCodec.wrapBytes(mine.envelope));
+        await("it is sent, with one tick", 20000, () -> {
+            TLRPC.Message m = find(PEER, "Ответ из приложения без VPN");
+            return m != null && m.send_state == 0 && m.unread && m.id < 0;
+        }, () -> dump(PEER));
+        MessageObject shown = shown("Ответ из приложения без VPN");
+        check("the chat shows it as not read yet", shown != null && shown.isUnread() && shown.isSent(), shown);
+        shot("04-one-tick");
+        peer.post(PEER, SpiderRelayCodec.TYPE_READ, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderRelay.fromHex(mineId));
+        await("the second tick comes with the read mark", 30000, () -> {
+            TLRPC.Message m = find(PEER, "Ответ из приложения без VPN");
+            MessageObject o = shown("Ответ из приложения без VPN");
+            return m != null && !m.unread && o != null && !o.isUnread();
+        }, () -> dump(PEER));
+        check("who has read it is known", SpiderRelay.readersOf(PEER, shown.getId()).containsKey(PEER), SpiderRelay.readersOf(PEER, shown.getId()));
+
+        // an answer with a quote
+        SpiderExtras quoted = new SpiderExtras();
+        quoted.quote = new SpiderExtras.Quote();
+        quoted.quote.text = "без VPN";
+        quoted.quote.offset = "Ответ из приложения ".length();
+        String answer = peer.say(PEER, "Вот это да, цитирую", Spidergram.Ref.wire(SpiderRelay.fromHex(mineId)), quoted, SpiderRelayCodec.FLAG_RELAY_ONLY);
+        await("the answer quotes a piece of my message", 30000, () -> {
+            TLRPC.Message m = find(PEER, "Вот это да, цитирую");
+            return m != null && m.reply_to != null && "без VPN".equals(m.reply_to.quote_text) && m.reply_to.reply_to_msg_id == shown.getId();
+        }, () -> dump(PEER));
+
+        // reactions and edits by the other person
+        ArrayList<SpiderRelayCodec.Reaction> heart = new ArrayList<>();
+        heart.add(new SpiderRelayCodec.Reaction("❤", 0));
+        peer.post(PEER, SpiderRelayCodec.TYPE_REACTION, SpiderRelayCodec.FLAG_RELAY_ONLY, mineId, SpiderRelayCodec.packReactions(heart));
+        await("a reaction to my message is shown", 30000, () -> {
+            MessageObject o = shown("Ответ из приложения без VPN");
+            return o != null && o.messageOwner.reactions != null && o.messageOwner.reactions.results.size() == 1 && o.messageOwner.reactions.results.get(0).count == 1;
+        }, () -> dump(PEER));
+        peer.post(PEER, SpiderRelayCodec.TYPE_EDIT, SpiderRelayCodec.FLAG_RELAY_ONLY, answer, SpiderCodec.unwrapBytes(peer.seal(PEER, "Вот это да, цитирую и правлю", null, null)));
+        await("an edit changes the text", 30000, () -> {
+            MessageObject o = shown("Вот это да, цитирую и правлю");
+            TLRPC.Message m = find(PEER, "Вот это да, цитирую и правлю");
+            return o != null && o.isEdited() && m != null && m.edit_date != 0 && m.reply_to != null && "без VPN".equals(m.reply_to.quote_text);
+        }, () -> dump(PEER));
+        shot("05-quote-edit-reaction");
+
+        // my reaction and my edit
+        MessageObject theirs = shown("Вот это да, цитирую и правлю");
+        check("their message can get a reaction", theirs.canSetReaction() && theirs.isReactionsAvailable(), null);
+        ui(() -> {
+            ReactionsLayoutInBubble.VisibleReaction fire = ReactionsLayoutInBubble.VisibleReaction.fromEmojicon("🔥");
+            theirs.selectReaction(fire, false, false);
+            ArrayList<ReactionsLayoutInBubble.VisibleReaction> list = new ArrayList<>();
+            list.add(fire);
+            SendMessagesHelper.getInstance(0).sendReaction(theirs, list, fire, false, false, chat(), null);
+        });
+        SpiderRelayCodec.Item reaction = peer.await(PEER, SpiderRelayCodec.TYPE_REACTION, "my reaction is in the mailbox");
+        check("with the right emoji, on the right message", reaction != null && answer.equals(SpiderControl.toHex(reaction.replyWire)) && "🔥".equals(SpiderRelayCodec.reactions(reaction.envelope).get(0).emoji), reaction);
+        await("and in the database once", 10000, () -> {
+            TLRPC.Message m = find(PEER, "Вот это да, цитирую и правлю");
+            return m.reactions != null && m.reactions.results.size() == 1 && m.reactions.results.get(0).count == 1 && m.reactions.results.get(0).chosen;
+        }, null);
+        MessageObject own = shown("Ответ из приложения без VPN");
+        check("my message can be edited", own.canEditMessage(null) && !own.canEditMedia(), own.canEditMessage(null) + " " + own.canEditMedia());
+        ui(() -> {
+            own.editingMessage = "Ответ из приложения, исправленный";
+            own.editingMessageEntities = new ArrayList<>();
+            SendMessagesHelper.getInstance(0).editMessage(own, null, null, null, null, null, null, false, false, null);
+        });
+        SpiderRelayCodec.Item edit = peer.await(PEER, SpiderRelayCodec.TYPE_EDIT, "my edit is in the mailbox");
+        check("with the new text", edit != null && mineId.equals(SpiderControl.toHex(edit.replyWire)) && "Ответ из приложения, исправленный".equals(peer.open(PEER, edit).text), null);
+        await("and here", 15000, () -> {
+            MessageObject o = shown("Ответ из приложения, исправленный");
+            TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
+            return o != null && o.isEdited() && !o.isSending() && o.isSent() && m != null && m.send_state == 0 && m.reactions != null;
+        }, () -> dump(PEER));
+
+        // my answer with a quote
+        MessageObject target = shown("Вот это да, цитирую и правлю");
+        ui(() -> {
+            ChatActivity.ReplyQuote q = ChatActivity.ReplyQuote.from(target, 0, 10);
+            SendMessagesHelper.SendMessageParams p = SendMessagesHelper.SendMessageParams.of("Цитата от меня", PEER, target, null, null, true, null, null, null, true, 0, 0, null, false);
+            p.replyQuote = q;
+            SendMessagesHelper.getInstance(0).sendMessage(p);
+        });
+        SpiderRelayCodec.Item myQuote = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "my answer is in the mailbox");
+        Spidergram.Body q = myQuote == null ? null : peer.open(PEER, myQuote);
+        check("it names the message and the quoted piece", q != null && q.ref != null && answer.equals(SpiderControl.toHex(q.ref.wireId)) && q.extras.quote != null && "Вот это да".equals(q.extras.quote.text),
+                q == null ? null : q.ref + " " + (q.extras.quote == null ? null : q.extras.quote.text));
+        shot("06-mine");
+
+        // deleting, both ways
+        String gone = peer.say(PEER, "Это сообщение исчезнет");
+        await("it comes", 30000, () -> shown("Это сообщение исчезнет") != null, null);
+        peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderRelay.fromHex(gone));
+        await("and goes when its author deletes it", 30000, () -> shown("Это сообщение исчезнет") == null && find(PEER, "Это сообщение исчезнет") == null, () -> dump(PEER));
+        MessageObject my = shown("Цитата от меня");
+        ui(() -> {
+            ArrayList<Integer> ids = new ArrayList<>(Collections.singletonList(my.getId()));
+            MessagesController.getInstance(0).deleteMessages(ids, null, null, PEER, 0, true, 0);
+        });
+        SpiderRelayCodec.Item delete = peer.await(PEER, SpiderRelayCodec.TYPE_DELETE, "my deletion is in the mailbox");
+        check("it names the message", delete != null && SpiderControl.toHex(delete.envelope).equals(SpiderRelayCodec.wireId(SpiderCodec.wrapBytes(myQuote.envelope))), null);
+        await("and the message is gone here", 10000, () -> find(PEER, "Цитата от меня") == null, () -> dump(PEER));
+        back();
+    }
+
+    private static void forwards(Peer peer) throws Exception {
+        open(GROUP);
+        await("the tagged message is read", 20000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, null);
+        await("and the mark of the tag is gone", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count == 0, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count);
+        await("its notification is gone", 20000, () -> !notifications().contains("Отметил"), SpiderE2E::notifications);
+        MessageObject secret = shown("@dima_test глянь сюда, это секрет");
+        check("a message of the mailbox can be forwarded", secret != null && secret.canForwardMessage(), secret);
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(secret)), PEER, false, false, true, 0, 0));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the forwarded message is in the other mailbox");
+        Spidergram.Body b = item == null ? null : peer.open(PEER, item);
+        check("with the text and its author", b != null && b.text.contains("секрет") && b.extras.forward != null && b.extras.forward.fromId == PEER, b == null ? null : b.text + " " + b.extras.forward);
+        await("here it is marked as forwarded", 15000, () -> {
+            TLRPC.Message m = find(PEER, "@dima_test глянь сюда, это секрет");
+            return m != null && m.fwd_from != null && m.fwd_from.from_id != null && m.fwd_from.from_id.user_id == PEER && m.send_state == 0;
+        }, () -> dump(PEER));
+
+        // into a chat without encryption: still sealed, for the members of the group
+        wires.clear();
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(secret)), PLAIN, false, false, true, 0, 0));
+        await("Telegram gets ciphertext", 15000, () -> !wires.isEmpty(), null);
+        String wire = wires.isEmpty() ? null : wires.get(0);
+        check("and nothing readable", wire != null && SpiderCodec.looksEncrypted(wire) && !wire.contains("секрет"), wire);
+        if (wire != null) {
+            SpiderKeys.Key k = SpiderKeys.keys(GROUP).get(0);
+            Spidergram.Body f = Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(wire), k.aeadKey, SpiderCodec.CONTEXT_FORWARD, Spidergram.wireChatId(GROUP), ME));
+            check("a member of the group reads it there", f != null && f.text.contains("секрет") && f.extras.forward.fromId == PEER, f);
+            TLRPC.Message got = fromTelegram(PLAIN, PLAIN, 600, wire, now());
+            check("the copy of somebody else is not accepted", SpiderCodec.looksEncrypted(got.message), got.message);
+            TLRPC.Message mine = fromTelegram(PLAIN, ME, 601, wire, now());
+            check("mine is opened when it comes back from Telegram", mine.message != null && mine.message.contains("секрет") && mine.fwd_from != null, mine.message);
+        }
+        back();
+        open(PEER);
+        shot("07-forwarded");
+        back();
+    }
+
+    private static void telegramTwins(Peer peer) throws Exception {
+        // a message that went to Telegram too: first the copy from the mailbox, then Telegram's own
+        String wire = peer.seal(PEER, "Есть и в Telegram, и в ящике", null, null);
+        String id = SpiderRelayCodec.wireId(wire);
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, 0, null, SpiderCodec.unwrapBytes(wire));
+        SpiderRelay.wake();
+        await("the copy is shown while Telegram is away", 60000, () -> {
+            TLRPC.Message m = find(PEER, "Есть и в Telegram, и в ящике");
+            return m != null && m.id < 0;
+        }, () -> dump(PEER));
+        open(PEER);
+        ArrayList<SpiderRelayCodec.Reaction> like = new ArrayList<>();
+        like.add(new SpiderRelayCodec.Reaction("👍", 0));
+        peer.post(PEER, SpiderRelayCodec.TYPE_EDIT, SpiderRelayCodec.FLAG_RELAY_ONLY, id, SpiderCodec.unwrapBytes(peer.seal(PEER, "Исправлено без Telegram", null, null)));
+        peer.post(PEER, SpiderRelayCodec.TYPE_REACTION, SpiderRelayCodec.FLAG_RELAY_ONLY, id, SpiderRelayCodec.packReactions(like));
+        await("an edit made without Telegram changes the copy", 30000, () -> {
+            TLRPC.Message m = find(PEER, "Исправлено без Telegram");
+            return m != null && m.id < 0 && m.reactions != null && m.reactions.results.size() == 1;
+        }, () -> dump(PEER));
+        back();
+        TLRPC.Message tg = fromTelegram(PEER, PEER, 500, wire, now());
+        check("Telegram's copy comes with the change made without it", "Исправлено без Telegram".equals(tg.message) && tg.edit_date != 0 && tg.reactions != null && tg.reactions.results.size() == 1, tg.message);
+        TL_update.TL_updateNewMessage u = new TL_update.TL_updateNewMessage();
+        u.message = tg;
+        u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        u.pts_count = 1;
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        list.add(u);
+        SpiderRelay.apply(0, list);
+        await("it takes the place of the copy from the mailbox", 20000, () -> {
+            int n = 0;
+            int last = 0;
+            for (TLRPC.Message m : all(PEER)) {
+                if ("Исправлено без Telegram".equals(m.message)) {
+                    n++;
+                    last = m.id;
+                }
+            }
+            return n == 1 && last == 500;
+        }, () -> dump(PEER));
+        check("its id is known both ways", id.equals(SpiderRelay.wireOf(PEER, 500)) && SpiderRelay.localIdForWire(PEER, id) == 500, SpiderRelay.wireOf(PEER, 500));
+        // reactions from Telegram keep the one it does not know
+        TLRPC.TL_messageReactions fresh = new TLRPC.TL_messageReactions();
+        SpiderChanges.mergeReactions(PEER, 500, fresh);
+        check("reactions from Telegram get the missing one", fresh.results.size() == 1 && fresh.results.get(0).count == 1, fresh.results.size());
+        SpiderChanges.mergeReactions(PEER, 500, fresh);
+        check("only once", fresh.results.size() == 1 && fresh.results.get(0).count == 1, fresh.results.get(0).count);
+    }
+
+    private static void longText(Peer peer) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        String[] words = {"паук ", "сегодня ", "вечером ", "можно ", "созвониться, ", "если ", "никто ", "не ", "против. ", "Кстати, ", "что ", "там ", "с ", "лабораторной? "};
+        int x = 7;
+        while (sb.length() < 3990) {
+            x = x * 1103515245 + 12345;
+            sb.append(words[(x >>> 16 & 0x7fff) % words.length]);
+        }
+        String text = sb.substring(0, 3990).trim();
+        check("a text of full length is one message", Spidergram.limitText(PEER, 4096, text) == 4096, Spidergram.limitText(PEER, 4096, text));
+        send(PEER, text, null, null);
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the long text is in the mailbox");
+        check("whole", item != null && text.equals(peer.open(PEER, item).text), null);
+        log("long text: " + text.length() + " characters, " + (item == null ? 0 : item.envelope.length) + " bytes sealed");
+    }
+
+    private static void manyInGroup(Peer peer) throws Exception {
+        for (int i = 1; i <= 30; i++) {
+            peer.say(GROUP, "Сообщение номер " + i + ": обычный текст подлиннее, чтобы занять пару строк на экране телефона");
+        }
+        SpiderRelay.wake();
+        await("thirty unread", 90000, () -> {
+            SpiderRelay.wake();
+            sleep(1500);
+            return SpiderRelay.unreadCount(GROUP, 0) == 30;
+        }, () -> SpiderRelay.unreadCount(GROUP, 0));
+        shot("08-list-30");
+        open(GROUP);
+        sleep(1500);
+        int left = SpiderRelay.unreadCount(GROUP, 0);
+        check("the chat opens at the first unread message", left > 5 && left < 30, left);
+        shot("09-divider");
+        ui(() -> chat().scrollToLastMessage(false, false));
+        await("at the end everything is read", 30000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
+        back();
+        peer.say(GROUP, "Останется непрочитанным после перезапуска");
+        SpiderRelay.wake();
+        await("one more unread", 60000, () -> {
+            SpiderRelay.wake();
+            sleep(1500);
+            return SpiderRelay.unreadCount(GROUP, 0) == 1;
+        }, () -> SpiderRelay.unreadCount(GROUP, 0));
+        sleep(4000); // the state is written a little later
+    }
+
+    private static void afterRestart(Peer peer) throws Exception {
+        check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
+        TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
+        check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
+        check("and who has read it", m != null && SpiderRelay.readersOf(PEER, m.id) != null && SpiderRelay.readersOf(PEER, m.id).containsKey(PEER), null);
+        shot("10-restarted");
+        open(PEER);
+        await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
+        shot("11-private-restarted");
+        back();
+        ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
+        await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
+        log("END");
+    }
+}
