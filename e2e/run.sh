@@ -22,7 +22,14 @@ IMAGE=$!
 python3 -m pip install -q --break-system-packages pillow 2>&1 | tail -1
 python3 e2e/libs.py || exit 1
 echo "== gradle $(date +%T)"
-./gradlew.real --no-daemon :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
+TASK=assembleAfatDebug
+if [ -f e2e/MINIFY ]; then
+  # The same optimizer and settings as the release, signed with the debug key.
+  sed -i 's/signingConfig signingConfigs.release/signingConfig signingConfigs.debug/' TMessagesProj_AppStandalone/build.gradle
+  TASK=assembleAfatStandalone
+fi
+echo "== $TASK"
+./gradlew.real --no-daemon :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
 APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
 wait $IMAGE
