@@ -12286,7 +12286,8 @@ public class MessagesController extends BaseController implements NotificationCe
         } else if (mode == ChatActivity.MODE_SAVED) {
             reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastSavedServerQueryTime.get(threadMessageId, 0L)) > 60 * 1000 || isCache);
         } else {
-            reload = resCount == 0 && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic));
+            reload = resCount == 0 && (max_id >= 0 || load_type != LOAD_AROUND_MESSAGE) /* Spidergram: the servers do not know such a message */
+                && (!isInitialLoading || (SystemClock.elapsedRealtime() - lastServerQueryTime.get(dialogId, 0L)) > 60 * 1000 || (isCache && isTopic));
         }
         if (!DialogObject.isEncryptedDialog(dialogId) && isCache && reload) {
             if (mode == ChatActivity.MODE_SCHEDULED) {
@@ -12395,6 +12396,10 @@ public class MessagesController extends BaseController implements NotificationCe
             }
         }
 
+        // Spidergram: messages of the backup channel that belong between those of this page
+        final ArrayList<TLRPC.Message> spiderBeside = isCache || mode != ChatActivity.MODE_DEFAULT || threadMessageId != 0 && !isTopic ? new ArrayList<>()
+                : org.telegram.messenger.spidergram.SpiderHistory.beside(currentAccount, dialogId, threadMessageId, load_type, max_id, count, messagesRes.messages);
+
         if (!needProcess && DialogObject.isEncryptedDialog(dialogId)) {
             AndroidUtilities.runOnUIThread(() -> {
                 getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoadWithoutProcess, classGuid, messagesRes.messages.size(), isCache, isEnd, last_message_id);
@@ -12404,8 +12409,18 @@ public class MessagesController extends BaseController implements NotificationCe
         final ArrayList<MessageObject> objects = new ArrayList<>();
         final ArrayList<Integer> messagesToReload = new ArrayList<>();
         final HashMap<String, ArrayList<MessageObject>> webpagesToReload = new HashMap<>();
+        final int shownCount = count + spiderBeside.size();
+        final ArrayList<TLRPC.Message> shownMessages;
+        if (spiderBeside.isEmpty()) {
+            shownMessages = messagesRes.messages;
+        } else {
+            shownMessages = new ArrayList<>(messagesRes.messages);
+            shownMessages.addAll(spiderBeside);
+            org.telegram.messenger.spidergram.SpiderHistory.sort(shownMessages);
+            size = shownMessages.size();
+        }
         for (int a = 0; a < size; a++) {
-            final TLRPC.Message message = messagesRes.messages.get(a);
+            final TLRPC.Message message = shownMessages.get(a);
             message.dialog_id = dialogId;
             final MessageObject messageObject = new MessageObject(currentAccount, message, usersDict, chatsDict, true, false, mode == ChatActivity.MODE_SAVED);
             messageObject.scheduled = mode == 1;
@@ -12528,11 +12543,11 @@ public class MessagesController extends BaseController implements NotificationCe
                     if (!needProcess) {
                         getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoadWithoutProcess, classGuid, resCount, isCache, isEnd, last_message_id);
                     } else {
-                        getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache, finalFirst_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
+                        getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, shownCount, objects, isCache, finalFirst_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
                     }
                 }, classGuid, loaderLogger);
             } else {
-                getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, count, objects, isCache, first_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
+                getNotificationCenter().postNotificationName(NotificationCenter.messagesDidLoad, dialogId, shownCount, objects, isCache, first_unread_final, last_message_id, unread_count, last_date, load_type, isEnd, classGuid, loadIndex, max_id, mentionsCount, mode);
             }
 
             if (!messagesToReload.isEmpty()) {

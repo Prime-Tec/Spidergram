@@ -17862,16 +17862,6 @@ public class ChatActivity extends BaseFragment implements
             query = true;
         }
 
-        if (query && id < 0 && currentEncryptedChat == null && !MessageObject.isEphemeralMessageId(id)) {
-            // Spidergram: a message of this phone only (backup channel), Telegram cannot load the place
-            // around it. Go to the Telegram message next to it instead.
-            org.telegram.messenger.spidergram.SpiderRelay.findNeighbour(currentAccount, dialog_id, id, near -> {
-                if (near != 0 && getParentActivity() != null && !isFinished) {
-                    scrollToMessageId(near, fromMessageId, false, loadIndex, forceScroll, 0);
-                }
-            });
-            return;
-        }
         if (query) {
             if (isThreadChat() && id == threadMessageId) {
                 scrollToThreadMessage = true;
@@ -21764,6 +21754,10 @@ public class ChatActivity extends BaseFragment implements
             if (postponedScrollIsCanceled) {
                 return;
             }
+            if (postponedScrollMessageId < 0 && currentEncryptedChat == null && messArr.isEmpty()) {
+                startLoadFromMessageId = 0;
+                return; // Spidergram: a message that only this phone had is gone, the chat stays where it is
+            }
             if (postponedScrollMessageId == 0) {
                 clearChatData(true);
             } else {
@@ -21846,6 +21840,8 @@ public class ChatActivity extends BaseFragment implements
             }
         } else if (!chatWasReset && startLoadFromMessageId != 0 && (load_type == 3 || load_type == 4)) {
             last_message_id = (Integer) args[5];
+        } else if (!chatWasReset && load_type == 1 && loadIndex == 0 && isCache && (Integer) args[5] != 0) {
+            last_message_id = (Integer) args[5]; // Spidergram: the end may be a message of the backup channel that has come meanwhile
         } else if (did == 777000 && load_type == 2) {
             int unreadCount = (Integer) args[6];
             unreadCount--;
