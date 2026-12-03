@@ -103,6 +103,11 @@ public class FileUploadOperation {
     private boolean spiderRelay;
     private boolean spiderRelayDecided;
     private boolean spiderRelayStarted;
+    /** Spidergram: the compressed copy of the file, if that saves enough; it is encrypted instead of the file. */
+    private File spiderPacked;
+    private long spiderUnpackedSize;
+    private boolean spiderPackDecided;
+    private boolean spiderPacking;
 
     public interface FileUploadOperationDelegate {
         void didFinishUploadingFile(FileUploadOperation operation, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv);
@@ -241,6 +246,10 @@ public class FileUploadOperation {
         } catch (Exception e) {
             FileLog.e(e);
         }
+        if (spiderPacked != null && state != 1) {
+            spiderPacked.delete();
+            spiderPacked = null;
+        }
         AutoDeleteMediaTask.unlockFile(uploadingFilePath);
     }
 
@@ -320,6 +329,37 @@ public class FileUploadOperation {
         forceSmallFile = true;
     }
 
+    /** Spidergram: tries to compress the file on a thread of its own, then the upload begins. */
+    private void startSpiderPacking() {
+        spiderPacking = true;
+        new Thread(() -> {
+            final File file = new File(uploadingFilePath);
+            final long size = file.length();
+            final File packed = org.telegram.messenger.spidergram.SpiderMedia.pack(file);
+            Utilities.stageQueue.postRunnable(() -> {
+                spiderPacking = false;
+                final boolean use = state == 1 && org.telegram.messenger.spidergram.SpiderMedia.mayPack(uploadingFilePath, true);
+                if (packed != null && !use) {
+                    packed.delete();
+                }
+                if (state != 1) {
+                    return;
+                }
+                spiderPacked = use ? packed : null;
+                spiderUnpackedSize = size;
+                for (int a = 0, count = (slowNetwork ? initialRequestsSlowNetworkCount : initialRequestsCount); a < count; a++) {
+                    startUploadRequest();
+                }
+                startUploadRequests();
+            });
+        }, "spiderPack").start();
+    }
+
+    /** Spidergram: what is encrypted. */
+    private File spiderSource() {
+        return spiderPacked != null ? spiderPacked : new File(uploadingFilePath);
+    }
+
     /**
      * Spidergram: the whole encrypted file goes to the backup channel's storage in chunks, on a
      * thread of its own; Telegram never sees it. The result is an InputFile that only Spidergram
@@ -331,7 +371,7 @@ public class FileUploadOperation {
         }
         spiderRelayStarted = true;
         started = true;
-        final File file = new File(uploadingFilePath);
+        final File file = spiderSource();
         new Thread(() -> {
             final byte[] key = org.telegram.messenger.spidergram.SpiderCrypto.randomBytes(org.telegram.messenger.spidergram.SpiderFile.KEY_BYTES);
             try (org.telegram.messenger.spidergram.SpiderFile.Encryptor enc = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(file, key)) {
@@ -358,7 +398,8 @@ public class FileUploadOperation {
                     result.parts = (int) ((total + org.telegram.messenger.spidergram.SpiderRelay.CHUNK - 1) / org.telegram.messenger.spidergram.SpiderRelay.CHUNK);
                     result.id = currentFileId;
                     result.name = org.telegram.messenger.spidergram.SpiderMedia.CONTAINER_NAME;
-                    org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, key, plain, total, uploadingFilePath, object);
+                    org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, key, plain, total, uploadingFilePath, spiderPacked, spiderUnpackedSize, object);
+                    spiderPacked = null;
                     delegate.didFinishUploadingFile(FileUploadOperation.this, result, null, null, null);
                     cleanup();
                 });
@@ -390,9 +431,18 @@ public class FileUploadOperation {
         if (spider && estimatedSize != 0) {
             return; // Spidergram: still being written (recording, converting); see checkNewDataAvailable
         }
+        if (spider && !spiderPackDecided) {
+            spiderPackDecided = true;
+            if (org.telegram.messenger.spidergram.SpiderMedia.mayPack(uploadingFilePath, false)) {
+                startSpiderPacking();
+            }
+        }
+        if (spiderPacking) {
+            return;
+        }
         if (spider && !spiderRelayDecided && stream == null) {
             spiderRelayDecided = true;
-            spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.uploadViaRelay(currentAccount, new File(uploadingFilePath).length());
+            spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.uploadViaRelay(currentAccount, spiderSource().length());
         }
         if (spiderRelay) {
             startRelayUpload();
@@ -421,7 +471,7 @@ public class FileUploadOperation {
                 }
                 if (spider) {
                     spiderKey = org.telegram.messenger.spidergram.SpiderCrypto.randomBytes(org.telegram.messenger.spidergram.SpiderFile.KEY_BYTES);
-                    spiderStream = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(cacheFile, spiderKey);
+                    spiderStream = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(spiderSource(), spiderKey);
                     totalFileSize = spiderStream.length();
                 } else if (estimatedSize != 0) {
                     totalFileSize = estimatedSize;
@@ -744,7 +794,8 @@ public class FileUploadOperation {
                         if (spider && spiderStream != null) {
                             // Spidergram: nothing about the file is sent in the clear, not even its name.
                             result.name = org.telegram.messenger.spidergram.SpiderMedia.CONTAINER_NAME;
-                            org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, spiderKey, spiderStream.plainLength(), totalFileSize, uploadingFilePath, null);
+                            org.telegram.messenger.spidergram.SpiderMedia.onUploaded(currentFileId, spiderKey, spiderStream.plainLength(), totalFileSize, uploadingFilePath, spiderPacked, spiderUnpackedSize, null);
+                            spiderPacked = null;
                         } else {
                             result.name = uploadingFilePath.substring(uploadingFilePath.lastIndexOf("/") + 1);
                         }

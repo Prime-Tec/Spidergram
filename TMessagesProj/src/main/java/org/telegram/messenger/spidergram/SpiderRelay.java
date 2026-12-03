@@ -3113,11 +3113,11 @@ public final class SpiderRelay {
      */
     static void onSealedMedia(int account, long dialogId, SpiderKeys.Key key, long randomId, long topicId, int replyTo, String wire, SpiderMedia.Sent sent) {
         try {
-            if (randomId == 0 || key == null || wire == null || sent == null || sent.relayObject != null || sent.sourcePath == null
+            final File source = sent == null ? null : sent.source;
+            if (randomId == 0 || key == null || wire == null || source == null || sent.relayObject != null
                     || sent.cipherSize <= 0 || sent.cipherSize > MAX_COPY_FILE || copies.putIfAbsent(randomId, true) != null) {
                 return;
             }
-            final File source = new File(sent.sourcePath);
             if (!source.isFile() || source.length() != sent.plainSize || SpiderAuto.self(dialogId) == null) {
                 return;
             }

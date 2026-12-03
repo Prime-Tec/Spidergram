@@ -17,6 +17,9 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.zip.Deflater;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.InflaterOutputStream;
 
 import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
@@ -47,6 +50,11 @@ import javax.crypto.spec.SecretKeySpec;
  * one (as Signal does), so the server cannot recognize a known file, e.g. a sticker or GIF from
  * its catalogue, by its exact size. The real size travels in the encrypted caption; the padding
  * must be zeros and is cut off after decryption.
+ *
+ * A file that gets at least a tenth smaller without any loss (texts, tables, code, drawings, 3D
+ * models; photos, videos, music and office files are compressed already) is deflated first, and the
+ * deflated copy is what is encrypted. Every file is compressed on its own, as a whole and before the
+ * padding, so nothing an outsider could choose is ever compressed together with something secret.
  */
 public final class SpiderFile {
 
@@ -127,6 +135,106 @@ public final class SpiderFile {
         c.init(mode, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG * 8, nonce(index, last)));
         c.updateAAD(AAD);
         return c;
+    }
+
+    // ---- compression (before encryption) --------------------------------------------------------
+
+    private static final int SAMPLE = 128 * 1024;
+    private static final long MIN_PACK = 1024;
+    private static final long MAX_PACK = 200L * 1024 * 1024;
+    private static final long HARD_PACK = 20L * 1024 * 1024;
+
+    /** Whether deflating a file could save a tenth of it, tried on three pieces. */
+    static boolean compressible(File file) throws IOException {
+        long length = file.length();
+        if (length < MIN_PACK || length > MAX_PACK) {
+            return false;
+        }
+        Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        try (RandomAccessFile in = new RandomAccessFile(file, "r")) {
+            byte[] piece = new byte[(int) Math.min(SAMPLE, length)];
+            byte[] out = new byte[8192];
+            long before = 0;
+            long after = 0;
+            for (int i = 0; i < (length > SAMPLE ? 3 : 1); i++) {
+                in.seek((length - piece.length) * i / 2);
+                in.readFully(piece);
+                deflater.reset();
+                deflater.setInput(piece);
+                deflater.finish();
+                while (!deflater.finished()) {
+                    after += deflater.deflate(out);
+                }
+                before += piece.length;
+            }
+            return after < before / 10 * 9;
+        } finally {
+            deflater.end();
+        }
+    }
+
+    /** Writes a deflated copy of the file; false (and no copy) if it would not save a tenth. */
+    public static boolean pack(File file, File packed) throws IOException {
+        if (!compressible(file)) {
+            return false;
+        }
+        boolean ok = false;
+        long length = file.length();
+        Deflater deflater = new Deflater(length <= HARD_PACK ? Deflater.BEST_COMPRESSION : Deflater.DEFAULT_COMPRESSION);
+        try {
+            long done = 0;
+            try (InputStream in = new FileInputStream(file);
+                 OutputStream out = new DeflaterOutputStream(new BufferedOutputStream(new FileOutputStream(packed), CHUNK), deflater, CHUNK)) {
+                byte[] buf = new byte[CHUNK];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    done += n;
+                }
+            }
+            ok = done == length && file.length() == length && packed.length() < length / 10 * 9;
+            return ok;
+        } finally {
+            deflater.end();
+            if (!ok) {
+                //noinspection ResultOfMethodCallIgnored
+                packed.delete();
+            }
+        }
+    }
+
+    /** Never writes more than the sender said the file has. */
+    private static final class Limited extends OutputStream {
+        private final OutputStream out;
+        private long left;
+
+        Limited(OutputStream out, long left) {
+            this.out = out;
+            this.left = left;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[]{(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            if ((left -= len) < 0) {
+                throw new IOException("larger than announced");
+            }
+            out.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            out.close();
+        }
     }
 
     // ---- encryption (upload) --------------------------------------------------------------------
@@ -266,6 +374,11 @@ public final class SpiderFile {
      * thrown, so a partial or forged file never ends up where the app would show it.
      */
     public static void decrypt(File in, File out, byte[] key, long length) throws IOException, AuthenticationException {
+        decrypt(in, out, key, length, -1);
+    }
+
+    /** The same for a file that was deflated before encryption and is {@code unpacked} bytes long (-1: it was not). */
+    public static void decrypt(File in, File out, byte[] key, long length, long unpacked) throws IOException, AuthenticationException {
         boolean ok = false;
         try {
             long cipherLen = in.length();
@@ -273,10 +386,11 @@ public final class SpiderFile {
                 throw new AuthenticationException("wrong size");
             }
             try (InputStream input = new FileInputStream(in);
-                 OutputStream output = new BufferedOutputStream(new FileOutputStream(out), 256 * 1024)) {
+                 OutputStream file = new BufferedOutputStream(new FileOutputStream(out), 256 * 1024);
+                 OutputStream output = unpacked < 0 ? file : new InflaterOutputStream(new Limited(file, unpacked))) {
                 decrypt(input, cipherLen, output, key, length);
             }
-            if (out.length() != length) {
+            if (out.length() != (unpacked < 0 ? length : unpacked)) {
                 throw new IOException("short write");
             }
             ok = true;

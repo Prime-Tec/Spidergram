@@ -437,6 +437,15 @@ public class ConnectionsManager extends BaseController {
                 });
                 return;
             }
+            if (org.telegram.messenger.spidergram.SpiderSearch.answer(currentAccount, object, (response, error) -> {
+                if (onComplete != null) {
+                    onComplete.run(response, error);
+                } else if (onCompleteTimestamp != null) {
+                    onCompleteTimestamp.run(response, error, 0);
+                }
+            })) {
+                return; // Spidergram: a search among messages that the servers cannot read
+            }
             final Runnable spiderRestore;
             try {
                 spiderRestore = org.telegram.messenger.spidergram.Spidergram.beforeWire(object, currentAccount);
