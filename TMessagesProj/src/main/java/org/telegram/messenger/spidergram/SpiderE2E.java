@@ -767,8 +767,10 @@ public final class SpiderE2E {
         SpiderRelay.wake();
         await("two unread in the private chat", 60000, () -> SpiderRelay.unreadCount(PEER, 0) == 2, () -> SpiderRelay.unreadCount(PEER, 0));
         await("one unread in the group", 60000, () -> SpiderRelay.unreadCount(GROUP, 0) == 1, () -> SpiderRelay.unreadCount(GROUP, 0));
-        TLRPC.Message link = find(PEER, "Ссылка https://example.com/паук и тег #паук");
-        check("links and hashtags are marked", link != null && link.entities.size() == 2, link == null ? null : link.entities);
+        await("links and hashtags are marked", 10000, () -> {
+            TLRPC.Message link = find(PEER, "Ссылка https://example.com/паук и тег #паук");
+            return link != null && link.entities.size() == 2;
+        }, () -> dump(PEER)); // counted first, stored a moment later
         await("the tag is counted", 20000, () -> {
             TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(GROUP);
             return d != null && d.unread_mentions_count == 1 && d.unread_count == 0;
