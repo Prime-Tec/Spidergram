@@ -48,6 +48,7 @@ import android.widget.TextView;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MediaController;
 import org.telegram.messenger.R;
+import org.telegram.messenger.SharedConfig;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.Cells.AudioPlayerCell;
 import org.telegram.ui.Components.AudioPlayerAlert;
@@ -1905,40 +1906,61 @@ public final class SpiderE2E {
         return sb.toString();
     }
 
-    /** One track in a chat's list that goes round, as in a filtered list. */
+    private static void play(MessageObject o) {
+        ui(() -> {
+            o.audioProgress = 0;
+            o.audioProgressSec = 0;
+            MediaController.getInstance().setPlaylist(new ArrayList<>(Collections.singletonList(o)), o, 0, false, null);
+        });
+    }
+
+    /** The finished track starts from the beginning, and really plays: the position moves on from there. */
+    private static void again(int id, String name) {
+        await(name, 15000, () -> sounds(id) && playing().audioProgressSec <= 1, SpiderE2E::player);
+        await("and really plays", 10000, () -> sounds(id) && playing().audioProgressSec >= 3 && playing().audioProgressSec <= 4, SpiderE2E::player);
+    }
+
+    /** One track in a list of its own, as in a filtered list of a chat. */
     private static void oneTrack(MessageObject a) {
-        ArrayList<MessageObject> one = new ArrayList<>(Collections.singletonList(a));
-        ui(() -> MediaController.getInstance().setPlaylist(one, a, 0, false, null));
+        play(a);
         await("a track plays", 20000, () -> sounds(a.getId()) && playing().audioProgressSec >= 2, SpiderE2E::player);
         ui(() -> MediaController.getInstance().playNextMessage());
-        await("«next» in a list of one track starts it again", 2000, () -> sounds(a.getId()) && playing().audioProgress < 0.2f, SpiderE2E::player);
-        await("and it plays", 10000, () -> sounds(a.getId()) && playing().audioProgressSec >= 2, SpiderE2E::player);
-        ui(() -> MediaController.getInstance().playPreviousMessage());
-        await("«previous» too", 2000, () -> sounds(a.getId()) && playing().audioProgress < 0.2f, SpiderE2E::player);
-        sleep(9000);
-        check("a looping list of one track goes round when it ends", sounds(a.getId()), player());
+        sleep(1000);
+        check("«next» in a list of one track leaves it playing", sounds(a.getId()), player());
+        await("without «repeat» it stops at its end", 15000, () -> playing() != null && MediaController.getInstance().isMessagePaused(), SpiderE2E::player);
         stopMusic();
+        ui(() -> SharedConfig.setRepeatMode(1));
+        play(a);
+        await("with «repeat» it plays", 20000, () -> sounds(a.getId()) && playing().audioProgressSec >= 4, SpiderE2E::player);
+        again(a.getId(), "and at its end starts again");
+        stopMusic();
+        ui(() -> SharedConfig.setRepeatMode(0));
     }
 
     private static void music(Peer peer) throws Exception {
-        MessageObject a = song(PLAIN, 901, "Первая", 6, false);
-        MessageObject b = song(PLAIN, 902, "Вторая", 6, false);
-        MessageObject c = song(PLAIN, 903, "Запретная", 6, true);
+        MessageObject a = song(PLAIN, 901, "Первая", 60, false);
+        MessageObject b = song(PLAIN, 902, "Вторая", 60, false);
+        MessageObject c = song(PLAIN, 903, "Запретная", 60, true);
+        MessageObject third = song(PLAIN, 904, "Третья", 60, false);
+        MessageObject brief = song(PLAIN, 905, "Короткая", 5, false);
+        MessageObject loop = song(PLAIN, 906, "Кольцо", 6, false);
         sleep(1500);
-        oneTrack(a);
+        oneTrack(loop);
 
-        SpiderMusic.Track ta = SpiderMusic.capture(a), tb = SpiderMusic.capture(b), tc = SpiderMusic.capture(c);
-        check("tracks can be saved", ta != null && tb != null && tc != null, a.isMusic() + " " + a.getDialogId());
+        SpiderMusic.Track ta = SpiderMusic.capture(a), tb = SpiderMusic.capture(b), tc = SpiderMusic.capture(c), td = SpiderMusic.capture(third);
+        check("tracks can be saved", ta != null && tb != null && tc != null && td != null, a.isMusic() + " " + a.getDialogId());
         ui(() -> SpiderMusic.edit(0, lists -> {
             SpiderMusic.Playlist p = new SpiderMusic.Playlist(LIST);
             p.tracks.add(ta);
             p.tracks.add(tc);
+            p.tracks.add(td);
             return lists.add(p);
         }));
 
         // the list on its screen, while the catalogue adds a track behind its back
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(SpiderPlaylistsActivity.create(0, null)));
         await("the playlists are listed", 10000, () -> rowsOfScreen() == 1 && screenTexts().contains(LIST), SpiderE2E::screenTexts);
+        sleep(2000); // a click during the transition opens nothing
         ui(() -> listOfScreen().clickItem(null, 0));
         sleep(1500);
         await("the list shows its tracks", 20000, () -> screenTexts().contains("Первая") && screenTexts().contains("Запретная"), SpiderE2E::screenTexts);
@@ -1951,8 +1973,8 @@ public final class SpiderE2E {
         sleep(1000);
         ui(() -> ((AlertDialog) screen().getVisibleDialog()).getButton(DialogInterface.BUTTON_POSITIVE).performClick());
         sleep(1500);
-        check("removing a track keeps the one added meanwhile", stored(LIST).tracks.equals(java.util.Arrays.asList(tb, tc)), storedTracks(LIST));
-        await("and the screen shows what is stored", 20000, () -> rowsOfScreen() == 4 && screenTexts().contains("Вторая") && !screenTexts().contains("Первая"), SpiderE2E::screenTexts);
+        check("removing a track keeps the one added meanwhile", stored(LIST).tracks.equals(java.util.Arrays.asList(tb, tc, td)), storedTracks(LIST));
+        await("and the screen shows what is stored", 20000, () -> rowsOfScreen() == 5 && screenTexts().contains("Вторая") && !screenTexts().contains("Первая"), SpiderE2E::screenTexts);
         shot("30-playlist");
 
         // playing the list
@@ -1971,13 +1993,15 @@ public final class SpiderE2E {
         menu = rowMenu(902, null);
         check("while a protected track plays, the others keep their menu", menu.contains(LocaleController.getString(R.string.Forward)), menu);
         ui(() -> MediaController.getInstance().playNextMessage());
-        await("and round to the first", 10000, () -> sounds(902) && playing().audioProgressSec >= 2, SpiderE2E::player);
+        await("then the third", 10000, () -> sounds(904) && playing().audioProgressSec >= 1, SpiderE2E::player);
+        ui(() -> MediaController.getInstance().playNextMessage());
+        await("and round to the first", 10000, () -> sounds(902) && playing().audioProgressSec >= 1, SpiderE2E::player);
         ui(() -> {
             SpiderMusic.setMuted(c, true);
             MediaController.getInstance().spiderMusicPreferencesChanged();
             MediaController.getInstance().playNextMessage();
         });
-        await("a skipped track is passed over", 2000, () -> sounds(902) && playing().audioProgress < 0.2f, SpiderE2E::player);
+        await("a skipped track is passed over", 10000, () -> sounds(904) && playing().audioProgressSec >= 1, SpiderE2E::player);
         ui(() -> {
             SpiderMusic.setMuted(c, false);
             MediaController.getInstance().spiderMusicPreferencesChanged();
@@ -1989,16 +2013,28 @@ public final class SpiderE2E {
         stopMusic();
         closeScreens();
 
-        MessageObject d = song(PLAIN, 904, "Короткая", 4, false);
-        sleep(1000);
-        ui(() -> MediaController.getInstance().setSpiderPersonalPlaylist(new ArrayList<>(Collections.singletonList(d)), d));
-        await("a short list plays", 20000, () -> sounds(904) && playing().audioProgressSec >= 1, SpiderE2E::player);
+        ui(() -> MediaController.getInstance().setSpiderPersonalPlaylist(new ArrayList<>(Collections.singletonList(brief)), brief));
+        await("a short list plays", 20000, () -> sounds(905) && playing().audioProgressSec >= 1, SpiderE2E::player);
         await("and stops at its end", 15000, () -> playing() == null || MediaController.getInstance().isMessagePaused(), SpiderE2E::player);
         stopMusic();
+        ui(() -> {
+            SharedConfig.setRepeatMode(1);
+            SpiderMusic.setMuted(c, true);
+            loop.audioProgress = 0;
+            loop.audioProgressSec = 0;
+            MediaController.getInstance().setSpiderPersonalPlaylist(new ArrayList<>(java.util.Arrays.asList(loop, c)), loop);
+        });
+        await("a track whose only neighbour is skipped plays", 20000, () -> sounds(906) && playing().audioProgressSec >= 4, SpiderE2E::player);
+        again(906, "and with «repeat» starts again");
+        stopMusic();
+        ui(() -> {
+            SharedConfig.setRepeatMode(0);
+            SpiderMusic.setMuted(c, false);
+        });
 
         // what Telegram is told about listening
         listens.clear();
-        ui(() -> MediaController.getInstance().setPlaylist(new ArrayList<>(Collections.singletonList(a)), a, 0, false, null));
+        play(a);
         await("an ordinary track plays", 20000, () -> sounds(901) && playing().audioProgressSec >= 4, SpiderE2E::player);
         pauseAndStop();
         await("listening to it is reported, as Telegram does", 10000, () -> listens.contains(90901L), listens::toString);
@@ -2082,6 +2118,7 @@ public final class SpiderE2E {
         check("and the player knows the channel is protected", MessagesController.getInstance(0).isPeerNoForwards(-CLOSED_ID), MessagesController.getInstance(0).getChat(CLOSED_ID));
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(SpiderPlaylistsActivity.create(0, null)));
         await("both playlists are listed", 10000, () -> rowsOfScreen() == 2, SpiderE2E::screenTexts);
+        sleep(2000);
         ui(() -> listOfScreen().clickItem(null, 1));
         sleep(1500);
         await("the old entry learns what kind of chat it is in", 20000, () -> !stored(OLD_LIST).tracks.get(0).lacksPeerMetadata(), () -> storedTracks(OLD_LIST));
@@ -2116,13 +2153,13 @@ public final class SpiderE2E {
 
     private static void musicAfterRestart() throws Exception {
         SpiderMusic.Playlist p = stored(LIST);
-        check("playlists survive a restart", p != null && p.tracks.size() == 3 && p.tracks.get(2).isRelay(), storedTracks(LIST));
-        if (p == null || p.tracks.size() != 3) {
+        check("playlists survive a restart", p != null && p.tracks.size() == 4 && p.tracks.get(3).isRelay(), storedTracks(LIST));
+        if (p == null || p.tracks.size() != 4) {
             return;
         }
-        SpiderMusic.Track relay = p.tracks.get(2);
+        SpiderMusic.Track relay = p.tracks.get(3);
         SpiderPlaylistResolver.Result[] r = resolve(p.tracks.toArray(new SpiderMusic.Track[0]));
-        check("and their tracks are found", states(r).equals(" READY READY READY"), states(r));
+        check("and their tracks are found", states(r).equals(" READY READY READY READY"), states(r));
         int local = relay.messageIdForAccount(0);
         for (String table : new String[]{"messages_v2", "media_v4"}) {
             sql("DELETE FROM " + table + " WHERE uid = " + PEER + " AND mid = " + local);
