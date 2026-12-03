@@ -8264,6 +8264,97 @@ public class MessagesStorage extends BaseController {
         return ref.get();
     }
 
+    public static final class SpiderPlaylistCache {
+        public final int[] ids;
+        public final TLRPC.Message[] messages;
+        public final HashMap<Long, TLRPC.Chat> chats = new HashMap<>();
+
+        SpiderPlaylistCache(int count) {
+            ids = new int[count];
+            messages = new TLRPC.Message[count];
+        }
+    }
+
+    /** At most one SQL query per table and one peer lookup for a page of playlist references. */
+    public void loadSpiderPlaylistCache(ArrayList<org.telegram.messenger.spidergram.SpiderMusic.Track> refs,
+            Utilities.Callback<SpiderPlaylistCache> callback) {
+        final long self = getUserConfig().getClientUserId();
+        storageQueue.postRunnable(() -> {
+            SpiderPlaylistCache result = new SpiderPlaylistCache(refs.size());
+            HashMap<Long, HashMap<Integer, ArrayList<Integer>>> indexes = new HashMap<>();
+            for (int i = 0; i < refs.size(); i++) {
+                org.telegram.messenger.spidergram.SpiderMusic.Track ref = refs.get(i);
+                int localId = ref.messageIdForAccount(currentAccount);
+                result.ids[i] = localId;
+                if (localId != 0) indexes.computeIfAbsent(ref.dialogId, k -> new HashMap<>())
+                    .computeIfAbsent(localId, k -> new ArrayList<>()).add(i);
+            }
+            if (!indexes.isEmpty()) {
+                StringBuilder condition = new StringBuilder();
+                StringBuilder chatIds = new StringBuilder();
+                for (java.util.Map.Entry<Long, HashMap<Integer, ArrayList<Integer>>> entry : indexes.entrySet()) {
+                    if (condition.length() > 0) condition.append(" OR ");
+                    long dialog = entry.getKey();
+                    condition.append("(uid = ").append(dialog).append(" AND mid IN (");
+                    boolean first = true;
+                    for (int id : entry.getValue().keySet()) {
+                        if (!first) condition.append(',');
+                        condition.append(id);
+                        first = false;
+                    }
+                    condition.append("))");
+                    if (DialogObject.isChatDialog(dialog)) {
+                        if (chatIds.length() > 0) chatIds.append(',');
+                        chatIds.append(-dialog);
+                    }
+                }
+                for (String table : new String[]{"messages_v2", "messages_topics", "media_v4", "media_topics"}) {
+                    SQLiteCursor cursor = null;
+                    try {
+                        boolean media = table.startsWith("media");
+                        cursor = database.queryFinalized("SELECT uid, mid, data FROM " + table +
+                            " WHERE (" + condition + ")" + (media ? " AND type = " + MediaDataController.MEDIA_MUSIC : ""));
+                        while (cursor.next()) {
+                            long dialog = cursor.longValue(0);
+                            int id = cursor.intValue(1);
+                            ArrayList<Integer> positions = indexes.get(dialog).get(id);
+                            if (result.messages[positions.get(0)] != null) continue;
+                            NativeByteBuffer data = cursor.byteBufferValue(2);
+                            if (data == null) continue;
+                            try {
+                                TLRPC.Message message = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                                if (message != null) {
+                                    message.readAttachPath(data, self);
+                                    message.id = id;
+                                    message.dialog_id = dialog;
+                                    for (int pos : positions) result.messages[pos] = message;
+                                }
+                            } finally {
+                                data.reuse();
+                            }
+                        }
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    } finally {
+                        if (cursor != null) cursor.dispose();
+                    }
+                }
+                if (chatIds.length() > 0) {
+                    try {
+                        ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+                        getChatsInternal(chatIds.toString(), chats);
+                        for (TLRPC.Chat chat : chats) result.chats.put(chat.id, chat);
+                    } catch (Exception e) {
+                        FileLog.e(e);
+                    }
+                }
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                if (self != 0 && self == getUserConfig().getClientUserId()) callback.run(result);
+            });
+        });
+    }
+
     private TLRPC.Message getMessageInternal(long dialogId, long msgId) {
         SQLiteCursor cursor = null;
         TLRPC.Message result = null;
