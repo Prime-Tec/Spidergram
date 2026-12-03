@@ -2526,7 +2526,7 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
             if (searchWas) {
                 messageObject = searchResult.get(position);
                 needDivider = position + 1 < searchResult.size();
-            } else if (savedMusicList != null ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed) {
+            } else if ((savedMusicList != null || MediaController.getInstance().isSpiderPersonalPlaylist()) ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed) {
                 messageObject = playlist.get(position);
                 needDivider = position + 1 < playlist.size();
             } else {
@@ -2838,6 +2838,12 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
         }
 
         final ItemOptions o = ItemOptions.makeOptions(container, resourcesProvider, v, true);
+        o.add(R.drawable.msg_add, getString(R.string.SpiderPlaylists), () -> {
+            o.dismiss();
+            dismiss();
+            SpiderMusicUi.open(parentActivity, messageObject.currentAccount, null);
+        });
+        SpiderMusicUi.addTrackOptions(o, parentActivity, messageObject, this::dismiss);
         ItemOptions o2 = buildSaveOptions(o, messageObject);
         if (!isMyList()) {
             o.addIf(!noforwards, R.drawable.msg_stories_save, getString(R.string.AudioSaveTo), () -> o.openSwipeback(o2));
@@ -2913,6 +2919,7 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
 
     private void showOptions(AudioPlayerCell cell, MessageObject messageObject) {
         final ItemOptions o = ItemOptions.makeOptions(container, resourcesProvider, cell, true);
+        SpiderMusicUi.addTrackOptions(o, parentActivity, messageObject, this::dismiss);
 
         if (isMyList()) {
             o.addIf(!noforwards, R.drawable.msg_forward, getString(R.string.Forward), () -> {

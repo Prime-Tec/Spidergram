@@ -607,6 +607,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public boolean canDownloadMedia(MessageObject messageObject) {
+        if (org.telegram.messenger.spidergram.SpiderMusic.isMuted(messageObject)) return false;
         if (messageObject.type == MessageObject.TYPE_STORY) {
             if (!SharedConfig.isAutoplayVideo()) return false;
             TLRPC.TL_messageMediaStory mediaStory = (TLRPC.TL_messageMediaStory) MessageObject.getMedia(messageObject);
@@ -650,6 +651,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMediaType(MessageObject messageObject) {
+        if (org.telegram.messenger.spidergram.SpiderMusic.isMuted(messageObject)) return 0;
         if (messageObject.type == MessageObject.TYPE_STORY) {
             if (!SharedConfig.isAutoplayVideo()) return 0;
             TLRPC.TL_messageMediaStory mediaStory = (TLRPC.TL_messageMediaStory) MessageObject.getMedia(messageObject);
@@ -668,6 +670,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMediaType(MessageObject messageObject, long overrideSize) {
+        if (org.telegram.messenger.spidergram.SpiderMusic.isMuted(messageObject)) return 0;
         if (messageObject.type == MessageObject.TYPE_STORY) {
             if (!SharedConfig.isAutoplayVideo()) return 0;
             TLRPC.TL_messageMediaStory mediaStory = (TLRPC.TL_messageMediaStory) MessageObject.getMedia(messageObject);
@@ -859,6 +862,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMedia(TLRPC.Message message) {
+        if (message != null && org.telegram.messenger.spidergram.SpiderMusic.isMuted(currentAccount, MessageObject.getDialogId(message), MessageObject.getDocument(message))) return 0;
         if (message == null || message.media instanceof TLRPC.TL_messageMediaStory) {
             return canPreloadStories() ? 2 : 0;
         }
@@ -940,6 +944,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMedia(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (message != null && media != null && org.telegram.messenger.spidergram.SpiderMusic.isMuted(currentAccount, MessageObject.getDialogId(message), media.document)) return 0;
         if (message == null || media instanceof TLRPC.TL_messageMediaStory) {
             return canPreloadStories() ? 2 : 0;
         }
@@ -1156,6 +1161,19 @@ public class DownloadController extends BaseController implements NotificationCe
                 path = FileLoader.getAttachFileName(photoSize);
             } else {
                 path = null;
+            }
+            // An item can already be in the persisted auto-download queue when the user mutes it.
+            if (downloadObject.object instanceof TLRPC.Document && downloadObject.parent instanceof String) {
+                String[] source = ((String) downloadObject.parent).split("_");
+                if (source.length >= 4 && "sent".equals(source[0])) {
+                    try {
+                        long dialog = Long.parseLong(source[3]);
+                        if (org.telegram.messenger.spidergram.SpiderMusic.isMuted(currentAccount, dialog, (TLRPC.Document) downloadObject.object)) {
+                            getMessagesStorage().removeFromDownloadQueue(downloadObject.id, downloadObject.type, false);
+                            continue;
+                        }
+                    } catch (NumberFormatException ignored) {}
+                }
             }
             if (path == null || downloadQueueKeys.containsKey(path)) {
                 continue;
