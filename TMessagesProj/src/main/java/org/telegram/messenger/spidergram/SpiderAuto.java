@@ -221,6 +221,45 @@ public final class SpiderAuto {
         }
     }
 
+    /** Everybody who may have written an encrypted message of this chat: the owners of the devices seen there and this person. */
+    static Set<Long> people(long dialogId) {
+        ensureLoaded();
+        LinkedHashSet<Long> out = new LinkedHashSet<>();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st != null) {
+                out.add(st.uid);
+                for (String k : st.members) {
+                    out.add(SpiderTrust.userOf(k));
+                }
+            }
+        }
+        if (dialogId > 0) {
+            out.add(dialogId);
+        }
+        return out;
+    }
+
+    /**
+     * The approved devices of this chat except this one ("uid:device"), of people who are still in
+     * it; null if this device does not take part in the key exchange here.
+     */
+    static List<String> trustedOthers(long dialogId) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            SpiderControl.Identity me = st == null ? null : identities.get(st.uid);
+            if (me == null) {
+                return null;
+            }
+            List<String> out = new ArrayList<>();
+            for (SpiderControl.Bundle b : otherDevices(st, me)) {
+                out.add(b.key());
+            }
+            return out;
+        }
+    }
+
     /** The pinned public keys of a device seen in some chat, or null if it was never seen. */
     static SpiderControl.Bundle pinned(long userId, long deviceId) {
         ensureLoaded();

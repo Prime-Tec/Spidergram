@@ -251,8 +251,16 @@ public final class SpidergramUi {
         }
     }
 
-    /** The backup channel delivered something we sent: redraw the ticks of the open chat. */
-    static void redrawOpenChat() {
+    /** The backup channel came up or went down: while Telegram is not connected, the header of the chat depends on it. */
+    static void onRelayHealth() {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (UserConfig.getInstance(a).isClientActivated()) {
+                NotificationCenter.getInstance(a).postNotificationName(NotificationCenter.didUpdateConnectionState);
+            }
+        }
+    }
+
+    private static void redrawOpenChat() {
         ChatActivity fragment = current.get();
         org.telegram.ui.Components.RecyclerListView list = fragment == null ? null : fragment.getChatListView();
         if (list == null) {
@@ -263,14 +271,14 @@ public final class SpidergramUi {
         }
     }
 
-    /** These messages of ours were fetched by someone's phone: their second tick, if their chat is open. */
-    static void showDelivered(long dialogId, List<Integer> ids) {
+    /** These messages have been read (ours by somebody: the second tick), shown if their chat is open. */
+    static void showRead(long dialogId, List<Integer> ids) {
         ChatActivity fragment = current.get();
         if (fragment == null || fragment.getDialogId() != dialogId) {
             return;
         }
         for (MessageObject o : fragment.messages) {
-            if (o != null && o.messageOwner != null && o.isOut() && ids.contains(o.getId())) {
+            if (o != null && o.messageOwner != null && ids.contains(o.getId())) {
                 o.setIsRead();
             }
         }
@@ -606,6 +614,8 @@ public final class SpidergramUi {
             if (enterView != null) {
                 enterView.updateFieldHint(false);
             }
+            chat.updateSpiderBadge();
+            NotificationCenter.getInstance(chat.getCurrentAccount()).postNotificationName(NotificationCenter.dialogsNeedReload); // the lock in the chat list
             SpiderEncryptionActivity.onStateChanged(chat.getDialogId());
         }
         if (fragment instanceof SpiderEncryptionActivity) {

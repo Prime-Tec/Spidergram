@@ -2288,7 +2288,7 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                     int topicId = iterator.next();
                     TLRPC.TL_forumTopic topic = topicsController.findTopic(chatId, topicId);
                     if (topic != null) {
-                        if (topic.unread_count != 0) {
+                        if (topic.unread_count != 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(-chatId, topic.id) != 0) {
                             unreadCount++;
                         } else {
                             readCount++;

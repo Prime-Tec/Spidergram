@@ -21,9 +21,15 @@ import java.util.zip.Inflater;
  * bytes     = header || AES-256-GCM-SIV(aeadKey, nonce, plaintext, aad)
  * header    = version(1) || keyId(4) || nonce(12)
  * aad       = "spidergram/1" || header || context(1) || chatId(8) || senderId(8)
- * plaintext = flags(1) || body                               flags bit 0: body is raw-deflated,
- *                                                             bit 1: body describes an attachment
+ * plaintext = flags(1) || body || 0x00*                      flags bit 0: body is raw-deflated,
+ *                                                             bit 1: body describes an attachment,
+ *                                                             bit 2: body is packed by SpiderPack
  * </pre>
+ *
+ * The zeros at the end round the length up to one of a few sizes ({@link #paddedSize}): together with
+ * the compression before encryption, the length of a message says as little as possible about its
+ * text. Every reader stops at the end of the body (a deflate stream, a TL object or a packed text
+ * knows where it ends), so builds that do not pad read padded messages and the other way round.
  *
  * cjk14 maps every 14 bits to one character U+4E00..U+8DFF (CJK Unified Ideographs). These are
  * single UTF-16 units that no Unicode normalization touches, so a 4096-unit Telegram message
@@ -41,6 +47,11 @@ public final class SpiderCodec {
     public static final byte CONTEXT_DRAFT = 2;
     /** Local record of a file key, kept with a downloaded attachment (see SpiderMedia). */
     public static final byte CONTEXT_FILE = 3;
+    /**
+     * A message forwarded into a chat without encryption: sealed with the key of the chat it came
+     * from, so the members of that chat (and nobody else) can read it there (see SpiderForward).
+     */
+    public static final byte CONTEXT_FORWARD = 4;
 
     static final int HEADER_BYTES = 1 + 4 + SpiderCrypto.NONCE_BYTES;
     private static final byte[] AAD_LABEL = "spidergram/1".getBytes(StandardCharsets.US_ASCII);
@@ -50,6 +61,7 @@ public final class SpiderCodec {
     static final int MAX_BODY_BYTES = 256 * 1024;
     private static final int FLAG_DEFLATE = 1;
     private static final int FLAG_MEDIA = 2;
+    private static final int FLAG_PACKED = 4;
 
     private SpiderCodec() {
     }
@@ -131,28 +143,62 @@ public final class SpiderCodec {
 
     /** With media = true the body is an attachment descriptor; older builds refuse those instead of misreading them. */
     public static String seal(byte[] aeadKey, int keyId, byte context, long chatId, long senderId, byte[] body, boolean media) {
-        if (body.length > MAX_BODY_BYTES) {
-            throw new IllegalArgumentException("body too large");
-        }
-        byte[] packed = deflate(body);
-        int flags = media ? FLAG_MEDIA : 0;
-        byte[] payload = body;
-        if (packed != null && packed.length < body.length) {
-            flags |= FLAG_DEFLATE;
-            payload = packed;
-        }
-        byte[] plaintext = new byte[1 + payload.length];
-        plaintext[0] = (byte) flags;
-        System.arraycopy(payload, 0, plaintext, 1, payload.length);
+        return seal(aeadKey, keyId, context, chatId, senderId, body, media, false);
+    }
 
+    /** With pack = true the stronger compression of {@link SpiderPack} may be used (builds before spider.25 cannot read it). */
+    static String seal(byte[] aeadKey, int keyId, byte context, long chatId, long senderId, byte[] body, boolean media, boolean pack) {
         byte[] nonce = SpiderCrypto.randomBytes(SpiderCrypto.NONCE_BYTES);
         byte[] header = ByteBuffer.allocate(HEADER_BYTES).put(VERSION).putInt(keyId).put(nonce).array();
-        byte[] sealed = SpiderCrypto.aeadSeal(aeadKey, nonce, plaintext, aad(header, context, chatId, senderId));
+        byte[] sealed = SpiderCrypto.aeadSeal(aeadKey, nonce, plaintext(body, context, media, pack), aad(header, context, chatId, senderId));
 
         byte[] out = new byte[header.length + sealed.length];
         System.arraycopy(header, 0, out, 0, header.length);
         System.arraycopy(sealed, 0, out, header.length, sealed.length);
         return wrapBytes(out);
+    }
+
+    /** Characters of the wire text a body turns into, without encrypting it. */
+    static int wireLength(byte[] body, boolean media, boolean pack) {
+        int bytes = HEADER_BYTES + plaintext(body, CONTEXT_MESSAGE, media, pack).length + SpiderCrypto.TAG_BYTES + 1;
+        return MARKER.length() + (bytes * 8 + BITS_PER_CHAR - 1) / BITS_PER_CHAR;
+    }
+
+    private static byte[] plaintext(byte[] body, byte context, boolean media, boolean pack) {
+        if (body.length > MAX_BODY_BYTES) {
+            throw new IllegalArgumentException("body too large");
+        }
+        int flags = media ? FLAG_MEDIA : 0;
+        byte[] payload = body;
+        byte[] packed = deflate(body);
+        if (packed != null && packed.length < payload.length) {
+            flags |= FLAG_DEFLATE;
+            payload = packed;
+        }
+        if (pack) {
+            packed = SpiderPack.pack(body);
+            if (packed != null && packed.length < payload.length) {
+                flags = flags & ~FLAG_DEFLATE | FLAG_PACKED;
+                payload = packed;
+            }
+        }
+        // The local record of a file key has a fixed size and is never sent: nothing to hide there.
+        byte[] plaintext = new byte[context == CONTEXT_FILE ? 1 + payload.length : paddedSize(1 + payload.length)];
+        plaintext[0] = (byte) flags;
+        System.arraycopy(payload, 0, plaintext, 1, payload.length);
+        return plaintext;
+    }
+
+    /** The size a plaintext of this size is padded to: steps of 16 bytes up to 256, then about 6% each. */
+    static int paddedSize(int size) {
+        if (size <= 32) {
+            return 32;
+        }
+        int step = 16;
+        while (step * 16 < size) {
+            step *= 2;
+        }
+        return (size + step - 1) / step * step;
     }
 
     /** Opens a text body; attachment descriptors are refused here. */
@@ -181,11 +227,11 @@ public final class SpiderCodec {
         }
         int flags = plaintext[0] & 0xff;
         byte[] payload = slice(plaintext, 1, plaintext.length - 1);
-        if ((flags & ~(FLAG_DEFLATE | FLAG_MEDIA)) != 0) {
+        if ((flags & ~(FLAG_DEFLATE | FLAG_MEDIA | FLAG_PACKED)) != 0 || (flags & (FLAG_DEFLATE | FLAG_PACKED)) == (FLAG_DEFLATE | FLAG_PACKED)) {
             throw new SpiderCrypto.AuthenticationException();
         }
-        if ((flags & FLAG_DEFLATE) != 0) {
-            payload = inflate(payload);
+        if ((flags & (FLAG_DEFLATE | FLAG_PACKED)) != 0) {
+            payload = (flags & FLAG_DEFLATE) != 0 ? inflate(payload) : SpiderPack.unpack(payload, MAX_BODY_BYTES);
             if (payload == null) {
                 throw new SpiderCrypto.AuthenticationException();
             }
@@ -196,8 +242,12 @@ public final class SpiderCodec {
     /** The largest body, in bytes, that is guaranteed to fit into maxChars without compression. */
     public static int maxBodyBytes(int maxChars) {
         long bits = (long) (maxChars - MARKER.length()) * BITS_PER_CHAR;
-        long bytes = bits / 8 - 1 - HEADER_BYTES - SpiderCrypto.TAG_BYTES - 1;
-        return (int) Math.max(0, Math.min(bytes, MAX_BODY_BYTES));
+        int plain = (int) Math.max(0, Math.min(bits / 8 - 1 - HEADER_BYTES - SpiderCrypto.TAG_BYTES, MAX_BODY_BYTES));
+        // The largest size that is still a whole step of the padding.
+        while (plain > 0 && paddedSize(plain) > Math.min(bits / 8 - 1 - HEADER_BYTES - SpiderCrypto.TAG_BYTES, MAX_BODY_BYTES)) {
+            plain--;
+        }
+        return Math.max(0, plain - 1);
     }
 
     static byte[] aad(byte[] header, byte context, long chatId, long senderId) {

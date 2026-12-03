@@ -916,7 +916,9 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
     public void setTitleIcons(Drawable leftIcon, Drawable mutedIcon) {
         titleTextView.setLeftDrawable(leftIcon);
         if (!rightDrawableIsScamOrVerified && !rightDrawableIsScam) {
-            if (mutedIcon != null) {
+            if (mutedIcon instanceof org.telegram.messenger.spidergram.SpiderBadge.Icon && !((org.telegram.messenger.spidergram.SpiderBadge.Icon) mutedIcon).hasNext()) {
+                rightDrawable2ContentDescription = org.telegram.messenger.spidergram.SpiderBadge.Icon.description();
+            } else if (mutedIcon != null) {
                 rightDrawable2ContentDescription = getString(R.string.NotificationsMuted);
             } else {
                 rightDrawable2ContentDescription = null;
@@ -1566,7 +1568,7 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
     public void didReceivedNotification(int id, int account, Object... args) {
         if (id == NotificationCenter.didUpdateConnectionState) {
             int state = ConnectionsManager.getInstance(currentAccount).getConnectionState();
-            if (currentConnectionState != state) {
+            if (currentConnectionState != state || spiderCovered != isSpiderCovered()) {
                 currentConnectionState = state;
                 updateCurrentConnectionState();
             }
@@ -1583,9 +1585,19 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
         }
     }
 
+    /** Spidergram: Telegram cannot be reached, but this chat works without it, so the header says what it always says. */
+    private boolean spiderCovered;
+
+    private boolean isSpiderCovered() {
+        return parentFragment != null && org.telegram.messenger.spidergram.SpiderRelay.covers(currentAccount, parentFragment.getDialogId());
+    }
+
     private void updateCurrentConnectionState() {
         String title = null;
-        if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
+        spiderCovered = isSpiderCovered();
+        if (spiderCovered) {
+            title = null;
+        } else if (currentConnectionState == ConnectionsManager.ConnectionStateWaitingForNetwork) {
             title = getString(R.string.WaitingForNetwork);
         } else if (currentConnectionState == ConnectionsManager.ConnectionStateConnecting) {
             title = getString(R.string.Connecting);

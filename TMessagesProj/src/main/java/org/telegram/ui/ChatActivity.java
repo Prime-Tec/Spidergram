@@ -964,6 +964,8 @@ public class ChatActivity extends BaseFragment implements
     public boolean forceDisallowRedrawThemeDescriptions;
     private boolean waitingForGetDifference;
     private int initialMessagesSize;
+    /** Spidergram: the first unread message of the backup channel when the chat was opened, until the chat has scrolled there. */
+    private int spiderUnreadId;
     private boolean loadInfo;
     private boolean historyPreloaded;
     private int migrated_to;
@@ -3302,6 +3304,12 @@ public class ChatActivity extends BaseFragment implements
             return;
         }
         firstMessagesLoaded = true;
+        if (chatMode == MODE_DEFAULT && startLoadFromMessageId == 0) {
+            spiderUnreadId = org.telegram.messenger.spidergram.SpiderRelay.firstUnread(dialog_id, isTopic ? getTopicId() : 0);
+            if (spiderUnreadId != 0) {
+                initialMessagesSize = Math.max(initialMessagesSize, Math.min(100, 12 + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog_id, isTopic ? getTopicId() : 0)));
+            }
+        }
         final Runnable load = () -> {
             waitingForLoad.add(lastLoadIndex);
             if (chatMode == MODE_SEARCH) {
@@ -16721,6 +16729,7 @@ public class ChatActivity extends BaseFragment implements
         }
         int maxPositiveUnreadId = Integer.MIN_VALUE;
         int maxNegativeUnreadId = Integer.MAX_VALUE;
+        ArrayList<MessageObject> spiderSeen = null;
         int maxUnreadDate = Integer.MIN_VALUE;
         int recyclerChatViewHeight = (contentView.getMeasuredHeight() - (inPreviewMode || isInsideContainer ? 0 : AndroidUtilities.dp(48)) - chatListView.getTop());
         pollsToCheck.clear();
@@ -16999,7 +17008,20 @@ public class ChatActivity extends BaseFragment implements
             }
             if (chatMode != MODE_SCHEDULED && messageObject != null) {
                 int id = messageObject.getId();
-                if (
+                if (id < 0 && org.telegram.messenger.spidergram.SpiderRelay.viaRelay(messageObject)) {
+                    // Spidergram: a message of the backup channel; Telegram has nothing to mark read.
+                    if (visibleToBeRead && !messageObject.isOut()) {
+                        if (spiderSeen == null) {
+                            spiderSeen = new ArrayList<>();
+                        }
+                        final MessageObject.GroupedMessages spiderGroup = getValidGroupedMessage(messageObject);
+                        if (spiderGroup != null) {
+                            spiderSeen.addAll(spiderGroup.messages);
+                        } else {
+                            spiderSeen.add(messageObject);
+                        }
+                    }
+                } else if (
                     !isThreadChat() && visibleToBeRead && (!messageObject.isOut() && messageObject.isUnread() || messageObject.messageOwner.from_scheduled && id > currentReadMaxId) ||
                      (isThreadChat() || ChatObject.isMonoForum(currentChat)) && id > 0 && id > currentReadMaxId && id > replyMaxReadId
                 ) {
@@ -17345,6 +17367,18 @@ public class ChatActivity extends BaseFragment implements
         updateFloatingTopicView();
         invalidateChatListViewTopPadding();
         if (!firstLoading && !paused && !inPreviewMode && (chatMode == 0 || chatMode == MODE_SUGGESTIONS) && !getMessagesController().ignoreSetOnline) {
+            if (spiderSeen != null) {
+                int spiderRead = 0;
+                for (int a = 0; a < spiderSeen.size(); a++) {
+                    if (org.telegram.messenger.spidergram.SpiderRelay.onSeen(spiderSeen.get(a))) {
+                        spiderRead++;
+                    }
+                }
+                if (spiderRead > 0) {
+                    newUnreadMessageCount = Math.max(0, newUnreadMessageCount - spiderRead);
+                    AndroidUtilities.runOnUIThread(this::inlineUpdate1);
+                }
+            }
             int scheduledRead = 0;
             if ((maxPositiveUnreadId != Integer.MIN_VALUE || maxNegativeUnreadId != Integer.MAX_VALUE)) {
                 int counterDecrement = 0;
@@ -20557,6 +20591,11 @@ public class ChatActivity extends BaseFragment implements
         updateTitleIcons(false);
     }
 
+    /** Spidergram: encryption was switched on or off here. */
+    public void updateSpiderBadge() {
+        updateTitleIcons(false);
+    }
+
     private void updateTitleIcons(boolean forceToggleMuted) {
         if (avatarContainer == null || chatMode != 0 && chatMode != MODE_SUGGESTIONS) {
             return;
@@ -20575,6 +20614,9 @@ public class ChatActivity extends BaseFragment implements
             titleHiddenRightIconColor = getThemedColor(Theme.key_windowBackgroundWhiteHintText);
         } else if (!UserObject.isReplyUser(currentUser) && (!isThreadChat() || isTopic) && isMuted) {
             rightIcon = getThemedDrawable(Theme.key_drawable_muteIconDrawable);
+        }
+        if (currentEncryptedChat == null && org.telegram.messenger.spidergram.SpiderBadge.shows(currentAccount, dialog_id, getTopicId())) {
+            rightIcon = new org.telegram.messenger.spidergram.SpiderBadge.Icon(rightIcon, getThemedColor(Theme.key_chat_muteIcon));
         }
         Drawable leftIcon = null;
         if (currentEncryptedChat != null) {
@@ -21997,7 +22039,9 @@ public class ChatActivity extends BaseFragment implements
                 addReplyMessageOwner(obj, 0);
             }
             int messageId = obj.getId();
-            if (threadMessageId != 0) {
+            if (messageId < 0 && org.telegram.messenger.spidergram.SpiderRelay.viaRelay(obj)) {
+                // Spidergram: it has no place among Telegram's ids, its read state is the stored one.
+            } else if (threadMessageId != 0) {
                 if (messageId <= (obj.isOut() ? threadMaxOutboxReadId : threadMaxInboxReadId)) {
                     obj.setIsRead();
                 }
@@ -22301,9 +22345,16 @@ public class ChatActivity extends BaseFragment implements
                     prevObj = null;
                 }
             }
-            if (load_type == 2 && messageId != 0 && messageId == first_unread_id && chatMode != MODE_SAVED && !isQuickRepliesOrWelcomeMessagesMode()) {
-                if ((approximateHeightSum > AndroidUtilities.displaySize.y / 2 || isThreadChat()) || !forwardEndReached[0]) {
-                    if (!isThreadChat() || threadMaxInboxReadId != 0) {
+            final boolean spiderUnread = first && first_unread_id == 0 && spiderUnreadId != 0 && messageId == spiderUnreadId; // Spidergram: new messages of the backup channel start here
+            if (load_type == 2 && messageId != 0 && (messageId == first_unread_id || spiderUnread) && chatMode != MODE_SAVED && !isQuickRepliesOrWelcomeMessagesMode()) {
+                if (spiderUnread && approximateHeightSum <= AndroidUtilities.displaySize.y / 2) {
+                    spiderUnreadId = 0; // they all fit on the screen
+                } else if ((approximateHeightSum > AndroidUtilities.displaySize.y / 2 || isThreadChat()) || !forwardEndReached[0]) {
+                    if (spiderUnread) {
+                        spiderUnreadId = 0;
+                        unread_to_load = Math.max(unread_to_load, org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog_id, isTopic ? getTopicId() : 0));
+                    }
+                    if (!isThreadChat() || threadMaxInboxReadId != 0 || spiderUnread) {
                         TLRPC.Message dateMsg = new TLRPC.TL_message();
                         dateMsg.message = "";
                         dateMsg.id = 0;
@@ -46982,7 +47033,7 @@ public class ChatActivity extends BaseFragment implements
                     options.add(OPTION_VIEW_REPLIES_OR_THREAD);
                     icons.add(R.drawable.msg_viewreplies);
                 }
-                if (!isEphemeral && !selectedObject.isSponsored() && chatMode != MODE_SCHEDULED && ChatObject.isChannel(currentChat) && (!ChatObject.isMonoForum(currentChat) || ChatObject.canManageMonoForum(currentAccount, currentChat)) && selectedObject.getDialogId() != mergeDialogId) {
+                if (!isEphemeral && selectedObject.getId() > 0 && !selectedObject.isSponsored() && chatMode != MODE_SCHEDULED && ChatObject.isChannel(currentChat) && (!ChatObject.isMonoForum(currentChat) || ChatObject.canManageMonoForum(currentAccount, currentChat)) && selectedObject.getDialogId() != mergeDialogId) {
                     items.add(LocaleController.getString(R.string.CopyLink));
                     options.add(OPTION_COPY_LINK);
                     icons.add(R.drawable.msg_link);
@@ -47210,7 +47261,6 @@ public class ChatActivity extends BaseFragment implements
                     }
                 }
                 final boolean canForward = !selectedObject.isSponsored()
-                    && !org.telegram.messenger.spidergram.SpiderRelay.viaRelay(selectedObject)
                     && !isQuickRepliesOrWelcomeMessagesMode()
                     && chatMode != MODE_SCHEDULED
                     && (!selectedObject.needDrawBluredPreview() || selectedObject.hasExtendedMediaPreview())
@@ -47896,12 +47946,17 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private void loadLastUnreadMention() {
+        // Spidergram: who is named in an encrypted message only the phones know, so they are asked first.
+        loadLastUnreadMention(hasAllMentionsLocal || org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id));
+    }
+
+    private void loadLastUnreadMention(boolean local) {
         wasManualScroll = true;
-        if (hasAllMentionsLocal) {
+        if (local) {
             getMessagesStorage().getUnreadMention(dialog_id, getTopicId(), param -> {
                 if (param == 0) {
                     hasAllMentionsLocal = false;
-                    loadLastUnreadMention();
+                    loadLastUnreadMention(false);
                 } else {
                     scrollToMessageId(param, 0, false, 0, true, 0);
                 }
@@ -47930,7 +47985,7 @@ public class ChatActivity extends BaseFragment implements
                         showMentionDownButton(false, true);
                     } else {
                         sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);
-                        loadLastUnreadMention();
+                        loadLastUnreadMention(false);
                     }
                 } else {
                     int id = res.messages.get(0).id;

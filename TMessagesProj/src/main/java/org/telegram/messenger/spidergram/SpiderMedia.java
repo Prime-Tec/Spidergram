@@ -109,6 +109,7 @@ public final class SpiderMedia {
         ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
         /** What the message answers, if Telegram's reply id cannot say it. */
         Spidergram.Ref ref;
+        SpiderExtras extras;
 
         boolean hasFile() {
             return kind == KIND_PHOTO || kind == KIND_DOCUMENT;
@@ -151,7 +152,7 @@ public final class SpiderMedia {
                     data.writeString(vcard);
                     data.writeInt64(userId);
                 }
-                data.writeByteArray(Spidergram.Body.pack(caption, entities, ref));
+                data.writeByteArray(Spidergram.Body.pack(caption, entities, ref, extras));
                 return data.toByteArray();
             } finally {
                 data.cleanup();
@@ -232,6 +233,7 @@ public final class SpiderMedia {
                 d.caption = body.text;
                 d.entities = body.entities;
                 d.ref = body.ref;
+                d.extras = body.extras;
                 return d;
             } catch (Throwable e) {
                 return null;
@@ -717,7 +719,7 @@ public final class SpiderMedia {
     private static final int MAX_REMEMBERED = 20000;
 
     static void rememberMessage(long dialogId, TLRPC.Message message) {
-        if (message == null || message.id <= 0 || !isEncrypted(message.media)) {
+        if (message == null || message.id == 0 || !isEncrypted(message.media)) {
             return;
         }
         long id = message.media.photo != null ? message.media.photo.id : message.media.document.id;
@@ -776,6 +778,17 @@ public final class SpiderMedia {
         }
     }
 
+    /** Uploads that belong to encrypted messages forwarded into chats without encryption. */
+    private static final ConcurrentHashMap<String, Boolean> forwardUploads = new ConcurrentHashMap<>();
+
+    /** The next upload of this path is encrypted although its chat has no encryption: it is part of a sealed forward. */
+    public static void markForwardUpload(String path) {
+        if (!TextUtils.isEmpty(path)) {
+            forwardUploads.put(path, true);
+            markUpload(path);
+        }
+    }
+
     public static boolean takeUploadMark(String path) {
         if (TextUtils.isEmpty(path)) {
             return false;
@@ -803,6 +816,8 @@ public final class SpiderMedia {
         volatile String sourcePath;
         /** Hex id of the object in the backup channel's storage, if it went there instead of Telegram. */
         volatile String relayObject;
+        /** It belongs to an encrypted message forwarded into a chat without encryption (see SpiderForward). */
+        volatile boolean forward;
 
         Sent(byte[] key, long plainSize, long cipherSize) {
             this.key = key;
@@ -854,6 +869,7 @@ public final class SpiderMedia {
         Sent sent = new Sent(key.clone(), plainSize, cipherSize);
         sent.sourcePath = sourcePath;
         sent.relayObject = relayObject;
+        sent.forward = sourcePath != null && forwardUploads.remove(sourcePath) != null;
         sentByFile.put(fileId, sent);
         long now = System.currentTimeMillis();
         for (Iterator<Map.Entry<Long, Sent>> it = sentByFile.entrySet().iterator(); it.hasNext(); ) {
@@ -1197,7 +1213,7 @@ public final class SpiderMedia {
         });
     }
 
-    private static ArrayList<TLRPC.DocumentAttribute> copyAttributes(ArrayList<TLRPC.DocumentAttribute> attributes) {
+    static ArrayList<TLRPC.DocumentAttribute> copyAttributes(ArrayList<TLRPC.DocumentAttribute> attributes) {
         ArrayList<TLRPC.DocumentAttribute> out = new ArrayList<>();
         if (attributes == null) {
             return out;

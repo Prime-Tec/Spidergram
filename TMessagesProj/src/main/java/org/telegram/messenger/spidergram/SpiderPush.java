@@ -14,6 +14,7 @@ import org.json.JSONObject;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.NotificationsController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
@@ -38,7 +39,8 @@ import java.util.Map;
  * "wake up", and the app then fetches the new messages over its normal MTProto connection, decrypts
  * them and shows the notification as usual.
  *
- * Messages that arrived encrypted never produce a notification.
+ * Messages that arrived encrypted ring only if they are about this person (a tag, an answer), and
+ * their text never gets into a notification, see {@link #notifyMode}.
  */
 public final class SpiderPush {
 
@@ -149,7 +151,43 @@ public final class SpiderPush {
         });
     }
 
-    // ---- silence for encrypted messages ----------------------------------------------------------
+    // ---- encrypted messages in notifications -----------------------------------------------------
+
+    /** No encrypted message rings. */
+    public static final int NOTIFY_NEVER = 0;
+    /** Those that tag this person or answer them ring. */
+    public static final int NOTIFY_ABOUT_ME = 1;
+    /** All of them ring. */
+    public static final int NOTIFY_ALL = 2;
+    private static final String PREF_NOTIFY = "encrypted";
+    private static volatile int notifyMode = -1;
+
+    /** Which encrypted messages ring. Whatever is chosen, a notification never shows what they say. */
+    public static int notifyMode() {
+        int mode = notifyMode;
+        if (mode < 0) {
+            if (ApplicationLoader.applicationContext == null) {
+                return NOTIFY_ABOUT_ME;
+            }
+            mode = ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(PREF_NOTIFY, NOTIFY_ABOUT_ME);
+            notifyMode = mode;
+        }
+        return mode;
+    }
+
+    public static void setNotifyMode(int mode) {
+        notifyMode = mode;
+        ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(PREF_NOTIFY, mode).apply();
+    }
+
+    public static String notifyTitle() {
+        return SpiderStrings.NOTIFY_TITLE;
+    }
+
+    /** The names of the modes, in their order. */
+    public static CharSequence[] notifyModes() {
+        return new CharSequence[]{SpiderStrings.NOTIFY_NEVER, SpiderStrings.NOTIFY_ABOUT_ME, SpiderStrings.NOTIFY_ALL};
+    }
 
     /** Messages seen encrypted on the wire in this run (control messages included), newest last. */
     private static final Map<String, Boolean> seenEncrypted = new LinkedHashMap<String, Boolean>(256, 0.75f, false) {
@@ -168,11 +206,7 @@ public final class SpiderPush {
         }
     }
 
-    /** True for a message that arrived encrypted: such messages never ring. */
-    public static boolean isSilent(MessageObject messageObject) {
-        if (messageObject == null || messageObject.messageOwner == null) {
-            return false;
-        }
+    private static boolean arrivedEncrypted(MessageObject messageObject) {
         long dialogId = messageObject.getDialogId();
         int id = messageObject.getId();
         synchronized (seenEncrypted) {
@@ -180,11 +214,56 @@ public final class SpiderPush {
                 return true;
             }
         }
-        if (SpiderMarks.isEncrypted(dialogId, id)) {
-            return true;
-        }
+        return SpiderMarks.isEncrypted(dialogId, id) || isUnreadable(messageObject);
+    }
+
+    /** The key exchange, or a ciphertext this phone has no key for. */
+    private static boolean isUnreadable(MessageObject messageObject) {
         String text = messageObject.messageOwner.message;
         return SpiderCodec.looksEncrypted(text) || isControlLine(text);
+    }
+
+    /** True for an encrypted message that must not ring. */
+    public static boolean isSilent(MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
+            return false;
+        }
+        int mode = notifyMode();
+        return mode == NOTIFY_NEVER || isUnreadable(messageObject) || mode == NOTIFY_ABOUT_ME && !messageObject.messageOwner.mentioned;
+    }
+
+    /** An encrypted message of the chat on the screen: no notification, but the usual little sound. */
+    public static boolean soundsInChat(MessageObject messageObject) {
+        return messageObject != null && messageObject.messageOwner != null && !isUnreadable(messageObject);
+    }
+
+    /** What a notification says instead of an encrypted message; null for other messages. */
+    public static String textOf(MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
+            return null;
+        }
+        if (!messageObject.messageOwner.mentioned) {
+            return SpiderStrings.NOTIFY_TEXT;
+        }
+        long me = UserConfig.getInstance(messageObject.currentAccount).getClientUserId();
+        return SpiderMentions.names(messageObject.messageOwner, me) ? SpiderStrings.NOTIFY_TEXT_TAG : SpiderStrings.NOTIFY_TEXT_REPLY;
+    }
+
+    /** SpiderRelay: these messages of the backup channel have been read, their notifications go. */
+    static void silence(int account, long dialogId, java.util.ArrayList<Integer> ids) {
+        TLRPC.Chat chat = dialogId < 0 ? org.telegram.messenger.MessagesController.getInstance(account).getChat(-dialogId) : null;
+        androidx.collection.LongSparseArray<java.util.ArrayList<Integer>> gone = new androidx.collection.LongSparseArray<>();
+        gone.put(org.telegram.messenger.ChatObject.isChannel(chat) ? dialogId : 0, ids);
+        NotificationsController.getInstance(account).removeDeletedMessagesFromNotifications(gone, false);
+    }
+
+    /** SpiderRelay (UI thread): a new message came over the backup channel. */
+    static void ring(int account, TLRPC.Message message) {
+        try {
+            NotificationsController.getInstance(account).processSpiderMessage(new MessageObject(account, message, false, false));
+        } catch (Throwable e) {
+            org.telegram.messenger.FileLog.e(e);
+        }
     }
 
     /** The readable line a key-exchange message turns into, e.g. "🔑 Spidergram: ...", read back from the database. */

@@ -40,6 +40,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -54,25 +55,41 @@ import java.util.concurrent.ConcurrentHashMap;
  * so nothing arrives hours later with a late time. Replies to such messages go the same way, since
  * Telegram has no id to point at.
  *
- * Receiving. The mailboxes are polled while the app is open (often while an encrypted chat is open),
- * and for a few seconds after a push: whoever posts a mailbox-only message has the other phones woken
- * (see relay-yc/). A phone that has fetched such a message says so, which is the sender's second tick.
- * A message from the mailbox becomes a local message in its chat and topic, placed by its time.
- * One that also went to Telegram is replaced by its Telegram copy when that arrives; one that went
- * only through the mailbox stays as it is.
+ * Receiving. The mailboxes are polled while the app is open and for a few seconds after a push:
+ * whoever posts a mailbox-only message has the other phones woken (see relay-yc/). The mailbox of the
+ * chat on the screen is looked into often, all the others now and then: every look costs the server
+ * money, and it has none. A message from the mailbox becomes a local message in its chat and topic,
+ * placed by its time. One that also went to Telegram is replaced by its Telegram copy when that
+ * arrives; one that went only through the mailbox stays as it is.
+ *
+ * Messages from the mailbox do what ordinary ones do: they count as unread until seen, seeing them
+ * gives the sender the second tick (TYPE_READ), they can be answered, quoted, forwarded, edited,
+ * deleted and reacted to. What the app would ask Telegram's servers about them is answered on this
+ * phone, see {@link SpiderServer}. In the same way as messages, every change goes to Telegram while it
+ * is there, with a copy to the mailbox, and only to the mailbox while it is not; what Telegram does not
+ * know is kept in {@link SpiderChanges}.
+ *
+ * A message is known by its wire id (the hash of its first ciphertext), on every phone and whichever
+ * way it came.
  */
 public final class SpiderRelay {
 
     static final String URL = "https://functions.yandexcloud.net/d4e91natrhc78fg4tu0p";
 
-    /** Polling: an encrypted chat is open and Telegram is down, or people are writing right now. */
-    private static final long OPEN_FAST_MS = 3_000;
-    /** Polling: an encrypted chat is open, Telegram works. */
-    private static final long OPEN_MS = 6_000;
-    /** Polling: the app is open on some other screen. */
-    private static final long IDLE_MS = 30_000;
+    /** The open chat's mailbox without Telegram: while people write, some minutes later, and when it is quiet. */
+    private static final long DOWN_FAST_MS = 3_000;
+    private static final long DOWN_STEADY_MS = 5_000;
+    private static final long DOWN_SLOW_MS = 8_000;
+    /** The same with Telegram here: somebody uses this channel right now, or nobody does. */
+    private static final long UP_FAST_MS = 4_000;
+    private static final long UP_SLOW_MS = 12_000;
+    /** All the mailboxes of this phone, without and with Telegram. */
+    private static final long SWEEP_DOWN_MS = 25_000;
+    private static final long SWEEP_UP_MS = 60_000;
+    private static final long WAKE_SWEEP_MS = 4_000;
     /** Seconds after mailbox traffic in which the chat counts as a running conversation. */
-    private static final long ACTIVE_SECONDS = 90;
+    private static final long ACTIVE_SECONDS = 120;
+    private static final long STEADY_SECONDS = 600;
     /** No two polls closer than this, however often something wakes the poller. */
     private static final long MIN_GAP_MS = 1_500;
     private static final long RETRY_MS = 10_000;
@@ -84,10 +101,14 @@ public final class SpiderRelay {
     private static final long FRESH = 10 * 60;
     /** The previous key's mailbox is read on every n-th poll only. */
     private static final int OLD_BOX_EVERY = 5;
+    /** Failed calls in a row after which the channel counts as unreachable. */
+    private static final int MAX_FAILURES = 3;
     private static final int KEYS_PER_CHAT = 2;
     private static final int MAX_BOXES = 8;
     private static final int MAX_SEEN = 4000;
     private static final int MAX_HANDLED = 4000;
+    private static final int MAX_VERSIONS = 1000;
+    private static final int MAX_UNWANTED = 500;
     private static final int MAX_LOCALS = 5000;
     private static final int MAX_REDIRECTS = 2000;
     private static final int MAX_SEALED = 100;
@@ -115,6 +136,10 @@ public final class SpiderRelay {
     private static boolean observing;
     private static volatile long lastActivity;
     private static long lastPollMs;
+    private static long lastSweepMs;
+    /** Look into every mailbox at the next poll (the app came back, a push). */
+    private static volatile boolean sweepNow = true;
+    private static volatile int failures;
     /** When the mailbox server last answered (unix time), and what went wrong since (null = nothing). */
     private static volatile long lastAnswer;
     /** When the app came to the screen or was woken by a push (ms), and until when a woken app polls. */
@@ -135,8 +160,26 @@ public final class SpiderRelay {
     private static final ConcurrentHashMap<Long, Sealed> sealed = new ConcurrentHashMap<>();
     /** Our messages that go only through the mailbox, by random_id, until they are marked sent. */
     private static final ConcurrentHashMap<Long, Taken> taken = new ConcurrentHashMap<>();
-    /** Wire id -> Telegram message id of encrypted messages seen from Telegram (newest last). */
-    private static final LinkedHashMap<String, Integer> seen = lru(MAX_SEEN);
+    /** Encrypted messages that came from Telegram, by wire id (newest last). */
+    private static final LinkedHashMap<String, Seen> seen = new LinkedHashMap<String, Seen>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Seen> eldest) {
+            if (size() > MAX_SEEN) {
+                String k = eldest.getValue().dialogId + ":" + eldest.getValue().msgId;
+                if (eldest.getKey().equals(seenWire.get(k))) {
+                    seenWire.remove(k);
+                }
+                return true;
+            }
+            return false;
+        }
+    };
+    /** "dialogId:msgId" -> wire id, the reverse of {@link #seen}. */
+    private static final HashMap<String, String> seenWire = new HashMap<>();
+    /** Wire id of an edited version -> wire id of the message. */
+    private static final LinkedHashMap<String, String> versions = lru(MAX_VERSIONS);
+    /** Copies deleted here before their Telegram twin came: wire id -> whether Telegram has to delete it too. */
+    private static final LinkedHashMap<String, Boolean> unwanted = lru(MAX_UNWANTED);
     /** Wire ids of mailbox items already acted on. */
     private static final LinkedHashMap<String, Boolean> handled = lru(MAX_HANDLED);
     /** Messages this device knows only through the mailbox (shown copies and our own), by wire id. */
@@ -181,13 +224,16 @@ public final class SpiderRelay {
         final long added;
         /** This device's name in the box if the other phones should be woken for it, else null. */
         final String wakeFrom;
+        /** Days the server keeps it (0 = as long as it keeps anything). */
+        final int days;
 
-        Pending(String k, String d, long randomId, long added, String wakeFrom) {
+        Pending(String k, String d, long randomId, long added, String wakeFrom, int days) {
             this.k = k;
             this.d = d;
             this.randomId = randomId;
             this.added = added;
             this.wakeFrom = wakeFrom;
+            this.days = days;
         }
     }
 
@@ -256,6 +302,18 @@ public final class SpiderRelay {
         }
     }
 
+    /** An encrypted message as Telegram has it. */
+    private static final class Seen {
+        /** 0 if a build before spider.25 noted it. */
+        final long dialogId;
+        final int msgId;
+
+        Seen(long dialogId, int msgId) {
+            this.dialogId = dialogId;
+            this.msgId = msgId;
+        }
+    }
+
     /** A message known on this device only through the mailbox. */
     private static final class Local {
         final int account;
@@ -264,13 +322,27 @@ public final class SpiderRelay {
         /** It never goes to Telegram: there will be no Telegram copy to replace it. */
         final boolean relayOnly;
         final long topicId;
+        /** Written by this person (on this phone or another one of theirs). */
+        final boolean mine;
+        /** Somebody else's and not seen yet. */
+        boolean unread;
+        /** The key it was sealed with (its sender reads that mailbox for sure), 0 if not noted. */
+        int keyId;
+        /** Who wrote it, 0 if not noted. */
+        long author;
+        /** The time it is shown with (noted while it is unread). */
+        long date;
+        /** Who has seen it (ours only): user id -> time. */
+        TreeMap<Long, Long> readers;
 
-        Local(int account, long dialogId, int msgId, boolean relayOnly, long topicId) {
+        Local(int account, long dialogId, int msgId, boolean relayOnly, long topicId, boolean mine, boolean unread) {
             this.account = account;
             this.dialogId = dialogId;
             this.msgId = msgId;
             this.relayOnly = relayOnly;
             this.topicId = topicId;
+            this.mine = mine;
+            this.unread = unread;
         }
     }
 
@@ -309,7 +381,11 @@ public final class SpiderRelay {
                 }
             }
             lastStart = System.currentTimeMillis();
+            sweepNow = true;
             wake();
+            if (SpiderKeys.hasAny()) {
+                SpiderPack.warmUp();
+            }
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -322,6 +398,7 @@ public final class SpiderRelay {
             lastStart = now;
         }
         wakeUntil = now + WAKE_POLL_MS;
+        sweepNow = true;
         wake();
     }
 
@@ -341,7 +418,7 @@ public final class SpiderRelay {
             tickInternal();
         } catch (Throwable e) {
             FileLog.e(e);
-            schedule(IDLE_MS);
+            schedule(SWEEP_DOWN_MS);
         }
     }
 
@@ -355,7 +432,7 @@ public final class SpiderRelay {
         processDeferred(telegramGone());
         boolean background = ApplicationLoader.mainInterfacePaused;
         if (background && System.currentTimeMillis() > wakeUntil) {
-            flushAcks();
+            flushSeen();
             return; // onAppResumed or the next push starts again
         }
         List<Long> dialogs = SpiderKeys.dialogsWithKeys();
@@ -363,28 +440,66 @@ public final class SpiderRelay {
             return;
         }
         long open = SpidergramUi.openDialogId();
-        boolean chatOpen = open != 0 && SpiderKeys.hasKeys(open);
-        boolean active = SpiderKeys.now() - lastActivity < ACTIVE_SECONDS;
-        long next = background ? OPEN_FAST_MS : chatOpen ? (down || active ? OPEN_FAST_MS : OPEN_MS) : IDLE_MS;
-        if (!deferred.isEmpty()) {
-            next = Math.min(next, 2_000);
-        }
-        long sinceLast = System.currentTimeMillis() - lastPollMs;
-        if (sinceLast < MIN_GAP_MS) {
+        boolean chatOpen = !background && open != 0 && SpiderKeys.hasKeys(open);
+        long nowMs = System.currentTimeMillis();
+        long sinceLast = nowMs - lastPollMs;
+        if (sinceLast < MIN_GAP_MS && sinceLast >= 0) {
             schedule(MIN_GAP_MS - sinceLast);
             return;
         }
+        long sweepEvery = background ? WAKE_SWEEP_MS : down ? SWEEP_DOWN_MS : SWEEP_UP_MS;
+        long sinceSweep = nowMs - lastSweepMs;
+        boolean sweep = sweepNow || !chatOpen || sinceSweep >= sweepEvery - 500 || sinceSweep < 0;
         boolean more = false;
+        boolean answered = false;
         try {
-            lastPollMs = System.currentTimeMillis();
-            more = poll(dialogs, pollCount++ % OLD_BOX_EVERY == 0);
+            lastPollMs = nowMs;
+            if (sweep) {
+                sweepNow = false;
+                lastSweepMs = nowMs;
+            }
+            more = poll(sweep ? dialogs : Collections.singletonList(open), sweep && pollCount++ % OLD_BOX_EVERY == 0, sweep ? 0 : open);
+            answered = true;
         } catch (Throwable e) {
             FileLog.e(e);
+            if (sweep) {
+                sweepNow = true;
+            }
         }
         processWaiting();
-        flushAcks();
+        flushSeen();
+        long next = sweepEvery;
+        if (chatOpen) {
+            long quiet = SpiderKeys.now() - lastActivity;
+            next = down ? (quiet < ACTIVE_SECONDS ? DOWN_FAST_MS : quiet < STEADY_SECONDS ? DOWN_STEADY_MS : DOWN_SLOW_MS)
+                    : quiet < ACTIVE_SECONDS || someoneWithoutTelegram(open) ? UP_FAST_MS : UP_SLOW_MS;
+            if (down) {
+                sayHere(open);
+            }
+        }
+        if (!deferred.isEmpty()) {
+            next = Math.min(next, 2_000);
+        }
         schedule(more ? 200 : next);
-        register(dialogs);
+        if (answered && sweep) {
+            register(dialogs);
+            sayHello(dialogs);
+        }
+    }
+
+    /**
+     * True if this chat works although Telegram cannot be reached: it is encrypted, so the backup
+     * channel carries it, and the channel answers. The chat then shows its usual header and not
+     * «Соединение…».
+     */
+    public static boolean covers(int account, long dialogId) {
+        try {
+            return Spidergram.isSupportedDialog(dialogId) && telegramDown(account) && failures < MAX_FAILURES && SpiderKeys.hasKeys(dialogId)
+                    && SpiderAuto.isAuto(dialogId) && ApplicationLoader.isNetworkOnline();
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
     }
 
     /** One line for the lock's info window: does this phone reach the backup channel? */
@@ -417,7 +532,7 @@ public final class SpiderRelay {
         return any;
     }
 
-    private static boolean telegramDown(int account) {
+    static boolean telegramDown(int account) {
         int state = ConnectionsManager.getInstance(account).getConnectionState();
         return state != ConnectionsManager.ConnectionStateConnected && state != ConnectionsManager.ConnectionStateUpdating;
     }
@@ -599,7 +714,9 @@ public final class SpiderRelay {
     private static void noteReply(int account, long randomId, TLRPC.Message m, MessageObject target, int replyTo) {
         long dialogId = MessageObject.getDialogId(m);
         Spidergram.Ref ref = null;
-        if (replyTo < 0) {
+        if (m.reply_to != null && m.reply_to.reply_to_peer_id != null && org.telegram.messenger.DialogObject.getPeerDialogId(m.reply_to.reply_to_peer_id) != dialogId) {
+            ref = null; // it answers a message of another chat: SpiderExtras.ReplyFrom says whose
+        } else if (replyTo < 0) {
             ref = refOfLocal(dialogId, replyTo);
         } else if (replyTo > 0 && !sharedIds(account, dialogId)) {
             TLRPC.Message t = target != null ? target.messageOwner : m.replyMessage;
@@ -607,7 +724,7 @@ public final class SpiderRelay {
                 ref = Spidergram.Ref.time(authorOf(account, dialogId, t), t.date);
             }
         }
-        Spidergram.noteReply(randomId, ref);
+        Spidergram.noteReply(randomId, ref, SpiderForward.replyFrom(account, dialogId, m.reply_to, target), m.grouped_id);
     }
 
     private static long authorOf(int account, long dialogId, TLRPC.Message m) {
@@ -632,7 +749,9 @@ public final class SpiderRelay {
             return null;
         }
         String replyWire = null;
-        if (replyTo < 0) {
+        if (m.reply_to != null && m.reply_to.reply_to_peer_id != null && org.telegram.messenger.DialogObject.getPeerDialogId(m.reply_to.reply_to_peer_id) != draft.dialogId) {
+            replyTo = 0; // a message of another chat
+        } else if (replyTo < 0) {
             replyWire = wireOfLocal(draft.dialogId, replyTo);
             replyTo = 0;
         } else if (replyTo > 0 && !sharedIds(account, draft.dialogId)) {
@@ -652,7 +771,8 @@ public final class SpiderRelay {
             taken.put(randomId, t);
         }
         SpiderMarks.mark(t.dialogId, t.msgId);
-        remember(t.wire, new Local(account, t.dialogId, t.msgId, true, t.topicId));
+        remember(t.wire, new Local(account, t.dialogId, t.msgId, true, t.topicId, true, false), t.keyId, UserConfig.getInstance(account).getClientUserId());
+        noteForwarded(randomId, t);
         noteActivity();
         if (t.delivered) {
             final Taken done = t;
@@ -671,6 +791,12 @@ public final class SpiderRelay {
         }
         scheduleSave();
         return true;
+    }
+
+    private static void noteForwarded(long randomId, Taken t) {
+        if (t.delivered) {
+            SpiderForward.sent(randomId);
+        }
     }
 
     /**
@@ -752,6 +878,11 @@ public final class SpiderRelay {
 
     private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, byte[] envelope, long randomId, long date,
                              byte[] objectId, long objectSize) {
+        post(dialogId, keys, type, flags, topicId, replyTo, replyWire, envelope, randomId, date, objectId, objectSize, 0);
+    }
+
+    private static void post(long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, byte[] envelope, long randomId, long date,
+                             byte[] objectId, long objectSize, int days) {
         SpiderAuto.Self self = SpiderAuto.self(dialogId);
         if (self == null || envelope == null || envelope.length > SpiderRelayCodec.MAX_ENVELOPE) {
             return;
@@ -768,12 +899,17 @@ public final class SpiderRelay {
         item.objectId = objectId;
         item.objectSize = objectSize;
         item.envelope = envelope;
+        // Who wrote, when and where is hidden from the server too, as soon as every phone here can read that form.
+        boolean hide = type > SpiderRelayCodec.TYPE_ACK || SpiderCaps.ready(dialogId);
         final ArrayList<Pending> posts = new ArrayList<>();
         for (SpiderKeys.Key key : keys) {
             byte[] relayKey = SpiderRelayCodec.relayKey(key.secret);
             byte[] raw = SpiderRelayCodec.seal(item, relayKey, self.identity.ed25519Private);
+            if (hide) {
+                raw = SpiderRelayCodec.hide(raw, relayKey, SpiderRelayCodec.itemKey(key.secret));
+            }
             boolean wakes = type == SpiderRelayCodec.TYPE_MESSAGE && item.relayOnly(); // Telegram has no push for it
-            posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null));
+            posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null, days));
         }
         queue.postRunnable(() -> {
             ensureLoaded();
@@ -816,6 +952,9 @@ public final class SpiderRelay {
                 req.put("op", "send");
                 req.put("k", p.k);
                 req.put("d", p.d);
+                if (p.days > 0) {
+                    req.put("ttl", p.days);
+                }
                 answer = call(req);
             } catch (Throwable e) {
                 answer = null;
@@ -837,6 +976,7 @@ public final class SpiderRelay {
                 final Taken t = taken.get(p.randomId);
                 if (t != null && !t.delivered) {
                     t.delivered = true;
+                    SpiderForward.sent(p.randomId);
                     AndroidUtilities.runOnUIThread(() -> finishTaken(t));
                 }
             }
@@ -959,7 +1099,7 @@ public final class SpiderRelay {
                     }
                     s.rerouted = true;
                     SpiderMarks.mark(s.dialogId, mid);
-                    remember(s.wire, new Local(s.account, s.dialogId, mid, true, s.topicId));
+                    remember(s.wire, new Local(s.account, s.dialogId, mid, true, s.topicId, true, false), s.keyId, UserConfig.getInstance(s.account).getClientUserId());
                     scheduleSave();
                     // Tell the mailbox it is the only copy (the same ciphertext: whoever has it skips it).
                     SpiderKeys.Key key = SpiderKeys.byId(s.keyId);
@@ -976,10 +1116,11 @@ public final class SpiderRelay {
 
     // ---- receiving --------------------------------------------------------------------------------
 
-    /** Polls the mailboxes of these chats; true if the server has more right away. */
-    private static boolean poll(List<Long> dialogs, boolean withOldKeys) throws Exception {
+    /** Polls the mailboxes of these chats (of the open one only the newest); true if the server has more right away. */
+    private static boolean poll(List<Long> dialogs, boolean withOldKeys, long onlyNewestOf) throws Exception {
         ArrayList<Long> boxDialogs = new ArrayList<>();
         ArrayList<byte[]> boxKeys = new ArrayList<>();
+        ArrayList<SpiderKeys.Key> chatKeys = new ArrayList<>();
         long now = SpiderKeys.now();
         for (long dialogId : dialogs) {
             if (SpiderAuto.self(dialogId) == null) {
@@ -988,11 +1129,12 @@ public final class SpiderRelay {
             List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
             for (int i = 0; i < keys.size() && i < KEYS_PER_CHAT; i++) {
                 // The previous key's box gets late writers only: read it now and then, or right after a change.
-                if (i > 0 && !withOldKeys && now - keys.get(0).created > 24 * 3600) {
+                if (i > 0 && (onlyNewestOf != 0 || !withOldKeys && now - keys.get(0).created > 24 * 3600)) {
                     continue;
                 }
                 boxDialogs.add(dialogId);
                 boxKeys.add(SpiderRelayCodec.relayKey(keys.get(i).secret));
+                chatKeys.add(keys.get(i));
             }
         }
         boolean more = false;
@@ -1017,14 +1159,15 @@ public final class SpiderRelay {
             for (int i = from; got != null && i < to; i++) {
                 JSONObject b = got.optJSONObject(i - from);
                 if (b != null) {
-                    onBox(boxDialogs.get(i), boxKeys.get(i), b);
+                    onBox(boxDialogs.get(i), chatKeys.get(i), boxKeys.get(i), b);
                 }
             }
         }
         return more;
     }
 
-    private static void onBox(long dialogId, byte[] relayKey, JSONObject box) {
+    private static void onBox(long dialogId, SpiderKeys.Key key, byte[] relayKey, JSONObject box) {
+        onLive(dialogId, key, relayKey, box.optJSONArray("live"));
         long last = box.optLong("last");
         long cursor = cursor(relayKey);
         boolean firstRead = cursor == 0;
@@ -1040,7 +1183,10 @@ public final class SpiderRelay {
             long seq = it.optLong("s");
             try {
                 byte[] raw = Base64.decode(it.optString("d"), Base64.NO_WRAP);
-                if (!onItem(dialogId, relayKey, raw, firstRead)) {
+                if (SpiderRelayCodec.isHidden(raw)) {
+                    raw = SpiderRelayCodec.unhide(raw, relayKey, SpiderRelayCodec.itemKey(key.secret));
+                }
+                if (raw != null && !onItem(dialogId, relayKey, raw, firstRead)) {
                     // The box is read once, in order: what cannot be read yet is kept here.
                     synchronized (lock) {
                         waiting.add(new Deferred(dialogId, relayKey, raw, SpiderKeys.now() + WAITING_TTL));
@@ -1162,19 +1308,30 @@ public final class SpiderRelay {
             return true;
         }
         if (item.type == SpiderRelayCodec.TYPE_ACK) {
-            if (!mine) {
-                onAckItem(self.account, dialogId, item);
+            return true; // «the phone has it» is not a tick: the second one means that a person has seen it
+        }
+        if (item.type == SpiderRelayCodec.TYPE_HELLO) {
+            SpiderCaps.note(item.userId, item.deviceId, item.envelope[0]);
+            return true;
+        }
+        if (item.type == SpiderRelayCodec.TYPE_READ) {
+            if (item.contentRead()) {
+                onListenedItem(dialogId, item);
+            } else if (mine) {
+                onReadElsewhere(dialogId, item);
+            } else {
+                onReadItem(self.account, dialogId, item);
             }
             return true;
+        }
+        if (item.type == SpiderRelayCodec.TYPE_EDIT || item.type == SpiderRelayCodec.TYPE_REACTION) {
+            return onChangeItem(self.account, dialogId, item);
         }
         String wire = SpiderCodec.wrapBytes(item.envelope);
         String id = SpiderRelayCodec.wireId(wire);
         boolean relayOnly = item.relayOnly();
         synchronized (lock) {
-            if (seen.containsKey(id) || handled.containsKey(id) || locals.containsKey(id)) {
-                if (firstRead && relayOnly && !mine && locals.containsKey(id)) {
-                    noteAck(wire, id); // fetched by a build that did not say so
-                }
+            if (seen.containsKey(rootOf(id)) || handled.containsKey(id) || locals.containsKey(id)) {
                 return true;
             }
         }
@@ -1210,41 +1367,174 @@ public final class SpiderRelay {
         }
         markHandled(id);
         noteActivity();
-        if (showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly) && relayOnly && !mine) {
-            noteAck(wire, id);
-        }
+        // What was already here when this phone got the key is history, not news.
+        boolean fresh = !mine && (!firstRead || item.date > now - 24 * 3600);
+        showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly, fresh);
         return true;
     }
 
-    // ---- the second tick --------------------------------------------------------------------------
+    // ---- unread, seen, and the second tick ----------------------------------------------------------
 
-    /** Wire ids of fetched messages to report, by the id of the key they were sealed with. */
-    private static final HashMap<Integer, ArrayList<String>> acks = new HashMap<>();
-    private static final int MAX_ACK = 200;
+    /** Unread mailbox messages: chat -> topic (0 in a chat without topics) -> how many. Replaced as a whole. */
+    private static volatile Map<Long, Map<Long, Integer>> unread = Collections.emptyMap();
+    /** Messages seen on the screen whose senders have not been told yet, by the id of the key they were sealed with. */
+    private static final HashMap<Integer, ArrayList<String>> seenIds = new HashMap<>();
+    private static final int MAX_IDS = 200;
+    private static final int READ_DAYS = 30;
+    private static final Runnable flushSeenSoon = () -> {
+        try {
+            flushSeen();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    };
 
-    private static void noteAck(String wire, String id) {
-        SpiderKeys.Key key = Spidergram.keyOfWire(wire);
-        if (key == null) {
-            return;
+    /** Caller holds the lock. */
+    private static void countUnread() {
+        HashMap<Long, Map<Long, Integer>> next = new HashMap<>();
+        for (Local l : locals.values()) {
+            if (!l.unread) {
+                continue;
+            }
+            Map<Long, Integer> topics = next.get(l.dialogId);
+            if (topics == null) {
+                next.put(l.dialogId, topics = new HashMap<>());
+            }
+            Integer n = topics.get(l.topicId);
+            topics.put(l.topicId, n == null ? 1 : n + 1);
+        }
+        unread = next;
+    }
+
+    /**
+     * Unread messages of this chat that Telegram knows nothing about (its own counter does not
+     * include them); in all topics if topicId is 0.
+     */
+    public static int unreadCount(long dialogId, long topicId) {
+        Map<Long, Map<Long, Integer>> all = unread;
+        if (all.isEmpty()) {
+            return 0;
+        }
+        Map<Long, Integer> topics = all.get(dialogId);
+        if (topics == null) {
+            return 0;
+        }
+        if (topicId != 0) {
+            Integer n = topics.get(topicId);
+            return n == null ? 0 : n;
+        }
+        int sum = 0;
+        for (Integer n : topics.values()) {
+            sum += n;
+        }
+        return sum;
+    }
+
+    private static void unreadChanged(final int account) {
+        AndroidUtilities.runOnUIThread(() -> {
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE);
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.topicsDidLoaded, 0L, false);
+        });
+    }
+
+    /** The oldest unread message of the mailbox in this chat (and topic, if not 0): its id here, or 0. */
+    public static int firstUnread(long dialogId, long topicId) {
+        if (unreadCount(dialogId, topicId) == 0) {
+            return 0;
         }
         synchronized (lock) {
-            ArrayList<String> ids = acks.get(key.keyId);
-            if (ids == null) {
-                ids = new ArrayList<>();
-                acks.put(key.keyId, ids);
+            Local first = null;
+            for (Local l : locals.values()) {
+                if (l.unread && l.dialogId == dialogId && (topicId == 0 || l.topicId == topicId)
+                        && (first == null || l.date < first.date || l.date == first.date && l.msgId > first.msgId)) {
+                    first = l;
+                }
             }
-            ids.add(id);
+            return first == null ? 0 : first.msgId;
         }
     }
 
-    private static void flushAcks() {
+    /**
+     * ChatActivity (UI thread): somebody is looking at this message of the mailbox. As everywhere in
+     * Telegram, what is older in its chat (or topic) counts as read too. True if it was drawn as unread.
+     */
+    public static boolean onSeen(MessageObject message) {
+        if (message == null || message.messageOwner == null || message.isOut() || message.getId() >= 0) {
+            return false;
+        }
+        boolean drawnUnread = message.isUnread();
+        message.setIsRead();
+        // Whether it is unread is known here: reading the chat on Telegram also ticks off what has no Telegram id.
+        long dialogId = message.getDialogId();
+        if (unreadCount(dialogId, 0) == 0) {
+            return drawnUnread;
+        }
+        Local seen;
+        synchronized (lock) {
+            String id = localWire.get(dialogId + ":" + message.getId());
+            seen = id == null ? null : locals.get(id);
+        }
+        if (seen != null && seen.unread) {
+            markSeen(dialogId, seen.topicId, message.messageOwner.date);
+        }
+        return drawnUnread;
+    }
+
+    /** MessagesController.markDialogAsRead: everything in this chat (or topic, if not 0) is read now. */
+    public static void onChatRead(long dialogId, long topicId) {
+        if (unreadCount(dialogId, topicId) != 0) {
+            markSeen(dialogId, topicId, Long.MAX_VALUE);
+        }
+    }
+
+    private static void markSeen(final long dialogId, long topicId, long upTo) {
+        try {
+            final ArrayList<Integer> ids = new ArrayList<>();
+            int account = -1;
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            synchronized (lock) {
+                for (Map.Entry<String, Local> e : locals.entrySet()) {
+                    Local l = e.getValue();
+                    if (!l.unread || l.dialogId != dialogId || topicId != 0 && l.topicId != topicId || l.date > upTo) {
+                        continue;
+                    }
+                    l.unread = false;
+                    ids.add(l.msgId);
+                    account = l.account;
+                    // Telegram tells the sender itself about messages it has too, once it can.
+                    int keyId = l.keyId != 0 ? l.keyId : keys.isEmpty() ? 0 : keys.get(0).keyId;
+                    if (keyId != 0 && (l.relayOnly || telegramDown(l.account))) {
+                        ArrayList<String> seen = seenIds.get(keyId);
+                        if (seen == null) {
+                            seenIds.put(keyId, seen = new ArrayList<>());
+                        }
+                        seen.add(e.getKey());
+                    }
+                }
+                if (ids.isEmpty()) {
+                    return;
+                }
+                countUnread();
+            }
+            scheduleSave();
+            markInDatabase(account, dialogId, ids, false);
+            SpiderPush.silence(account, dialogId, ids);
+            unreadChanged(account);
+            queue.cancelRunnable(flushSeenSoon);
+            queue.postRunnable(flushSeenSoon, 700); // a screenful at once
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static void flushSeen() {
         HashMap<Integer, ArrayList<String>> todo;
         synchronized (lock) {
-            if (acks.isEmpty()) {
+            if (seenIds.isEmpty()) {
                 return;
             }
-            todo = new HashMap<>(acks);
-            acks.clear();
+            todo = new HashMap<>(seenIds);
+            seenIds.clear();
         }
         for (Map.Entry<Integer, ArrayList<String>> e : todo.entrySet()) {
             // Under the key the sender used: that box the sender reads for sure.
@@ -1253,58 +1543,700 @@ public final class SpiderRelay {
                 continue;
             }
             ArrayList<String> ids = e.getValue();
-            for (int from = 0; from < ids.size(); from += MAX_ACK) {
-                ByteArrayOutputStream wires = new ByteArrayOutputStream();
-                for (String id : ids.subList(from, Math.min(ids.size(), from + MAX_ACK))) {
-                    byte[] b = fromHex(id);
-                    wires.write(b, 0, b.length);
+            for (int from = 0; from < ids.size(); from += MAX_IDS) {
+                byte[] wires = wireIds(ids.subList(from, Math.min(ids.size(), from + MAX_IDS)));
+                post(key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_READ, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                        0, 0, null, wires, 0, SpiderKeys.now(), null, 0, READ_DAYS);
+                if (!SpiderCaps.ready(key.dialogId)) {
+                    // Older builds know one mark only and draw the second tick from it: say it when it is true.
+                    post(key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_ACK, SpiderRelayCodec.FLAG_RELAY_ONLY,
+                            0, 0, null, wires, 0, SpiderKeys.now(), null, 0, READ_DAYS);
                 }
-                post(key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_ACK, SpiderRelayCodec.FLAG_RELAY_ONLY,
-                        0, 0, null, wires.toByteArray(), 0, SpiderKeys.now(), null, 0);
             }
         }
     }
 
-    /** Another person's phone has fetched messages: ours among them get the second tick. */
-    private static void onAckItem(final int account, final long dialogId, SpiderRelayCodec.Item item) {
+    private static byte[] wireIds(List<String> ids) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (String id : ids) {
+            byte[] b = fromHex(id);
+            out.write(b, 0, b.length);
+        }
+        return out.toByteArray();
+    }
+
+    /** This person has seen messages on another phone of theirs: they are not news here any more. */
+    private static void onReadElsewhere(final long dialogId, SpiderRelayCodec.Item item) {
         int size = SpiderRelayCodec.WIRE_ID_BYTES;
         final ArrayList<Integer> ids = new ArrayList<>();
+        int account = -1;
         synchronized (lock) {
             for (int at = 0; at + size <= item.envelope.length; at += size) {
                 Local l = locals.get(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size)));
-                if (l != null && l.dialogId == dialogId && l.relayOnly && l.msgId < 0) {
+                if (l != null && l.dialogId == dialogId && l.unread) {
+                    l.unread = false;
                     ids.add(l.msgId);
+                    account = l.account;
+                }
+            }
+            if (ids.isEmpty()) {
+                return;
+            }
+            countUnread();
+        }
+        scheduleSave();
+        markInDatabase(account, dialogId, ids, false);
+        unreadChanged(account);
+        AndroidUtilities.runOnUIThread(() -> SpidergramUi.showRead(dialogId, ids));
+    }
+
+    /** Somebody has seen messages: ours among them get the second tick. */
+    private static void onReadItem(final int account, final long dialogId, SpiderRelayCodec.Item item) {
+        int size = SpiderRelayCodec.WIRE_ID_BYTES;
+        final ArrayList<Integer> ids = new ArrayList<>();
+        ArrayList<Integer> telegram = new ArrayList<>();
+        synchronized (lock) {
+            for (int at = 0; at + size <= item.envelope.length; at += size) {
+                String id = rootOf(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size)));
+                Local l = locals.get(id);
+                if (l != null) {
+                    if (l.dialogId == dialogId && l.mine) {
+                        if (l.readers == null) {
+                            l.readers = new TreeMap<>();
+                        }
+                        if (!l.readers.containsKey(item.userId)) {
+                            l.readers.put(item.userId, item.date);
+                        }
+                        ids.add(l.msgId);
+                    }
+                } else {
+                    Seen tg = SpiderRelay.seen.get(id);
+                    if (tg != null && tg.msgId > 0 && (tg.dialogId == dialogId || tg.dialogId == 0)) {
+                        telegram.add(tg.msgId);
+                    }
+                }
+            }
+        }
+        noteActivity();
+        if (!telegram.isEmpty()) {
+            // A message that is on Telegram, seen by somebody who cannot reach Telegram.
+            readOnTelegram(account, dialogId, telegram);
+        }
+        if (ids.isEmpty()) {
+            return;
+        }
+        scheduleSave();
+        markInDatabase(account, dialogId, ids, true);
+        MessagesStorage.getInstance(account).getStorageQueue().postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
+            try {
+                ArrayList<MessageObject> last = MessagesController.getInstance(account).dialogMessage.get(dialogId);
+                for (int i = 0; last != null && i < last.size(); i++) {
+                    MessageObject o = last.get(i);
+                    if (o != null && o.isOut() && ids.contains(o.getId())) {
+                        o.setIsRead();
+                    }
+                }
+                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE);
+                SpidergramUi.showRead(dialogId, ids);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }));
+    }
+
+    private static void markInDatabase(int account, long dialogId, List<Integer> ids, boolean out) {
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        final String where = " SET read_state = read_state | 1 WHERE uid = " + dialogId + " AND out = " + (out ? 1 : 0) + " AND mid IN (" + android.text.TextUtils.join(",", ids) + ")";
+        storage.getStorageQueue().postRunnable(() -> {
+            try {
+                storage.getDatabase().executeFast("UPDATE messages_v2" + where).stepThis().dispose();
+                storage.getDatabase().executeFast("UPDATE messages_topics" + where).stepThis().dispose();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    /**
+     * Ours among these Telegram messages count as read up to the newest one, as if Telegram had said
+     * so; it will say the same when the reader's phone reaches it again.
+     */
+    private static void readOnTelegram(final int account, final long dialogId, final ArrayList<Integer> ids) {
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        storage.getStorageQueue().postRunnable(() -> {
+            final HashMap<Long, Integer> newest = new HashMap<>(); // by topic
+            org.telegram.SQLite.SQLiteCursor cursor = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized("SELECT mid, data FROM messages_v2 WHERE uid = " + dialogId + " AND out = 1 AND mid IN (" + android.text.TextUtils.join(",", ids) + ")");
+                while (cursor.next()) {
+                    int mid = cursor.intValue(0);
+                    org.telegram.tgnet.NativeByteBuffer data = cursor.byteBufferValue(1);
+                    if (data == null) {
+                        continue;
+                    }
+                    TLRPC.Message m = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                    data.reuse();
+                    long topic = m != null && Spidergram.isForum(account, dialogId) ? MessageObject.getTopicId(account, m, true) : 0;
+                    Integer before = newest.get(topic);
+                    newest.put(topic, before == null ? mid : Math.max(before, mid));
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+            if (newest.isEmpty()) {
+                return;
+            }
+            ArrayList<TLRPC.Update> updates = new ArrayList<>();
+            TLRPC.Chat chat = dialogId < 0 ? MessagesController.getInstance(account).getChat(-dialogId) : null;
+            for (Map.Entry<Long, Integer> e : newest.entrySet()) {
+                if (e.getKey() != 0) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateReadChannelDiscussionOutbox u = new org.telegram.tgnet.tl.TL_update.TL_updateReadChannelDiscussionOutbox();
+                    u.channel_id = -dialogId;
+                    u.top_msg_id = (int) (long) e.getKey();
+                    u.read_max_id = e.getValue();
+                    updates.add(u);
+                } else if (ChatObject.isChannel(chat)) {
+                    org.telegram.tgnet.tl.TL_update.TL_updateReadChannelOutbox u = new org.telegram.tgnet.tl.TL_update.TL_updateReadChannelOutbox();
+                    u.channel_id = -dialogId;
+                    u.max_id = e.getValue();
+                    updates.add(u);
+                } else {
+                    org.telegram.tgnet.tl.TL_update.TL_updateReadHistoryOutbox u = new org.telegram.tgnet.tl.TL_update.TL_updateReadHistoryOutbox();
+                    u.peer = MessagesController.getInstance(account).getPeer(dialogId);
+                    u.max_id = e.getValue();
+                    updates.add(u);
+                }
+            }
+            apply(account, updates);
+        });
+    }
+
+    /** MessagesController.markMessageContentAsRead: a voice message of the mailbox was played here. */
+    public static void onListened(MessageObject message) {
+        try {
+            long dialogId = message.getDialogId();
+            String id = wireOf(dialogId, message.getId());
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            if (id == null || keys.isEmpty()) {
+                return;
+            }
+            SpiderKeys.Key key = null;
+            synchronized (lock) {
+                Local l = locals.get(id);
+                if (l != null && l.keyId != 0) {
+                    key = SpiderKeys.byId(l.keyId);
+                }
+            }
+            post(dialogId, Collections.singletonList(key == null ? keys.get(0) : key), SpiderRelayCodec.TYPE_READ, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT,
+                    0, 0, null, fromHex(id), 0, SpiderKeys.now(), null, 0, READ_DAYS);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static void onListenedItem(final long dialogId, SpiderRelayCodec.Item item) {
+        int size = SpiderRelayCodec.WIRE_ID_BYTES;
+        final ArrayList<Integer> ids = new ArrayList<>();
+        int account = -1;
+        synchronized (lock) {
+            for (int at = 0; at + size <= item.envelope.length; at += size) {
+                Local l = locals.get(rootOf(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size))));
+                // Ours was played by somebody, or somebody's was played on another phone of this person.
+                if (l != null && l.dialogId == dialogId && (l.mine || isMyUser(item.userId))) {
+                    ids.add(l.msgId);
+                    account = l.account;
                 }
             }
         }
         if (ids.isEmpty()) {
             return;
         }
-        final MessagesStorage storage = MessagesStorage.getInstance(account);
-        storage.getStorageQueue().postRunnable(() -> {
+        MessagesStorage.getInstance(account).markMessagesContentAsRead(dialogId, ids, 0, 0);
+        final int acc = account;
+        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(acc).postNotificationName(NotificationCenter.messagesReadContent, dialogId, ids));
+    }
+
+    /** Telegram messages that had been read here as mailbox copies: "account:dialog:topic" -> their ids. */
+    private static final HashMap<String, java.util.TreeSet<Integer>> readBefore = new HashMap<>();
+    private static final Runnable applyReadBefore = () -> {
+        try {
+            applyReadBefore();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    };
+
+    /** The Telegram twin of a copy that was read here has come: it is not news either. */
+    private static void noteReadBefore(Local copy, int msgId) {
+        synchronized (readBefore) {
+            String k = copy.account + ":" + copy.dialogId + ":" + copy.topicId;
+            java.util.TreeSet<Integer> ids = readBefore.get(k);
+            if (ids == null) {
+                readBefore.put(k, ids = new java.util.TreeSet<>());
+            }
+            ids.add(msgId);
+        }
+        queue.cancelRunnable(applyReadBefore);
+        queue.postRunnable(applyReadBefore, 4_000); // the rest of them is on its way
+    }
+
+    /** Marks a chat read on Telegram as far as everything in it had been read here without Telegram. */
+    private static void applyReadBefore() {
+        HashMap<String, java.util.TreeSet<Integer>> todo;
+        synchronized (readBefore) {
+            todo = new HashMap<>(readBefore);
+            readBefore.clear();
+        }
+        for (Map.Entry<String, java.util.TreeSet<Integer>> e : todo.entrySet()) {
+            String[] k = e.getKey().split(":");
+            final int account = Integer.parseInt(k[0]);
+            final long dialogId = Long.parseLong(k[1]);
+            final long topicId = Long.parseLong(k[2]);
+            final java.util.TreeSet<Integer> ids = e.getValue();
+            final MessagesStorage storage = MessagesStorage.getInstance(account);
+            storage.getStorageQueue().postRunnable(() -> {
+                org.telegram.SQLite.SQLiteCursor cursor = null;
+                try {
+                    int max;
+                    if (topicId != 0) {
+                        TLRPC.TL_forumTopic topic = MessagesController.getInstance(account).getTopicsController().findTopic(-dialogId, topicId);
+                        if (topic == null) {
+                            return;
+                        }
+                        max = topic.read_inbox_max_id;
+                    } else {
+                        Integer read = MessagesController.getInstance(account).dialogs_read_inbox_max.get(dialogId);
+                        if (read == null) {
+                            return;
+                        }
+                        max = read;
+                    }
+                    int last = 0;
+                    int count = 0;
+                    String chat = " WHERE uid = " + dialogId + (topicId != 0 ? " AND topic_id = " + topicId : "");
+                    cursor = storage.getDatabase().queryFinalized("SELECT mid, out FROM " + (topicId != 0 ? "messages_topics" : "messages_v2") + chat + " AND mid > " + max + " ORDER BY mid ASC LIMIT 1000");
+                    while (cursor.next()) {
+                        int mid = cursor.intValue(0);
+                        if (cursor.intValue(1) == 0) {
+                            if (!ids.contains(mid)) {
+                                break; // the first one that is really new
+                            }
+                            count++;
+                        }
+                        last = mid;
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    if (count == 0) {
+                        return;
+                    }
+                    cursor = storage.getDatabase().queryFinalized("SELECT start FROM " + (topicId != 0 ? "messages_holes_topics" : "messages_holes") + chat + " AND start < " + last + " AND end > " + max + " LIMIT 1");
+                    if (cursor.next()) {
+                        return; // something in between has not been loaded: nobody has read it
+                    }
+                    final int upTo = last;
+                    final int read = count;
+                    AndroidUtilities.runOnUIThread(() -> MessagesController.getInstance(account).markDialogAsRead(dialogId, upTo, upTo, 0, false, topicId, read, true, 0));
+                } catch (Throwable ex) {
+                    FileLog.e(ex);
+                } finally {
+                    if (cursor != null) {
+                        cursor.dispose();
+                    }
+                }
+            });
+        }
+    }
+
+    /** Hands updates made on this phone to the app, as if the server had sent them. */
+    static void apply(int account, ArrayList<TLRPC.Update> updates) {
+        org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> {
             try {
-                String where = " SET read_state = read_state | 1 WHERE uid = " + dialogId + " AND out = 1 AND mid IN (" + android.text.TextUtils.join(",", ids) + ")";
-                storage.getDatabase().executeFast("UPDATE messages_v2" + where).stepThis().dispose();
-                storage.getDatabase().executeFast("UPDATE messages_topics" + where).stepThis().dispose();
+                MessagesController.getInstance(account).processUpdateArray(updates, null, null, false, ConnectionsManager.getInstance(account).getCurrentTime());
             } catch (Throwable e) {
                 FileLog.e(e);
             }
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    ArrayList<MessageObject> last = MessagesController.getInstance(account).dialogMessage.get(dialogId);
-                    for (int i = 0; last != null && i < last.size(); i++) {
-                        MessageObject o = last.get(i);
-                        if (o != null && o.isOut() && ids.contains(o.getId())) {
-                            o.setIsRead();
-                        }
-                    }
-                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE);
-                    SpidergramUi.showDelivered(dialogId, ids);
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-            });
         });
+    }
+
+    /** Who has seen a message of ours that only went through this channel: user id -> time; null if it is no such message. */
+    static Map<Long, Long> readersOf(long dialogId, int msgId) {
+        ensureLoaded();
+        synchronized (lock) {
+            String id = localWire.get(dialogId + ":" + msgId);
+            Local l = id == null ? null : locals.get(id);
+            return l == null ? null : l.readers == null ? new TreeMap<>() : new TreeMap<>(l.readers);
+        }
+    }
+
+    // ---- what the others' builds can read -----------------------------------------------------------
+
+    /** "keyId:level" this device has said in the mailbox of that key. */
+    private static final LinkedHashMap<String, Boolean> hellos = lru(400);
+
+    private static void sayHello(List<Long> dialogs) {
+        for (long dialogId : dialogs) {
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            if (keys.isEmpty() || SpiderAuto.self(dialogId) == null) {
+                continue;
+            }
+            SpiderKeys.Key key = keys.get(0);
+            String id = key.keyId + ":" + SpiderCaps.LEVEL;
+            synchronized (lock) {
+                if (hellos.containsKey(id)) {
+                    continue;
+                }
+                hellos.put(id, true);
+            }
+            post(dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_HELLO, SpiderRelayCodec.FLAG_RELAY_ONLY, 0, 0, null,
+                    new byte[]{(byte) SpiderCaps.LEVEL}, 0, SpiderKeys.now(), null, 0, 0);
+        }
+    }
+
+    // ---- typing, and who is here --------------------------------------------------------------------
+
+    private static final long TYPING_GAP_MS = 4_500;
+    private static final long HERE_GAP_MS = 45_000;
+    /** Seconds a person counts as being here after their phone said so. */
+    private static final int HERE_SECONDS = 70;
+    private static final int TYPING_SECONDS = 9;
+
+    private static final class Here {
+        boolean noTelegram;
+        long until;
+        int age = Integer.MAX_VALUE;
+    }
+
+    /** chat -> "user:device" -> their last sign of life. */
+    private static final HashMap<Long, HashMap<String, Here>> here = new HashMap<>();
+    /** "chat:action" -> when this phone said it last (ms). */
+    private static final HashMap<String, Long> liveSent = new HashMap<>();
+
+    /** True if somebody has this chat open and cannot reach Telegram: they see typing only through this channel. */
+    private static boolean someoneWithoutTelegram(long dialogId) {
+        synchronized (here) {
+            HashMap<String, Here> people = here.get(dialogId);
+            if (people != null) {
+                long now = SpiderKeys.now();
+                for (Here h : people.values()) {
+                    if (h.noTelegram && h.until > now) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    /**
+     * MessagesController.sendTyping: this person is typing (recording, choosing a sticker...). True
+     * if that is all there is to do, i.e. Telegram cannot be reached.
+     */
+    public static boolean onTyping(int account, long dialogId, long topicId, int action) {
+        try {
+            if (action > 10 || !Spidergram.isSupportedDialog(dialogId) || !SpiderKeys.hasKeys(dialogId)) {
+                return false;
+            }
+            boolean down = telegramDown(account);
+            if (!down && !someoneWithoutTelegram(dialogId)) {
+                return false;
+            }
+            long now = System.currentTimeMillis();
+            String k = dialogId + ":" + topicId + ":" + action;
+            synchronized (here) {
+                Long before = liveSent.get(k);
+                if (before != null && now - before < TYPING_GAP_MS && now >= before) {
+                    return down;
+                }
+                liveSent.put(k, now);
+                liveSent.put(dialogId + ":here", now);
+            }
+            noteActivity();
+            final int said = action;
+            queue.postRunnable(() -> sendLive(dialogId, 1 + said, Spidergram.normalizeTopic(account, dialogId, topicId), down));
+            return down;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    /** Without Telegram, the others are told now and then that this person has the chat open. */
+    private static void sayHere(long dialogId) {
+        long now = System.currentTimeMillis();
+        synchronized (here) {
+            Long before = liveSent.get(dialogId + ":here");
+            if (before != null && now - before < HERE_GAP_MS && now >= before) {
+                return;
+            }
+            liveSent.put(dialogId + ":here", now);
+            if (liveSent.size() > 500) {
+                liveSent.clear();
+            }
+        }
+        sendLive(dialogId, 0, 0, true);
+    }
+
+    private static void sendLive(long dialogId, int action, long topicId, boolean noTelegram) {
+        try {
+            SpiderAuto.Self self = SpiderAuto.self(dialogId);
+            List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            if (self == null || keys.isEmpty()) {
+                return;
+            }
+            SpiderRelayCodec.Live live = new SpiderRelayCodec.Live();
+            live.userId = self.uid;
+            live.deviceId = self.identity.bundle.deviceId;
+            live.flags = noTelegram ? SpiderRelayCodec.Live.NO_TELEGRAM : 0;
+            live.action = action;
+            live.topicId = topicId;
+            byte[] relayKey = SpiderRelayCodec.relayKey(keys.get(0).secret);
+            byte[] raw = SpiderRelayCodec.sealLive(live, relayKey, SpiderRelayCodec.itemKey(keys.get(0).secret));
+            call(new JSONObject().put("op", "live").put("k", b64(relayKey)).put("dev", SpiderRelayCodec.deviceName(live.deviceId, relayKey)).put("d", b64(raw)));
+        } catch (Throwable e) {
+            FileLog.e(e); // the next one will do
+        }
+    }
+
+    /** [[age in seconds, b64], ...]: who is here and who is typing in the chat of this mailbox. */
+    private static void onLive(long dialogId, SpiderKeys.Key key, byte[] relayKey, JSONArray list) {
+        if (list == null || list.length() == 0) {
+            return;
+        }
+        SpiderAuto.Self self = SpiderAuto.self(dialogId);
+        if (self == null) {
+            return;
+        }
+        byte[] itemKey = SpiderRelayCodec.itemKey(key.secret);
+        ArrayList<TLRPC.Update> updates = new ArrayList<>();
+        long now = SpiderKeys.now();
+        int serverNow = ConnectionsManager.getInstance(self.account).getCurrentTime();
+        for (int i = 0; i < list.length(); i++) {
+            JSONArray e = list.optJSONArray(i);
+            if (e == null) {
+                continue;
+            }
+            int age = Math.max(0, e.optInt(0));
+            SpiderRelayCodec.Live live = null;
+            try {
+                live = SpiderRelayCodec.openLive(Base64.decode(e.optString(1), Base64.NO_WRAP), relayKey, itemKey);
+            } catch (Throwable t) {
+                FileLog.e(t);
+            }
+            if (live == null || isMyUser(live.userId) || age > HERE_SECONDS || SpiderAuto.pinned(live.userId, live.deviceId) == null) {
+                continue;
+            }
+            boolean news;
+            synchronized (here) {
+                HashMap<String, Here> people = here.get(dialogId);
+                if (people == null) {
+                    here.put(dialogId, people = new HashMap<>());
+                }
+                Here h = people.get(live.userId + ":" + live.deviceId);
+                if (h == null) {
+                    people.put(live.userId + ":" + live.deviceId, h = new Here());
+                }
+                long until = now - age + HERE_SECONDS;
+                news = until > h.until + 1; // the same sign of life read again is only older
+                h.until = Math.max(h.until, until);
+                h.noTelegram = live.noTelegram();
+            }
+            if (!news) {
+                continue;
+            }
+            org.telegram.tgnet.tl.TL_update.TL_updateUserStatus status = new org.telegram.tgnet.tl.TL_update.TL_updateUserStatus();
+            status.user_id = live.userId;
+            status.status = new TLRPC.TL_userStatusOnline();
+            status.status.expires = serverNow - age + HERE_SECONDS;
+            updates.add(status);
+            if (live.action > 0 && age <= TYPING_SECONDS) {
+                TLRPC.Update typing = typing(self.account, dialogId, live);
+                if (typing != null) {
+                    updates.add(typing);
+                    noteActivity();
+                }
+            }
+        }
+        if (!updates.isEmpty()) {
+            apply(self.account, updates);
+        }
+    }
+
+    private static TLRPC.Update typing(int account, long dialogId, SpiderRelayCodec.Live live) {
+        TLRPC.SendMessageAction action;
+        switch (live.action - 1) {
+            case 0:
+                action = new TLRPC.TL_sendMessageTypingAction();
+                break;
+            case 1:
+                action = new TLRPC.TL_sendMessageRecordAudioAction();
+                break;
+            case 2:
+                action = new TLRPC.TL_sendMessageCancelAction();
+                break;
+            case 3:
+                action = new TLRPC.TL_sendMessageUploadDocumentAction();
+                break;
+            case 4:
+                action = new TLRPC.TL_sendMessageUploadPhotoAction();
+                break;
+            case 5:
+                action = new TLRPC.TL_sendMessageUploadVideoAction();
+                break;
+            case 7:
+                action = new TLRPC.TL_sendMessageRecordRoundAction();
+                break;
+            case 8:
+                action = new TLRPC.TL_sendMessageUploadRoundAction();
+                break;
+            case 9:
+                action = new TLRPC.TL_sendMessageUploadAudioAction();
+                break;
+            case 10:
+                action = new TLRPC.TL_sendMessageChooseStickerAction();
+                break;
+            default:
+                return null;
+        }
+        if (dialogId > 0) {
+            org.telegram.tgnet.tl.TL_update.TL_updateUserTyping u = new org.telegram.tgnet.tl.TL_update.TL_updateUserTyping();
+            u.user_id = live.userId;
+            u.action = action;
+            return u;
+        }
+        TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+        from.user_id = live.userId;
+        if (ChatObject.isChannel(chatOf(account, dialogId))) {
+            org.telegram.tgnet.tl.TL_update.TL_updateChannelUserTyping u = new org.telegram.tgnet.tl.TL_update.TL_updateChannelUserTyping();
+            u.channel_id = -dialogId;
+            u.from_id = from;
+            u.action = action;
+            if (live.topicId > 1) {
+                u.top_msg_id = (int) live.topicId;
+                u.flags |= 1;
+            }
+            return u;
+        }
+        org.telegram.tgnet.tl.TL_update.TL_updateChatUserTyping u = new org.telegram.tgnet.tl.TL_update.TL_updateChatUserTyping();
+        u.chat_id = -dialogId;
+        u.from_id = from;
+        u.action = action;
+        return u;
+    }
+
+    // ---- edits and reactions --------------------------------------------------------------------------
+
+    /**
+     * A message was changed here: the others are told. "only" if Telegram does not hear about the
+     * change. False if this channel does not know the message.
+     */
+    static boolean postChange(long dialogId, int msgId, byte type, boolean only, byte[] envelope) {
+        String id = wireOf(dialogId, msgId);
+        List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+        if (id == null || keys.isEmpty() || SpiderAuto.self(dialogId) == null) {
+            return false;
+        }
+        noteActivity();
+        post(dialogId, Collections.singletonList(keys.get(0)), type, only ? SpiderRelayCodec.FLAG_RELAY_ONLY : 0, 0, 0, fromHex(id), envelope, 0, SpiderKeys.now(), null, 0, 0);
+        return true;
+    }
+
+    /** Spidergram.wireEditMessage: an edit of an encrypted message is being handed to Telegram. */
+    static void onEdited(long dialogId, int msgId, String wire) {
+        try {
+            String id = wireOf(dialogId, msgId);
+            if (id == null) {
+                return;
+            }
+            synchronized (lock) {
+                versions.put(SpiderRelayCodec.wireId(wire), id);
+            }
+            SpiderChanges.forgetEdit(id);
+            postChange(dialogId, msgId, SpiderRelayCodec.TYPE_EDIT, false, SpiderCodec.unwrapBytes(wire));
+            scheduleSave();
+        } catch (Throwable e) {
+            FileLog.e(e); // Telegram carries the edit, whatever happens here
+        }
+    }
+
+    /** False if the message it is about has not come yet (it is tried again later). */
+    private static boolean onChangeItem(int account, long dialogId, SpiderRelayCodec.Item item) {
+        if (item.replyWire == null) {
+            return true;
+        }
+        boolean edit = item.type == SpiderRelayCodec.TYPE_EDIT;
+        String wire = edit ? SpiderCodec.wrapBytes(item.envelope) : null;
+        String version = edit ? SpiderRelayCodec.wireId(wire) : null;
+        String id = SpiderControl.toHex(item.replyWire);
+        int msgId = 0;
+        boolean relayOnly = false;
+        synchronized (lock) {
+            id = rootOf(id);
+            Local l = locals.get(id);
+            Seen s = seen.get(id);
+            if (edit && !version.equals(id)) {
+                Seen newer = seen.remove(version); // Telegram brought the edited version before this phone knew what it is
+                if (newer != null && s == null) {
+                    seen.put(id, s = newer);
+                    seenWire.put(newer.dialogId + ":" + newer.msgId, id);
+                }
+                versions.put(version, id);
+            }
+            if (l != null && l.dialogId == dialogId) {
+                if (!l.relayOnly && s != null && s.dialogId == dialogId && s.msgId > 0) {
+                    replacedBy(id, l, s.msgId);
+                    msgId = s.msgId;
+                } else {
+                    msgId = l.msgId;
+                    relayOnly = l.relayOnly;
+                }
+            } else if (s != null && s.dialogId == dialogId) {
+                msgId = s.msgId;
+            } else if (handled.containsKey(id)) {
+                return true; // deleted here
+            }
+        }
+        if (msgId == 0) {
+            return item.date < SpiderKeys.now() - 3600;
+        }
+        noteActivity();
+        scheduleSave();
+        boolean only = item.relayOnly();
+        boolean byTelegram = msgId > 0 && !only && !telegramDown(account); // Telegram brings it here itself
+        boolean remember = only && !relayOnly; // Telegram has the message, but will never know this about it
+        if (!edit) {
+            ArrayList<SpiderRelayCodec.Reaction> list = SpiderRelayCodec.reactions(item.envelope);
+            if (list == null) {
+                return true;
+            }
+            if (remember) {
+                SpiderChanges.rememberReaction(dialogId, id, item.userId, list, item.date);
+            } else {
+                SpiderChanges.forgetReaction(id, item.userId);
+            }
+            if (!byTelegram) {
+                SpiderChanges.applyReaction(account, dialogId, msgId, item.userId, list, item.date);
+            }
+            return true;
+        }
+        Spidergram.Body body = Spidergram.openRelay(dialogId, item.userId, wire);
+        SpiderMedia.Descriptor media = body != null ? null : Spidergram.openRelayMedia(dialogId, item.userId, wire);
+        if (body == null && media == null) {
+            return Spidergram.keyOfWire(wire) != null;
+        }
+        if (remember) {
+            SpiderChanges.rememberEdit(dialogId, id, item.userId, wire, item.date);
+        } else {
+            SpiderChanges.forgetEdit(id);
+        }
+        if (!byTelegram) {
+            SpiderChanges.applyEdit(account, dialogId, msgId, item.userId, body != null ? body.text : media.caption, body != null ? body.entities : media.entities, item.date);
+        }
+        return true;
     }
 
     // ---- deleting ---------------------------------------------------------------------------------
@@ -1312,37 +2244,64 @@ public final class SpiderRelay {
     private static final int MAX_DELETE = 64;
 
     /**
-     * MessagesController.deleteMessages: messages that only exist here are being deleted (the caller
-     * removes them from this phone). If they are to go for everyone, the others are told.
+     * MessagesController.deleteMessages: messages are being deleted (the caller removes them from
+     * this phone and asks Telegram to delete those it has). If they are to go for everyone, the
+     * others are told through the mailbox too.
      */
     public static void onDelete(int account, long dialogId, List<Integer> ids, boolean forAll) {
         try {
-            if (!Spidergram.isSupportedDialog(dialogId) || ids == null) {
+            if (ids == null || !Spidergram.isSupportedDialog(dialogId) || !SpiderKeys.hasKeys(dialogId)) {
                 return;
             }
+            ensureLoaded();
             boolean everyone = forAll || sharedIds(account, dialogId); // a supergroup has no "only for me"
-            java.io.ByteArrayOutputStream wires = new java.io.ByteArrayOutputStream();
+            ByteArrayOutputStream wires = new ByteArrayOutputStream();
             int n = 0;
             boolean changed = false;
-            for (Integer mid : ids) {
-                if (mid == null || mid >= 0) {
-                    continue;
-                }
-                ensureLoaded();
-                synchronized (lock) {
-                    String wire = localWire.remove(dialogId + ":" + mid);
-                    Local local = wire == null ? null : locals.remove(wire);
-                    if (local == null) {
+            boolean counts = false;
+            synchronized (lock) {
+                for (Integer mid : ids) {
+                    if (mid == null || mid == 0) {
                         continue;
                     }
-                    handled.put(wire, true); // never shown again
-                    changed = true;
-                    if (local.relayOnly && everyone && n < MAX_DELETE) {
+                    String wire;
+                    if (mid > 0) {
+                        wire = seenWire.get(dialogId + ":" + mid);
+                        if (wire == null || !everyone) {
+                            continue;
+                        }
+                    } else {
+                        wire = localWire.remove(dialogId + ":" + mid);
+                        Local local = wire == null ? null : locals.remove(wire);
+                        if (local == null) {
+                            continue;
+                        }
+                        handled.put(wire, true); // never shown again
+                        changed = true;
+                        counts |= local.unread;
+                        if (!local.relayOnly) {
+                            // Telegram has it as well and will bring it: it goes then, for everyone if that was asked.
+                            unwanted.put(wire, everyone && (local.mine || dialogId > 0));
+                            if (!local.mine && dialogId < 0) {
+                                continue;
+                            }
+                        }
+                        if (!everyone) {
+                            continue;
+                        }
+                    }
+                    if (n < MAX_DELETE) {
                         byte[] id = fromHex(wire);
                         wires.write(id, 0, id.length);
                         n++;
                     }
                 }
+                if (counts) {
+                    countUnread();
+                }
+            }
+            if (counts) {
+                unreadChanged(account);
             }
             if (changed) {
                 scheduleSave();
@@ -1359,28 +2318,49 @@ public final class SpiderRelay {
     }
 
     /** Someone deleted messages for everyone: their own ones, or in a private chat any. */
-    private static void onDeleteItem(int account, long dialogId, SpiderRelayCodec.Item item) {
+    private static void onDeleteItem(final int account, final long dialogId, SpiderRelayCodec.Item item) {
         int size = SpiderRelayCodec.WIRE_ID_BYTES;
         for (int at = 0; at + size <= item.envelope.length; at += size) {
-            String id = SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size));
+            final String id;
             final Local local;
+            Seen telegram;
             synchronized (lock) {
+                id = rootOf(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size)));
                 Local l = locals.get(id);
-                local = l != null && l.dialogId == dialogId && l.relayOnly ? l : null;
+                local = l != null && l.dialogId == dialogId ? l : null;
+                Seen s = seen.get(id);
+                telegram = local == null && s != null && s.dialogId == dialogId && s.msgId > 0 ? s : null;
             }
-            if (local == null) {
-                continue; // deleted here already, or never came (the box is read in order)
+            if (local == null && (telegram == null || !telegramDown(account))) {
+                continue; // deleted here already, never came (the box is read in order), or Telegram deletes it
             }
+            final int msgId = local != null ? local.msgId : telegram.msgId;
             if (dialogId < 0) {
-                TLRPC.Message m = MessagesStorage.getInstance(account).getMessage(dialogId, local.msgId);
-                if (m == null || m.from_id == null || m.from_id.user_id != item.userId) {
+                long author = local == null ? 0 : local.author;
+                if (author == 0) {
+                    TLRPC.Message m = MessagesStorage.getInstance(account).getMessage(dialogId, msgId);
+                    author = m == null || m.from_id == null ? 0 : m.from_id.user_id;
+                }
+                if (author != item.userId) {
                     continue;
                 }
+            }
+            if (local == null) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    ArrayList<Integer> ids = new ArrayList<>();
+                    ids.add(msgId);
+                    MessagesController.getInstance(account).deleteMessages(ids, null, null, dialogId, 0, false, 0, true);
+                });
+                continue;
             }
             synchronized (lock) {
                 locals.remove(id);
                 localWire.remove(dialogId + ":" + local.msgId);
                 handled.put(id, true);
+                if (local.unread) {
+                    countUnread();
+                    unreadChanged(account);
+                }
             }
             scheduleSave();
             AndroidUtilities.runOnUIThread(() -> removeLocal(local));
@@ -1448,7 +2428,7 @@ public final class SpiderRelay {
 
     /** Adds a message from the mailbox to its chat as a local message, placed by its time. False if it cannot be shown. */
     private static boolean showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
-                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly) {
+                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly, final boolean fresh) {
         MessagesController controller = MessagesController.getInstance(account);
         TLRPC.Chat chat = chatOf(account, dialogId);
         if (controller.getUser(item.userId) == null) {
@@ -1464,7 +2444,13 @@ public final class SpiderRelay {
         // What it answers: a Telegram id, or a message known here only through the mailbox.
         int replyTo = item.replyTo;
         Spidergram.Ref ref = attachment != null ? attachment.ref : body.ref;
-        if (ref != null && ref.wireId != null) {
+        SpiderExtras extras = attachment != null ? attachment.extras : body.extras;
+        if (extras == null) {
+            extras = new SpiderExtras();
+        }
+        if (extras.replyFrom != null) {
+            replyTo = 0; // a message of another chat, see below
+        } else if (ref != null && ref.wireId != null) {
             replyTo = localIdForWire(dialogId, SpiderControl.toHex(ref.wireId));
         } else if (ref != null) {
             replyTo = findByTime(account, dialogId, ref);
@@ -1515,14 +2501,22 @@ public final class SpiderRelay {
             m.entities = body.entities;
             m.media = new TLRPC.TL_messageMediaEmpty();
         }
+        SpiderEntities.complete(m.message, m.entities);
         if (!m.entities.isEmpty()) {
             m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         }
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
         m.out = mine;
-        m.unread = false;
+        m.unread = fresh;
         m.media_unread = false;
         m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
+        if (extras.forward != null) {
+            SpiderExtras.applyForward(m, extras.forward);
+        }
+        if (extras.groupId != 0) {
+            m.grouped_id = extras.groupId;
+            m.flags |= 131072;
+        }
         if (topic > 1 || replyTo != 0) {
             TLRPC.TL_messageReplyHeader header = new TLRPC.TL_messageReplyHeader();
             if (topic > 1) {
@@ -1545,9 +2539,32 @@ public final class SpiderRelay {
                 m.replyMessage = replyMessage;
             }
         }
+        if (extras.replyFrom != null) {
+            m.reply_to = Spidergram.withReplyFrom(m.reply_to, extras.replyFrom);
+            m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
+        if (extras.quote != null && m.reply_to != null) {
+            SpiderExtras.applyQuote(m.reply_to, extras.quote);
+        }
+        if (fresh && attachment != null && (MessageObject.isVoiceMessage(m) || MessageObject.isRoundVideoMessage(m))) {
+            m.media_unread = true; // not played yet
+        }
+        if (fresh && dialogId < 0 && (SpiderMentions.names(m, config.getClientUserId()) || replyMessage != null && replyTo != 0 && replyMessage.out)) {
+            m.mentioned = true; // Telegram does this for what it delivers: the «@» mark and a notification
+            m.media_unread = true;
+        }
 
         SpiderMarks.mark(dialogId, m.id);
-        remember(wire, new Local(account, dialogId, m.id, relayOnly, topic));
+        Local local = new Local(account, dialogId, m.id, relayOnly, topic, mine, fresh);
+        SpiderKeys.Key sealedWith = Spidergram.keyOfWire(wire);
+        local.date = m.date;
+        remember(wire, local, sealedWith == null ? 0 : sealedWith.keyId, item.userId);
+        if (fresh) {
+            synchronized (lock) {
+                countUnread();
+            }
+            unreadChanged(account);
+        }
         scheduleSave();
 
         AndroidUtilities.runOnUIThread(() -> {
@@ -1564,12 +2581,16 @@ public final class SpiderRelay {
             } catch (Throwable e) {
                 FileLog.e(e);
             }
+            if (fresh) {
+                SpiderPush.ring(account, m);
+            }
             if (ApplicationLoader.mainInterfacePaused && controller.dialogs_dict.get(dialogId) == null) {
                 return; // started by a push, no chats are loaded: they come from the database later
             }
             try {
                 ArrayList<MessageObject> objects = new ArrayList<>();
-                objects.add(new MessageObject(account, m, true, true));
+                MessageObject object = new MessageObject(account, m, true, true);
+                objects.add(object);
                 controller.updateInterfaceWithMessages(dialogId, objects, 0);
                 NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
             } catch (Throwable e) {
@@ -1598,12 +2619,31 @@ public final class SpiderRelay {
     private static void onTelegramCopyInternal(String wire, long dialogId, int msgId) {
         ensureLoaded();
         String id = SpiderRelayCodec.wireId(wire);
-        boolean changed;
+        boolean changed = false;
         Local local;
+        Boolean deleted;
         synchronized (lock) {
-            Integer before = msgId > 0 ? seen.put(id, msgId) : null;
-            changed = msgId > 0 && (before == null || before != msgId);
+            id = rootOf(id);
+            if (msgId > 0) {
+                String k = dialogId + ":" + msgId;
+                String first = seenWire.get(k);
+                if (first != null && !first.equals(id)) {
+                    versions.put(id, first); // it was edited: the new ciphertext is another version of the same message
+                    id = first;
+                    changed = true;
+                }
+                Seen before = seen.get(id);
+                if (before == null || before.msgId != msgId || before.dialogId != dialogId) {
+                    seen.put(id, new Seen(dialogId, msgId));
+                    seenWire.put(k, id);
+                    changed = true;
+                }
+            }
             local = locals.get(id);
+            deleted = msgId > 0 ? unwanted.get(id) : null;
+        }
+        if (deleted != null) {
+            dropTwin(dialogId, msgId, deleted);
         }
         if (!sealed.isEmpty()) {
             for (Iterator<Map.Entry<Long, Sealed>> it = sealed.entrySet().iterator(); it.hasNext(); ) {
@@ -1624,18 +2664,49 @@ public final class SpiderRelay {
                 hide(local.account, dialogId, msgId);
             } else {
                 synchronized (lock) {
-                    locals.remove(id);
-                    localWire.remove(local.dialogId + ":" + local.msgId);
-                    redirects.put(dialogId + ":" + local.msgId, msgId);
+                    replacedBy(id, local, msgId);
                 }
-                final Local gone = local;
-                AndroidUtilities.runOnUIThread(() -> removeLocal(gone));
                 changed = true;
             }
         }
         if (changed) {
             scheduleSave();
         }
+    }
+
+    /** Caller holds the lock: the Telegram twin of a copy from the mailbox is here, so the copy goes. */
+    private static void replacedBy(String id, final Local copy, int msgId) {
+        locals.remove(id);
+        localWire.remove(copy.dialogId + ":" + copy.msgId);
+        redirects.put(copy.dialogId + ":" + copy.msgId, msgId);
+        if (copy.unread) {
+            countUnread();
+            unreadChanged(copy.account);
+        } else if (!copy.mine) {
+            noteReadBefore(copy, msgId);
+        }
+        AndroidUtilities.runOnUIThread(() -> removeLocal(copy));
+    }
+
+    /** The Telegram twin of a copy that was deleted here. */
+    private static void dropTwin(final long dialogId, final int msgId, boolean everywhere) {
+        SpiderAuto.Self self = SpiderAuto.self(dialogId);
+        if (self == null) {
+            return;
+        }
+        if (!everywhere) {
+            hide(self.account, dialogId, msgId);
+            return;
+        }
+        final int account = self.account;
+        synchronized (lock) {
+            unwanted.put(SpiderRelay.seenWire.get(dialogId + ":" + msgId), false); // asked once
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            ArrayList<Integer> ids = new ArrayList<>();
+            ids.add(msgId);
+            MessagesController.getInstance(account).deleteMessages(ids, null, null, dialogId, 0, true, 0);
+        }, 2000);
     }
 
     private static void removeLocal(Local local) {
@@ -1710,6 +2781,17 @@ public final class SpiderRelay {
         return SpiderMarks.isEncrypted(message.getDialogId(), message.getId());
     }
 
+    /** MessageObject: one of our messages without a Telegram id; its text can be changed like that of any other. */
+    public static boolean canEdit(TLRPC.Message message) {
+        return message != null && message.id < 0 && message.out && message.send_state == MessageObject.MESSAGE_SEND_STATE_SENT
+                && wireOf(MessageObject.getDialogId(message), message.id) != null;
+    }
+
+    /** MessagesStorage: a message of the mailbox, which Telegram's unread counters do not know. */
+    public static boolean isLocal(TLRPC.Message message) {
+        return message != null && message.id < 0 && SpiderMarks.isEncrypted(MessageObject.getDialogId(message), message.id);
+    }
+
     /** Such a message when it is complete: it can be answered, copied and deleted like any other. */
     public static boolean isMessage(MessageObject message) {
         return viaRelay(message) && !message.isSendError();
@@ -1755,11 +2837,37 @@ public final class SpiderRelay {
         }
     }
 
-    private static void remember(String wire, Local local) {
+    private static void remember(String wire, Local local, int keyId, long author) {
+        local.keyId = keyId;
+        local.author = author;
         String id = SpiderRelayCodec.wireId(wire);
         synchronized (lock) {
             locals.put(id, local);
             localWire.put(local.dialogId + ":" + local.msgId, id);
+        }
+    }
+
+    /** Caller holds the lock: the id of the message whose edited version this may be. */
+    private static String rootOf(String wireId) {
+        String root = versions.get(wireId);
+        return root == null ? wireId : root;
+    }
+
+    /** The wire id of an encrypted message of this chat, from the mailbox or from Telegram; null if this device has not noted it. */
+    static String wireOf(long dialogId, int msgId) {
+        ensureLoaded();
+        synchronized (lock) {
+            return (msgId < 0 ? localWire : seenWire).get(dialogId + ":" + msgId);
+        }
+    }
+
+    /** True if Telegram never gets to know this message (it went through the mailbox only). */
+    static boolean isRelayOnly(long dialogId, int msgId) {
+        ensureLoaded();
+        synchronized (lock) {
+            String id = localWire.get(dialogId + ":" + msgId);
+            Local l = id == null ? null : locals.get(id);
+            return l != null && l.relayOnly;
         }
     }
 
@@ -1775,12 +2883,13 @@ public final class SpiderRelay {
     static int localIdForWire(long dialogId, String wireId) {
         ensureLoaded();
         synchronized (lock) {
-            Local l = locals.get(wireId);
+            String id = rootOf(wireId);
+            Local l = locals.get(id);
             if (l != null && l.dialogId == dialogId) {
                 return l.msgId;
             }
-            Integer tg = seen.get(wireId);
-            return tg == null ? 0 : tg;
+            Seen tg = seen.get(id);
+            return tg == null ? 0 : tg.msgId;
         }
     }
 
@@ -2029,11 +3138,21 @@ public final class SpiderRelay {
                 lastAnswer = SpiderKeys.now();
                 lastError = null;
             }
+            noteHealth(answer != null);
             return answer;
         } catch (Exception e) {
+            noteHealth(false);
             String text = e.getMessage();
             lastError = e.getClass().getSimpleName() + (text == null ? "" : ": " + (text.length() > 120 ? text.substring(0, 120) : text));
             throw e;
+        }
+    }
+
+    private static void noteHealth(boolean ok) {
+        int before = failures;
+        failures = ok ? 0 : Math.min(MAX_FAILURES, before + 1);
+        if (before >= MAX_FAILURES != failures >= MAX_FAILURES) {
+            AndroidUtilities.runOnUIThread(SpidergramUi::onRelayHealth);
         }
     }
 
@@ -2163,7 +3282,7 @@ public final class SpiderRelay {
                 JSONArray a = o.optJSONArray("outbox");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject p = a.getJSONObject(i);
-                    outbox.add(new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t"), p.has("w") ? p.getString("w") : null));
+                    outbox.add(new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t"), p.has("w") ? p.getString("w") : null, p.optInt("y")));
                 }
                 a = o.optJSONArray("sealed");
                 for (int i = 0; a != null && i < a.length(); i++) {
@@ -2191,14 +3310,25 @@ public final class SpiderRelay {
                 a = o.optJSONArray("locals");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject g = a.getJSONObject(i);
-                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), g.optBoolean("o"), g.optLong("p"));
+                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), g.optBoolean("o"), g.optLong("p"), g.optBoolean("mi"), g.optBoolean("u"));
+                    l.keyId = g.optInt("k");
+                    l.author = g.optLong("au");
+                    l.date = g.optLong("dt");
+                    JSONObject readers = g.optJSONObject("rd");
+                    if (readers != null) {
+                        l.readers = new TreeMap<>();
+                        for (Iterator<String> it = readers.keys(); it.hasNext(); ) {
+                            String uid = it.next();
+                            l.readers.put(Long.parseLong(uid), readers.optLong(uid));
+                        }
+                    }
                     locals.put(g.getString("i"), l);
                     localWire.put(l.dialogId + ":" + l.msgId, g.getString("i"));
                 }
                 a = o.optJSONArray("ghosts"); // spider.11: copies that wait for their Telegram copy
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject g = a.getJSONObject(i);
-                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), false, g.optLong("p"));
+                    Local l = new Local(g.getInt("a"), g.getLong("d"), g.getInt("m"), false, g.optLong("p"), false, false);
                     locals.put(g.getString("i"), l);
                     localWire.put(l.dialogId + ":" + l.msgId, g.getString("i"));
                 }
@@ -2206,10 +3336,24 @@ public final class SpiderRelay {
                 for (int i = 0; a != null && i < a.length(); i++) {
                     Object v = a.get(i);
                     if (v instanceof JSONArray) {
-                        seen.put(((JSONArray) v).getString(0), ((JSONArray) v).optInt(1));
+                        Seen x = new Seen(((JSONArray) v).optLong(2), ((JSONArray) v).optInt(1));
+                        seen.put(((JSONArray) v).getString(0), x);
+                        if (x.dialogId != 0 && x.msgId > 0) {
+                            seenWire.put(x.dialogId + ":" + x.msgId, ((JSONArray) v).getString(0));
+                        }
                     } else {
-                        seen.put(String.valueOf(v), 0);
+                        seen.put(String.valueOf(v), new Seen(0, 0));
                     }
+                }
+                JSONObject w2 = o.optJSONObject("versions");
+                for (Iterator<String> it = w2 == null ? null : w2.keys(); it != null && it.hasNext(); ) {
+                    String k = it.next();
+                    versions.put(k, w2.getString(k));
+                }
+                JSONObject un = o.optJSONObject("unwanted");
+                for (Iterator<String> it = un == null ? null : un.keys(); it != null && it.hasNext(); ) {
+                    String k = it.next();
+                    unwanted.put(k, un.optBoolean(k));
                 }
                 a = o.optJSONArray("handled");
                 for (int i = 0; a != null && i < a.length(); i++) {
@@ -2217,6 +3361,10 @@ public final class SpiderRelay {
                 }
                 registered = o.optString("reg");
                 registeredAt = o.optLong("regAt");
+                a = o.optJSONArray("hellos");
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    hellos.put(a.getString(i), true);
+                }
                 a = o.optJSONArray("deferred");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject w = a.getJSONObject(i);
@@ -2235,6 +3383,7 @@ public final class SpiderRelay {
             } catch (Throwable e) {
                 FileLog.e(e);
             }
+            countUnread();
         }
     }
 
@@ -2266,6 +3415,9 @@ public final class SpiderRelay {
                     JSONObject x = new JSONObject().put("k", p.k).put("d", p.d).put("r", p.randomId).put("t", p.added);
                     if (p.wakeFrom != null) {
                         x.put("w", p.wakeFrom);
+                    }
+                    if (p.days != 0) {
+                        x.put("y", p.days);
                     }
                     a.put(x);
                 }
@@ -2306,14 +3458,36 @@ public final class SpiderRelay {
                 a = new JSONArray();
                 for (Map.Entry<String, Local> e : locals.entrySet()) {
                     Local l = e.getValue();
-                    a.put(new JSONObject().put("i", e.getKey()).put("a", l.account).put("d", l.dialogId).put("m", l.msgId).put("o", l.relayOnly).put("p", l.topicId));
+                    JSONObject x = new JSONObject().put("i", e.getKey()).put("a", l.account).put("d", l.dialogId).put("m", l.msgId).put("o", l.relayOnly).put("p", l.topicId);
+                    if (l.mine) {
+                        x.put("mi", true);
+                    }
+                    if (l.unread) {
+                        x.put("u", true).put("dt", l.date);
+                    }
+                    if (l.keyId != 0) {
+                        x.put("k", l.keyId);
+                    }
+                    if (l.author != 0) {
+                        x.put("au", l.author);
+                    }
+                    if (l.readers != null && !l.readers.isEmpty()) {
+                        JSONObject readers = new JSONObject();
+                        for (Map.Entry<Long, Long> r : l.readers.entrySet()) {
+                            readers.put(Long.toString(r.getKey()), (long) r.getValue());
+                        }
+                        x.put("rd", readers);
+                    }
+                    a.put(x);
                 }
                 o.put("locals", a);
                 a = new JSONArray();
-                for (Map.Entry<String, Integer> e : seen.entrySet()) {
-                    a.put(new JSONArray().put(e.getKey()).put(e.getValue()));
+                for (Map.Entry<String, Seen> e : seen.entrySet()) {
+                    a.put(new JSONArray().put(e.getKey()).put(e.getValue().msgId).put(e.getValue().dialogId));
                 }
                 o.put("seen", a);
+                o.put("versions", new JSONObject(versions));
+                o.put("unwanted", new JSONObject(unwanted));
                 a = new JSONArray();
                 for (String id : handled.keySet()) {
                     a.put(id);
@@ -2330,6 +3504,7 @@ public final class SpiderRelay {
                 }
                 o.put("deferred", a);
                 o.put("reg", registered).put("regAt", registeredAt);
+                o.put("hellos", new JSONArray(hellos.keySet()));
                 a = new JSONArray();
                 for (Map.Entry<String, Integer> e : redirects.entrySet()) {
                     a.put(new JSONArray().put(e.getKey()).put(e.getValue()));

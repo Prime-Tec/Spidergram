@@ -424,14 +424,15 @@ public class ConnectionsManager extends BaseController {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
         try {
-            final TLObject spiderAnswer = org.telegram.messenger.spidergram.Spidergram.localAnswer(object);
+            final TLObject spiderAnswer = org.telegram.messenger.spidergram.Spidergram.localAnswer(object, currentAccount);
             if (spiderAnswer != null) {
-                // Spidergram: answered on the phone (a file that went to the backup channel's storage).
+                // Spidergram: answered on the phone (it is about something that only the backup channel has).
+                final TLRPC.TL_error spiderError = spiderAnswer instanceof TLRPC.TL_error ? (TLRPC.TL_error) spiderAnswer : null;
                 Utilities.stageQueue.postRunnable(() -> {
                     if (onComplete != null) {
-                        onComplete.run(spiderAnswer, null);
+                        onComplete.run(spiderError == null ? spiderAnswer : null, spiderError);
                     } else if (onCompleteTimestamp != null) {
-                        onCompleteTimestamp.run(spiderAnswer, null, 0);
+                        onCompleteTimestamp.run(spiderError == null ? spiderAnswer : null, spiderError, 0);
                     }
                 });
                 return;

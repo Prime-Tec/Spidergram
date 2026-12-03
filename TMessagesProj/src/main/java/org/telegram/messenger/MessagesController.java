@@ -1534,7 +1534,7 @@ public class MessagesController extends BaseController implements NotificationCe
             final int[] counts = topicsController.getForumUnreadCount(chat.id);
             return counts[0] > 0 || counts[1] > 0 && !chat.monoforum;
         }
-        return d.unread_count > 0 || d.unread_mentions_count > 0 && !ChatObject.isMonoForum(chat);
+        return d.unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(d.id, 0) > 0 || d.unread_mentions_count > 0 && !ChatObject.isMonoForum(chat);
     }
 
     /**
@@ -9634,8 +9634,8 @@ public class MessagesController extends BaseController implements NotificationCe
                         toSend.add(mid);
                     }
                 }
-                if (mode == ChatActivity.MODE_DEFAULT && encryptedChat == null && toSend.size() != messages.size()) {
-                    // Spidergram: messages that went through the backup channel only.
+                if (mode == ChatActivity.MODE_DEFAULT && encryptedChat == null) {
+                    // Spidergram: the others are told through the backup channel too.
                     org.telegram.messenger.spidergram.SpiderRelay.onDelete(currentAccount, dialogId, messages, forAll);
                 }
             }
@@ -11692,6 +11692,9 @@ public class MessagesController extends BaseController implements NotificationCe
         final long selfId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();
         if (dialogId == selfId) {
             return false;
+        }
+        if (org.telegram.messenger.spidergram.SpiderRelay.onTyping(currentAccount, dialogId, threadMsgId, action)) {
+            return true; // Spidergram: Telegram cannot be reached, the others learn it through the backup channel
         }
         if (dialogId < 0) {
             if (ChatObject.getSendAsPeerId(getChat(-dialogId), getChatFull(-dialogId)) != selfId) {
@@ -14712,7 +14715,9 @@ public class MessagesController extends BaseController implements NotificationCe
         long dialogId = messageObject.getDialogId();
         getMessagesStorage().markMessagesContentAsRead(dialogId, arrayList, 0, 0);
         getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, dialogId, arrayList);
-        if (messageObject.getId() < 0) {
+        if (org.telegram.messenger.spidergram.SpiderRelay.viaRelay(messageObject)) {
+            org.telegram.messenger.spidergram.SpiderRelay.onListened(messageObject);
+        } else if (messageObject.getId() < 0) {
             markMessageAsRead(messageObject.getDialogId(), messageObject.messageOwner.random_id, Integer.MIN_VALUE);
         } else {
             if (messageObject.messageOwner.peer_id.channel_id != 0) {
@@ -14981,6 +14986,9 @@ public class MessagesController extends BaseController implements NotificationCe
 
     public void markDialogAsRead(long dialogId, int maxPositiveId, int maxNegativeId, int maxDate, boolean popup, long threadId, int countDiff, boolean readNow, int scheduledCount) {
         boolean createReadTask;
+        if (countDiff == 0 && readNow && !popup) {
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialogId, threadId); // Spidergram: all of it
+        }
 
         if (threadId != 0) {
             createReadTask = maxPositiveId != Integer.MAX_VALUE;
@@ -19945,6 +19953,8 @@ public class MessagesController extends BaseController implements NotificationCe
                 TL_update.TL_updateMessageReactions update = (TL_update.TL_updateMessageReactions) baseUpdate;
                 long dialogId = MessageObject.getPeerId(update.peer);
 
+                // Spidergram: reactions of people who cannot reach Telegram right now.
+                org.telegram.messenger.spidergram.SpiderChanges.mergeReactions(dialogId, update.msg_id, update.reactions);
                 getMessagesStorage().updateMessageReactions(dialogId, update.msg_id, update.reactions);
 
                 if (update.updateUnreadState) {

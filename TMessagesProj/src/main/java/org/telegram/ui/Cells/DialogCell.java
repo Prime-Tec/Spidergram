@@ -2200,7 +2200,9 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                         drawCount = false;
                         drawMention = false;
                     } else if (message.isSent()) {
-                        if (forumTopic != null) {
+                        if (message.getId() < 0) {
+                            drawCheck1 = !message.isUnread(); // Spidergram: it has no place among Telegram's ids
+                        } else if (forumTopic != null) {
                             drawCheck1 = forumTopic.read_outbox_max_id >= message.getId();
                         } else if (isDialogCell) {
                             drawCheck1 = (readOutboxMaxId > 0 && readOutboxMaxId >= message.getId()) || !message.isUnread() || ChatObject.isChannel(chat) && !chat.megagroup;
@@ -2437,7 +2439,13 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 nameString = ((String) nameString).replace('\n', ' ');
             }
             CharSequence nameStringFinal = nameString;
-            if (nameLayoutEllipsizeByGradient) {
+            // Spidergram: the little lock after the name of a chat with encryption; a long name is cut so that it stays visible.
+            final boolean spiderBadge = isDialogCell && !isTopic && !twoLinesForName && currentDialogFolderId == 0 && customDialog == null && org.telegram.messenger.spidergram.SpiderBadge.shows(currentDialogId);
+            if (spiderBadge) {
+                ellipsizeWidth = Math.max(0, ellipsizeWidth - org.telegram.messenger.spidergram.SpiderBadge.width());
+                nameLayoutFits = true;
+            }
+            if (nameLayoutEllipsizeByGradient && !spiderBadge) {
                 nameLayoutFits = nameStringFinal.length() == TextUtils.ellipsize(nameStringFinal, Theme.dialogs_namePaint[paintIndex], ellipsizeWidth, TextUtils.TruncateAt.END).length();
                 ellipsizeWidth += dp(48);
                 channelShouldUseLineWidth = nameLayoutFits;
@@ -2454,6 +2462,9 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 if (s != null) {
                     nameStringFinal = s;
                 }
+            }
+            if (spiderBadge) {
+                nameStringFinal = org.telegram.messenger.spidergram.SpiderBadge.after(nameStringFinal, Theme.getColor(Theme.key_chats_muteIcon, resourcesProvider));
             }
             if (twoLinesForName) {
                 nameLayout = StaticLayoutEx.createStaticLayout(nameStringFinal, Theme.dialogs_namePaint[paintIndex], ellipsizeWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false, TextUtils.TruncateAt.END, ellipsizeWidth, 2);
@@ -3344,7 +3355,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             pollVotesMentionCount = unreadCounts.pollVotesMentionCount;
                             hasUnmutedCommunityDialogs = unreadCounts.hasUnmutedUnreadDialogs;
                         } else {
-                            unreadCount = dialog.unread_count;
+                            unreadCount = dialog.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog.id, 0);
                             mentionCount = dialog.unread_mentions_count;
                             reactionMentionCount = dialog.unread_reactions_count;
                             pollVotesMentionCount = dialog.unread_poll_votes_count;
@@ -3379,7 +3390,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 drawPin = false;
             }
             if (forumTopic != null) {
-                unreadCount = forumTopic.unread_count;
+                unreadCount = forumTopic.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentDialogId, forumTopic.id);
                 mentionCount = forumTopic.unread_mentions_count;
                 reactionMentionCount = forumTopic.unread_reactions_count;
                 pollVotesMentionCount = forumTopic.unread_poll_votes_count;
@@ -3522,7 +3533,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             newPollVotesCount = unreadCounts.pollVotesMentionCount;
                             hasUnmutedCommunityDialogs = unreadCounts.hasUnmutedUnreadDialogs;
                         } else if (dialog != null) {
-                            newCount = dialog.unread_count;
+                            newCount = dialog.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog.id, 0);
                             newMentionCount = dialog.unread_mentions_count;
                             newReactionCout = dialog.unread_reactions_count;
                             newPollVotesCount = dialog.unread_poll_votes_count;
@@ -6291,7 +6302,9 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
             long readHash = dialog.read_inbox_max_id + ((long) dialog.read_outbox_max_id << 8) + ((long) (dialog.unread_count + (dialog.unread_mark ? -1 : 0)) << 16) +
                     (dialog.unread_reactions_count > 0 ? (1 << 18) : 0) +
                     (dialog.unread_mentions_count > 0 ? (1 << 19) : 0) +
-                    (dialog.unread_poll_votes_count > 0 ? (1 << 21) : 0);
+                    (dialog.unread_poll_votes_count > 0 ? (1 << 21) : 0) +
+                    (org.telegram.messenger.spidergram.SpiderBadge.shows(currentDialogId) ? (1L << 40) : 0) +
+                    ((long) org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentDialogId, isTopic ? getTopicId() : 0) << 42);
 
             if (isForumCell()) {
                 int[] f = MessagesController.getInstance(currentAccount).getTopicsController().getForumUnreadCount(-currentDialogId);
