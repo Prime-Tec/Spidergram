@@ -98,10 +98,33 @@ public class TranslateController extends BaseController {
         if (!isChatTranslateEnabled()) {
             return false;
         }
+        if (UserConfig.getInstance(currentAccount).isPremium()) {
+            return true;
+        }
         final TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
         return (
-            org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) ||
-            chat != null && chat.autotranslation
+            chat != null && chat.autotranslation ||
+            startedByHand() && translatingDialogs.get(dialogId, false)
+        );
+    }
+
+    /**
+     * Spidergram: without Premium a chat is translated only after "Translate Entire Chat" was pressed in
+     * its menu. Until then {@link #isFeatureAvailable(long)} is false for it, so no message has its language
+     * detected and nothing is written to the database, the same as in Telegram without Premium.
+     */
+    private boolean startedByHand() {
+        return org.telegram.messenger.spidergram.SpiderPremium.ON && !UserConfig.getInstance(currentAccount).isPremium();
+    }
+
+    /** "Translate Entire Chat" in the chat's menu: shown while the bar with the translate button is not. */
+    public boolean canStartTranslation(long dialogId) {
+        return (
+            isChatTranslateEnabled() &&
+            org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount) &&
+            !DialogObject.isEncryptedDialog(dialogId) &&
+            getUserConfig().getClientUserId() != dialogId &&
+            (!isDialogTranslatable(dialogId) || isTranslateDialogHidden(dialogId))
         );
     }
 
@@ -167,7 +190,6 @@ public class TranslateController extends BaseController {
             !messageObject.isOutOwner() &&
             !messageObject.isRestrictedMessage &&
             !messageObject.isSponsored() &&
-            !org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject) &&
             !(MessageObject.getMedia(messageObject) instanceof TLRPC.TL_messageMediaWidget) &&
             (
                 messageObject.type == MessageObject.TYPE_TEXT ||
@@ -188,14 +210,15 @@ public class TranslateController extends BaseController {
                     !TextUtils.isEmpty(messageObject.messageOwner.voiceTranscription) &&
                     messageObject.messageOwner.voiceTranscriptionFinal
                 )
-            )
+            ) &&
+            !org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject)
         );
     }
 
     public boolean isDialogTranslatable(long dialogId) {
         return (
             translatableDialogs.contains(dialogId) &&
-            isFeatureAvailable(dialogId) &&
+            (startedByHand() ? isChatTranslateEnabled() : isFeatureAvailable(dialogId)) && // the bar stays after "Show Original"
             !DialogObject.isEncryptedDialog(dialogId) &&
             getUserConfig().getClientUserId() != dialogId
             /* DialogObject.isChatDialog(dialogId) &&*/
@@ -237,6 +260,9 @@ public class TranslateController extends BaseController {
         boolean currentValue = isTranslatingDialog(dialogId), notified = false;
         if (value && !currentValue) {
             translatingDialogs.put(dialogId, true);
+            if (startedByHand()) {
+                translatableDialogs.add(dialogId);
+            }
             NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.dialogTranslate, dialogId, true);
             notified = true;
         } else if (!value && currentValue) {
@@ -558,6 +584,11 @@ public class TranslateController extends BaseController {
                 }
             }
             translatableDialogs.clear();
+            if (startedByHand()) {
+                for (int i = 0; i < translatingDialogs.size(); ++i) {
+                    translatableDialogs.add(translatingDialogs.keyAt(i));
+                }
+            }
             saveTranslatingDialogsCache();
 
             for (long dialogId : toNotify) {
@@ -772,7 +803,7 @@ public class TranslateController extends BaseController {
             return;
         }
         final long dialogId = messageObject.getDialogId();
-        if (!isFeatureAvailable(dialogId)) {
+        if (!isFeatureAvailable(dialogId) && !isDialogTranslatable(dialogId)) {
             return;
         }
         messageObject.messageOwner.translatedToLanguage = null;
@@ -1817,6 +1848,12 @@ public class TranslateController extends BaseController {
                     translatingDialogs.put(did, !disabled);
                     translatableDialogs.add(did);
                 }
+                if (to != null) {
+                    translateDialogLanguage.put(did, to);
+                }
+            } else if (startedByHand()) { // its language was never detected
+                translatingDialogs.put(did, !disabled);
+                translatableDialogs.add(did);
                 if (to != null) {
                     translateDialogLanguage.put(did, to);
                 }

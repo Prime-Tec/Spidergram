@@ -3836,8 +3836,8 @@ public class MessageObject {
             messageOwner != null &&
             messageOwner.summarizedOpen &&
             TranslateController.isSummarizable(this) &&
-            TranslateController.isTranslatable(this) &&
             translateController.isTranslatingDialog(getDialogId()) &&
+            TranslateController.isTranslatable(this) &&
             !translateController.isTranslateDialogHidden(getDialogId()) &&
             TextUtils.equals(translateController.getDialogTranslateTo(getDialogId()), messageOwner.translatedSummaryLanguage)
         ) {
@@ -3865,8 +3865,8 @@ public class MessageObject {
             return replyUpdated || true;
         } else if (
             messageOwner != null &&
-            TranslateController.isTranslatable(this) &&
             translateController.isTranslatingDialog(getDialogId()) &&
+            TranslateController.isTranslatable(this) &&
             !translateController.isTranslateDialogHidden(getDialogId()) &&
             (translatedText != null || messageOwner.translatedPoll != null || messageOwner.translatedRichMessage != null) &&
             TextUtils.equals(translateController.getDialogTranslateTo(getDialogId()), messageOwner.translatedToLanguage)

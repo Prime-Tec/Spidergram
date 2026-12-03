@@ -4069,7 +4069,9 @@ public class ChatActivity extends BaseFragment implements
                 } else if (id == spider_encryption) {
                     org.telegram.messenger.spidergram.SpidergramUi.show(ChatActivity.this, dialog_id);
                 } else if (id == translate) {
-                    getMessagesController().getTranslateController().setHideTranslateDialog(getDialogId(), false, true);
+                    if (getMessagesController().getTranslateController().isTranslateDialogHidden(getDialogId())) {
+                        getMessagesController().getTranslateController().setHideTranslateDialog(getDialogId(), false, true);
+                    }
                     if (!getMessagesController().getTranslateController().toggleTranslatingDialog(getDialogId(), true)) {
                         updateTopPanel(true);
                     }
@@ -4488,7 +4490,7 @@ public class ChatActivity extends BaseFragment implements
                 RLottieDrawable drawable = new RLottieDrawable(R.raw.boosts, dp(24), dp(24));
                 headerItem.lazilyAddSubItem(boost_group, drawable, LocaleController.getString(ChatObject.isChannelAndNotMegaGroup(currentChat) ? R.string.BoostingBoostChannelMenu : R.string.BoostingBoostGroupMenu));
             }
-            translateItem = headerItem.lazilyAddSubItem(translate, R.drawable.msg_translate, LocaleController.getString(R.string.TranslateMessage));
+            translateItem = headerItem.lazilyAddSubItem(translate, R.drawable.msg_translate, LocaleController.getString(R.string.TranslateEntireChat));
             updateTranslateItemVisibility();
             if (currentChat != null && !currentChat.creator && !ChatObject.hasAdminRights(currentChat)) {
                 headerItem.lazilyAddSubItem(report, R.drawable.msg_report, LocaleController.getString(R.string.ReportChat));
@@ -11857,7 +11859,8 @@ public class ChatActivity extends BaseFragment implements
         if (translateItem == null) {
             return;
         }
-        translateItem.setVisibility(getMessagesController().getTranslateController().isTranslateDialogHidden(getDialogId()) && getMessagesController().getTranslateController().isDialogTranslatable(getDialogId()) ? View.VISIBLE : View.GONE);
+        // Spidergram: always there for an ordinary chat, its language is not checked before this is pressed
+        translateItem.setVisibility(chatMode == MODE_DEFAULT && getMessagesController().getTranslateController().canStartTranslation(getDialogId()) && !org.telegram.messenger.spidergram.SpiderPremium.sealedChat(this) ? View.VISIBLE : View.GONE);
     }
 
     private Animator infoTopViewAnimator;
