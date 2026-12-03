@@ -4165,6 +4165,9 @@ public class MediaDataController extends BaseController {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load media did " + dialogId + " count = " + count + " max_id " + max_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid);
         }
+        if (fromCache != 0 && tag == null && org.telegram.messenger.spidergram.SpiderGallery.skipsCache(dialogId, type)) {
+            fromCache = 0;
+        }
         if (fromCache != 0 && TextUtils.isEmpty(query) || DialogObject.isEncryptedDialog(dialogId)) {
             loadMediaDatabase(dialogId, count, max_id, min_id, type, topicId, tag, classGuid, isChannel, fromCache, requestIndex);
         } else {
@@ -4224,9 +4227,9 @@ public class MediaDataController extends BaseController {
                     getMessagesController().removeDeletedMessagesFromArray(dialogId, res.messages);
                     boolean topReached;
                     if (min_id != 0) {
-                        topReached = res.messages.size() <= 1;
+                        topReached = res.messages.size() <= 1 || org.telegram.messenger.spidergram.SpiderGallery.isEnd(res);
                     } else {
-                        topReached = res.messages.size() == 0;
+                        topReached = res.messages.size() == 0 || org.telegram.messenger.spidergram.SpiderGallery.isEnd(res);
                     }
 
                     processLoadedMedia(res, dialogId, count, max_id, min_id, type, topicId, 0, classGuid, isChannel, topReached, requestIndex);
@@ -4499,7 +4502,10 @@ public class MediaDataController extends BaseController {
             if (fromCache == 0) {
                 ImageLoader.saveMessagesThumbs(res.messages);
                 getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);
-                putMediaDatabase(dialogId, topicId, type, res.messages, max_id, min_id, topReached);
+                final ArrayList<TLRPC.Message> spiderMessages = org.telegram.messenger.spidergram.SpiderGallery.forCache(res, res.messages, min_id); // Spidergram: without those that only the phones have
+                if (spiderMessages != null) {
+                    putMediaDatabase(dialogId, topicId, type, spiderMessages, max_id, min_id, topReached);
+                }
             }
 
             Utilities.searchQueue.postRunnable(() -> {
@@ -4877,6 +4883,9 @@ public class MediaDataController extends BaseController {
                 } finally {
                     Runnable task = this;
                     AndroidUtilities.runOnUIThread(() -> getMessagesStorage().completeTaskForGuid(task, classGuid));
+                    if (tag == null) {
+                        org.telegram.messenger.spidergram.SpiderGallery.complete(currentAccount, res, uid, topicId, type, max_id, min_id, topReached);
+                    }
                     processLoadedMedia(res, uid, count, max_id, min_id, type, topicId, fromCache, classGuid, isChannel, topReached, requestIndex);
                 }
             }

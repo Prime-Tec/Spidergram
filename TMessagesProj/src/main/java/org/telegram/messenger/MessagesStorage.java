@@ -2943,6 +2943,12 @@ public class MessagesStorage extends BaseController {
                 }
             }
             cursor.dispose();
+            final ArrayList<Long> spiderUnread = org.telegram.messenger.spidergram.SpiderRelay.unreadDialogs(); // Spidergram: unread because of the backup channel
+            for (int a = 0; a < spiderUnread.size(); a++) {
+                if (isForum(spiderUnread.get(a), FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                    forumUnreadCount.put(spiderUnread.get(a), 1);
+                }
+            }
 /*
             LongSparseIntArray monoForumUnreadCount = new LongSparseIntArray();
             cursor = database.queryFinalized("SELECT DISTINCT forumChatId FROM saved_dialogs WHERE unread_count > 0");
@@ -2955,7 +2961,8 @@ public class MessagesStorage extends BaseController {
             cursor.dispose();
 */
             cursor = database.queryFinalized("SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count > 0 OR flags > 0 UNION ALL " +
-                    "SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count_i > 0");
+                    "SELECT did, folder_id, unread_count, unread_count_i FROM dialogs WHERE unread_count_i > 0" +
+                    (spiderUnread.isEmpty() ? "" : " UNION ALL SELECT did, folder_id, 1, 0 FROM dialogs WHERE unread_count <= 0 AND flags <= 0 AND unread_count_i <= 0 AND did IN (" + TextUtils.join(",", spiderUnread) + ")"));
             while (cursor.next()) {
                 int folderId = cursor.intValue(1);
                 long did = cursor.longValue(0);
@@ -6357,7 +6364,70 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    /**
+     * Spidergram: whether a chat has unread messages of the backup channel has changed. Telegram's counts do
+     * not know them, but for the badges of the folders and of the list such a chat is unread like any other.
+     */
+    public void updateSpiderUnread(long dialogId) {
+        storageQueue.postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = database.queryFinalized("SELECT unread_count, flags, unread_count_i FROM dialogs WHERE did = " + dialogId);
+                if (!cursor.next()) {
+                    return;
+                }
+                boolean known = cursor.intValue(0) > 0 || cursor.intValue(1) != 0;
+                boolean mentions = cursor.intValue(2) > 0;
+                cursor.dispose();
+                cursor = null;
+                if (isForum(dialogId, FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
+                    cursor = database.queryFinalized("SELECT topic_id FROM topics WHERE did = " + dialogId + " AND (unread_count > 0 OR unread_mentions > 0) LIMIT 1");
+                    known = cursor.next();
+                    cursor.dispose();
+                    cursor = null;
+                    mentions = false;
+                }
+                boolean unread = org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogId, 0) > 0;
+                if (known || unread == (dialogsWithUnread.indexOfKey(dialogId) >= 0) || mentions && !unread) {
+                    if (!known && mentions && !unread) {
+                        dialogsWithUnread.remove(dialogId); // still counted, for the tag
+                    }
+                    return;
+                }
+                LongSparseIntArray changed = new LongSparseIntArray(1);
+                changed.put(dialogId, unread ? 1 : 0);
+                updateFiltersReadCounter(changed, null, !unread);
+                AndroidUtilities.runOnUIThread(() -> getNotificationCenter().postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_READ_DIALOG_MESSAGE));
+            } catch (Exception e) {
+                checkSQLException(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+            }
+        });
+    }
+
+    /** Spidergram: leaves out what is counted already (or still) because of messages of the backup channel. */
+    private LongSparseIntArray withoutSpiderUnread(LongSparseIntArray dialogs, boolean read) {
+        LongSparseIntArray out = null;
+        for (int a = 0; dialogs != null && a < dialogs.size(); a++) {
+            long did = dialogs.keyAt(a);
+            if (org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0 && dialogsWithUnread.indexOfKey(did) >= 0) {
+                if (out == null) {
+                    out = new LongSparseIntArray();
+                    for (int b = 0; b < dialogs.size(); b++) {
+                        out.put(dialogs.keyAt(b), dialogs.valueAt(b));
+                    }
+                }
+                out.delete(did);
+            }
+        }
+        return out == null ? dialogs : out;
+    }
+
     private void updateFiltersReadCounter(LongSparseIntArray dialogsToUpdate, LongSparseIntArray dialogsToUpdateMentions, boolean read) throws Exception {
+        dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate, read);
         if ((dialogsToUpdate == null || dialogsToUpdate.size() == 0) && (dialogsToUpdateMentions == null || dialogsToUpdateMentions.size() == 0)) {
             return;
         }
@@ -12869,6 +12939,32 @@ public class MessagesStorage extends BaseController {
                             count += mentionsIdsMap.size();
                             mentionCounts.put(dialogId, count);
                         }
+                    }
+                }
+
+                for (int b = 0, N2 = dialogMentionsIdsMap.size(); b < N2; b++) {
+                    // Spidergram: messages of the backup channel are not among the unread ones counted above, the tags in them count.
+                    long dialogId = dialogMentionsIdsMap.keyAt(b);
+                    if (messageIdsMap.indexOfKey(dialogId) >= 0) {
+                        continue;
+                    }
+                    ArrayList<Integer> ids = dialogMentionsIdsMap.valueAt(b);
+                    for (int i = ids.size() - 1; i >= 0; i--) {
+                        if (ids.get(i) >= 0) {
+                            ids.remove(i);
+                        }
+                    }
+                    if (ids.isEmpty()) {
+                        continue;
+                    }
+                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT mid FROM messages_v2 WHERE mid IN(%s) AND uid = %d", TextUtils.join(",", ids), dialogId));
+                    while (cursor.next()) {
+                        ids.remove((Integer) cursor.intValue(0));
+                    }
+                    cursor.dispose();
+                    cursor = null;
+                    if (!ids.isEmpty()) {
+                        mentionCounts.put(dialogId, Math.max(0, mentionCounts.get(dialogId, -1)) + ids.size());
                     }
                 }
 

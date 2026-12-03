@@ -18,6 +18,7 @@ import android.text.Spanned;
 import android.text.style.ReplacementSpan;
 
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.Emoji;
 
 /**
  * The little grey lock after the name of a chat with encryption, in the chat list and in the header
@@ -40,6 +41,15 @@ public final class SpiderBadge {
     /** Header: what is written here, in this topic, is encrypted. */
     public static boolean shows(int account, long dialogId, long topicId) {
         return Spidergram.isSupportedDialog(dialogId) && Spidergram.isEncrypted(account, dialogId, topicId);
+    }
+
+    /** A reaction from the app's own emoji: without Telegram its picture may not be on the phone. */
+    public static Drawable emoji(String code) {
+        if (code == null) {
+            return null;
+        }
+        Drawable d = Emoji.getEmojiDrawable(Emoji.fixEmoji(code));
+        return d != null ? d : Emoji.getEmojiDrawable(code);
     }
 
     private static float dp(float v) {

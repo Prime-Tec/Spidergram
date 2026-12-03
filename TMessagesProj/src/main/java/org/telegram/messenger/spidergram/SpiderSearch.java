@@ -13,6 +13,7 @@ import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
@@ -94,7 +95,9 @@ public final class SpiderSearch {
             return false;
         }
         try {
-            if (request.getClass() == TLRPC.TL_messages_search.class) {
+            if (SpiderGallery.answer(account, request, done)) {
+                return true;
+            } else if (request.getClass() == TLRPC.TL_messages_search.class) {
                 return inChat(account, (TLRPC.TL_messages_search) request, done);
             } else if (request.getClass() == TLRPC.TL_messages_searchGlobal.class) {
                 return everywhere(account, (TLRPC.TL_messages_searchGlobal) request, done);
@@ -109,12 +112,13 @@ public final class SpiderSearch {
 
     private static boolean inChat(int account, TLRPC.TL_messages_search r, RequestDelegate done) {
         long dialogId = DialogObject.getPeerDialogId(r.peer);
-        if (TextUtils.isEmpty(r.q) || r.q.trim().isEmpty() || !(r.filter instanceof TLRPC.TL_inputMessagesFilterEmpty) || r.saved_peer_id != null
+        int type = SpiderGallery.typeOf(r.filter); // a search in one of the chat's tabs
+        if (TextUtils.isEmpty(r.q) || r.q.trim().isEmpty() || type == -1 && !(r.filter instanceof TLRPC.TL_inputMessagesFilterEmpty) || r.saved_peer_id != null
                 || r.saved_reaction != null && !r.saved_reaction.isEmpty() || dialogId == 0 || !SpiderKeys.hasKeys(dialogId)) {
             return false;
         }
         long from = r.from_id == null ? 0 : DialogObject.getPeerDialogId(r.from_id);
-        String key = account + ":" + dialogId + ":" + from + ":" + r.top_msg_id + ":" + r.min_date + ":" + r.max_date + ":" + r.q;
+        String key = account + ":" + dialogId + ":" + from + ":" + r.top_msg_id + ":" + r.min_date + ":" + r.max_date + ":" + type + ":" + r.q;
         Found before = last;
         if ((r.offset_id != 0 || r.add_offset > 0) && before != null && key.equals(before.key)) {
             page(account, before, r, done);
@@ -127,6 +131,7 @@ public final class SpiderSearch {
         both(account, next -> {
             Scan s = new Scan(account, dialogId, words(r.q), MAX_FOUND, () -> newest[0].get() != serial);
             s.from = from;
+            s.type = type;
             s.topic = r.top_msg_id;
             s.minDate = r.min_date;
             s.maxDate = r.max_date;
@@ -144,7 +149,7 @@ public final class SpiderSearch {
             p.limit = SERVER_LIMIT;
             ConnectionsManager.getInstance(account).sendRequest(p, (response, error) -> {
                 if (response instanceof TLRPC.messages_Messages) {
-                    add(server, found, (TLRPC.messages_Messages) response);
+                    add(server, found, (TLRPC.messages_Messages) response, type);
                 }
                 next.run(null);
             }, ConnectionsManager.RequestFlagFailOnServerErrors);
@@ -170,9 +175,9 @@ public final class SpiderSearch {
                 }
             }
         }
-        at = Math.max(0, Math.min(all.size(), at + r.add_offset));
-        int limit = r.limit <= 0 ? 20 : r.limit;
-        List<Hit> hits = new ArrayList<>(all.subList(at, Math.min(all.size(), at + limit)));
+        at = Math.min(all.size(), at + r.add_offset);
+        int to = Math.max(0, Math.min(all.size(), at + (r.limit <= 0 ? 20 : r.limit)));
+        List<Hit> hits = new ArrayList<>(all.subList(Math.min(to, Math.max(0, at)), to));
         load(account, hits, messages -> {
             TLRPC.TL_messages_messagesSlice out = new TLRPC.TL_messages_messagesSlice();
             out.count = all.size();
@@ -326,16 +331,16 @@ public final class SpiderSearch {
     }
 
     private static int newerFirst(Hit a, Hit b) {
-        return a.date != b.date ? Integer.compare(b.date, a.date) : Integer.compare(b.id, a.id);
+        return SpiderRelay.newerFirst(a.date, a.id, b.date, b.id);
     }
 
-    private static void add(ArrayList<Hit> server, Found found, TLRPC.messages_Messages res) {
+    private static void add(ArrayList<Hit> server, Found found, TLRPC.messages_Messages res, int type) {
         synchronized (found) {
             if (found.hits != null) {
                 return; // too late: the search has been answered without the server
             }
             for (TLRPC.Message m : res.messages) {
-                if (!(m instanceof TLRPC.TL_messageEmpty)) {
+                if (!(m instanceof TLRPC.TL_messageEmpty) && (type != MediaDataController.MEDIA_FILE || SpiderGallery.fits(m, type))) {
                     server.add(new Hit(MessageObject.getDialogId(m), m.id, m.date, m));
                 }
             }
@@ -360,7 +365,7 @@ public final class SpiderSearch {
     }
 
     /** The people and chats named in the messages, as a server would send them along. Storage queue. */
-    private static void people(int account, TLRPC.messages_Messages out, List<TLRPC.User> users, List<TLRPC.Chat> chats) {
+    static void people(int account, TLRPC.messages_Messages out, List<TLRPC.User> users, List<TLRPC.Chat> chats) {
         MessagesController controller = MessagesController.getInstance(account);
         HashMap<Long, TLRPC.User> u = new HashMap<>();
         HashMap<Long, TLRPC.Chat> c = new HashMap<>();
@@ -437,6 +442,7 @@ public final class SpiderSearch {
         private int offset;
         long from;
         int topic;
+        int type = -1;
         int minDate;
         int maxDate;
 
@@ -490,6 +496,9 @@ public final class SpiderSearch {
             }
             if (topic != 0 && !(forum ? MessageObject.getTopicId(account, m, true) == topic
                     : m.id == topic || m.reply_to != null && (m.reply_to.reply_to_top_id == topic || m.reply_to.reply_to_msg_id == topic))) {
+                return false;
+            }
+            if (type != -1 && !SpiderGallery.fits(m, type)) {
                 return false;
             }
             return matches(m.message, words) || m.media != null && m.media.document != null && matches(FileLoader.getDocumentFileName(m.media.document), words);
