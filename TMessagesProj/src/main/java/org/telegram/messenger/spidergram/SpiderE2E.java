@@ -558,6 +558,49 @@ public final class SpiderE2E {
         return out.toArray(new TLRPC.Message[0]);
     }
 
+    /** What a query gives, as text. */
+    private static String rows(String sql, int columns) {
+        StringBuilder sb = new StringBuilder();
+        CountDownLatch done = new CountDownLatch(1);
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.getStorageQueue().postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized(sql);
+                while (cursor.next()) {
+                    sb.append(" [");
+                    for (int i = 0; i < columns; i++) {
+                        sb.append(i == 0 ? "" : " ").append(cursor.longValue(i));
+                    }
+                    sb.append("]");
+                }
+            } catch (Throwable e) {
+                sb.append(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                done.countDown();
+            }
+        });
+        try {
+            done.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+        return sb.toString();
+    }
+
+    private static void counts(String when) {
+        StringBuilder sb = new StringBuilder("counts " + when + ": badge " + MessagesStorage.getInstance(0).getMainUnreadCount() + ", in memory");
+        for (long d : new long[]{PEER, GROUP, PLAIN, FORUM}) {
+            TLRPC.Dialog x = MessagesController.getInstance(0).dialogs_dict.get(d);
+            sb.append(" ").append(d).append("=").append(x == null ? "none" : x.unread_count + "/" + x.unread_mentions_count + "+" + SpiderRelay.unreadCount(d, 0) + " top " + x.top_message);
+        }
+        log(sb.toString());
+        log("  dialogs did unread mentions flags last inbox:" + rows("SELECT did, unread_count, unread_count_i, flags, last_mid, inbox_max FROM dialogs", 6));
+        log("  topics id unread mentions top read:" + rows("SELECT topic_id, unread_count, unread_mentions, top_message, max_read_id FROM topics WHERE did = " + FORUM, 5));
+    }
+
     private static TLRPC.Message find(long dialogId, String text) {
         for (TLRPC.Message m : all(dialogId)) {
             if (text.equals(m.message)) {
@@ -1337,7 +1380,10 @@ public final class SpiderE2E {
         await("typing is shown in the topic", 20000, () -> MessagesController.getInstance(0).getPrintingString(FORUM, 5, false) != null, SpiderE2E::header);
         check("and not in the other one", MessagesController.getInstance(0).getPrintingString(FORUM, 7, false) == null, null);
         shot("19-topic");
-        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of("Готов, скину вечером", FORUM, null, chat().getThreadMessage(), null, true, null, null, null, true, 0, 0, null, false)));
+        ui(() -> {
+            chat().getChatActivityEnterView().setFieldText("Готов, скину вечером");
+            chat().getChatActivityEnterView().getSendButton().performClick();
+        });
         SpiderRelayCodec.Item item = peer.await(FORUM, SpiderRelayCodec.TYPE_MESSAGE, "my message in the topic is in the mailbox");
         check("with its topic", item != null && item.topicId == 5 && "Готов, скину вечером".equals(peer.open(FORUM, item).text), item == null ? null : item.topicId);
         await("and is shown there as sent", 20000, () -> {
@@ -1463,8 +1509,12 @@ public final class SpiderE2E {
             sleep(1000);
             return SpiderRelay.unreadCount(PEER, 0) == 1 && MessagesController.getInstance(0).dialogs_dict.get(PEER).top_message < 0;
         }, state::call);
+        counts("before reading three");
+        log("  rows" + rows("SELECT mid, read_state, out FROM messages_v2 WHERE uid = " + PEER + " AND mid > 0 ORDER BY mid", 3));
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(PEER, 702, 702, now(), false, 0, 3, true, 0));
+        counts("right after it");
         sleep(1500);
+        counts("a little later");
         await("three of them are read", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 2 && SpiderRelay.unreadCount(PEER, 0) == 1, state::call);
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(PEER, 704, 704, now(), false, 0, 2, true, 0));
         sleep(1500);
@@ -1476,6 +1526,7 @@ public final class SpiderE2E {
     }
 
     private static void afterRestart(Peer peer) throws Exception {
+        counts("after the restart");
         check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
@@ -1497,6 +1548,8 @@ public final class SpiderE2E {
         back();
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
+        await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
+        counts("at the end");
         log("END");
     }
 }
