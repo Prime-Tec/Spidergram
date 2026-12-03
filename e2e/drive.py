@@ -68,7 +68,7 @@ def follow():
 
 threading.Thread(target=follow, daemon=True).start()
 launch()
-limit = time.time() + 20 * 60
+limit = time.time() + 27 * 60
 second = False
 while time.time() < limit and not state["crash"]:
     time.sleep(1)

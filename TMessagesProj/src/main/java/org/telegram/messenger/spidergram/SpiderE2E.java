@@ -299,6 +299,7 @@ public final class SpiderE2E {
         topics.add(topic(1, "General"));
         topics.add(topic(5, "Лабы"));
         topics.add(topic(7, "Болталка"));
+        topics.add(topic(9, "Прыжки"));
         storage.saveTopics(FORUM, topics, false, true, now());
         config.setDialogsLoadOffset(0, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
         config.setDialogsLoadOffset(1, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
@@ -755,6 +756,7 @@ public final class SpiderE2E {
         partly(peer);
         forumTopics(peer);
         settings();
+        jumps(peer);
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -1474,6 +1476,155 @@ public final class SpiderE2E {
         back();
         String tab = tab(PEER, MediaDataController.MEDIA_AUDIO);
         check("it is in the tab with voice messages", tab.startsWith("1 end"), tab);
+    }
+
+    // ---- jumps in a long history ------------------------------------------------------------------------------------------
+
+    private static final int JUMPS = 9;
+
+    /** A page of the topic as if it had been loaded from Telegram. */
+    private static void history(int firstId, int count, int firstDate, int step, String text) {
+        TLRPC.TL_messages_channelMessages page = new TLRPC.TL_messages_channelMessages();
+        for (int i = count; i >= 1; i--) {
+            TLRPC.TL_message m = message(FORUM, PEER, firstId + i - 1, text + i, firstDate + (i - 1) * step);
+            TLRPC.TL_messageReplyHeader r = new TLRPC.TL_messageReplyHeader();
+            r.forum_topic = true;
+            r.reply_to_msg_id = JUMPS;
+            r.flags |= 8 | 16;
+            m.reply_to = r;
+            m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+            page.messages.add(m);
+        }
+        MessagesStorage.getInstance(0).putMessages(page, FORUM, 0, 0, false, 0, JUMPS);
+    }
+
+    private static boolean onScreen(String text) {
+        boolean[] yes = new boolean[1];
+        ui(() -> {
+            org.telegram.ui.Components.RecyclerListView list = chat().getChatListView();
+            for (int i = 0; i < list.getChildCount(); i++) {
+                View v = list.getChildAt(i);
+                if (v instanceof org.telegram.ui.Cells.ChatMessageCell && v.getBottom() > 0 && v.getTop() < list.getHeight()) {
+                    MessageObject o = ((org.telegram.ui.Cells.ChatMessageCell) v).getMessageObject();
+                    yes[0] |= o != null && o.messageOwner != null && text.equals(o.messageOwner.message);
+                }
+            }
+        });
+        return yes[0];
+    }
+
+    /** The texts the chat has loaded, oldest first. */
+    private static ArrayList<String> loaded() {
+        ArrayList<String> out = new ArrayList<>();
+        ui(() -> {
+            for (MessageObject o : chat().messages) {
+                if (o.getId() != 0 && o.messageOwner instanceof TLRPC.TL_message && o.messageOwner.message != null && !o.messageOwner.message.isEmpty()) {
+                    out.add(0, o.messageOwner.message);
+                }
+            }
+        });
+        return out;
+    }
+
+    private static String ends(ArrayList<String> l) {
+        return l.isEmpty() ? "nothing" : l.size() + ": " + l.get(0) + " .. " + l.get(l.size() - 1);
+    }
+
+    /** Scrolls until this text is loaded and on the screen; what is loaded has to be a piece of the whole without a gap. */
+    private static void scrollTo(String name, String text, boolean down, ArrayList<String> whole) {
+        boolean there = false;
+        for (int i = 0; i < 500 && !there; i++) {
+            ui(() -> chat().getChatListView().scrollBy(0, (down ? 1 : -1) * chat().getChatListView().getHeight() * 3 / 4));
+            sleep(70);
+            there = onScreen(text);
+        }
+        ArrayList<String> l = loaded();
+        check(name, there, ends(l));
+        int at = l.isEmpty() ? -1 : whole.indexOf(l.get(0));
+        boolean same = at >= 0 && at + l.size() <= whole.size() && whole.subList(at, at + l.size()).equals(l);
+        String first = "";
+        for (int i = 0; !same && at >= 0 && i < l.size() && first.isEmpty(); i++) {
+            if (at + i >= whole.size() || !whole.get(at + i).equals(l.get(i))) {
+                first = ", after «" + (i == 0 ? "" : l.get(i - 1)) + "» comes «" + l.get(i) + "»";
+            }
+        }
+        check("  nothing is missing and all is in order", same, ends(l) + first);
+    }
+
+    private static void jump(String name, int id, String text) {
+        ui(() -> chat().scrollToMessageId(id, 0, true, 0, true, 0)); // what a tap on the pinned message does
+        await(name, 15000, () -> onScreen(text), () -> ends(loaded()));
+        sleep(1200);
+        check("  and stays there", onScreen(text), ends(loaded()));
+    }
+
+    private static void jumps(Peer peer) throws Exception {
+        org.telegram.messenger.TopicsController topics = MessagesController.getInstance(0).getTopicsController();
+        ArrayList<String> whole = new ArrayList<>();
+        history(1001, 300, now() - 7200, 20, "Тема ");
+        for (int i = 1; i <= 300; i++) {
+            whole.add("Тема " + i);
+        }
+        peer.topic = JUMPS;
+        for (int i = 1; i <= 70; i++) {
+            peer.say(FORUM, "Ящик номер " + i);
+            whole.add("Ящик номер " + i);
+        }
+        await("seventy of the mailbox are here", 120000, () -> {
+            SpiderRelay.wake();
+            sleep(1500);
+            return rows("SELECT COUNT(*) FROM messages_topics WHERE uid = " + FORUM + " AND topic_id = " + JUMPS + " AND mid < 0", 1).equals(" [70]");
+        }, () -> rows("SELECT COUNT(*) FROM messages_topics WHERE uid = " + FORUM + " AND topic_id = " + JUMPS + " AND mid < 0", 1));
+        history(1301, 30, now() + 1, 0, "Конец ");
+        for (int i = 1; i <= 30; i++) {
+            whole.add("Конец " + i);
+        }
+        ui(() -> org.telegram.ui.Components.Forum.ForumUtilities.openTopic(LaunchActivity.getLastFragment(), FORUM_ID, topics.findTopic(FORUM_ID, JUMPS), 0));
+        await("the long topic is open", 30000, () -> chat() != null && chat().getTopicId() == JUMPS && !chat().messages.isEmpty(), () -> LaunchActivity.getLastFragment());
+        sleep(2000);
+        ui(() -> chat().scrollToLastMessage(false, false));
+        sleep(1500);
+        check("at its end", onScreen("Конец 30"), ends(loaded()));
+
+        jump("a jump to an old message of Telegram", 1100, "Тема 100");
+        shot("25-jump");
+        scrollTo("from there down to the end", "Конец 30", true, whole);
+        int[] loads = new int[1];
+        NotificationCenter.NotificationCenterDelegate d = (id, account, args) -> loads[0]++;
+        ui(() -> NotificationCenter.getInstance(0).addObserver(d, NotificationCenter.messagesDidLoad));
+        sleep(5000);
+        ui(() -> NotificationCenter.getInstance(0).removeObserver(d, NotificationCenter.messagesDidLoad));
+        check("at the end nothing is loaded again and again", loads[0] == 0, loads[0]);
+
+        jump("back to the old one", 1100, "Тема 100");
+        TLRPC.Message mine = find(FORUM, "Ящик номер 35");
+        jump("a jump to a message of the mailbox", mine.id, "Ящик номер 35");
+        shot("26-jump-mailbox");
+        scrollTo("from there down to the end", "Конец 30", true, whole);
+        jump("to it again", 1150, "Тема 150");
+        jump("and to the mailbox", mine.id, "Ящик номер 35");
+        scrollTo("from there up", "Тема 240", false, whole);
+
+        jump("once more to the old one", 1100, "Тема 100");
+        peer.say(FORUM, "Ящик последний");
+        whole.add("Ящик последний");
+        await("a message comes meanwhile", 60000, () -> {
+            SpiderRelay.wake();
+            sleep(1500);
+            return find(FORUM, "Ящик последний") != null;
+        }, null);
+        scrollTo("it is at the end", "Ящик последний", true, whole);
+
+        jump("the old one for the search", 1050, "Тема 50");
+        ui(() -> chat().openSearchWithText("Ящик номер 47"));
+        await("the search goes to what it has found", 20000, () -> onScreen("Ящик номер 47"), () -> ends(loaded()));
+        shot("27-jump-search");
+        back();
+        if (chat() != null) {
+            back(); // the first «back» closes the search
+        }
+        ui(() -> MessagesController.getInstance(0).markDialogAsRead(FORUM, 1330, 1330, now(), false, JUMPS, 0, true, 0));
+        await("the long topic is read", 10000, () -> SpiderRelay.unreadCount(FORUM, JUMPS) == 0, () -> SpiderRelay.unreadCount(FORUM, JUMPS));
     }
 
     private static void lastOne(Peer peer) throws Exception {
