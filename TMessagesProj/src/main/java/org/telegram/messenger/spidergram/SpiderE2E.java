@@ -17,8 +17,10 @@ import android.view.View;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.SQLite.SQLiteCursor;
+import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
@@ -38,6 +40,8 @@ import org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble;
 import org.telegram.ui.LaunchActivity;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -331,6 +335,10 @@ public final class SpiderE2E {
         }
 
         void post(long dialogId, byte type, int flags, String target, byte[] envelope, long date) throws Exception {
+            post(dialogId, type, flags, target, envelope, date, null, 0);
+        }
+
+        void post(long dialogId, byte type, int flags, String target, byte[] envelope, long date, byte[] object, long objectSize) throws Exception {
             SpiderKeys.Key k = key(dialogId);
             byte[] relayKey = SpiderRelayCodec.relayKey(k.secret);
             SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
@@ -341,6 +349,8 @@ public final class SpiderE2E {
             item.date = date;
             item.replyWire = target == null ? null : SpiderRelay.fromHex(target);
             item.envelope = envelope;
+            item.objectId = object;
+            item.objectSize = objectSize;
             byte[] raw = SpiderRelayCodec.hide(SpiderRelayCodec.seal(item, relayKey, id.ed25519Private), relayKey, SpiderRelayCodec.itemKey(k.secret));
             http(new JSONObject().put("op", "send").put("k", b64(relayKey)).put("d", b64(raw)));
         }
@@ -636,6 +646,8 @@ public final class SpiderE2E {
         telegramTwins(peer);
         longText(peer);
         manyInGroup(peer);
+        search(peer);
+        files(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
     }
@@ -920,6 +932,167 @@ public final class SpiderE2E {
             return SpiderRelay.unreadCount(GROUP, 0) == 1;
         }, () -> SpiderRelay.unreadCount(GROUP, 0));
         sleep(4000); // the state is written a little later
+    }
+
+    // ---- searching --------------------------------------------------------------------------------------------------
+
+    private static TLRPC.messages_Messages ask(TLObject request) throws Exception {
+        TLObject[] got = new TLObject[1];
+        CountDownLatch done = new CountDownLatch(1);
+        ConnectionsManager.getInstance(0).sendRequest(request, (response, error) -> {
+            got[0] = response;
+            done.countDown();
+        });
+        done.await(30, TimeUnit.SECONDS);
+        return (TLRPC.messages_Messages) got[0];
+    }
+
+    private static TLRPC.TL_messages_search searchIn(long dialogId, String q, int offsetId) {
+        TLRPC.TL_messages_search r = new TLRPC.TL_messages_search();
+        r.peer = MessagesController.getInstance(0).getInputPeer(dialogId);
+        r.q = q;
+        r.filter = new TLRPC.TL_inputMessagesFilterEmpty();
+        r.limit = 21;
+        r.offset_id = offsetId;
+        return r;
+    }
+
+    private static String texts(TLRPC.messages_Messages m) {
+        if (m == null) {
+            return "no answer";
+        }
+        StringBuilder sb = new StringBuilder("count " + m.count + ", " + m.messages.size() + " here:");
+        for (TLRPC.Message x : m.messages) {
+            sb.append(" «").append(x.message.substring(0, Math.min(24, x.message.length()))).append("»").append(x.id);
+        }
+        return sb.toString();
+    }
+
+    private static void search(Peer peer) throws Exception {
+        TLRPC.messages_Messages first = ask(searchIn(GROUP, "НОМЕР обыч", 0));
+        check("a search in the chat finds the encrypted messages", first != null && first.count == 30 && first.messages.size() == 21 && first.messages.get(0).message.contains("номер 30:"), texts(first));
+        if (first != null && first.messages.size() == 21) {
+            TLRPC.messages_Messages second = ask(searchIn(GROUP, "НОМЕР обыч", first.messages.get(19).id));
+            check("and goes on where the first page ended", second != null && second.count == 30 && second.messages.size() == 10 && second.messages.get(0).message.contains("номер 10:")
+                    && second.messages.get(9).message.contains("номер 1:"), texts(second));
+        }
+        TLRPC.messages_Messages none = ask(searchIn(GROUP, "омер", 0));
+        check("words are found from their beginning", none != null && none.messages.isEmpty(), texts(none));
+        TLRPC.TL_messages_search by = searchIn(GROUP, "номер", 0);
+        by.from_id = MessagesController.getInputPeer(UserConfig.getInstance(0).getCurrentUser());
+        by.flags |= 1;
+        TLRPC.messages_Messages mine = ask(by);
+        check("nothing of mine among them", mine != null && mine.messages.isEmpty(), texts(mine));
+        TLRPC.TL_messages_searchGlobal g = new TLRPC.TL_messages_searchGlobal();
+        g.q = "исправленный";
+        g.filter = new TLRPC.TL_inputMessagesFilterEmpty();
+        g.offset_peer = new TLRPC.TL_inputPeerEmpty();
+        g.limit = 20;
+        TLRPC.messages_Messages all = ask(g);
+        check("the search over all chats finds them too", all != null && all.messages.size() == 1 && all.messages.get(0).message.contains("исправленный") && !all.users.isEmpty(), texts(all));
+        open(GROUP);
+        ui(() -> chat().openSearchWithText("номер 17"));
+        await("the chat goes to what was found", 20000, () -> shown("Сообщение номер 17: обычный текст подлиннее, чтобы занять пару строк на экране телефона") != null, null);
+        shot("12-search");
+        back();
+        if (chat() != null) {
+            back(); // the first «back» closes the search
+        }
+    }
+
+    // ---- files ------------------------------------------------------------------------------------------------------
+
+    private static void write(File f, byte[] b) throws Exception {
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            o.write(b);
+        }
+    }
+
+    private static byte[] read(File f) throws Exception {
+        byte[] b = new byte[(int) f.length()];
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(f))) {
+            in.readFully(b);
+        }
+        return b;
+    }
+
+    private static byte[] table(int step) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 20000; i++) {
+            sb.append(i).append(';').append(i * step % 10007).append(";строка таблицы\n");
+        }
+        return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static MessageObject shownFile(String caption) {
+        MessageObject o = shown(caption);
+        return o == null || o.getDocument() == null ? null : o;
+    }
+
+    private static void files(Peer peer) throws Exception {
+        File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        byte[] table = table(7919);
+        File file = new File(dir, "таблица.csv");
+        write(file, table);
+        open(PEER);
+        ui(() -> SendMessagesHelper.prepareSendingDocument(AccountInstance.getInstance(0), file.getAbsolutePath(), file.getAbsolutePath(), null, "Таблица из приложения", "text/csv", PEER, null, null, null, null, null, true, 0, null, null, false));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a file sent without Telegram is in the mailbox");
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        check("with its caption and its size", d != null && "Таблица из приложения".equals(d.caption) && d.realSize == table.length, d == null ? null : d.caption + " " + d.realSize);
+        if (d != null) {
+            check("compressed before it was encrypted", d.plainSize < table.length / 3 && item.objectSize == d.cipherSize, table.length + " -> " + d.plainSize + " -> " + item.objectSize);
+            log("file: " + table.length + " -> " + d.plainSize + " -> " + item.objectSize);
+            File cipher = new File(dir, "cipher");
+            File plain = new File(dir, "plain");
+            SpiderRelay.downloadObject(SpiderControl.toHex(item.objectId), item.objectSize, cipher, null);
+            SpiderMedia.decrypt(cipher, plain, new SpiderMedia.FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
+            check("the other phone gets the same file", java.util.Arrays.equals(table, read(plain)), plain.length());
+        }
+        await("it is sent here", 20000, () -> {
+            MessageObject o = shownFile("Таблица из приложения");
+            return o != null && o.isSent() && SpiderMedia.shownSize(o.getDocument()) == table.length;
+        }, () -> dump(PEER));
+
+        // and one for the app
+        byte[] other = table(104729);
+        File source = new File(dir, "source");
+        File packed = new File(dir, "packed");
+        write(source, other);
+        check("the other phone compresses its file", SpiderFile.pack(source, packed), packed.length());
+        byte[] fileKey = SpiderCrypto.randomBytes(SpiderFile.KEY_BYTES);
+        SpiderMedia.Descriptor x = new SpiderMedia.Descriptor();
+        x.kind = SpiderMedia.KIND_DOCUMENT;
+        x.fileKey = fileKey;
+        x.plainSize = packed.length();
+        x.cipherSize = SpiderFile.encryptedLength(packed.length());
+        x.realSize = other.length;
+        x.mime = "text/csv";
+        TLRPC.TL_documentAttributeFilename name = new TLRPC.TL_documentAttributeFilename();
+        name.file_name = "от второго.csv";
+        x.attributes.add(name);
+        x.caption = "Таблица от второго";
+        String object;
+        try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(packed, fileKey)) {
+            object = SpiderRelay.uploadObject(enc, null);
+        }
+        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
+        await("a file comes", 30000, () -> shownFile("Таблица от второго") != null, () -> dump(PEER));
+        MessageObject got = shownFile("Таблица от второго");
+        if (got != null) {
+            check("it shows the size of the file itself", SpiderMedia.shownSize(got.getDocument()) == other.length, SpiderMedia.shownSize(got.getDocument()));
+            ui(() -> FileLoader.getInstance(0).loadFile(got.getDocument(), got, FileLoader.PRIORITY_HIGH, 0));
+            File[] path = new File[1];
+            await("it is downloaded, decrypted and unpacked", 30000, () -> {
+                path[0] = FileLoader.getInstance(0).getPathToMessage(got.messageOwner);
+                return path[0].isFile() && java.util.Arrays.equals(other, read(path[0]));
+            }, () -> path[0] + " " + (path[0] == null ? 0 : path[0].length()));
+        }
+        TLRPC.messages_Messages byName = ask(searchIn(PEER, "второго.csv", 0));
+        check("a file is found by its name", byName != null && byName.messages.size() == 1, texts(byName));
+        shot("13-files");
+        back();
     }
 
     private static void afterRestart(Peer peer) throws Exception {

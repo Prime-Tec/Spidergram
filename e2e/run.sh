@@ -3,6 +3,11 @@
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
+# avdmanager and the emulator look for virtual phones in different places unless told
+export ANDROID_USER_HOME="$HOME/.android"
+export ANDROID_EMULATOR_HOME="$HOME/.android"
+export ANDROID_AVD_HOME="$HOME/.android/avd"
+mkdir -p "$ANDROID_AVD_HOME"
 export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
 S="$ANDROID_HOME/cmdline-tools/latest/bin"
 IMG="system-images;android-30;google_apis;x86_64"
@@ -22,10 +27,14 @@ APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
 wait $IMAGE
 tail -3 /tmp/avd.log
-CFG=$(find "$HOME/.android" "$ANDROID_AVD_HOME" -name config.ini 2>/dev/null | head -1)
+CFG=$(find "$ANDROID_AVD_HOME" -name config.ini 2>/dev/null | head -1)
+echo "== virtual phone: $CFG"; ls "$ANDROID_AVD_HOME"
+[ -n "$CFG" ] || { cat /tmp/avd.log; exit 1; }
 { echo "hw.ramSize=4096"; echo "disk.dataPartition.size=6G"; echo "hw.keyboard=yes"; echo "hw.lcd.density=320"; echo "hw.lcd.width=720"; echo "hw.lcd.height=1480"; } >> "$CFG"
 python3 e2e/server.py 8099 > /tmp/server.log 2>&1 &
 emulator -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -cores 4 -memory 4096 -skin 720x1480 > /tmp/emu.log 2>&1 &
+sleep 5
+kill -0 $! 2>/dev/null || { cat /tmp/emu.log; exit 1; }
 timeout 300 adb wait-for-device
 for i in $(seq 1 150); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done
 echo "== booted $(date +%T): $(adb shell getprop ro.product.cpu.abilist | tr -d '\r'), $(adb shell wm size | tr -d '\r') $(adb shell wm density | tr -d '\r')"
