@@ -6409,7 +6409,7 @@ public class MessagesStorage extends BaseController {
     }
 
     /** Spidergram: leaves out what is counted already (or still) because of messages of the backup channel. */
-    private LongSparseIntArray withoutSpiderUnread(LongSparseIntArray dialogs, boolean read) {
+    private LongSparseIntArray withoutSpiderUnread(LongSparseIntArray dialogs) {
         LongSparseIntArray out = null;
         for (int a = 0; dialogs != null && a < dialogs.size(); a++) {
             long did = dialogs.keyAt(a);
@@ -6427,7 +6427,7 @@ public class MessagesStorage extends BaseController {
     }
 
     private void updateFiltersReadCounter(LongSparseIntArray dialogsToUpdate, LongSparseIntArray dialogsToUpdateMentions, boolean read) throws Exception {
-        dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate, read);
+        dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate);
         if ((dialogsToUpdate == null || dialogsToUpdate.size() == 0) && (dialogsToUpdateMentions == null || dialogsToUpdateMentions.size() == 0)) {
             return;
         }
