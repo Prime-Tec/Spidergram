@@ -202,6 +202,8 @@ public final class SpiderRelay {
     private static final ArrayList<Deferred> waiting = new ArrayList<>();
     /** Mailbox copies waiting a moment for their Telegram copy. */
     private static final ArrayList<Deferred> deferred = new ArrayList<>();
+    /** Telegram's twins of copies that had been shown from the mailbox, "dialogId:msgId" (not saved). */
+    private static final LinkedHashMap<String, Boolean> twins = lru(1000);
     /** Late Telegram copies removed in this session, "account:dialogId:msgId" -> time (not saved). */
     private static final HashMap<String, Long> hidden = new HashMap<>();
 
@@ -1368,8 +1370,8 @@ public final class SpiderRelay {
         markHandled(id);
         noteActivity();
         // What was already here when this phone got the key is history, not news.
-        boolean fresh = !mine && (!firstRead || item.date > now - 24 * 3600);
-        showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly, fresh);
+        boolean news = !firstRead || item.date > now - 24 * 3600;
+        showLocal(self.account, dialogId, item, body, media, wire, id, mine, relayOnly, news);
         return true;
     }
 
@@ -1536,6 +1538,7 @@ public final class SpiderRelay {
             todo = new HashMap<>(seenIds);
             seenIds.clear();
         }
+        scheduleSave();
         for (Map.Entry<Integer, ArrayList<String>> e : todo.entrySet()) {
             // Under the key the sender used: that box the sender reads for sure.
             SpiderKeys.Key key = SpiderKeys.byId(e.getKey());
@@ -1572,7 +1575,7 @@ public final class SpiderRelay {
         int account = -1;
         synchronized (lock) {
             for (int at = 0; at + size <= item.envelope.length; at += size) {
-                Local l = locals.get(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size)));
+                Local l = locals.get(rootOf(SpiderControl.toHex(SpiderCodec.slice(item.envelope, at, size))));
                 if (l != null && l.dialogId == dialogId && l.unread) {
                     l.unread = false;
                     ids.add(l.msgId);
@@ -1586,6 +1589,7 @@ public final class SpiderRelay {
         }
         scheduleSave();
         markInDatabase(account, dialogId, ids, false);
+        SpiderPush.silence(account, dialogId, ids);
         unreadChanged(account);
         AndroidUtilities.runOnUIThread(() -> SpidergramUi.showRead(dialogId, ids));
     }
@@ -2428,7 +2432,8 @@ public final class SpiderRelay {
 
     /** Adds a message from the mailbox to its chat as a local message, placed by its time. False if it cannot be shown. */
     private static boolean showLocal(final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
-                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly, final boolean fresh) {
+                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly, final boolean news) {
+        final boolean fresh = news && !mine;
         MessagesController controller = MessagesController.getInstance(account);
         TLRPC.Chat chat = chatOf(account, dialogId);
         if (controller.getUser(item.userId) == null) {
@@ -2507,7 +2512,7 @@ public final class SpiderRelay {
         }
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
         m.out = mine;
-        m.unread = fresh;
+        m.unread = news; // not seen yet: here, or by the others if this person wrote it on another phone
         m.media_unread = false;
         m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
         if (extras.forward != null) {
@@ -2679,6 +2684,7 @@ public final class SpiderRelay {
         locals.remove(id);
         localWire.remove(copy.dialogId + ":" + copy.msgId);
         redirects.put(copy.dialogId + ":" + copy.msgId, msgId);
+        twins.put(copy.dialogId + ":" + msgId, true);
         if (copy.unread) {
             countUnread();
             unreadChanged(copy.account);
@@ -2779,6 +2785,13 @@ public final class SpiderRelay {
             return false;
         }
         return SpiderMarks.isEncrypted(message.getDialogId(), message.getId());
+    }
+
+    /** SpiderPush: this message from Telegram had been shown before, from the mailbox; it is no news. */
+    static boolean cameBefore(long dialogId, int msgId) {
+        synchronized (lock) {
+            return msgId > 0 && twins.containsKey(dialogId + ":" + msgId);
+        }
     }
 
     /** MessageObject: one of our messages without a Telegram id; its text can be changed like that of any other. */
@@ -3359,6 +3372,16 @@ public final class SpiderRelay {
                 for (int i = 0; a != null && i < a.length(); i++) {
                     handled.put(a.getString(i), true);
                 }
+                JSONObject seenLater = o.optJSONObject("seenIds");
+                for (Iterator<String> it = seenLater == null ? null : seenLater.keys(); it != null && it.hasNext(); ) {
+                    String k = it.next();
+                    JSONArray ids = seenLater.getJSONArray(k);
+                    ArrayList<String> list = new ArrayList<>();
+                    for (int i = 0; i < ids.length(); i++) {
+                        list.add(ids.getString(i));
+                    }
+                    seenIds.put(Integer.parseInt(k), list);
+                }
                 registered = o.optString("reg");
                 registeredAt = o.optLong("regAt");
                 a = o.optJSONArray("hellos");
@@ -3384,6 +3407,15 @@ public final class SpiderRelay {
                 FileLog.e(e);
             }
             countUnread();
+            HashMap<Integer, Boolean> accounts = new HashMap<>();
+            for (Local l : locals.values()) {
+                if (l.unread) {
+                    accounts.put(l.account, true);
+                }
+            }
+            for (int account : accounts.keySet()) {
+                unreadChanged(account);
+            }
         }
     }
 
@@ -3503,6 +3535,11 @@ public final class SpiderRelay {
                     a.put(new JSONObject().put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due));
                 }
                 o.put("deferred", a);
+                JSONObject seenLater = new JSONObject();
+                for (Map.Entry<Integer, ArrayList<String>> e : seenIds.entrySet()) {
+                    seenLater.put(Integer.toString(e.getKey()), new JSONArray(e.getValue()));
+                }
+                o.put("seenIds", seenLater);
                 o.put("reg", registered).put("regAt", registeredAt);
                 o.put("hellos", new JSONArray(hellos.keySet()));
                 a = new JSONArray();
