@@ -708,8 +708,10 @@ public final class SpiderE2E {
         files(peer);
         gallery(peer);
         forwardFiles(peer);
+        voice(peer);
         partly(peer);
         forumTopics(peer);
+        settings();
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -1356,6 +1358,74 @@ public final class SpiderE2E {
         shot("20-topics-after");
         ui(() -> LaunchActivity.getLastFragment().finishFragment());
         sleep(1500);
+    }
+
+    private static void settings() throws Exception {
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.NotificationsSettingsActivity()));
+        sleep(2500);
+        shot("21-notifications");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1500);
+        open(PEER);
+        ui(() -> SpidergramUi.show(chat(), PEER));
+        sleep(2500);
+        shot("22-encryption");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1500);
+        if (chat() != null) {
+            back();
+        }
+    }
+
+    private static void voice(Peer peer) throws Exception {
+        File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        File sound = new File(dir, "voice.ogg");
+        write(sound, SpiderCrypto.randomBytes(20000)); // nobody plays it here
+        byte[] fileKey = SpiderCrypto.randomBytes(SpiderFile.KEY_BYTES);
+        SpiderMedia.Descriptor x = new SpiderMedia.Descriptor();
+        x.kind = SpiderMedia.KIND_DOCUMENT;
+        x.fileKey = fileKey;
+        x.plainSize = sound.length();
+        x.cipherSize = SpiderFile.encryptedLength(sound.length());
+        x.mime = "audio/ogg";
+        TLRPC.TL_documentAttributeAudio a = new TLRPC.TL_documentAttributeAudio();
+        a.voice = true;
+        a.duration = 7;
+        a.waveform = SpiderCrypto.randomBytes(63);
+        a.flags |= 4;
+        x.attributes.add(a);
+        String object;
+        try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(sound, fileKey)) {
+            object = SpiderRelay.uploadObject(enc, null);
+        }
+        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
+        open(PEER);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
+        MessageObject[] got = new MessageObject[1];
+        await("a voice message comes", 30000, () -> {
+            for (MessageObject o : new ArrayList<>(chat().messages)) {
+                if (o != null && o.isVoice()) {
+                    got[0] = o;
+                }
+            }
+            return got[0] != null;
+        }, () -> dump(PEER));
+        if (got[0] == null) {
+            return;
+        }
+        check("it has not been listened to", got[0].isContentUnread(), null);
+        shot("23-voice");
+        ui(() -> MessagesController.getInstance(0).markMessageContentAsRead(got[0]));
+        String id = SpiderRelayCodec.wireId(wire);
+        await("its author learns that it was listened to", 30000, () -> {
+            SpiderRelayCodec.Item item = peer.next(PEER, SpiderRelayCodec.TYPE_READ);
+            return item != null && (item.flags & SpiderRelayCodec.FLAG_CONTENT) != 0 && SpiderControl.toHex(item.envelope).contains(id);
+        }, null);
+        await("and the dot is gone", 10000, () -> !got[0].isContentUnread(), null);
+        back();
+        String tab = tab(PEER, MediaDataController.MEDIA_AUDIO);
+        check("it is in the tab with voice messages", tab.startsWith("1 end"), tab);
     }
 
     private static void lastOne(Peer peer) throws Exception {
