@@ -5,12 +5,15 @@ import android.text.InputType;
 import android.widget.EditText;
 import android.widget.Toast;
 
+import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.LocaleController;
+import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.spidergram.SpiderMusicCatalog;
 import org.telegram.messenger.spidergram.SpiderOwnMusic;
 import org.telegram.messenger.spidergram.Spidergram;
+import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ChatActivity;
 
@@ -35,9 +38,13 @@ public final class SpiderMusicCatalogUi {
             actions.add(() -> SpiderMusicCatalog.setSource(account, 0));
         } else if (SpiderMusicCatalog.canUseSource(account, dialogId)) {
             labels.add(text(R.string.SpiderCatalogSelect));
+            TLRPC.Chat channel = MessagesController.getInstance(account).getChat(-dialogId);
+            boolean own = channel != null && (channel.creator || ChatObject.hasAdminRights(channel));
+            String about = text(R.string.SpiderCatalogCaptionInfo) +
+                (own ? "" : "\n\n" + text(R.string.SpiderCatalogForeign));
             actions.add(() -> new AlertDialog.Builder(context, chat.getResourceProvider())
                 .setTitle(text(R.string.SpiderCatalogSelect))
-                .setMessage(text(R.string.SpiderCatalogCaptionInfo))
+                .setMessage(about)
                 .setPositiveButton(text(R.string.OK), (dialog, which) -> SpiderMusicCatalog.setSource(account, dialogId))
                 .setNegativeButton(text(R.string.Cancel), null).show());
         }

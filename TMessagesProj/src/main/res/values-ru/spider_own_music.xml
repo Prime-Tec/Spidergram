@@ -7,4 +7,5 @@
     <string name="SpiderOwnDisclosure">Передать только идентификатор трека на %1$s? Сервер увидит твой IP-адрес. Боту ничего не отправится.</string>
     <string name="SpiderOwnMissing">На музыкальном сервере нет совпадения.</string>
     <string name="SpiderOwnUnavailable">Не удалось открыть результат из выбранного канала.</string>
+    <string name="SpiderCatalogForeign">Это не твой канал: какой файл скачается по ссылке, решают его администраторы.</string>
 </resources>

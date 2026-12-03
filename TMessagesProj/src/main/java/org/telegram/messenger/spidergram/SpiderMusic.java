@@ -20,14 +20,13 @@ import org.telegram.tgnet.SerializedData;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.UUID;
 
 /** Device-local references and optional encrypted relay metadata, never a copy of the audio bytes. */
 public final class SpiderMusic {
     private SpiderMusic() {}
 
-    // Local album metadata only. Distinct from wire message/draft/attachment contexts.
-    private static final byte CONTEXT_PLAYLIST_DOCUMENT = 5;
     private static final int MAX_SNAPSHOT_BYTES = 32 * 1024;
 
     public static final class Track {
@@ -93,6 +92,15 @@ public final class SpiderMusic {
         return ApplicationLoader.applicationContext.getSharedPreferences("spider_music_relay_" + owner, Context.MODE_PRIVATE);
     }
 
+    /** On logout the lists, the skipped tracks, the server address and the saved snapshots of the account go with it. */
+    public static void forget(long userId) {
+        if (userId == 0) return;
+        ApplicationLoader.applicationContext.getSharedPreferences("spider_music_" + userId, Context.MODE_PRIVATE)
+            .edit().clear().apply();
+        // After a snapshot that may still be on its way into the vault (see write).
+        Utilities.globalQueue.postRunnable(() -> relayPrefs(userId).edit().clear().apply());
+    }
+
     private static String snapshotKey(Track ref) {
         return ref.dialogId + ":" + ref.relayWire;
     }
@@ -131,7 +139,7 @@ public final class SpiderMusic {
                 document.serializeToStream(data);
                 byte[] body = data.toByteArray();
                 data.cleanup();
-                snapshot = SpiderCodec.seal(key.aeadKey, key.keyId, CONTEXT_PLAYLIST_DOCUMENT, dialog, owner, body);
+                snapshot = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_PLAYLIST, dialog, owner, body);
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -150,7 +158,7 @@ public final class SpiderMusic {
             SpiderCodec.Envelope envelope = SpiderCodec.parse(snapshot);
             SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(envelope.keyId);
             if (key == null || key.dialogId != ref.dialogId) return null;
-            byte[] body = SpiderCodec.open(envelope, key.aeadKey, CONTEXT_PLAYLIST_DOCUMENT, ref.dialogId, owner);
+            byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_PLAYLIST, ref.dialogId, owner);
             SerializedData data = new SerializedData(body);
             try {
                 if (!ref.relayWire.equals(data.readString(true))) return null;
@@ -236,7 +244,28 @@ public final class SpiderMusic {
         return result;
     }
 
-    public static void write(int account, ArrayList<Playlist> lists) {
+    /** A change of the stored lists; false if there turned out to be nothing to change. */
+    public interface Change {
+        boolean apply(ArrayList<Playlist> lists);
+    }
+
+    /**
+     * Makes a change to what is stored now, not to a copy that a screen read earlier: the link
+     * catalogue adds tracks on its own. Only on the UI thread, where the catalogue writes too.
+     */
+    public static void edit(int account, Change change) {
+        ArrayList<Playlist> lists = read(account);
+        if (change.apply(lists)) write(account, lists);
+    }
+
+    public static Playlist find(List<Playlist> lists, String id) {
+        for (Playlist list : lists) {
+            if (list.id.equals(id)) return list;
+        }
+        return null;
+    }
+
+    private static void write(int account, ArrayList<Playlist> lists) {
         SharedPreferences p = prefs(account);
         long owner = UserConfig.getInstance(account).getClientUserId();
         if (p == null || owner == 0) return;

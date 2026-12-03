@@ -16483,6 +16483,7 @@ public class MessagesController extends BaseController implements NotificationCe
         } else {
             getConnectionsManager().cleanup(type == 2);
         }
+        org.telegram.messenger.spidergram.SpiderMusic.forget(getUserConfig().getClientUserId());
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 

@@ -129,17 +129,20 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
 
     @Override public void onResume() {
         super.onResume();
-        if (rows != null && listId == null) refresh();
+        if (rows != null && (listId == null || changedElsewhere())) refresh();
+    }
+
+    private boolean changedElsewhere() {
+        SpiderMusic.Playlist stored = SpiderMusic.find(SpiderMusic.read(currentAccount), listId);
+        if (stored == null || playlist == null) return stored != playlist;
+        return !stored.name.equals(playlist.name) || !stored.tracks.equals(playlist.tracks);
     }
 
     private static String str(int id) { return LocaleController.getString(id); }
 
     private void refresh() {
         lists = SpiderMusic.read(currentAccount);
-        playlist = null;
-        if (listId != null) {
-            for (SpiderMusic.Playlist candidate : lists) if (listId.equals(candidate.id)) { playlist = candidate; break; }
-        }
+        playlist = listId == null ? null : SpiderMusic.find(lists, listId);
         actionBar.setTitle(playlist == null ? str(adding == null ? R.string.SpiderPlaylists : R.string.SpiderPlaylistAdd) : playlist.name);
         resetPages();
     }
@@ -216,11 +219,12 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
         if (getParentActivity() == null) return;
         SpiderMusicUi.askName(getParentActivity(), getResourceProvider(), "", name -> {
             SpiderMusic.Playlist created = new SpiderMusic.Playlist(name);
-            lists.add(created);
+            if (adding != null) created.tracks.add(adding);
+            SpiderMusic.edit(currentAccount, stored -> stored.add(created));
             if (adding != null) {
-                addTo(created);
+                toast(R.string.SpiderPlaylistAdded);
+                finishFragment();
             } else {
-                SpiderMusic.write(currentAccount, lists);
                 refresh();
                 openList(created.id);
             }
@@ -228,12 +232,13 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
     }
 
     private void addTo(SpiderMusic.Playlist target) {
-        boolean exists = target.tracks.contains(adding);
-        if (!exists) {
-            target.tracks.add(adding);
-            SpiderMusic.write(currentAccount, lists);
-        }
-        toast(exists ? R.string.SpiderPlaylistAlreadyAdded : R.string.SpiderPlaylistAdded);
+        final boolean[] added = {false};
+        SpiderMusic.edit(currentAccount, stored -> {
+            SpiderMusic.Playlist now = SpiderMusic.find(stored, target.id);
+            added[0] = now != null && !now.tracks.contains(adding) && now.tracks.add(adding);
+            return added[0];
+        });
+        toast(added[0] ? R.string.SpiderPlaylistAdded : R.string.SpiderPlaylistAlreadyAdded);
         finishFragment();
     }
 
@@ -244,10 +249,15 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
         showDialog(new AlertDialog.Builder(getParentActivity(), getResourceProvider()).setTitle(playlist.name)
             .setItems(choices, (dialog, index) -> {
                 if (index == 0) {
+                    final String id = listId;
                     SpiderMusicUi.askName(getParentActivity(), getResourceProvider(), playlist.name, name -> {
-                        playlist.name = name;
-                        SpiderMusic.write(currentAccount, lists);
-                        actionBar.setTitle(name);
+                        SpiderMusic.edit(currentAccount, stored -> {
+                            SpiderMusic.Playlist now = SpiderMusic.find(stored, id);
+                            if (now == null) return false;
+                            now.name = name;
+                            return true;
+                        });
+                        refresh();
                     });
                 } else if (index == 1) {
                     resetPages();
@@ -256,8 +266,7 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
                         .setTitle(str(R.string.SpiderPlaylistDelete)).setMessage(playlist.name)
                         .setNegativeButton(str(R.string.Cancel), null)
                         .setPositiveButton(str(R.string.Delete), (d, w) -> {
-                            lists.remove(playlist);
-                            SpiderMusic.write(currentAccount, lists);
+                            SpiderMusic.edit(currentAccount, stored -> stored.remove(SpiderMusic.find(stored, listId)));
                             finishFragment();
                         }).create());
                 }
@@ -270,9 +279,11 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
             .setTitle(str(R.string.SpiderPlaylistRemoveTrack))
             .setMessage(str(R.string.SpiderPlaylistRemoveOnly))
             .setPositiveButton(str(R.string.Delete), (d, w) -> {
-                playlist.tracks.remove(ref);
-                SpiderMusic.write(currentAccount, lists);
-                resetPages();
+                SpiderMusic.edit(currentAccount, stored -> {
+                    SpiderMusic.Playlist now = SpiderMusic.find(stored, listId);
+                    return now != null && now.tracks.remove(ref);
+                });
+                refresh();
             }).setNegativeButton(str(R.string.Cancel), null).create());
     }
 
@@ -347,17 +358,26 @@ public final class SpiderPlaylistsActivity extends BaseFragment implements Notif
 
     /** Upgrade v1 entries from the real peer while its message is still available. */
     private void cachePeerMetadata(int start, SpiderPlaylistResolver.Result[] page) {
-        boolean changed = false;
+        ArrayList<SpiderMusic.Track> upgraded = new ArrayList<>();
         for (int i = 0; i < page.length; i++) {
             SpiderMusic.Track previous = playlist.tracks.get(start + i);
             if (!previous.lacksPeerMetadata() || page[i].state != SpiderPlaylistResolver.State.READY) continue;
             SpiderMusic.Track current = SpiderMusic.capture(page[i].track);
             if (current != null && previous.equals(current) && !current.lacksPeerMetadata()) {
                 playlist.tracks.set(start + i, current);
-                changed = true;
+                upgraded.add(current);
             }
         }
-        if (changed) SpiderMusic.write(currentAccount, lists);
+        if (upgraded.isEmpty()) return;
+        SpiderMusic.edit(currentAccount, stored -> {
+            SpiderMusic.Playlist now = SpiderMusic.find(stored, listId);
+            if (now == null) return false;
+            for (SpiderMusic.Track track : upgraded) {
+                int at = now.tracks.indexOf(track);
+                if (at >= 0) now.tracks.set(at, track);
+            }
+            return true;
+        });
     }
 
     private void cancelPlay() {

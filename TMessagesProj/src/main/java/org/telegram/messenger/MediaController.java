@@ -2046,7 +2046,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     addedCount++;
                     playlist.add(0, message);
                     playlistMap.put(spiderTrackKey(message), message);
-                    playlistMaxId[loadIndex] = Math.min(playlistMaxId[loadIndex], message.getId());
+                    // A message only the backup channel has (id below zero) is no place to page on from.
+                    if (message.getId() > 0) {
+                        playlistMaxId[loadIndex] = Math.min(playlistMaxId[loadIndex], message.getId());
+                    }
                 }
                 sortPlaylist();
                 int newIndex = playlist.indexOf(playingMessageObject);
@@ -3111,8 +3114,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     private void playNextMessageWithoutOrder(boolean byStop) {
         ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
 
-        if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) return;
-        if (byStop && !SpiderMusic.relayUnavailable(currentPlayList.get(currentPlaylistNum)) &&
+        // With no place in the queue there is nothing to go on to, but a finished track still stops the player.
+        final boolean placed = currentPlaylistNum >= 0 && currentPlaylistNum < currentPlayList.size();
+        if (!placed && !byStop) return;
+        if (placed && byStop && !SpiderMusic.relayUnavailable(currentPlayList.get(currentPlaylistNum)) &&
             !SpiderMusic.isMuted(currentPlayList.get(currentPlaylistNum)) && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
             cleanupPlayer(false, false);
             if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
@@ -3125,8 +3130,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             return;
         }
 
-        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? 1 : -1,
-            !byStop || SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist, true);
+        final boolean wrap = !byStop || SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist;
+        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? 1 : -1, wrap, true);
+        if (candidate == -1 && wrap) {
+            candidate = spiderItself(currentPlayList, currentPlaylistNum);
+        }
         if (candidate == -1 && byStop) {
             if (audioPlayer != null || videoPlayer != null) {
                 if (audioPlayer != null) {
@@ -3187,6 +3195,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
 
         int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? -1 : 1, true, true);
+        if (candidate == -1) candidate = spiderItself(currentPlayList, currentPlaylistNum);
         if (candidate == -1) return;
         currentPlaylistNum = candidate;
         playMusicAgain = true;
@@ -3196,6 +3205,13 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     // Personal and profile lists are top-to-bottom, unlike the stored order of chat history.
     private boolean isPlaylistOrderReversed() {
         return currentSavedMusicList != null || spiderPersonalPlaylist ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
+    }
+
+    /** A list that goes round and has nothing else to offer plays the same track again. */
+    private int spiderItself(ArrayList<MessageObject> queue, int index) {
+        if (index < 0 || index >= queue.size()) return -1;
+        MessageObject track = queue.get(index);
+        return SpiderMusic.isMuted(track) || SpiderMusic.relayUnavailable(track) ? -1 : index;
     }
 
     private int spiderAdjacent(ArrayList<MessageObject> queue, int index, int direction, boolean wrap, boolean allowOffline) {

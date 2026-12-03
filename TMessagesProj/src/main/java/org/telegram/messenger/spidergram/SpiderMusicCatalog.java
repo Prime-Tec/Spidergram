@@ -385,23 +385,21 @@ public final class SpiderMusicCatalog {
     }
 
     private void remember(ArrayList<SpiderMusic.Track> tracks) {
-        ArrayList<SpiderMusic.Playlist> lists = SpiderMusic.read(account);
-        SpiderMusic.Playlist target = null;
-        for (SpiderMusic.Playlist list : lists) {
-            if (PLAYLIST_ID.equals(list.id)) { target = list; break; }
-        }
-        if (target == null) {
-            target = new SpiderMusic.Playlist(PLAYLIST_ID, LocaleController.getString(R.string.SpiderCatalogPlaylist));
-            lists.add(target);
-        }
-        boolean changed = false;
-        for (SpiderMusic.Track track : tracks) {
-            if (!target.tracks.contains(track)) {
-                target.tracks.add(0, track);
-                changed = true;
+        SpiderMusic.edit(account, lists -> {
+            SpiderMusic.Playlist target = SpiderMusic.find(lists, PLAYLIST_ID);
+            if (target == null) {
+                target = new SpiderMusic.Playlist(PLAYLIST_ID, LocaleController.getString(R.string.SpiderCatalogPlaylist));
+                lists.add(target);
             }
-        }
-        while (target.tracks.size() > 250) target.tracks.remove(target.tracks.size() - 1);
-        if (changed) SpiderMusic.write(account, lists);
+            boolean changed = false;
+            for (SpiderMusic.Track track : tracks) {
+                if (!target.tracks.contains(track)) {
+                    target.tracks.add(0, track);
+                    changed = true;
+                }
+            }
+            while (target.tracks.size() > 250) target.tracks.remove(target.tracks.size() - 1);
+            return changed;
+        });
     }
 }

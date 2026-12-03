@@ -7,4 +7,5 @@
     <string name="SpiderOwnDisclosure">Send only the track identifier to %1$s? The server can see your IP address. This does not send anything to a Telegram bot.</string>
     <string name="SpiderOwnMissing">No match on the music server.</string>
     <string name="SpiderOwnUnavailable">Could not open a result from your configured channel.</string>
+    <string name="SpiderCatalogForeign">This is not your channel: its admins decide which file is downloaded for a link.</string>
 </resources>

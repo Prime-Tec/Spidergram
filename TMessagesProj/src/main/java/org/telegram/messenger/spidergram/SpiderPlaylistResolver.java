@@ -88,6 +88,11 @@ public final class SpiderPlaylistResolver {
         if (!active()) return;
         this.cache = cache;
         MessagesController controller = MessagesController.getInstance(account);
+        // The player asks MessagesController whether a chat protects its content, so a chat known
+        // only from the database has to be there before one of its tracks plays.
+        for (TLRPC.Chat known : cache.chats.values()) {
+            if (controller.getChat(known.id) == null) controller.putChat(known, true);
+        }
         Work general = new Work(new TLRPC.TL_messages_getMessages());
         LinkedHashMap<Long, Work> channels = new LinkedHashMap<>();
         boolean online = ConnectionsManager.getInstance(account).getConnectionState() != ConnectionsManager.ConnectionStateWaitingForNetwork;

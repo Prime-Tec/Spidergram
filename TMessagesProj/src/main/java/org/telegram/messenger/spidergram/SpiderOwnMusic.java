@@ -94,6 +94,8 @@ public final class SpiderOwnMusic {
             client.setReadTimeout(5000);
             client.setRequestMethod("POST");
             client.setRequestProperty("Content-Type", "application/json");
+            // The default one names the phone model and the Android build.
+            client.setRequestProperty("User-Agent", "Spidergram");
             client.setDoOutput(true);
             byte[] data = new JSONObject().put("key", key).toString().getBytes(StandardCharsets.UTF_8);
             client.setFixedLengthStreamingMode(data.length);

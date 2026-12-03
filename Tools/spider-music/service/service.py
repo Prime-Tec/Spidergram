@@ -1,6 +1,7 @@
 """Shared Spidergram lookup service and Telegram bot. Python 3.11+, standard library only."""
 import argparse
 import collections
+import contextlib
 import http.server
 import json
 import os
@@ -61,7 +62,7 @@ class Catalog:
     def __init__(self, path, source):
         self.path = path
         self.source = source
-        with sqlite3.connect(path) as db:
+        with self.database() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS track (
@@ -74,6 +75,16 @@ class Catalog:
                 );
             """)
 
+    @contextlib.contextmanager
+    def database(self):
+        """One transaction on a connection that is closed afterwards: sqlite3's own `with` leaves it open."""
+        connection = sqlite3.connect(self.path)
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
     def index(self, post):
         chat = post.get("chat", {})
         msg = post.get("message_id")
@@ -83,7 +94,7 @@ class Catalog:
         size = audio.get("file_size")
         allowed = not (post.get("has_protected_content") or chat.get("has_protected_content"))
         found = keys(post.get("caption", "")) if allowed and type(size) is int and 0 < size <= FILE_LIMIT else []
-        with sqlite3.connect(self.path) as db:
+        with self.database() as db:
             db.execute("DELETE FROM track WHERE source=? AND message=?", (self.source, msg))
             db.executemany("INSERT INTO track VALUES (?, ?, ?)", [(self.source, msg, k) for k in found])
             db.execute("""DELETE FROM track WHERE source=? AND message <
@@ -93,7 +104,7 @@ class Catalog:
     def resolve(self, key):
         if not isinstance(key, str) or not KEY.fullmatch(key):
             return None
-        with sqlite3.connect(self.path) as db:
+        with self.database() as db:
             row = db.execute("SELECT message FROM track WHERE source=? AND key=? ORDER BY message DESC LIMIT 1",
                              (self.source, key)).fetchone()
         return row[0] if row else None
@@ -102,12 +113,12 @@ class Catalog:
         if type(update_id) is not int:
             return False
         now = int(time.time())
-        with sqlite3.connect(self.path) as db:
+        with self.database() as db:
             db.execute("DELETE FROM handled WHERE at < ?", (now - 2 * 86400,))
             return db.execute("INSERT OR IGNORE INTO handled VALUES (?, ?)", (update_id, now)).rowcount == 1
 
     def forget(self, message):
-        with sqlite3.connect(self.path) as db:
+        with self.database() as db:
             db.execute("DELETE FROM track WHERE source=? AND message=?", (self.source, message))
 
 

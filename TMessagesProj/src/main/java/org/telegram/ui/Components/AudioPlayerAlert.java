@@ -2547,7 +2547,7 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
                 onReorderTouch = null;
             }
             ThemeBind.backgroundColor(cell, Theme.key_dialogBackground, resourcesProvider);
-            cell.setMessageObject(messageObject, isMyList(), isMyList() || noforwards || messageObject.getId() <= 0 ? null : btn -> showOptions(cell, messageObject), needDivider, onReorderTouch);
+            cell.setMessageObject(messageObject, isMyList(), isMyList() || messageObject.getId() <= 0 ? null : btn -> showOptions(cell, messageObject), needDivider, onReorderTouch);
         }
 
         @Override
@@ -2917,9 +2917,17 @@ public class AudioPlayerAlert extends BottomSheet implements NotificationCenter.
         return o2;
     }
 
+    /** Spidergram: a personal playlist mixes chats, so the menu of a row follows the chat of that row. */
+    static boolean spiderNoForwards(MessageObject message) {
+        return message == null || message.messageOwner == null || message.messageOwner.noforwards ||
+                MessagesController.getInstance(message.currentAccount).isPeerNoForwards(message.getDialogId());
+    }
+
     private void showOptions(AudioPlayerCell cell, MessageObject messageObject) {
         final ItemOptions o = ItemOptions.makeOptions(container, resourcesProvider, cell, true);
         SpiderMusicUi.addTrackOptions(o, parentActivity, messageObject, this::dismiss);
+        // Not the field: that one speaks about the track that is playing now.
+        final boolean noforwards = spiderNoForwards(messageObject);
 
         if (isMyList()) {
             o.addIf(!noforwards, R.drawable.msg_forward, getString(R.string.Forward), () -> {
