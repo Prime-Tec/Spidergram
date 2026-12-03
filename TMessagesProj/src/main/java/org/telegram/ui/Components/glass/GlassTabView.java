@@ -220,6 +220,12 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
 
     private Drawable premiumStarDrawable;
 
+    /** Spidergram: without this a number that only changes (2 to 1) is drawn when something else redraws the tab. */
+    @Override
+    protected boolean verifyDrawable(@NonNull Drawable who) {
+        return who == counter || super.verifyDrawable(who);
+    }
+
     public void setCounter(String text, boolean isError, boolean animated) {
         counter.setText(text, animated);
         isHasCounterAnimator.setValue(!TextUtils.isEmpty(text), animated);

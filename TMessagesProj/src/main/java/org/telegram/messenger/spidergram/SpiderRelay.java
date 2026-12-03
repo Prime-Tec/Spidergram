@@ -1386,6 +1386,7 @@ public final class SpiderRelay {
 
     /** Unread mailbox messages: chat -> topic (0 in a chat without topics) -> how many. Replaced as a whole. */
     private static volatile Map<Long, Map<Long, Integer>> unread = Collections.emptyMap();
+    private static final HashMap<Long, Integer> unreadAccounts = new HashMap<>();
     /** Messages seen on the screen whose senders have not been told yet, by the id of the key they were sealed with. */
     private static final HashMap<Integer, ArrayList<String>> seenIds = new HashMap<>();
     private static final int MAX_IDS = 200;
@@ -1411,19 +1412,16 @@ public final class SpiderRelay {
             }
             Integer n = topics.get(l.topicId);
             topics.put(l.topicId, n == null ? 1 : n + 1);
+            unreadAccounts.put(l.dialogId, l.account);
         }
         Map<Long, Map<Long, Integer>> before = unread;
         unread = next;
         HashSet<Long> changed = new HashSet<>(before.keySet());
         changed.addAll(next.keySet());
         for (final long dialogId : changed) {
-            if (before.containsKey(dialogId) != next.containsKey(dialogId)) {
-                queue.postRunnable(() -> {
-                    SpiderAuto.Self self = SpiderAuto.self(dialogId);
-                    if (self != null) {
-                        MessagesStorage.getInstance(self.account).updateSpiderUnread(dialogId);
-                    }
-                });
+            final Integer account = unreadAccounts.get(dialogId);
+            if (account != null && before.containsKey(dialogId) != next.containsKey(dialogId)) {
+                queue.postRunnable(() -> MessagesStorage.getInstance(account).updateSpiderUnread(dialogId));
             }
         }
     }
