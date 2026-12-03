@@ -918,6 +918,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void onLogout(final int currentAccount) {
+        if (org.telegram.messenger.spidergram.SpiderE2E.isOn()) {
+            return; // test branch: the login is a fake, the native part has no key for it
+        }
         AndroidUtilities.runOnUIThread(() -> {
             AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);
             if (accountInstance.getUserConfig().getClientUserId() != 0) {

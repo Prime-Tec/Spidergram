@@ -21,9 +21,11 @@ import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLoader;
+import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
+import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
@@ -68,6 +70,11 @@ public final class SpiderE2E {
     static final long GROUP = -GROUP_ID;
 
     static volatile boolean on;
+
+    public static boolean isOn() {
+        return on || "1".equals(property("debug.spider.e2e"));
+    }
+
     private static int failed;
     private static int passed;
 
@@ -648,6 +655,7 @@ public final class SpiderE2E {
         manyInGroup(peer);
         search(peer);
         files(peer);
+        gallery(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
     }
@@ -671,6 +679,7 @@ public final class SpiderE2E {
         await("the tag rings", 20000, () -> notifications().contains("Отметил"), SpiderE2E::notifications);
         check("but says nothing of the text", !notifications().contains("секрет"), notifications());
         check("the private messages do not ring", !notifications().contains("Привет"), notifications());
+        await("both chats are in the badge of the list", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 2, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         shot("01-list");
     }
 
@@ -679,6 +688,7 @@ public final class SpiderE2E {
         await("the header is as usual", 20000, () -> !header().contains("onnect") && !header().contains("etwork") && !header().equals("null"), SpiderE2E::header);
         log("header: " + header());
         await("seen, so nothing is unread", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, () -> SpiderRelay.unreadCount(PEER, 0));
+        await("and the badge says one", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         SpiderRelayCodec.Item readItem = peer.await(PEER, SpiderRelayCodec.TYPE_READ, "the sender is told that it was read");
         check("both messages are named in it", readItem != null && readItem.envelope.length == 2 * SpiderRelayCodec.WIRE_ID_BYTES, readItem == null ? null : readItem.envelope.length);
         shot("02-private");
@@ -807,6 +817,7 @@ public final class SpiderE2E {
         open(GROUP);
         await("the tagged message is read", 20000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, null);
         await("and the mark of the tag is gone", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count == 0, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count);
+        await("the badge is gone", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 0, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         await("its notification is gone", 20000, () -> !notifications().contains("Отметил"), SpiderE2E::notifications);
         MessageObject secret = shown("@dima_test глянь сюда, это секрет");
         check("a message of the mailbox can be forwarded", secret != null && secret.canForwardMessage(), secret);
@@ -880,6 +891,9 @@ public final class SpiderE2E {
             }
             return n == 1 && last == 500;
         }, () -> dump(PEER));
+        await("it is not unread again", 15000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(PEER, 0) == 0,
+                () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count + " on Telegram, " + SpiderRelay.unreadCount(PEER, 0) + " in the mailbox, read up to "
+                        + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER) + ", badge " + MessagesStorage.getInstance(0).getMainUnreadCount());
         check("its id is known both ways", id.equals(SpiderRelay.wireOf(PEER, 500)) && SpiderRelay.localIdForWire(PEER, id) == 500, SpiderRelay.wireOf(PEER, 500));
         // reactions from Telegram keep the one it does not know
         TLRPC.TL_messageReactions fresh = new TLRPC.TL_messageReactions();
@@ -902,6 +916,13 @@ public final class SpiderE2E {
         send(PEER, text, null, null);
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the long text is in the mailbox");
         check("whole", item != null && text.equals(peer.open(PEER, item).text), null);
+        await("the list shows it as sent", 10000, () -> {
+            ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(PEER);
+            return last != null && !last.isEmpty() && text.equals(last.get(0).messageOwner.message) && last.get(0).isSent();
+        }, () -> {
+            ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(PEER);
+            return last == null || last.isEmpty() ? null : last.get(0).getId() + " state " + last.get(0).messageOwner.send_state + " " + last.get(0).messageOwner.message.length();
+        });
         log("long text: " + text.length() + " characters, " + (item == null ? 0 : item.envelope.length) + " bytes sealed");
     }
 
@@ -1050,7 +1071,7 @@ public final class SpiderE2E {
         }
         await("it is sent here", 20000, () -> {
             MessageObject o = shownFile("Таблица из приложения");
-            return o != null && o.isSent() && SpiderMedia.shownSize(o.getDocument()) == table.length;
+            return o != null && o.isSent() && SpiderMedia.shownSize(o.getDocument()) == table.length && (o.attachPathExists || o.mediaExists);
         }, () -> dump(PEER));
 
         // and one for the app
@@ -1095,6 +1116,97 @@ public final class SpiderE2E {
         back();
     }
 
+    // ---- the tabs of a profile -------------------------------------------------------------------------------------------
+
+    private static Object[] listen(int event, Runnable start, java.util.function.Predicate<Object[]> mine) throws Exception {
+        Object[][] got = new Object[1][];
+        CountDownLatch done = new CountDownLatch(1);
+        NotificationCenter.NotificationCenterDelegate d = (id, account, args) -> {
+            if (id == event && got[0] == null && mine.test(args)) {
+                got[0] = args;
+                done.countDown();
+            }
+        };
+        ui(() -> {
+            NotificationCenter.getInstance(0).addObserver(d, event);
+            start.run();
+        });
+        done.await(30, TimeUnit.SECONDS);
+        ui(() -> NotificationCenter.getInstance(0).removeObserver(d, event));
+        return got[0];
+    }
+
+    private static String tab(long dialogId, int type) throws Exception {
+        int guid = ConnectionsManager.generateClassGuid();
+        Object[] a = listen(NotificationCenter.mediaDidLoad, () -> MediaDataController.getInstance(0).loadMedia(dialogId, 50, 0, 0, type, 0, 1, guid, 0, null, null),
+                x -> (Integer) x[3] == guid && (Integer) x[4] == type);
+        if (a == null) {
+            return "no answer";
+        }
+        StringBuilder sb = new StringBuilder().append(((ArrayList<?>) a[2]).size()).append((Boolean) a[5] ? " end" : " more");
+        for (Object o : (ArrayList<?>) a[2]) {
+            sb.append(" «").append(((MessageObject) o).messageOwner.message).append("»");
+        }
+        return sb.toString();
+    }
+
+    private static void gallery(Peer peer) throws Exception {
+        File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        File jpg = new File(dir, "photo.jpg");
+        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(960, 640, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+        canvas.drawColor(0xff336699);
+        android.graphics.Paint paint = new android.graphics.Paint();
+        for (int i = 0; i < 40; i++) {
+            paint.setColor(0xff000000 | i * 654321);
+            canvas.drawCircle(i * 97 % 960, i * 61 % 640, 30 + i, paint);
+        }
+        try (FileOutputStream o = new FileOutputStream(jpg)) {
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, o);
+        }
+        open(PEER);
+        ui(() -> SendMessagesHelper.prepareSendingPhoto(AccountInstance.getInstance(0), jpg.getAbsolutePath(), null, PEER, null, null, null, "Фото из приложения", null, null, null, 0, null, true, 0, 0, null));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a photo sent without Telegram is in the mailbox");
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        check("as a photo, not compressed again", d != null && d.kind == SpiderMedia.KIND_PHOTO && d.realSize == -1 && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
+        if (d != null) {
+            File cipher = new File(dir, "cipher");
+            File plain = new File(dir, "plain");
+            SpiderRelay.downloadObject(SpiderControl.toHex(item.objectId), item.objectSize, cipher, null);
+            SpiderMedia.decrypt(cipher, plain, new SpiderMedia.FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
+            byte[] b = read(plain);
+            check("which the other phone can open", b.length > 1000 && (b[0] & 0xff) == 0xff && (b[1] & 0xff) == 0xd8, b.length);
+        }
+        await("it is sent here too", 20000, () -> {
+            MessageObject o = shown("Фото из приложения");
+            return o != null && o.isSent() && o.isPhoto() && (o.attachPathExists || o.mediaExists);
+        }, () -> dump(PEER));
+        shot("14-photo");
+        back();
+        String files = tab(PEER, MediaDataController.MEDIA_FILE);
+        check("the tab with files has the two files", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
+        String photos = tab(PEER, MediaDataController.MEDIA_PHOTOVIDEO);
+        check("the tab with photos has the photo", photos.equals("1 end «Фото из приложения»"), photos);
+        String photosOnly = tab(PEER, MediaDataController.MEDIA_PHOTOS_ONLY);
+        check("also when only photos are shown", photosOnly.equals("1 end «Фото из приложения»"), photosOnly);
+        String videos = tab(PEER, MediaDataController.MEDIA_VIDEOS_ONLY);
+        check("and not among the videos", videos.equals("0 end"), videos);
+        String links = tab(PEER, MediaDataController.MEDIA_URL);
+        check("the tab with links has the link", links.equals("1 end «Ссылка https://example.com/паук и тег #паук»"), links);
+        Object[] counts = listen(NotificationCenter.mediaCountsDidLoad, () -> MediaDataController.getInstance(0).getMediaCounts(PEER, 0, ConnectionsManager.generateClassGuid()),
+                x -> (Long) x[0] == PEER && ((int[]) x[2])[MediaDataController.MEDIA_FILE] >= 0);
+        check("the numbers of the tabs are right", counts != null && ((int[]) counts[2])[0] == 1 && ((int[]) counts[2])[1] == 2 && ((int[]) counts[2])[3] == 1, counts == null ? null : java.util.Arrays.toString((int[]) counts[2]));
+        TLRPC.TL_messages_search in = searchIn(PEER, "таблица второго", 0);
+        in.filter = new TLRPC.TL_inputMessagesFilterDocument();
+        TLRPC.messages_Messages one = ask(in);
+        check("a search in the tab finds one of them", one != null && one.messages.size() == 1 && "Таблица от второго".equals(one.messages.get(0).message), texts(one));
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(org.telegram.ui.ProfileActivity.of(PEER)));
+        sleep(3000);
+        shot("15-profile");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1500);
+    }
+
     private static void afterRestart(Peer peer) throws Exception {
         check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
@@ -1104,6 +1216,8 @@ public final class SpiderE2E {
         open(PEER);
         await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
         shot("11-private-restarted");
+        String files = tab(PEER, MediaDataController.MEDIA_FILE);
+        check("the tab with files survives a restart", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
         back();
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
