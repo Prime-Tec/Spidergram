@@ -9249,7 +9249,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     private void putToDelayedMessages(String location, DelayedMessage message) {
         if (message != null && message.sendEncryptedRequest == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, message.peer, spiderTopicOf(message))) {
             // Spidergram: this file goes to an encrypted chat (and a topic whose lock is closed), so its upload is encrypted.
-            org.telegram.messenger.spidergram.SpiderMedia.markUpload(location);
+            org.telegram.messenger.spidergram.SpiderMedia.markUpload(location, message.peer);
         } else if (message != null && message.sendEncryptedRequest == null && (org.telegram.messenger.spidergram.SpiderForward.isOurs(message.obj)
                 || message.messageObjects != null && !message.messageObjects.isEmpty() && org.telegram.messenger.spidergram.SpiderForward.isOurs(message.messageObjects.get(0)))) {
             // Spidergram: part of an encrypted message that is sent on into a chat without encryption.

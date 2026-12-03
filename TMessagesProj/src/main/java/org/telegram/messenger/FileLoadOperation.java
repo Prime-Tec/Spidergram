@@ -1090,7 +1090,7 @@ public class FileLoadOperation {
         }
         boolean finalFileExist = cacheFileFinalReady = cacheFileFinal.exists();
         // Spidergram: the decrypted file is smaller than the encrypted one, and stays valid after its key is gone.
-        final long expectedFinalSize = spiderKey == null ? totalBytesCount : spiderKey.usable() ? spiderKey.plainSize : cacheFileFinal.length();
+        final long expectedFinalSize = spiderKey == null ? totalBytesCount : spiderKey.usable() ? spiderKey.size() : cacheFileFinal.length();
         if (finalFileExist && (parentObject instanceof TLRPC.TL_theme || (totalBytesCount != 0 && !ungzip && expectedFinalSize != cacheFileFinal.length())) && !delegate.isLocallyCreatedFile(cacheFileFinal.toString())) {
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("debug_loading: delete existing file cause file size mismatch " + cacheFileFinal.getName() + " totalSize=" + totalBytesCount + " existingFileSize=" + cacheFileFinal.length());

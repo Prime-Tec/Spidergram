@@ -10,6 +10,7 @@ import android.graphics.BitmapFactory;
 import android.text.TextUtils;
 
 import org.telegram.messenger.AndroidUtilities;
+import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessageObject;
@@ -65,6 +66,8 @@ public final class SpiderMedia {
     public static final long RELAY_HASH = 0x535044524f424a31L;
 
     static final int FORMAT = 1;
+    /** The file was deflated before it was encrypted; only for chats where every phone knows this ({@link SpiderCaps}). */
+    static final int FORMAT_PACKED = 2;
     static final int KIND_PHOTO = 1;
     static final int KIND_DOCUMENT = 2;
     static final int KIND_GEO = 3;
@@ -74,6 +77,7 @@ public final class SpiderMedia {
     private static final int MAX_PREVIEW = 2048;
     private static final int MAX_ATTRIBUTES = 16;
     private static final long UPLOAD_MARK_MS = 6 * 3600 * 1000L;
+    private static final long SOURCE_MS = 3600 * 1000L;
 
     private SpiderMedia() {
     }
@@ -84,8 +88,11 @@ public final class SpiderMedia {
         int kind;
         int flags;
         byte[] fileKey;
+        /** What is encrypted: the file itself, or its deflated copy. */
         long plainSize;
         long cipherSize;
+        /** The size of a file that was deflated first, else -1. */
+        long realSize = -1;
         int w;
         int h;
         String sizeType = "y";
@@ -118,13 +125,16 @@ public final class SpiderMedia {
         byte[] pack() {
             SerializedData data = new SerializedData();
             try {
-                data.writeInt32(FORMAT);
+                data.writeInt32(hasFile() && realSize >= 0 ? FORMAT_PACKED : FORMAT);
                 data.writeInt32(kind);
                 data.writeInt32(flags);
                 if (hasFile()) {
                     data.writeByteArray(fileKey);
                     data.writeInt64(plainSize);
                     data.writeInt64(cipherSize);
+                    if (realSize >= 0) {
+                        data.writeInt64(realSize);
+                    }
                     if (kind == KIND_PHOTO) {
                         data.writeInt32(w);
                         data.writeInt32(h);
@@ -164,7 +174,8 @@ public final class SpiderMedia {
             SerializedData data = new SerializedData(bytes);
             try {
                 Descriptor d = new Descriptor();
-                if (data.readInt32(true) != FORMAT) {
+                int format = data.readInt32(true);
+                if (format != FORMAT && format != FORMAT_PACKED) {
                     return null;
                 }
                 d.kind = data.readInt32(true);
@@ -176,6 +187,12 @@ public final class SpiderMedia {
                     if (d.fileKey == null || d.fileKey.length != SpiderFile.KEY_BYTES || d.plainSize < 0
                             || d.plainSize > (8L << 30) || d.cipherSize != SpiderFile.encryptedLength(d.plainSize)) {
                         return null;
+                    }
+                    if (format == FORMAT_PACKED) {
+                        d.realSize = data.readInt64(true);
+                        if (d.realSize < 0 || d.realSize > (8L << 30)) {
+                            return null;
+                        }
                     }
                     if (d.kind == KIND_PHOTO) {
                         d.w = data.readInt32(true);
@@ -271,11 +288,18 @@ public final class SpiderMedia {
         public final byte[] key;
         public final long plainSize;
         public final long cipherSize;
+        final long realSize;
 
-        FileKey(byte[] key, long plainSize, long cipherSize) {
+        FileKey(byte[] key, long plainSize, long cipherSize, long realSize) {
             this.key = key;
             this.plainSize = plainSize;
             this.cipherSize = cipherSize;
+            this.realSize = realSize;
+        }
+
+        /** The size of the file itself. */
+        public long size() {
+            return realSize >= 0 ? realSize : plainSize;
         }
 
         /** False for an encrypted attachment whose key is gone (older than 90 days, or not ours). */
@@ -284,14 +308,18 @@ public final class SpiderMedia {
         }
     }
 
-    public static final FileKey NO_KEY = new FileKey(null, -1, -1);
+    public static final FileKey NO_KEY = new FileKey(null, -1, -1, -1);
 
     /** Markers of the encrypted attachments seen in this process, by document (= photo) id. */
     private static final ConcurrentHashMap<Long, String> markers = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, FileKey> openedKeys = new ConcurrentHashMap<>();
 
-    static String makeMarker(SpiderKeys.Key key, long id, byte[] fileKey, long plainSize, long cipherSize) {
-        byte[] body = ByteBuffer.allocate(8 + 8 + 8 + SpiderFile.KEY_BYTES).putLong(id).putLong(plainSize).putLong(cipherSize).put(fileKey).array();
+    private static String makeMarker(SpiderKeys.Key key, long id, Descriptor d) {
+        ByteBuffer b = ByteBuffer.allocate(8 + 8 + 8 + SpiderFile.KEY_BYTES + (d.realSize >= 0 ? 8 : 0)).putLong(id).putLong(d.plainSize).putLong(d.cipherSize).put(d.fileKey);
+        if (d.realSize >= 0) {
+            b.putLong(d.realSize);
+        }
+        byte[] body = b.array();
         return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0, body);
     }
 
@@ -310,7 +338,7 @@ public final class SpiderMedia {
         }
         try {
             byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0);
-            if (body.length != 24 + SpiderFile.KEY_BYTES) {
+            if (body.length != 24 + SpiderFile.KEY_BYTES && body.length != 32 + SpiderFile.KEY_BYTES) {
                 return NO_KEY;
             }
             ByteBuffer b = ByteBuffer.wrap(body);
@@ -322,7 +350,7 @@ public final class SpiderMedia {
             if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
                 return NO_KEY;
             }
-            FileKey result = new FileKey(fileKey, plain, cipher);
+            FileKey result = new FileKey(fileKey, plain, cipher, b.remaining() == 8 ? b.getLong() : -1);
             openedKeys.put(id, result);
             return result;
         } catch (Throwable e) {
@@ -409,10 +437,10 @@ public final class SpiderMedia {
         container.date = date;
         container.dc_id = 2;
         container.size = d.cipherSize;
-        String marker = makeMarker(key, container.id, d.fileKey, d.plainSize, d.cipherSize);
+        String marker = makeMarker(key, container.id, d);
         TLRPC.MessageMedia media = d.kind == KIND_PHOTO ? fakePhoto(container, d, marker) : fakeDocument(container, d, marker);
         markers.put(container.id, marker);
-        openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize));
+        openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
         relayObjects.put(container.id, SpiderControl.toHex(objectId));
         return media;
     }
@@ -482,7 +510,13 @@ public final class SpiderMedia {
         if (cipher.length() != key.cipherSize) {
             throw new SpiderFile.AuthenticationException("size " + cipher.length() + " != " + key.cipherSize);
         }
-        SpiderFile.decrypt(cipher, plain, key.key, key.plainSize);
+        SpiderFile.decrypt(cipher, plain, key.key, key.plainSize, key.realSize);
+    }
+
+    /** The size to show for a file: what the person gets, not what is downloaded. */
+    public static long shownSize(TLRPC.Document document) {
+        FileKey key = document == null ? null : forDocument(document);
+        return key != null && key.usable() ? key.size() : document == null ? 0 : document.size;
     }
 
     /** The encrypted file of a photo is a document on the server, so photos are downloaded as one. */
@@ -512,7 +546,7 @@ public final class SpiderMedia {
                     || container.size != d.cipherSize || container.id == 0) {
                 return false;
             }
-            String marker = makeMarker(key, container.id, d.fileKey, d.plainSize, d.cipherSize);
+            String marker = makeMarker(key, container.id, d);
             if (d.kind == KIND_PHOTO) {
                 media = fakePhoto(container, d, marker);
             } else {
@@ -523,7 +557,7 @@ public final class SpiderMedia {
                 media.flags |= 4;
             }
             markers.put(container.id, marker);
-            openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize));
+            openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
         } else if (d.kind == KIND_GEO || d.kind == KIND_VENUE) {
             TLRPC.TL_geoPoint geo = new TLRPC.TL_geoPoint();
             geo.lat = d.lat;
@@ -673,6 +707,7 @@ public final class SpiderMedia {
             d.fileKey = key.key;
             d.plainSize = key.plainSize;
             d.cipherSize = key.cipherSize;
+            d.realSize = key.realSize;
             for (TLRPC.PhotoSize s : media.photo.sizes) {
                 if (s instanceof TLRPC.TL_photoStrippedSize) {
                     d.preview = s.bytes;
@@ -696,6 +731,7 @@ public final class SpiderMedia {
             d.fileKey = key.key;
             d.plainSize = key.plainSize;
             d.cipherSize = key.cipherSize;
+            d.realSize = key.realSize;
             d.mime = media.document.mime_type;
             d.attributes = cleanAttributes(media.document.attributes);
             for (TLRPC.PhotoSize s : media.document.thumbs) {
@@ -771,10 +807,53 @@ public final class SpiderMedia {
 
     private static final ConcurrentHashMap<String, Long> uploadMarks = new ConcurrentHashMap<>();
 
-    /** The next upload of this path goes to an encrypted chat. */
-    public static void markUpload(String path) {
+    /** Of these: whether all the chats a file goes to can read files that were compressed first. */
+    private static final ConcurrentHashMap<String, Boolean> packMarks = new ConcurrentHashMap<>();
+
+    /** The next upload of this path goes to this encrypted chat. */
+    public static void markUpload(String path, long dialogId) {
         if (!TextUtils.isEmpty(path)) {
-            uploadMarks.put(path, System.currentTimeMillis());
+            if (SpiderCaps.canPack(dialogId)) {
+                packMarks.putIfAbsent(path, true);
+            } else {
+                packMarks.put(path, false);
+            }
+            markUpload(path);
+        }
+    }
+
+    private static void markUpload(String path) {
+        uploadMarks.put(path, System.currentTimeMillis());
+    }
+
+    /** FileUploadOperation: may the file be compressed? Asked before that and once more after it: one upload serves several chats. */
+    public static boolean mayPack(String path, boolean last) {
+        Boolean mark = path == null ? null : packMarks.get(path);
+        if (mark != null && (last || !mark)) {
+            packMarks.remove(path);
+        }
+        return mark != null && mark;
+    }
+
+    /** A compressed copy of a file that is about to be encrypted, or null if it would save too little. Takes a while. */
+    public static File pack(File file) {
+        try {
+            // The app's own folder, where other apps cannot look.
+            File dir = new File(ApplicationLoader.applicationContext.getCacheDir(), "spiderpack");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            File[] old = dir.listFiles();
+            for (int i = 0; old != null && i < old.length; i++) {
+                if (System.currentTimeMillis() - old[i].lastModified() > 2 * UPLOAD_MARK_MS) {
+                    //noinspection ResultOfMethodCallIgnored
+                    old[i].delete(); // left by an upload that was never finished
+                }
+            }
+            File packed = new File(dir, SpiderControl.toHex(SpiderCrypto.randomBytes(8)));
+            return SpiderFile.pack(file, packed) ? packed : null;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
         }
     }
 
@@ -785,6 +864,7 @@ public final class SpiderMedia {
     public static void markForwardUpload(String path) {
         if (!TextUtils.isEmpty(path)) {
             forwardUploads.put(path, true);
+            packMarks.put(path, false);
             markUpload(path);
         }
     }
@@ -812,8 +892,12 @@ public final class SpiderMedia {
         volatile boolean spoiler;
         volatile boolean described;
         final long created = System.currentTimeMillis();
-        /** The plain file it was encrypted from (a copy for the backup channel is made from it). */
-        volatile String sourcePath;
+        /** The size of a file that was deflated first, else -1. */
+        volatile long realSize = -1;
+        /** The file that was encrypted (a copy for the backup channel is made from it). */
+        volatile File source;
+        /** The source is a deflated copy of ours: to be deleted when it is of no more use. */
+        volatile boolean sourceIsCopy;
         /** Hex id of the object in the backup channel's storage, if it went there instead of Telegram. */
         volatile String relayObject;
         /** It belongs to an encrypted message forwarded into a chat without encryption (see SpiderForward). */
@@ -823,6 +907,15 @@ public final class SpiderMedia {
             this.key = key;
             this.plainSize = plainSize;
             this.cipherSize = cipherSize;
+        }
+
+        void dropSource() {
+            File f = source;
+            source = null;
+            if (sourceIsCopy && f != null) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
         }
 
         void fillFrom(TLRPC.InputMedia media) {
@@ -842,6 +935,7 @@ public final class SpiderMedia {
             d.fileKey = key;
             d.plainSize = plainSize;
             d.cipherSize = cipherSize;
+            d.realSize = realSize;
             d.w = w;
             d.h = h;
             d.sizeType = sizeType;
@@ -856,24 +950,34 @@ public final class SpiderMedia {
     private static final ConcurrentHashMap<Long, Sent> sentByFile = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, Sent> sentByDocument = new ConcurrentHashMap<>();
 
-    /** Called by the upload when the last part of an encrypted file is on the server. */
-    public static void onUploaded(long fileId, byte[] key, long plainSize, long cipherSize) {
-        onUploaded(fileId, key, plainSize, cipherSize, null, null);
-    }
-
     /**
-     * Also for the backup channel: sourcePath is the plain file (for a copy in the channel's storage),
-     * relayObject the object it went to instead of Telegram (null if it went to Telegram).
+     * Called by the upload when the last part of an encrypted file is on the server. path is the file,
+     * packed its deflated copy if that was encrypted (it belongs to this class from here on) and size the
+     * file's own size, relayObject the object in the backup channel's storage it went to instead of
+     * Telegram (null if it went to Telegram).
      */
-    public static void onUploaded(long fileId, byte[] key, long plainSize, long cipherSize, String sourcePath, String relayObject) {
+    public static void onUploaded(long fileId, byte[] key, long plainSize, long cipherSize, String path, File packed, long size, String relayObject) {
         Sent sent = new Sent(key.clone(), plainSize, cipherSize);
-        sent.sourcePath = sourcePath;
         sent.relayObject = relayObject;
-        sent.forward = sourcePath != null && forwardUploads.remove(sourcePath) != null;
+        sent.forward = path != null && forwardUploads.remove(path) != null;
+        if (packed != null) {
+            sent.realSize = size;
+            sent.sourceIsCopy = true;
+            sent.source = packed;
+        } else if (path != null) {
+            sent.source = new File(path);
+        }
+        if (relayObject != null) {
+            sent.dropSource(); // it is there already
+        }
         sentByFile.put(fileId, sent);
         long now = System.currentTimeMillis();
         for (Iterator<Map.Entry<Long, Sent>> it = sentByFile.entrySet().iterator(); it.hasNext(); ) {
-            if (now - it.next().getValue().created > 2 * UPLOAD_MARK_MS) {
+            Sent old = it.next().getValue();
+            if (now - old.created > SOURCE_MS && old.sourceIsCopy) {
+                old.dropSource(); // its message has been sent by now
+            }
+            if (now - old.created > 2 * UPLOAD_MARK_MS) {
                 it.remove();
             }
         }
