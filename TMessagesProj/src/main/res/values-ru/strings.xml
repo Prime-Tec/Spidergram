@@ -263,4 +263,26 @@
     <string name="RemindTodayAt">\'Отправить сегодня в\' HH:mm</string>
     <string name="RemindDayAt">\'Отправить\' d MMM \'в\' HH:mm</string>
     <string name="RemindDayYearAt">\'Напомнить\' d MMM yyyy \'в\' HH:mm</string>
+    <string name="SpiderPlaylists">Личные плейлисты</string>
+    <string name="SpiderPlaylistAdd">Добавить в личный плейлист</string>
+    <string name="SpiderPlaylistNew">Новый плейлист</string>
+    <string name="SpiderPlaylistName">Название плейлиста</string>
+    <string name="SpiderPlaylistAdded">Добавлено в плейлист</string>
+    <string name="SpiderPlaylistAlreadyAdded">Трек уже в плейлисте</string>
+    <string name="SpiderPlaylistPlay">Слушать</string>
+    <string name="SpiderPlaylistRename">Переименовать плейлист</string>
+    <string name="SpiderPlaylistDelete">Удалить плейлист</string>
+    <string name="SpiderPlaylistRemoveTrack">Убрать из плейлиста</string>
+    <string name="SpiderPlaylistNoTracks">Нет треков для автоматического воспроизведения</string>
+    <string name="SpiderTrackUnavailable">Исходный трек недоступен</string>
+    <string name="SpiderTrackMute">Пропускать и не загружать автоматически в этом чате</string>
+    <string name="SpiderTrackUnmute">Вернуть в очередь и автозагрузку в этом чате</string>
+    <string name="SpiderTrackMuted">Трек исключён из автоматического воспроизведения и загрузки в этом чате</string>
+    <string name="SpiderTrackUnmuted">Трек снова доступен для автоматического воспроизведения и загрузки</string>
+    <string name="SpiderPlaylistShuffle">Перемешать и слушать</string>
+    <string name="SpiderPlaylistsEmpty">Плейлистов пока нет</string>
+    <string name="SpiderPlaylistLoadingTrack">Загрузка трека…</string>
+    <string name="SpiderPlaylistTapRetry">Не удалось загрузить. Нажми, чтобы повторить.</string>
+    <string name="SpiderPlaylistRetry">Загрузить треки заново</string>
+    <string name="SpiderPlaylistRemoveOnly">Сообщение в исходном чате не будет удалено.</string>
 </resources>

@@ -115,6 +115,11 @@ import org.telegram.ui.PhotoViewer;
 import org.telegram.ui.Stories.DarkThemeResourceProvider;
 import org.telegram.ui.Stories.recorder.StoryEntry;
 
+import org.telegram.messenger.spidergram.SpiderMedia;
+import org.telegram.messenger.spidergram.SpiderMusic;
+import org.telegram.messenger.spidergram.SpiderMusicQueue;
+import org.telegram.messenger.spidergram.SpiderMusicPrefetchBudget;
+
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -1134,7 +1139,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
     public MessagesController.SavedMusicList currentSavedMusicList;
     private ArrayList<MessageObject> playlist = new ArrayList<>();
-    private HashMap<Integer, MessageObject> playlistMap = new HashMap<>();
+    private HashMap<String, MessageObject> playlistMap = new HashMap<>();
     private ArrayList<MessageObject> shuffledPlaylist = new ArrayList<>();
     private int currentPlaylistNum;
     private boolean forceLoopCurrentPlaylist;
@@ -1142,6 +1147,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     private boolean loadingPlaylist;
     private long playlistMergeDialogId;
     private int playlistClassGuid;
+    private boolean spiderPersonalPlaylist;
+    private SpiderMusicPrefetchBudget spiderMusicPrefetchBudget;
+    private int spiderShuffleHistoryPages;
     private long playlistTopicId;
     private int[] playlistMaxId = new int[]{Integer.MAX_VALUE, Integer.MAX_VALUE};
 
@@ -1582,6 +1590,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         AndroidUtilities.runOnUIThread(() -> {
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.fileLoaded);
+                NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.fileLoadFailed);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.httpFileDidLoad);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.didReceiveNewMessages);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.messagesDeleted);
@@ -1780,6 +1789,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private void clearPlaylist() {
+        spiderPersonalPlaylist = false;
+        spiderShuffleHistoryPages = 0;
         currentSavedMusicList = null;
         playlist.clear();
         playlistMap.clear();
@@ -1920,7 +1931,16 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     @SuppressWarnings("unchecked")
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
-        if (id == NotificationCenter.fileLoaded || id == NotificationCenter.httpFileDidLoad) {
+        if (id == NotificationCenter.fileLoadFailed) {
+            MessageObject current = playingMessageObject;
+            if (downloadingCurrentMessage && current != null && current.currentAccount == account &&
+                    current.isMusic() && args[0].equals(current.getFileName()) && SpiderMusic.relayUnavailable(current)) {
+                downloadingCurrentMessage = false;
+                isPaused = true;
+                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.messagePlayingPlayStateChanged, current.getId());
+                if (spiderPersonalPlaylist) playNextMessageWithoutOrder(true);
+            }
+        } else if (id == NotificationCenter.fileLoaded || id == NotificationCenter.httpFileDidLoad) {
             String fileName = (String) args[0];
             if (playingMessageObject != null && playingMessageObject.currentAccount == account) {
                 String file = FileLoader.getAttachFileName(playingMessageObject.getDocument());
@@ -1973,15 +1993,18 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         } else if (id == NotificationCenter.musicDidLoad) {
             long did = (Long) args[0];
             long topicId = (Long) args[3];
-            if (playingMessageObject != null && playingMessageObject.isMusic() && playingMessageObject.getDialogId() == did && playlistTopicId == topicId && !playingMessageObject.scheduled) {
+            if (!spiderPersonalPlaylist && currentSavedMusicList == null && playingMessageObject != null && playingMessageObject.currentAccount == account && playingMessageObject.isMusic() && playingMessageObject.getDialogId() == did && playlistTopicId == topicId && !playingMessageObject.scheduled) {
                 ArrayList<MessageObject> arrayListBegin = (ArrayList<MessageObject>) args[1];
                 ArrayList<MessageObject> arrayListEnd = (ArrayList<MessageObject>) args[2];
-                playlist.addAll(0, arrayListBegin);
-                playlist.addAll(arrayListEnd);
-                for (int a = 0, N = playlist.size(); a < N; a++) {
-                    MessageObject object = playlist.get(a);
-                    playlistMap.put(object.getId(), object);
-                    playlistMaxId[0] = Math.min(playlistMaxId[0], object.getId());
+                ArrayList<MessageObject> loaded = new ArrayList<>(arrayListBegin);
+                loaded.addAll(arrayListEnd);
+                for (MessageObject object : loaded) {
+                    if (playlistMap.putIfAbsent(spiderTrackKey(object), object) == null) playlist.add(object);
+                }
+                for (MessageObject object : playlist) {
+                    if (object.getDialogId() == did && object.getId() > 0) {
+                        playlistMaxId[0] = Math.min(playlistMaxId[0], object.getId());
+                    }
                 }
                 sortPlaylist();
                 if (SharedConfig.shuffleMusic) {
@@ -1993,6 +2016,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     }
                 }
                 playlistClassGuid = ConnectionsManager.generateClassGuid();
+                checkIsNextMediaFileDownloaded();
+                spiderExtendMusicHistory(true);
             }
         } else if (id == NotificationCenter.mediaDidLoad) {
             int guid = (Integer) args[3];
@@ -2003,19 +2028,17 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 ArrayList<MessageObject> arr = (ArrayList<MessageObject>) args[2];
                 boolean enc = DialogObject.isEncryptedDialog(did);
                 int loadIndex = did == playlistMergeDialogId ? 1 : 0;
-                if (!arr.isEmpty()) {
-                    playlistEndReached[loadIndex] = (Boolean) args[5];
-                }
+                playlistEndReached[loadIndex] = arr.isEmpty() || (Boolean) args[5];
                 int addedCount = 0;
                 for (int a = 0; a < arr.size(); a++) {
                     MessageObject message = arr.get(a);
-                    if (message.isVoiceOnce()) continue;
-                    if (playlistMap.containsKey(message.getId())) {
+                    if (!message.isMusic()) continue;
+                    if (playlistMap.containsKey(spiderTrackKey(message))) {
                         continue;
                     }
                     addedCount++;
                     playlist.add(0, message);
-                    playlistMap.put(message.getId(), message);
+                    playlistMap.put(spiderTrackKey(message), message);
                     playlistMaxId[loadIndex] = Math.min(playlistMaxId[loadIndex], message.getId());
                 }
                 sortPlaylist();
@@ -2028,7 +2051,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     buildShuffledPlayList();
                 }
                 if (addedCount != 0) {
+                    checkIsNextMediaFileDownloaded();
                     NotificationCenter.getInstance(playingMessageObject.currentAccount).postNotificationName(NotificationCenter.moreMusicDidLoad, addedCount);
+                    spiderExtendMusicHistory(true);
                 }
             }
         } else if (id == NotificationCenter.didReceiveNewMessages) {
@@ -2706,7 +2731,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private boolean isSamePlayingMessage(MessageObject messageObject) {
-        return playingMessageObject != null && playingMessageObject.getDialogId() == messageObject.getDialogId() && playingMessageObject.getId() == messageObject.getId() && ((playingMessageObject.eventId == 0) == (messageObject.eventId == 0));
+        return playingMessageObject != null && playingMessageObject.currentAccount == messageObject.currentAccount && playingMessageObject.getDialogId() == messageObject.getDialogId() && playingMessageObject.getId() == messageObject.getId() && ((playingMessageObject.eventId == 0) == (messageObject.eventId == 0));
     }
 
     public boolean seekToProgress(MessageObject messageObject, float progress) {
@@ -2808,29 +2833,52 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         return currentPlaylistNum;
     }
 
+    private static String spiderTrackKey(MessageObject message) {
+        return message.currentAccount + ":" + message.getDialogId() + ":" + message.getId();
+    }
+
     private void buildShuffledPlayList() {
+        buildShuffledPlayList(playingMessageObject);
+    }
+
+    private void buildShuffledPlayList(MessageObject current) {
         if (playlist.isEmpty()) {
+            shuffledPlaylist.clear();
             return;
         }
-        ArrayList<MessageObject> all = new ArrayList<>(playlist);
+        // Use message identity, not the numerical index from the other queue.
+        ArrayList<MessageObject> previous = new ArrayList<>(shuffledPlaylist);
         shuffledPlaylist.clear();
+        shuffledPlaylist.addAll(SpiderMusicQueue.shuffle(previous, playlist, current,
+            isPlaylistOrderReversed() ? 1 : -1, MediaController::spiderTrackKey, Utilities.random));
+        if (current != null) {
+            for (int i = 0; i < shuffledPlaylist.size(); i++) {
+                if (spiderTrackKey(current).equals(spiderTrackKey(shuffledPlaylist.get(i)))) {
+                    currentPlaylistNum = i;
+                    return;
+                }
+            }
+        }
+        currentPlaylistNum = isPlaylistOrderReversed() ? 0 : shuffledPlaylist.size() - 1;
+    }
 
-        MessageObject messageObject = null;
-        if (currentPlaylistNum >= 0 && currentPlaylistNum < playlist.size()) {
-            messageObject = playlist.get(currentPlaylistNum);
-            all.remove(currentPlaylistNum);
-        }
+    public boolean setSpiderPersonalPlaylist(ArrayList<MessageObject> tracks, MessageObject current) {
+        if (current == null || !tracks.contains(current)) return false;
+        clearPlaylist();
+        spiderPersonalPlaylist = true;
+        forceLoopCurrentPlaylist = false;
+        playMusicAgain = true;
+        playlist.addAll(tracks);
+        currentPlaylistNum = playlist.indexOf(current);
+        if (SharedConfig.shuffleMusic) buildShuffledPlayList(current);
+        boolean played = playMessage(current);
+        checkIsNextMediaFileDownloaded();
+        NotificationCenter.getInstance(current.currentAccount).postNotificationName(NotificationCenter.moreMusicDidLoad, tracks.size());
+        return played;
+    }
 
-        int count = all.size();
-        for (int a = 0; a < count; a++) {
-            int index = Utilities.random.nextInt(all.size());
-            shuffledPlaylist.add(all.get(index));
-            all.remove(index);
-        }
-        if (messageObject != null) {
-            shuffledPlaylist.add(messageObject);
-            currentPlaylistNum = shuffledPlaylist.size() - 1;
-        }
+    public boolean isSpiderPersonalPlaylist() {
+        return spiderPersonalPlaylist;
     }
 
     public void loadMoreMusic() {
@@ -2893,10 +2941,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     if (playlistClassGuid != finalPlaylistGuid || playlistGlobalSearchParams == null || playingMessageObject == null) {
                         return;
                     }
+                    loadingPlaylist = false;
                     if (error != null) {
                         return;
                     }
-                    loadingPlaylist = false;
 
                     TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
                     playlistGlobalSearchParams.nextSearchRate = res.next_rate;
@@ -2908,11 +2956,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     for (int i = 0; i < n; i++) {
                         MessageObject messageObject = new MessageObject(currentAccount, res.messages.get(i), false, true);
                         if (messageObject.isVoiceOnce()) continue;
-                        if (playlistMap.containsKey(messageObject.getId())) {
+                        if (playlistMap.containsKey(spiderTrackKey(messageObject))) {
                             continue;
                         }
                         playlist.add(0, messageObject);
-                        playlistMap.put(messageObject.getId(), messageObject);
+                        playlistMap.put(spiderTrackKey(messageObject), messageObject);
                         addedCount++;
                     }
                     sortPlaylist();
@@ -2933,7 +2981,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             AccountInstance.getInstance(playingMessageObject.currentAccount).getMediaDataController().loadMedia(playingMessageObject.getDialogId(), 50, playlistMaxId[0], 0, MediaDataController.MEDIA_MUSIC, playlistTopicId, 1, playlistClassGuid, 0, null, null);
         } else if (playlistMergeDialogId != 0 && !playlistEndReached[1]) {
             loadingPlaylist = true;
-            AccountInstance.getInstance(playingMessageObject.currentAccount).getMediaDataController().loadMedia(playlistMergeDialogId, 50, playlistMaxId[0], 0, MediaDataController.MEDIA_MUSIC, 0, 1, playlistClassGuid, 0, null, null);
+            AccountInstance.getInstance(playingMessageObject.currentAccount).getMediaDataController().loadMedia(playlistMergeDialogId, 50, playlistMaxId[1], 0, MediaDataController.MEDIA_MUSIC, 0, 1, playlistClassGuid, 0, null, null);
         }
     }
 
@@ -2950,8 +2998,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public boolean setPlaylist(ArrayList<MessageObject> messageObjects, MessageObject current, long mergeDialogId, boolean loadMusic, PlaylistGlobalSearchParams params, long topicId) {
-        if (playingMessageObject == current) {
-            int newIdx = playlist.indexOf(current);
+        if (playingMessageObject == current && !spiderPersonalPlaylist) {
+            int newIdx = (SharedConfig.shuffleMusic ? shuffledPlaylist : playlist).indexOf(current);
             if (newIdx >= 0) {
                 currentPlaylistNum = newIdx;
             }
@@ -2974,8 +3022,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     minId = Math.min(minId, id);
                     maxId = Math.max(maxId, id);
                 }
-                playlist.add(messageObject);
-                playlistMap.put(id, messageObject);
+                if (playlistMap.putIfAbsent(spiderTrackKey(messageObject), messageObject) == null) playlist.add(messageObject);
             }
         }
         sortPlaylist();
@@ -2984,11 +3031,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             clearPlaylist();
             currentPlaylistNum = playlist.size();
             playlist.add(current);
-            playlistMap.put(current.getId(), current);
+            playlistMap.put(spiderTrackKey(current), current);
         }
         if (current.isMusic() && !current.scheduled) {
             if (SharedConfig.shuffleMusic) {
-                buildShuffledPlayList();
+                buildShuffledPlayList(current);
             }
             if (loadMusic) {
                 if (playlistGlobalSearchParams == null) {
@@ -3040,12 +3087,13 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public void playMessageAtIndex(int index) {
-        if (currentPlaylistNum < 0 || currentPlaylistNum >= playlist.size()) {
+        if (index < 0 || index >= playlist.size()) {
             return;
         }
-        currentPlaylistNum = index;
+        MessageObject messageObject = playlist.get(index);
+        currentPlaylistNum = SharedConfig.shuffleMusic ? shuffledPlaylist.indexOf(messageObject) : index;
+        if (currentPlaylistNum < 0 && SharedConfig.shuffleMusic) buildShuffledPlayList(messageObject);
         playMusicAgain = true;
-        MessageObject messageObject = playlist.get(currentPlaylistNum);
         if (playingMessageObject != null && !isSamePlayingMessage(messageObject)) {
             playingMessageObject.resetPlayingProgress();
         }
@@ -3055,7 +3103,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     private void playNextMessageWithoutOrder(boolean byStop) {
         ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
 
-        if (byStop && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
+        if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) return;
+        if (byStop && !SpiderMusic.relayUnavailable(currentPlayList.get(currentPlaylistNum)) &&
+            !SpiderMusic.isMuted(currentPlayList.get(currentPlaylistNum)) && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
             cleanupPlayer(false, false);
             if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
                 return;
@@ -3067,8 +3117,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             return;
         }
 
-        boolean last = traversePlaylist(currentPlayList, isPlaylistOrderReversed() ? +1 : -1);
-        if (last && byStop && SharedConfig.repeatMode == 0 && !forceLoopCurrentPlaylist) {
+        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? 1 : -1,
+            !byStop || SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist, true);
+        if (candidate == -1 && byStop) {
             if (audioPlayer != null || videoPlayer != null) {
                 if (audioPlayer != null) {
                     if (reporter != null) {
@@ -3107,9 +3158,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             }
             return;
         }
-        if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
-            return;
-        }
+        if (candidate == -1) return;
+        currentPlaylistNum = candidate;
         if (playingMessageObject != null) {
             playingMessageObject.resetPlayingProgress();
         }
@@ -3128,51 +3178,28 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             return;
         }
 
-        traversePlaylist(currentPlayList, isPlaylistOrderReversed() ? -1 : 1);
-        if (currentPlaylistNum >= currentPlayList.size()) {
-            return;
-        }
+        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? -1 : 1, true, true);
+        if (candidate == -1) return;
+        currentPlaylistNum = candidate;
         playMusicAgain = true;
         playMessage(currentPlayList.get(currentPlaylistNum));
     }
     
-    // saved music lists are stored top to bottom, while chat playlists are stored oldest first
+    // Personal and profile lists are top-to-bottom, unlike the stored order of chat history.
     private boolean isPlaylistOrderReversed() {
-        return currentSavedMusicList != null ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
+        return currentSavedMusicList != null || spiderPersonalPlaylist ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
     }
 
-    private boolean traversePlaylist(ArrayList<MessageObject> playlist, int direction) {
-        boolean last = false;
-        final int wasCurrentPlaylistNum = currentPlaylistNum;
-        int connectionState = ConnectionsManager.getInstance(UserConfig.selectedAccount).getConnectionState();
-        boolean offline = connectionState == ConnectionsManager.ConnectionStateWaitingForNetwork;
-        currentPlaylistNum += direction;
-        if (offline) {
-            while (currentPlaylistNum < playlist.size() && currentPlaylistNum >= 0) {
-                MessageObject audio = playlist.get(currentPlaylistNum);
-                if (audio != null && audio.mediaExists) {
-                    break;
-                }
-                currentPlaylistNum += direction;
-            }
-        }
-        if (currentPlaylistNum >= playlist.size() || currentPlaylistNum < 0) {
-            currentPlaylistNum = currentPlaylistNum >= playlist.size() ? 0 : playlist.size() - 1;
-            if (offline) {
-                while (currentPlaylistNum >= 0 && currentPlaylistNum < playlist.size() && (direction > 0 ? currentPlaylistNum <= wasCurrentPlaylistNum : currentPlaylistNum >= wasCurrentPlaylistNum)) {
-                    MessageObject audio = playlist.get(currentPlaylistNum);
-                    if (audio != null && audio.mediaExists) {
-                        break;
-                    }
-                    currentPlaylistNum += direction;
-                }
-                if (currentPlaylistNum >= playlist.size() || currentPlaylistNum < 0) {
-                    currentPlaylistNum = currentPlaylistNum >= playlist.size() ? 0 : playlist.size() - 1;
-                }
-            }
-            last = true;
-        }
-        return last;
+    private int spiderAdjacent(ArrayList<MessageObject> queue, int index, int direction, boolean wrap, boolean allowOffline) {
+        if (index < 0 || index >= queue.size()) return -1;
+        int account = queue.get(index).currentAccount;
+        boolean offline = ConnectionsManager.getInstance(account).getConnectionState() == ConnectionsManager.ConnectionStateWaitingForNetwork;
+        if (offline && !allowOffline) return -1;
+        return SpiderMusicQueue.next(queue.size(), index, direction, wrap, pos -> {
+            MessageObject track = queue.get(pos);
+            return track.currentAccount == account && !SpiderMusic.isMuted(track) &&
+                !SpiderMusic.relayUnavailable(track) && (!offline || track.mediaExists);
+        });
     }
 
     protected void checkIsNextMediaFileDownloaded() {
@@ -3202,42 +3229,70 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private void checkIsNextMusicFileDownloaded(int currentAccount) {
-        if (!DownloadController.getInstance(currentAccount).canDownloadNextTrack()) {
-            return;
-        }
-        ArrayList<MessageObject> currentPlayList = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
-        if (currentPlayList == null || currentPlayList.size() < 2) {
-            return;
-        }
-        int nextIndex;
-        if (isPlaylistOrderReversed()) {
-            nextIndex = currentPlaylistNum + 1;
-            if (nextIndex >= currentPlayList.size()) {
-                nextIndex = 0;
+        if (!DownloadController.getInstance(currentAccount).canDownloadNextTrack() || SharedConfig.repeatMode == 2) return;
+        ArrayList<MessageObject> queue = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        if (currentPlaylistNum < 0 || currentPlaylistNum >= queue.size() || queue.get(currentPlaylistNum).currentAccount != currentAccount) return;
+        boolean wifi = ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        int depth = wifi ? 2 : 1;
+        long maxBytes = (wifi ? 24L : 8L) * 1024 * 1024;
+        int index = currentPlaylistNum;
+        int direction = isPlaylistOrderReversed() ? 1 : -1;
+        for (int i = 0; i < depth; i++) {
+            index = spiderAdjacent(queue, index, direction, SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist, false);
+            if (index == -1 || index == currentPlaylistNum) break;
+            MessageObject track = queue.get(index);
+            TLRPC.Document document = track.getDocument();
+            if (!track.isMusic() || document == null || document.size <= 0 ||
+                    document.size > maxBytes || track.isHiddenSensitive()) continue;
+            FileLoader loader = FileLoader.getInstance(currentAccount);
+            String path = track.messageOwner.attachPath;
+            if ((TextUtils.isEmpty(path) || !new File(path).exists()) &&
+                    !loader.getPathToMessage(track.messageOwner).exists() &&
+                    !loader.isLoadingFile(track.getFileName())) {
+                if (!reserveSpiderMusicPrefetch(wifi, document.size)) continue;
+                loader.loadFile(document, track, FileLoader.PRIORITY_LOW, track.shouldEncryptPhotoOrVideo() ? 2 : 0);
+                maxBytes -= document.size;
             }
-        } else {
-            nextIndex = currentPlaylistNum - 1;
-            if (nextIndex < 0) {
-                nextIndex = currentPlayList.size() - 1;
-            }
         }
-        if (nextIndex < 0 || nextIndex >= currentPlayList.size()) {
-            return;
-        }
+    }
 
-        MessageObject nextAudio = currentPlayList.get(nextIndex);
-        File file = null;
-        if (!TextUtils.isEmpty(nextAudio.messageOwner.attachPath)) {
-            file = new File(nextAudio.messageOwner.attachPath);
-            if (!file.exists()) {
-                file = null;
-            }
+    private synchronized boolean reserveSpiderMusicPrefetch(boolean wifi, long bytes) {
+        SharedPreferences prefs = ApplicationLoader.applicationContext.getSharedPreferences("spider_music_prefetch", Context.MODE_PRIVATE);
+        long now = SystemClock.elapsedRealtime();
+        if (spiderMusicPrefetchBudget == null) {
+            spiderMusicPrefetchBudget = new SpiderMusicPrefetchBudget(prefs.getString("window", ""), now);
         }
-        final File cacheFile = file != null ? file : FileLoader.getInstance(currentAccount).getPathToMessage(nextAudio.messageOwner);
-        boolean exist = cacheFile.exists();
-        if (cacheFile != file && !cacheFile.exists() && nextAudio.isMusic()) {
-            FileLoader.getInstance(currentAccount).loadFile(nextAudio.getDocument(), nextAudio, FileLoader.PRIORITY_LOW, nextAudio.shouldEncryptPhotoOrVideo() ? 2 : 0);
+        if (!spiderMusicPrefetchBudget.reserve(now, wifi, bytes)) return false;
+        prefs.edit().putString("window", spiderMusicPrefetchBudget.serialize()).apply();
+        return true;
+    }
+
+    private void spiderExtendMusicHistory(boolean fromPage) {
+        if (playingMessageObject == null || !playingMessageObject.isMusic() || loadingPlaylist
+                || playlistClassGuid == 0 || currentSavedMusicList != null || spiderPersonalPlaylist
+                || playlistGlobalSearchParams != null || (playlistEndReached[0] && (playlistMergeDialogId == 0 || playlistEndReached[1]))
+                || ConnectionsManager.getInstance(playingMessageObject.currentAccount).getConnectionState() != ConnectionsManager.ConnectionStateConnected) return;
+        ArrayList<MessageObject> queue = SharedConfig.shuffleMusic ? shuffledPlaylist : playlist;
+        int direction = isPlaylistOrderReversed() ? 1 : -1;
+        int index = currentPlaylistNum;
+        int upcoming = 0;
+        while (upcoming < 5) {
+            index = spiderAdjacent(queue, index, direction, false, false);
+            if (index == -1) break;
+            upcoming++;
         }
+        // Warm shuffle with a small number of metadata-only pages on Wi-Fi. On other
+        // connections, fetch only on initial load or playback, and only near the end.
+        boolean warmShuffle = SharedConfig.shuffleMusic && spiderShuffleHistoryPages < 3
+            && ApplicationLoader.getAutodownloadNetworkType() == StatsController.TYPE_WIFI;
+        if (warmShuffle || (upcoming < 5 && (!fromPage || spiderShuffleHistoryPages == 0))) {
+            spiderShuffleHistoryPages++;
+            loadMoreMusic();
+        }
+    }
+
+    public void spiderMusicPreferencesChanged() {
+        checkIsNextMediaFileDownloaded();
     }
 
     public void setVoiceMessagesPlaylist(ArrayList<MessageObject> playlist, boolean unread) {
@@ -3773,7 +3828,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             }
         }
         final File cacheFile = file != null ? file : FileLoader.getInstance(messageObject.currentAccount).getPathToMessage(messageObject.messageOwner);
-        boolean canStream = SharedConfig.streamMedia && (messageObject.isMusic() || messageObject.isRoundVideo() || messageObject.isVideo() && messageObject.canStreamVideo()) && !messageObject.shouldEncryptPhotoOrVideo() && !DialogObject.isEncryptedDialog(messageObject.getDialogId());
+        boolean canStream = SharedConfig.streamMedia && (messageObject.isMusic() || messageObject.isRoundVideo() || messageObject.isVideo() && messageObject.canStreamVideo()) && !messageObject.shouldEncryptPhotoOrVideo() && !DialogObject.isEncryptedDialog(messageObject.getDialogId()) && SpiderMedia.forDocument(messageObject.getDocument()) == null;
         if (cacheFile != file && !(exists = cacheFile.exists()) && !canStream) {
             FileLoader.getInstance(messageObject.currentAccount).loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, messageObject.shouldEncryptPhotoOrVideo() ? 2 : 0);
             downloadingCurrentMessage = true;
@@ -3803,6 +3858,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
         if (messageObject.isMusic()) {
             checkIsNextMusicFileDownloaded(messageObject.currentAccount);
+            AndroidUtilities.runOnUIThread(() -> {
+                if (isSamePlayingMessage(messageObject)) spiderExtendMusicHistory(false);
+            });
         } else {
             checkIsNextVoiceFileDownloaded(messageObject.currentAccount);
         }
@@ -4089,7 +4147,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     messageObject.audioProgress = seekToProgressPending = messageObject.forceSeekTo;
                     messageObject.forceSeekTo = -1;
                 }
-                if (messageObject != null && messageObject.isMusic() && messageObject.getDocument() != null && !DialogObject.isEncryptedDialog(messageObject.getDialogId())) {
+                if (messageObject != null && messageObject.isMusic() && messageObject.getDocument() != null &&
+                        !DialogObject.isEncryptedDialog(messageObject.getDialogId()) &&
+                        SpiderMedia.forDocument(messageObject.getDocument()) == null &&
+                        SpiderMedia.relayObject(messageObject.getDocument()) == null) {
                     if (reporter == null || reporter.currentAccount != messageObject.currentAccount) {
                         if (reporter != null) {
                             reporter.destroy();
@@ -4379,6 +4440,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             if (SharedConfig.shuffleMusic) {
                 buildShuffledPlayList();
             } else {
+                shuffledPlaylist.clear();
                 if (playingMessageObject != null) {
                     currentPlaylistNum = playlist.indexOf(playingMessageObject);
                     if (currentPlaylistNum == -1) {
@@ -4388,6 +4450,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 }
             }
         }
+        checkIsNextMediaFileDownloaded();
+        spiderExtendMusicHistory(false);
     }
 
     public boolean isStreamingCurrentAudio() {

@@ -11942,4 +11942,26 @@
     <string name="SpeechToTextLiveCaptions">Live Captions</string>
     <string name="SpeechToTextLiveCaptionsOn">Enabled</string>
     <string name="SpeechToTextLiveCaptionsOff">Disabled</string>
+    <string name="SpiderPlaylists">Personal playlists</string>
+    <string name="SpiderPlaylistAdd">Add to personal playlist</string>
+    <string name="SpiderPlaylistNew">New playlist</string>
+    <string name="SpiderPlaylistName">Playlist name</string>
+    <string name="SpiderPlaylistAdded">Added to playlist</string>
+    <string name="SpiderPlaylistAlreadyAdded">Already in this playlist</string>
+    <string name="SpiderPlaylistPlay">Play</string>
+    <string name="SpiderPlaylistRename">Rename playlist</string>
+    <string name="SpiderPlaylistDelete">Delete playlist</string>
+    <string name="SpiderPlaylistRemoveTrack">Remove from playlist</string>
+    <string name="SpiderPlaylistNoTracks">No tracks available for automatic playback</string>
+    <string name="SpiderTrackUnavailable">Original track unavailable</string>
+    <string name="SpiderTrackMute">Skip and do not auto-download in this chat</string>
+    <string name="SpiderTrackUnmute">Allow playback and auto-download in this chat</string>
+    <string name="SpiderTrackMuted">This track is excluded from automatic playback and downloads in this chat</string>
+    <string name="SpiderTrackUnmuted">This track is back in automatic playback and downloads</string>
+    <string name="SpiderPlaylistShuffle">Shuffle and play</string>
+    <string name="SpiderPlaylistsEmpty">No playlists yet</string>
+    <string name="SpiderPlaylistLoadingTrack">Loading track…</string>
+    <string name="SpiderPlaylistTapRetry">Could not load. Tap to retry.</string>
+    <string name="SpiderPlaylistRetry">Reload tracks</string>
+    <string name="SpiderPlaylistRemoveOnly">The original chat message will not be deleted.</string>
 </resources>
