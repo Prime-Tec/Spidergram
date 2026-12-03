@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="SpiderOwnServer">Свой музыкальный сервер</string>
+    <string name="SpiderOwnServerHint">Укажи HTTPS-адрес сервера, которому доверяешь. Оставь поле пустым, чтобы отключить.</string>
+    <string name="SpiderOwnBadServer">Нужен HTTPS-адрес без пути, параметров и логина.</string>
+    <string name="SpiderOwnSearch">Найти на своём сервере</string>
+    <string name="SpiderOwnDisclosure">Передать только идентификатор трека на %1$s? Сервер увидит твой IP-адрес. Боту ничего не отправится.</string>
+    <string name="SpiderOwnMissing">На музыкальном сервере нет совпадения.</string>
+    <string name="SpiderOwnUnavailable">Не удалось открыть результат из выбранного канала.</string>
+</resources>

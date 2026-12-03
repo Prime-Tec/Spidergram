@@ -1,11 +1,15 @@
 package org.telegram.ui.Components;
 
 import android.content.Context;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.Toast;
 
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.spidergram.SpiderMusicCatalog;
+import org.telegram.messenger.spidergram.SpiderOwnMusic;
 import org.telegram.messenger.spidergram.Spidergram;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ChatActivity;
@@ -42,6 +46,27 @@ public final class SpiderMusicCatalogUi {
         if (source != 0 && source != dialogId && (allowed || enabled)) {
             labels.add(text(enabled ? R.string.SpiderCatalogDisable : R.string.SpiderCatalogEnable));
             actions.add(() -> SpiderMusicCatalog.setEnabled(account, dialogId, !enabled));
+        }
+        if (allowed && source != 0) {
+            labels.add(text(R.string.SpiderOwnServer));
+            actions.add(() -> {
+                EditText host = new EditText(context);
+                host.setSingleLine(true);
+                host.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                host.setText(SpiderOwnMusic.origin(account));
+                host.setHint("https://music.example.org");
+                new AlertDialog.Builder(context, chat.getResourceProvider())
+                    .setTitle(text(R.string.SpiderOwnServer))
+                    .setMessage(text(R.string.SpiderOwnServerHint))
+                    .setView(host)
+                    .setNegativeButton(text(R.string.Cancel), null)
+                    .setPositiveButton(text(R.string.OK), (dialog, which) -> {
+                        if (!SpiderOwnMusic.setOrigin(account, host.getText().toString())) {
+                            Toast.makeText(context, text(R.string.SpiderOwnBadServer), Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .show();
+            });
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, chat.getResourceProvider())
             .setTitle(text(R.string.SpiderCatalogMenu))

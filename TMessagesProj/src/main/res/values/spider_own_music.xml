@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="SpiderOwnServer">Own music server</string>
+    <string name="SpiderOwnServerHint">Enter the HTTPS address of a server you trust. Leave empty to turn it off.</string>
+    <string name="SpiderOwnBadServer">Use an HTTPS address without a path, query or login.</string>
+    <string name="SpiderOwnSearch">Search on own server</string>
+    <string name="SpiderOwnDisclosure">Send only the track identifier to %1$s? The server can see your IP address. This does not send anything to a Telegram bot.</string>
+    <string name="SpiderOwnMissing">No match on the music server.</string>
+    <string name="SpiderOwnUnavailable">Could not open a result from your configured channel.</string>
+</resources>

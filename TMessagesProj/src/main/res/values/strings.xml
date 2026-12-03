@@ -11974,10 +11974,6 @@
     <string name="SpiderCatalogNoSource">Open a channel you have joined and select it as an audio catalogue from the Music links menu. Protected channels are not supported.</string>
     <string name="SpiderCatalogEncrypted">Automatic audio lookup is disabled in encrypted chats.</string>
     <string name="SpiderCatalogPlaylist">From links</string>
-    <string name="SpiderLinkOpenBot">Open draft in @YtbAudioBot</string>
     <string name="SpiderLinkFindCatalog">Find audio in my channel</string>
     <string name="SpiderLinkCatalogQueued">Searching the selected channel on Wi-Fi</string>
-    <string name="SpiderLinkBotDisclosure">The bot is operated by a third party. Only the YouTube video link will be put in the message field. The bot receives it only if you press Send. Send only links you have permission to download.</string>
-    <string name="SpiderLinkExistingDraft">A draft already exists in this chat. The new link has been copied so you can paste it without replacing the draft.</string>
-    <string name="SpiderLinkBotUnavailable">Could not open @YtbAudioBot. Try your channel or open the original link.</string>
 </resources>

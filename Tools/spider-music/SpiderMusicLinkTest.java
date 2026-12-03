@@ -44,15 +44,6 @@ public final class SpiderMusicLinkTest {
         equal(null, SpiderMusicLink.key(null));
         equal(null, SpiderMusicLink.key("No URL"));
 
-        equal("https://www.youtube.com/watch?v=" + VIDEO, SpiderMusicLink.youtubeBotDraft(
-            "https://music.youtube.com/watch?v=" + VIDEO + "&si=private-parameter&list=PLx"));
-        equal("https://www.youtube.com/watch?v=" + VIDEO, SpiderMusicLink.youtubeBotDraft("https://youtu.be/" + VIDEO + "?t=30"));
-        equal(null, SpiderMusicLink.youtubeBotDraft("https://open.spotify.com/track/" + SONG));
-        equal(null, SpiderMusicLink.youtubeBotDraft("https://music.yandex.ru/track/202"));
-        equal(null, SpiderMusicLink.youtubeBotDraft("https://youtube.com.example.org/watch?v=" + VIDEO));
-        equal(null, SpiderMusicLink.youtubeBotDraft("https://youtu.be/" + VIDEO + "/extra"));
-        equal(null, SpiderMusicLink.youtubeBotDraft(null));
-
         String text = "Аудио (https://youtu.be/" + VIDEO + "?si=a), ещё https://youtube.com/watch?v=" +
             VIDEO + " или «https://music.yandex.ru/track/202», либо https://open.spotify.com/track/" + SONG;
         equal(new LinkedHashSet<>(Arrays.asList("yt:" + VIDEO, "ya:202", "sp:" + SONG)), SpiderMusicLink.inText(text, 8));

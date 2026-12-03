@@ -67,12 +67,6 @@ public final class SpiderMusicLink {
         return null;
     }
 
-    /** Only the public video identifier is copied into the bot's draft. */
-    public static String youtubeBotDraft(String url) {
-        String key = key(url);
-        return key != null && key.startsWith("yt:") ? "https://www.youtube.com/watch?v=" + key.substring(3) : null;
-    }
-
     private static String query(String query, String name) {
         if (query == null) return null;
         String found = null;
