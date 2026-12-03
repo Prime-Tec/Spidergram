@@ -3117,8 +3117,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         // With no place in the queue there is nothing to go on to, but a finished track still stops the player.
         final boolean placed = currentPlaylistNum >= 0 && currentPlaylistNum < currentPlayList.size();
         if (!placed && !byStop) return;
+        final int direction = isPlaylistOrderReversed() ? 1 : -1;
         if (placed && byStop && !SpiderMusic.relayUnavailable(currentPlayList.get(currentPlaylistNum)) &&
-            !SpiderMusic.isMuted(currentPlayList.get(currentPlaylistNum)) && (SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist) {
+            !SpiderMusic.isMuted(currentPlayList.get(currentPlaylistNum)) &&
+            ((SharedConfig.repeatMode == 2 || SharedConfig.repeatMode == 1 && currentPlayList.size() == 1) && !forceLoopCurrentPlaylist ||
+                // repeating, and there is no other track it could go to: playMessage() would only resume the finished one
+                SharedConfig.repeatMode != 0 && spiderAdjacent(currentPlayList, currentPlaylistNum, direction, true, true) == -1)) {
             cleanupPlayer(false, false);
             if (currentPlaylistNum < 0 || currentPlaylistNum >= currentPlayList.size()) {
                 return;
@@ -3130,11 +3134,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             return;
         }
 
-        final boolean wrap = !byStop || SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist;
-        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? 1 : -1, wrap, true);
-        if (candidate == -1 && wrap) {
-            candidate = spiderItself(currentPlayList, currentPlaylistNum);
-        }
+        int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, direction,
+            !byStop || SharedConfig.repeatMode == 1 || forceLoopCurrentPlaylist, true);
         if (candidate == -1 && byStop) {
             if (audioPlayer != null || videoPlayer != null) {
                 if (audioPlayer != null) {
@@ -3195,7 +3196,6 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
 
         int candidate = spiderAdjacent(currentPlayList, currentPlaylistNum, isPlaylistOrderReversed() ? -1 : 1, true, true);
-        if (candidate == -1) candidate = spiderItself(currentPlayList, currentPlaylistNum);
         if (candidate == -1) return;
         currentPlaylistNum = candidate;
         playMusicAgain = true;
@@ -3205,13 +3205,6 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     // Personal and profile lists are top-to-bottom, unlike the stored order of chat history.
     private boolean isPlaylistOrderReversed() {
         return currentSavedMusicList != null || spiderPersonalPlaylist ? !SharedConfig.playOrderReversed : SharedConfig.playOrderReversed;
-    }
-
-    /** A list that goes round and has nothing else to offer plays the same track again. */
-    private int spiderItself(ArrayList<MessageObject> queue, int index) {
-        if (index < 0 || index >= queue.size()) return -1;
-        MessageObject track = queue.get(index);
-        return SpiderMusic.isMuted(track) || SpiderMusic.relayUnavailable(track) ? -1 : index;
     }
 
     private int spiderAdjacent(ArrayList<MessageObject> queue, int index, int direction, boolean wrap, boolean allowOffline) {
