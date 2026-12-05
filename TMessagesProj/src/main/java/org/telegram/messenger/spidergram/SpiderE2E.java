@@ -2364,10 +2364,10 @@ public final class SpiderE2E {
         }
         r = resolve(relay);
         check("an encrypted song is still found when the chat's cache has lost it", r != null && r[0].state == SpiderPlaylistResolver.State.READY, local + states(r));
-        check("there is something to forget", saved("spider_music_" + ME) > 0 && saved("spider_music_relay_" + ME) > 0, saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME));
+        check("there is something to forget", saved("spider_music_" + ME) > 0 && saved("spider_music_relay_" + ME) > 0 && saved("spider_pins_" + ME) > 0, saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME) + " " + saved("spider_pins_" + ME));
         ui(() -> MessagesController.getInstance(0).performLogout(0));
-        await("logout takes the playlists with it", 20000, () -> saved("spider_music_" + ME) == 0 && saved("spider_music_relay_" + ME) == 0,
-                () -> saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME));
+        await("logout takes the playlists and local pins with it", 20000, () -> saved("spider_music_" + ME) == 0 && saved("spider_music_relay_" + ME) == 0 && saved("spider_pins_" + ME) == 0,
+                () -> saved("spider_music_" + ME) + " " + saved("spider_music_relay_" + ME) + " " + saved("spider_pins_" + ME));
         sleep(5000);
         shot("39-logged-out");
     }
