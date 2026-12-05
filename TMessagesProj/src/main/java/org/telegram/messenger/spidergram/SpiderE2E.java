@@ -841,6 +841,7 @@ public final class SpiderE2E {
                     copy.read_inbox_max_id = cur.read_inbox_max_id;
                     copy.read_outbox_max_id = cur.read_outbox_max_id;
                     copy.unread_count = cur.unread_count;
+                    copy.unread_mentions_count = cur.unread_mentions_count;
                     copy.last_message_date = cur.last_message_date;
                     copy.pts = cur.pts;
                     copy.flags = cur.flags;
@@ -1605,7 +1606,28 @@ public final class SpiderE2E {
     private static void settings() throws Exception {
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.NotificationsSettingsActivity()));
         sleep(2500);
-        check("the old encrypted notifications setting is gone", !windowTexts().contains("Шифрованные сообщения"), windowTexts());
+        int[] itemCount = new int[1];
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+            if (!lists.isEmpty() && lists.get(0).getAdapter() != null) {
+                itemCount[0] = lists.get(0).getAdapter().getItemCount();
+            }
+        });
+        ArrayList<String> allSettings = new ArrayList<>();
+        for (int pos = 0; pos < itemCount[0] + 5; pos += 5) {
+            final int target = Math.min(pos, Math.max(0, itemCount[0] - 1));
+            ui(() -> {
+                ArrayList<RecyclerListView> lists = new ArrayList<>();
+                collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+                if (!lists.isEmpty()) {
+                    lists.get(0).scrollToPosition(target);
+                }
+            });
+            sleep(300);
+            allSettings.addAll(windowTexts());
+        }
+        check("the old encrypted notifications setting is gone", itemCount[0] > 0 && !allSettings.contains("Шифрованные сообщения"), itemCount[0] + " " + allSettings);
         shot("21-notifications");
         ui(() -> LaunchActivity.getLastFragment().finishFragment());
         sleep(1500);
@@ -2481,6 +2503,10 @@ public final class SpiderE2E {
         Spidergram.Body shadeBody = shadeReply == null ? null : peer.open(FORUM, shadeReply);
         check("reply from shade goes to topic 5 with right text", shadeReply != null && shadeReply.topicId == 5 && shadeBody != null && "Ответ из шторки в лабы".equals(shadeBody.text),
                 shadeReply == null ? "null" : "topic " + shadeReply.topicId + " text " + (shadeBody == null ? null : shadeBody.text));
+        await("local shade reply is marked as forum topic", 10000, () -> {
+            TLRPC.Message m = find(FORUM, "Ответ из шторки в лабы");
+            return m != null && m.reply_to != null && m.reply_to.forum_topic;
+        }, () -> dump(FORUM));
 
         // 3. Reply from shade to a backup-channel message (negative id) in locked topic 5.
         peer.topic = 5;
@@ -2494,6 +2520,8 @@ public final class SpiderE2E {
             Spidergram.Body rb = shadeRelayReply == null ? null : peer.open(FORUM, shadeRelayReply);
             check("reply to negative-id message stays in topic 5", shadeRelayReply != null && shadeRelayReply.topicId == 5 && rb != null && "Ответ на ящик из шторки".equals(rb.text),
                     shadeRelayReply == null ? "null" : "topic " + shadeRelayReply.topicId);
+            await("reply from shade marks backup message in topic 5 as read", 10000,
+                    () -> SpiderRelay.unreadCount(FORUM, 5) == 0, () -> SpiderRelay.unreadCount(FORUM, 5));
         }
 
         // 4. Open lock in topic 7 («Болталка»): incoming encrypted message shows plaintext in notification.
@@ -2570,29 +2598,61 @@ public final class SpiderE2E {
     }
 
     private static boolean pinViaUi(long dialogId) {
-        boolean[] clicked = new boolean[1];
-        ui(() -> {
-            View decor = LaunchActivity.instance.getWindow().getDecorView();
+        RecyclerListView[] targetList = new RecyclerListView[1];
+        float[] xy = new float[2];
+        long[] downAt = new long[1];
+        Runnable findAndPress = () -> {
+            BaseFragment f = LaunchActivity.getLastFragment();
+            if (f == null || f.getFragmentView() == null) {
+                return;
+            }
             ArrayList<RecyclerListView> lists = new ArrayList<>();
-            collect(decor, RecyclerListView.class, lists);
+            collect(f.getFragmentView(), RecyclerListView.class, lists);
             for (RecyclerListView list : lists) {
                 for (int i = 0; i < list.getChildCount(); i++) {
                     View child = list.getChildAt(i);
                     if (child instanceof org.telegram.ui.Cells.DialogCell && ((org.telegram.ui.Cells.DialogCell) child).getDialogId() == dialogId) {
-                        int pos = list.getChildAdapterPosition(child);
-                        if (pos >= 0) {
-                            list.longClickItem(child, pos);
-                            clicked[0] = true;
-                            return;
-                        }
+                        targetList[0] = list;
+                        xy[0] = child.getX() + child.getWidth() * 0.6f;
+                        xy[1] = child.getY() + child.getHeight() * 0.5f;
+                        downAt[0] = android.os.SystemClock.uptimeMillis();
+                        android.view.MotionEvent down = android.view.MotionEvent.obtain(downAt[0], downAt[0], android.view.MotionEvent.ACTION_DOWN, xy[0], xy[1], 0);
+                        list.dispatchTouchEvent(down);
+                        down.recycle();
+                        return;
                     }
                 }
             }
-        });
-        if (!clicked[0]) {
+        };
+        ui(findAndPress);
+        if (targetList[0] == null) {
+            ui(() -> {
+                BaseFragment f = LaunchActivity.getLastFragment();
+                if (f == null || f.getFragmentView() == null) {
+                    return;
+                }
+                ArrayList<RecyclerListView> lists = new ArrayList<>();
+                collect(f.getFragmentView(), RecyclerListView.class, lists);
+                for (RecyclerListView list : lists) {
+                    if (list.getAdapter() != null && list.getAdapter().getItemCount() > 0) {
+                        list.scrollToPosition(list.getAdapter().getItemCount() - 1);
+                    }
+                }
+            });
+            sleep(500);
+            ui(findAndPress);
+        }
+        if (targetList[0] == null) {
             return false;
         }
-        sleep(800);
+        sleep(android.view.ViewConfiguration.getLongPressTimeout() + 300);
+        ui(() -> {
+            long upTime = android.os.SystemClock.uptimeMillis();
+            android.view.MotionEvent up = android.view.MotionEvent.obtain(downAt[0], upTime, android.view.MotionEvent.ACTION_UP, xy[0], xy[1], 0);
+            targetList[0].dispatchTouchEvent(up);
+            up.recycle();
+        });
+        sleep(600);
         String pinDesc = LocaleController.getString(R.string.PinToTop);
         boolean[] pressed = new boolean[1];
         ui(() -> {
@@ -2616,10 +2676,9 @@ public final class SpiderE2E {
                 BaseFragment f = LaunchActivity.getLastFragment();
                 if (f != null) {
                     f.dismissCurrentDialog();
-                }
-                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
-                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
-                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                    if (f.getActionBar() != null && f.getActionBar().isActionModeShowed()) {
+                        f.onBackPressed(true);
+                    }
                 }
             }
         });
@@ -2642,7 +2701,7 @@ public final class SpiderE2E {
         ui(() -> {
             MessagesController mc = MessagesController.getInstance(0);
             mc.putUsers(extra.users, false);
-            mc.processLoadedDialogs(extra, null, null, 0, 0, extra.dialogs.size(), 2, false, false, false);
+            mc.processLoadedDialogs(extra, null, null, 0, 0, extra.dialogs.size(), 3, false, false, false);
         });
         await("extra dialogs loaded", 15000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 10,
                 () -> MessagesController.getInstance(0).getDialogs(0).size());
@@ -2755,6 +2814,17 @@ public final class SpiderE2E {
             }
             prefs().edit().putString(PREF_EXPECTED_PINS, expected.toString()).commit();
         }
+        ui(() -> {
+            BaseFragment f = LaunchActivity.getLastFragment();
+            if (f != null && f.getFragmentView() != null) {
+                ArrayList<RecyclerListView> lists = new ArrayList<>();
+                collect(f.getFragmentView(), RecyclerListView.class, lists);
+                for (RecyclerListView list : lists) {
+                    list.scrollToPosition(0);
+                }
+            }
+        });
+        sleep(400);
         shot("30-pins");
     }
 
