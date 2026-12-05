@@ -437,6 +437,20 @@ public class ConnectionsManager extends BaseController {
                 });
                 return;
             }
+            if (org.telegram.messenger.spidergram.SpiderE2E.isOn()) {
+                final TLObject e2eAnswer = org.telegram.messenger.spidergram.SpiderE2E.localAnswer(object, currentAccount);
+                if (e2eAnswer != null) {
+                    final TLRPC.TL_error e2eError = e2eAnswer instanceof TLRPC.TL_error ? (TLRPC.TL_error) e2eAnswer : null;
+                    Utilities.stageQueue.postRunnable(() -> {
+                        if (onComplete != null) {
+                            onComplete.run(e2eError == null ? e2eAnswer : null, e2eError);
+                        } else if (onCompleteTimestamp != null) {
+                            onCompleteTimestamp.run(e2eError == null ? e2eAnswer : null, e2eError, 0);
+                        }
+                    });
+                    return;
+                }
+            }
             if (org.telegram.messenger.spidergram.SpiderSearch.answer(currentAccount, object, (response, error) -> {
                 if (onComplete != null) {
                     onComplete.run(response, error);

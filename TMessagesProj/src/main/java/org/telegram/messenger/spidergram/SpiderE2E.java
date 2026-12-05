@@ -8,11 +8,16 @@ package org.telegram.messenger.spidergram;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
+import android.os.Bundle;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 import android.util.Log;
 import android.view.View;
+
+import androidx.core.app.NotificationCompat;
+import androidx.core.app.RemoteInput;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -26,8 +31,10 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.NotificationsController;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.WearReplyReceiver;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.SerializedData;
@@ -689,9 +696,173 @@ public final class SpiderE2E {
         for (StatusBarNotification n : nm.getActiveNotifications()) {
             Notification x = n.getNotification();
             sb.append("[").append(x.extras.getCharSequence(Notification.EXTRA_TITLE)).append(" | ").append(x.extras.getCharSequence(Notification.EXTRA_TEXT))
-                    .append(" | ").append(x.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)).append("]");
+                    .append(" | ").append(x.extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+            CharSequence[] lines = x.extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+            if (lines != null && lines.length > 0) {
+                sb.append(" | lines:");
+                for (CharSequence line : lines) {
+                    sb.append(" «").append(line).append("»");
+                }
+            }
+            NotificationCompat.MessagingStyle style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(x);
+            if (style != null) {
+                sb.append(" | style(").append(style.getMessages().size()).append("):");
+                for (NotificationCompat.MessagingStyle.Message m : style.getMessages()) {
+                    sb.append(" <").append(m.getPerson() == null ? "" : m.getPerson().getName()).append(": ").append(m.getText()).append(">");
+                }
+            }
+            sb.append("]");
         }
         return sb.toString();
+    }
+
+    private static int forumNotificationMessages() {
+        NotificationManager nm = (NotificationManager) ApplicationLoader.applicationContext.getSystemService(Context.NOTIFICATION_SERVICE);
+        int max = 0;
+        for (StatusBarNotification n : nm.getActiveNotifications()) {
+            Notification x = n.getNotification();
+            CharSequence title = x.extras.getCharSequence(Notification.EXTRA_TITLE);
+            if (title == null || !title.toString().contains("Чат с темами")) {
+                continue;
+            }
+            NotificationCompat.MessagingStyle style = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(x);
+            if (style != null) {
+                max = Math.max(max, style.getMessages().size());
+            } else {
+                max = Math.max(max, 1);
+            }
+        }
+        return max;
+    }
+
+    // ---- fake server for pinned dialogs ---------------------------------------------------------------------------
+
+    private static final int SERVER_PIN_LIMIT = 5;
+    private static final Object pinLock = new Object();
+    private static final HashMap<Integer, ArrayList<Long>> serverPins = new HashMap<>();
+    private static volatile int lastReorderCount = -1;
+    private static volatile ArrayList<Long> lastReorderOrder = new ArrayList<>();
+    private static volatile String lastPinError;
+    private static volatile int reorderCalls;
+
+    private static long peerIdOf(TLRPC.InputPeer p) {
+        if (p instanceof TLRPC.TL_inputPeerUser) {
+            return p.user_id;
+        } else if (p instanceof TLRPC.TL_inputPeerChat) {
+            return -p.chat_id;
+        } else if (p instanceof TLRPC.TL_inputPeerChannel) {
+            return -p.channel_id;
+        } else if (p instanceof TLRPC.TL_inputPeerSelf) {
+            return ME;
+        }
+        return 0;
+    }
+
+    /** ConnectionsManager (e2e branch): fake Telegram server answers for pinned dialogs. */
+    public static TLObject localAnswer(TLObject request, int account) {
+        if (!on) {
+            return null;
+        }
+        if (request instanceof TLRPC.TL_messages_reorderPinnedDialogs) {
+            TLRPC.TL_messages_reorderPinnedDialogs req = (TLRPC.TL_messages_reorderPinnedDialogs) request;
+            ArrayList<Long> order = new ArrayList<>();
+            for (TLRPC.InputDialogPeer idp : req.order) {
+                if (idp instanceof TLRPC.TL_inputDialogPeer) {
+                    long did = peerIdOf(((TLRPC.TL_inputDialogPeer) idp).peer);
+                    if (did != 0) {
+                        order.add(did);
+                    }
+                }
+            }
+            synchronized (pinLock) {
+                lastReorderCount = order.size();
+                lastReorderOrder = new ArrayList<>(order);
+                reorderCalls++;
+                int limit = req.folder_id == 0 ? SERVER_PIN_LIMIT : 100;
+                if (order.size() > limit) {
+                    lastPinError = "PINNED_DIALOGS_TOO_MUCH";
+                    TLRPC.TL_error err = new TLRPC.TL_error();
+                    err.code = 400;
+                    err.text = "PINNED_DIALOGS_TOO_MUCH";
+                    return err;
+                }
+                lastPinError = null;
+                serverPins.put(req.folder_id, new ArrayList<>(order));
+            }
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_messages_toggleDialogPin) {
+            TLRPC.TL_messages_toggleDialogPin req = (TLRPC.TL_messages_toggleDialogPin) request;
+            long did = req.peer instanceof TLRPC.TL_inputDialogPeer ? peerIdOf(((TLRPC.TL_inputDialogPeer) req.peer).peer) : 0;
+            TLRPC.Dialog d = MessagesController.getInstance(account).dialogs_dict.get(did);
+            int fid = d == null ? 0 : d.folder_id;
+            synchronized (pinLock) {
+                ArrayList<Long> list = serverPins.get(fid);
+                if (list == null) {
+                    list = new ArrayList<>();
+                    serverPins.put(fid, list);
+                }
+                int limit = fid == 0 ? SERVER_PIN_LIMIT : 100;
+                if (req.pinned) {
+                    if (!list.contains(did) && list.size() >= limit) {
+                        lastPinError = "PINNED_DIALOGS_TOO_MUCH";
+                        TLRPC.TL_error err = new TLRPC.TL_error();
+                        err.code = 400;
+                        err.text = "PINNED_DIALOGS_TOO_MUCH";
+                        return err;
+                    }
+                    list.remove(did);
+                    list.add(0, did);
+                } else {
+                    list.remove(did);
+                }
+                lastPinError = null;
+            }
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_messages_getPinnedDialogs) {
+            TLRPC.TL_messages_getPinnedDialogs req = (TLRPC.TL_messages_getPinnedDialogs) request;
+            TLRPC.TL_messages_peerDialogs res = new TLRPC.TL_messages_peerDialogs();
+            MessagesController controller = MessagesController.getInstance(account);
+            ArrayList<Long> ids;
+            synchronized (pinLock) {
+                ArrayList<Long> stored = serverPins.get(req.folder_id);
+                ids = stored == null ? new ArrayList<>() : new ArrayList<>(stored);
+            }
+            for (long did : ids) {
+                TLRPC.Dialog cur = controller.dialogs_dict.get(did);
+                TLRPC.TL_dialog copy = new TLRPC.TL_dialog();
+                copy.id = did;
+                copy.peer = controller.getPeer(did);
+                copy.pinned = true;
+                copy.folder_id = req.folder_id;
+                if (cur != null) {
+                    copy.top_message = cur.top_message;
+                    copy.read_inbox_max_id = cur.read_inbox_max_id;
+                    copy.read_outbox_max_id = cur.read_outbox_max_id;
+                    copy.unread_count = cur.unread_count;
+                    copy.last_message_date = cur.last_message_date;
+                    copy.pts = cur.pts;
+                    copy.flags = cur.flags;
+                }
+                copy.notify_settings = new TLRPC.TL_peerNotifySettings();
+                res.dialogs.add(copy);
+                if (did > 0) {
+                    TLRPC.User u = controller.getUser(did);
+                    if (u != null) {
+                        res.users.add(u);
+                    }
+                } else {
+                    TLRPC.Chat c = controller.getChat(-did);
+                    if (c != null) {
+                        res.chats.add(c);
+                    }
+                }
+            }
+            res.state = new TLRPC.TL_updates_state();
+            return res;
+        }
+        return null;
     }
 
     /** ConnectionsManager: the text that really goes to Telegram. */
@@ -772,8 +943,10 @@ public final class SpiderE2E {
         partly(peer);
         forumTopics(peer);
         settings();
+        notificationsAndReply(peer);
         jumps(peer);
         music(peer);
+        pins();
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -799,7 +972,9 @@ public final class SpiderE2E {
         });
         await("the tag rings", 20000, () -> notifications().contains("Отметил"), SpiderE2E::notifications);
         check("but says nothing of the text", !notifications().contains("секрет"), notifications());
-        check("the private messages do not ring", !notifications().contains("Привет"), notifications());
+        await("the private messages ring too, without text", 20000, () -> notifications().contains("Шифрованное сообщение"), SpiderE2E::notifications);
+        check("private notification leaks nothing", !notifications().contains("Привет") && !notifications().contains("Ссылка"), notifications());
+        check("hidden encrypted messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
         await("both chats are in the badge of the list", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 2, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         shot("01-list");
     }
@@ -1430,6 +1605,7 @@ public final class SpiderE2E {
     private static void settings() throws Exception {
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.NotificationsSettingsActivity()));
         sleep(2500);
+        check("the old encrypted notifications setting is gone", !windowTexts().contains("Шифрованные сообщения"), windowTexts());
         shot("21-notifications");
         ui(() -> LaunchActivity.getLastFragment().finishFragment());
         sleep(1500);
@@ -2225,6 +2401,377 @@ public final class SpiderE2E {
         back();
     }
 
+    // ---- notifications & reply from shade ------------------------------------------------------------------------
+
+    private static TLRPC.Message fromTelegramInTopic(long dialogId, long from, int id, int topicId, String text, int date) {
+        TLRPC.TL_message m = message(dialogId, from, id, text, date);
+        if (topicId > 1) {
+            TLRPC.TL_messageReplyHeader r = new TLRPC.TL_messageReplyHeader();
+            r.forum_topic = true;
+            r.reply_to_msg_id = topicId;
+            r.flags |= 8 | 16;
+            m.reply_to = r;
+            m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
+        SerializedData out = new SerializedData();
+        m.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        TLRPC.Message res = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        res.unread = from != ME;
+        return res;
+    }
+
+    private static void deliverChannelMessage(long dialogId, TLRPC.Message m) {
+        TL_update.TL_updateNewChannelMessage u = new TL_update.TL_updateNewChannelMessage();
+        u.message = m;
+        int pts = MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId);
+        u.pts = Math.max(pts, 1) + 1;
+        u.pts_count = 1;
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        list.add(u);
+        SpiderRelay.apply(0, list);
+    }
+
+    private static void replyFromShade(long dialogId, long topicId, int maxId, String text) {
+        ui(() -> {
+            Intent intent = new Intent();
+            Bundle input = new Bundle();
+            input.putCharSequence(NotificationsController.EXTRA_VOICE_REPLY, text);
+            RemoteInput.addResultsToIntent(new RemoteInput[]{
+                    new RemoteInput.Builder(NotificationsController.EXTRA_VOICE_REPLY).build()
+            }, intent, input);
+            intent.putExtra("dialog_id", dialogId);
+            intent.putExtra("max_id", maxId);
+            intent.putExtra("topic_id", topicId);
+            intent.putExtra("currentAccount", 0);
+            new WearReplyReceiver().onReceive(ApplicationLoader.applicationContext, intent);
+        });
+    }
+
+    private static void notificationsAndReply(Peer peer) throws Exception {
+        // Clear existing notifications so we only observe what this scenario produces.
+        ui(() -> {
+            NotificationsController nc = NotificationsController.getInstance(0);
+            nc.removeNotificationsForDialog(PEER);
+            nc.removeNotificationsForDialog(GROUP);
+            nc.removeNotificationsForDialog(FORUM);
+        });
+        sleep(1500);
+
+        // 1. Forum (locked topic 5 «Лабы»): two consecutive Telegram messages; the 2nd must update the notification even though unread_count is already > 0.
+        SpiderKeys.setTopicPlain(FORUM, 5, false);
+        String wire1 = peer.seal(FORUM, "Первое тайное в лабах", null, null);
+        TLRPC.Message tg1 = fromTelegramInTopic(FORUM, PEER, 810, 5, wire1, now() + 1);
+        deliverChannelMessage(FORUM, tg1);
+        await("first encrypted forum message rings with topic and hidden text", 20000,
+                () -> notifications().contains("Лабы") && notifications().contains("Шифрованное сообщение"), SpiderE2E::notifications);
+        check("first forum notification hides text everywhere", !notifications().contains("Первое тайное"), notifications());
+
+        String wire2 = peer.seal(FORUM, "Второе тайное в лабах", null, null);
+        TLRPC.Message tg2 = fromTelegramInTopic(FORUM, PEER, 811, 5, wire2, now() + 2);
+        deliverChannelMessage(FORUM, tg2);
+        await("second encrypted forum message rings too (forum unread_count already > 0)", 20000,
+                () -> forumNotificationMessages() >= 2, SpiderE2E::notifications);
+        check("second forum notification hides text in MessagingStyle too", !notifications().contains("Второе тайное") && !notifications().contains("Первое тайное"), notifications());
+        check("forum hidden messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
+
+        // 2. Reply from notification shade in locked topic 5: must go out encrypted into topic 5.
+        replyFromShade(FORUM, 5, 811, "Ответ из шторки в лабы");
+        SpiderRelayCodec.Item shadeReply = peer.await(FORUM, SpiderRelayCodec.TYPE_MESSAGE, "reply from shade reaches mailbox encrypted");
+        Spidergram.Body shadeBody = shadeReply == null ? null : peer.open(FORUM, shadeReply);
+        check("reply from shade goes to topic 5 with right text", shadeReply != null && shadeReply.topicId == 5 && shadeBody != null && "Ответ из шторки в лабы".equals(shadeBody.text),
+                shadeReply == null ? "null" : "topic " + shadeReply.topicId + " text " + (shadeBody == null ? null : shadeBody.text));
+
+        // 3. Reply from shade to a backup-channel message (negative id) in locked topic 5.
+        peer.topic = 5;
+        peer.say(FORUM, "Из ящика в лабах");
+        SpiderRelay.wake();
+        await("backup message in topic 5 arrived", 40000, () -> find(FORUM, "Из ящика в лабах") != null, () -> dump(FORUM));
+        TLRPC.Message relayMsg = find(FORUM, "Из ящика в лабах");
+        if (relayMsg != null) {
+            replyFromShade(FORUM, 5, relayMsg.id, "Ответ на ящик из шторки");
+            SpiderRelayCodec.Item shadeRelayReply = peer.await(FORUM, SpiderRelayCodec.TYPE_MESSAGE, "reply from shade to negative-id message reaches mailbox");
+            Spidergram.Body rb = shadeRelayReply == null ? null : peer.open(FORUM, shadeRelayReply);
+            check("reply to negative-id message stays in topic 5", shadeRelayReply != null && shadeRelayReply.topicId == 5 && rb != null && "Ответ на ящик из шторки".equals(rb.text),
+                    shadeRelayReply == null ? "null" : "topic " + shadeRelayReply.topicId);
+        }
+
+        // 4. Open lock in topic 7 («Болталка»): incoming encrypted message shows plaintext in notification.
+        ui(() -> NotificationsController.getInstance(0).removeNotificationsForDialog(FORUM));
+        sleep(1000);
+        SpiderKeys.setTopicPlain(FORUM, 7, true);
+        peer.topic = 7;
+        peer.say(FORUM, "Открытый замок покажет этот текст");
+        SpiderRelay.wake();
+        await("open lock shows plaintext in notification", 40000,
+                () -> notifications().contains("Болталка") && notifications().contains("Открытый замок покажет этот текст"), SpiderE2E::notifications);
+        SpiderKeys.setTopicPlain(FORUM, 7, false);
+
+        // 5. Key-exchange control message (ANNOUNCE) must stay completely silent.
+        ui(() -> NotificationsController.getInstance(0).removeNotificationsForDialog(GROUP));
+        sleep(1000);
+        String announce = SpiderControl.announce(peer.id, Spidergram.wireChatId(GROUP), now());
+        TLRPC.Message ctrl = fromTelegram(GROUP, PEER, 820, announce, now() + 3);
+        deliverChannelMessage(GROUP, ctrl);
+        sleep(3000);
+        check("key-exchange control message stays silent", !notifications().contains("Паучий чат") && !notifications().contains("Spidergram"), notifications());
+
+        // 6. Muted chat stays silent for ordinary encrypted messages.
+        ui(() -> {
+            NotificationsController.getInstance(0).removeNotificationsForDialog(PEER);
+            NotificationsController.getInstance(0).setDialogNotificationsSettings(PEER, 0, NotificationsController.SETTING_MUTE_FOREVER);
+        });
+        sleep(1000);
+        peer.topic = 0;
+        peer.say(PEER, "Тихо в заглушённом чате");
+        SpiderRelay.wake();
+        await("muted message arrived", 40000, () -> SpiderRelay.unreadCount(PEER, 0) == 1, () -> SpiderRelay.unreadCount(PEER, 0));
+        sleep(2500);
+        check("muted encrypted chat does not ring", !notifications().contains("Тимофей"), notifications());
+        ui(() -> NotificationsController.getInstance(0).setDialogNotificationsSettings(PEER, 0, NotificationsController.SETTING_MUTE_UNMUTE));
+        open(PEER);
+        await("muted chat read", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, () -> SpiderRelay.unreadCount(PEER, 0));
+        back();
+
+        // Restore clean unread state: GROUP=0, FORUM has 1 unread in topic 7 (matching what afterRestart expects).
+        ui(() -> {
+            MessagesController.getInstance(0).markDialogAsRead(GROUP, 820, 820, now() + 5, false, 0, 0, true, 0);
+            MessagesController.getInstance(0).markDialogAsRead(FORUM, 811, 811, now() + 5, false, 0, 0, true, 0);
+        });
+        sleep(1500);
+        peer.topic = 7;
+        peer.say(FORUM, "Оставим непрочитанным в теме 7");
+        SpiderRelay.wake();
+        await("one unread left in topic 7", 40000, () -> SpiderRelay.unreadCount(FORUM, 7) >= 1, () -> SpiderRelay.unreadCount(FORUM, 7));
+        peer.topic = 0;
+    }
+
+    // ---- unlimited local pinned dialogs ---------------------------------------------------------------------------
+
+    private static final long PIN_BASE = 777101L;
+    private static final int PIN_EXTRA = 6;
+    private static final String PREF_EXPECTED_PINS = "expected_pins";
+
+    private static ArrayList<Long> pinnedOrder(int folderId) {
+        ArrayList<Long> out = new ArrayList<>();
+        ui(() -> {
+            for (TLRPC.Dialog d : MessagesController.getInstance(0).getDialogs(folderId)) {
+                if (d instanceof TLRPC.TL_dialogFolder) {
+                    continue;
+                }
+                if (d.pinned) {
+                    out.add(d.id);
+                } else {
+                    break;
+                }
+            }
+        });
+        return out;
+    }
+
+    private static boolean pinViaUi(long dialogId) {
+        boolean[] clicked = new boolean[1];
+        ui(() -> {
+            View decor = LaunchActivity.instance.getWindow().getDecorView();
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(decor, RecyclerListView.class, lists);
+            for (RecyclerListView list : lists) {
+                for (int i = 0; i < list.getChildCount(); i++) {
+                    View child = list.getChildAt(i);
+                    if (child instanceof org.telegram.ui.Cells.DialogCell && ((org.telegram.ui.Cells.DialogCell) child).getDialogId() == dialogId) {
+                        int pos = list.getChildAdapterPosition(child);
+                        if (pos >= 0) {
+                            list.longClickItem(child, pos);
+                            clicked[0] = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        if (!clicked[0]) {
+            return false;
+        }
+        sleep(800);
+        String pinDesc = LocaleController.getString(R.string.PinToTop);
+        boolean[] pressed = new boolean[1];
+        ui(() -> {
+            View decor = LaunchActivity.instance.getWindow().getDecorView();
+            ArrayList<View> views = new ArrayList<>();
+            collect(decor, View.class, views);
+            for (View v : views) {
+                if (v.getVisibility() == View.VISIBLE && pinDesc.equals(v.getContentDescription())) {
+                    v.performClick();
+                    pressed[0] = true;
+                    return;
+                }
+            }
+        });
+        sleep(1000);
+        boolean[] nowPinned = new boolean[1];
+        ui(() -> {
+            TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(dialogId);
+            nowPinned[0] = d != null && d.pinned;
+            if (!nowPinned[0]) {
+                BaseFragment f = LaunchActivity.getLastFragment();
+                if (f != null) {
+                    f.dismissCurrentDialog();
+                }
+                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
+                    root.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                }
+            }
+        });
+        if (!nowPinned[0]) {
+            sleep(800);
+        }
+        return pressed[0] && nowPinned[0];
+    }
+
+    private static void pins() throws Exception {
+        // Add 6 extra dialogs with recent dates so they are right below the 5 pinned ones on screen.
+        TLRPC.TL_messages_dialogs extra = new TLRPC.TL_messages_dialogs();
+        for (int i = 0; i < PIN_EXTRA; i++) {
+            long uid = PIN_BASE + i;
+            extra.users.add(user(uid, "Закреп", String.valueOf(i + 1), "pin_user_" + (i + 1)));
+            dialog(extra, uid, 300 + i, "Чат для закрепа " + (i + 1), 10 + i * 5);
+        }
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.putUsersAndChats(extra.users, extra.chats, true, true);
+        ui(() -> {
+            MessagesController mc = MessagesController.getInstance(0);
+            mc.putUsers(extra.users, false);
+            mc.processLoadedDialogs(extra, null, null, 0, 0, extra.dialogs.size(), 2, false, false, false);
+        });
+        await("extra dialogs loaded", 15000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 10,
+                () -> MessagesController.getInstance(0).getDialogs(0).size());
+
+        // Pin 5 chats (server limit).
+        long[] targets = {PEER, GROUP, PLAIN, FORUM, PIN_BASE, PIN_BASE + 1, PIN_BASE + 2, PIN_BASE + 3};
+        for (int i = 0; i < 5; i++) {
+            final long did = targets[i];
+            ui(() -> MessagesController.getInstance(0).pinDialog(did, true, null, -1));
+        }
+        int before = reorderCalls;
+        ui(() -> MessagesController.getInstance(0).reorderPinnedDialogs(0, null, 0));
+        await("first 5 pins sent to server", 10000, () -> reorderCalls > before, () -> reorderCalls);
+        check("5 pins accepted by server", lastReorderCount == 5 && lastPinError == null, lastReorderCount + " err=" + lastPinError);
+        sleep(1000);
+
+        // Pin 6th, 7th, 8th via real DialogsActivity UI (verifies limit sheet is bypassed).
+        for (int i = 5; i < 8; i++) {
+            final long did = targets[i];
+            int cBefore = reorderCalls;
+            boolean ok = pinViaUi(did);
+            check("UI pinned chat #" + (i + 1) + " beyond limit", ok, did);
+            if (!ok) {
+                ui(() -> {
+                    MessagesController.getInstance(0).pinDialog(did, true, null, -1);
+                    MessagesController.getInstance(0).reorderPinnedDialogs(0, null, 0);
+                });
+            }
+            await("reorder sent after pin #" + (i + 1), 10000, () -> reorderCalls > cBefore, () -> reorderCalls);
+        }
+        ArrayList<Long> order8 = pinnedOrder(0);
+        check("8 chats are pinned at top", order8.size() == 8, order8);
+        check("server received only top 5 without PINNED_DIALOGS_TOO_MUCH", lastReorderCount == 5 && lastPinError == null && order8.size() >= 5 && lastReorderOrder.equals(order8.subList(0, 5)),
+                "count=" + lastReorderCount + " err=" + lastPinError + " sent=" + lastReorderOrder + " all=" + order8);
+
+        // Move the 8th pinned chat to the very top and reorder.
+        if (order8.size() == 8) {
+            long lastPin = order8.get(7);
+            int cBefore = reorderCalls;
+            ui(() -> {
+                MessagesController mc = MessagesController.getInstance(0);
+                TLRPC.Dialog firstD = mc.dialogs_dict.get(order8.get(0));
+                TLRPC.Dialog lastD = mc.dialogs_dict.get(lastPin);
+                if (firstD != null && lastD != null) {
+                    lastD.pinnedNum = firstD.pinnedNum + 1;
+                    mc.sortDialogs(null);
+                    mc.reorderPinnedDialogs(0, null, 0);
+                }
+            });
+            await("reorder after moving 8th to top", 10000, () -> reorderCalls > cBefore, () -> reorderCalls);
+            ArrayList<Long> moved = pinnedOrder(0);
+            check("8th moved to #1 and new top 5 went to server", moved.size() == 8 && moved.get(0) == lastPin && lastReorderCount == 5 && lastReorderOrder.equals(moved.subList(0, 5)),
+                    "moved=" + moved + " sent=" + lastReorderOrder);
+
+            // Simulate server sync: loadPinnedDialogs returns only server's top 5. Local 6..8 must survive!
+            ui(() -> {
+                UserConfig.getInstance(0).setPinnedDialogsLoaded(0, false);
+                MessagesController.getInstance(0).loadPinnedDialogs(0, 0, null);
+            });
+            await("loadPinnedDialogs finished", 15000, () -> UserConfig.getInstance(0).isPinnedDialogsLoaded(0), null);
+            sleep(1000);
+            ArrayList<Long> afterLoad = pinnedOrder(0);
+            check("local pins survive loadPinnedDialogs from server", afterLoad.equals(moved), "before=" + moved + " after=" + afterLoad);
+
+            // Simulate server getDialogs returning pinned=false for a local pin (#6).
+            long local6 = moved.get(5);
+            TLRPC.TL_messages_dialogs serverPage = new TLRPC.TL_messages_dialogs();
+            TLRPC.TL_dialog unpinnedFromServer = new TLRPC.TL_dialog();
+            unpinnedFromServer.id = local6;
+            unpinnedFromServer.peer = MessagesController.getInstance(0).getPeer(local6);
+            unpinnedFromServer.pinned = false;
+            unpinnedFromServer.pinnedNum = 0;
+            unpinnedFromServer.top_message = 300;
+            unpinnedFromServer.last_message_date = now() - 500;
+            unpinnedFromServer.notify_settings = new TLRPC.TL_peerNotifySettings();
+            serverPage.dialogs.add(unpinnedFromServer);
+            ui(() -> MessagesController.getInstance(0).processLoadedDialogs(serverPage, null, null, 0, 0, 1, 0, false, false, false));
+            sleep(1500);
+            ArrayList<Long> afterSync = pinnedOrder(0);
+            String dbPinned = rows("SELECT pinned FROM dialogs WHERE did = " + local6, 1);
+            check("local pin survives processLoadedDialogs with pinned=false", afterSync.contains(local6) && !dbPinned.equals(" [0]") && !dbPinned.isEmpty(),
+                    "afterSync=" + afterSync + " db=" + dbPinned);
+
+            // Unpin #1 (server pin) -> old #6 gets promoted into server top 5; then unpin a local pin (#7).
+            long topToUnpin = moved.get(0);
+            long localToUnpin = moved.get(6);
+            int c1 = reorderCalls;
+            ui(() -> {
+                MessagesController.getInstance(0).pinDialog(topToUnpin, false, null, -1);
+                MessagesController.getInstance(0).reorderPinnedDialogs(0, null, 0);
+            });
+            await("reorder after unpinning #1", 10000, () -> reorderCalls > c1, () -> reorderCalls);
+            ArrayList<Long> after7 = pinnedOrder(0);
+            check("unpinning #1 leaves 7 and promotes #6 to server", after7.size() == 7 && lastReorderCount == 5 && lastReorderOrder.contains(local6),
+                    "after7=" + after7 + " sent=" + lastReorderOrder);
+
+            int c2 = reorderCalls;
+            ui(() -> {
+                MessagesController.getInstance(0).pinDialog(localToUnpin, false, null, -1);
+                MessagesController.getInstance(0).reorderPinnedDialogs(0, null, 0);
+            });
+            await("reorder after unpinning local pin", 10000, () -> reorderCalls > c2, () -> reorderCalls);
+            ArrayList<Long> after6 = pinnedOrder(0);
+            check("unpinning local pin leaves 6", after6.size() == 6 && !after6.contains(localToUnpin), after6);
+
+            // Save expected order to check after restart.
+            JSONArray expected = new JSONArray();
+            for (Long id : after6) {
+                expected.put(id);
+            }
+            prefs().edit().putString(PREF_EXPECTED_PINS, expected.toString()).commit();
+        }
+        shot("30-pins");
+    }
+
+    private static void pinsAfterRestart() throws Exception {
+        String raw = prefs().getString(PREF_EXPECTED_PINS, null);
+        ArrayList<Long> expected = new ArrayList<>();
+        if (raw != null) {
+            JSONArray a = new JSONArray(raw);
+            for (int i = 0; i < a.length(); i++) {
+                expected.add(a.getLong(i));
+            }
+        }
+        ArrayList<Long> actual = pinnedOrder(0);
+        check("all 6 pinned chats and their order survive restart", expected.size() == 6 && actual.equals(expected),
+                "expected=" + expected + " actual=" + actual);
+    }
+
     private static void afterRestart(Peer peer) throws Exception {
         counts("after the restart");
         check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
@@ -2250,6 +2797,7 @@ public final class SpiderE2E {
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
+        pinsAfterRestart();
         musicAfterRestart();
         log("END");
     }
