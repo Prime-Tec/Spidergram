@@ -2547,6 +2547,7 @@ public final class SpiderE2E {
         // 6. Muted chat stays silent for ordinary encrypted messages.
         ui(() -> {
             NotificationsController.getInstance(0).removeNotificationsForDialog(PEER);
+            NotificationsController.getInstance(0).removeNotificationsForDialog(FORUM);
             NotificationsController.getInstance(0).setDialogNotificationsSettings(PEER, 0, NotificationsController.SETTING_MUTE_FOREVER);
         });
         sleep(1000);
@@ -2654,11 +2655,15 @@ public final class SpiderE2E {
         });
         sleep(600);
         String pinDesc = LocaleController.getString(R.string.PinToTop);
+        String moreDesc = LocaleController.getString(R.string.AccDescrMoreOptions);
+        String pinSubText = LocaleController.getString(R.string.DialogPin);
         boolean[] pressed = new boolean[1];
+        boolean[] openedMore = new boolean[1];
         ui(() -> {
-            View decor = LaunchActivity.instance.getWindow().getDecorView();
+            BaseFragment f = LaunchActivity.getLastFragment();
+            View mode = f != null && f.getActionBar() != null ? f.getActionBar().createActionMode() : LaunchActivity.instance.getWindow().getDecorView();
             ArrayList<View> views = new ArrayList<>();
-            collect(decor, View.class, views);
+            collect(mode, View.class, views);
             for (View v : views) {
                 if (v.getVisibility() == View.VISIBLE && pinDesc.equals(v.getContentDescription())) {
                     v.performClick();
@@ -2666,7 +2671,31 @@ public final class SpiderE2E {
                     return;
                 }
             }
+            for (View v : views) {
+                if (v.getVisibility() == View.VISIBLE && moreDesc.equals(v.getContentDescription())) {
+                    v.performClick();
+                    openedMore[0] = true;
+                    return;
+                }
+            }
         });
+        if (!pressed[0] && openedMore[0]) {
+            sleep(500);
+            ui(() -> {
+                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                    ArrayList<org.telegram.ui.ActionBar.ActionBarMenuSubItem> items = new ArrayList<>();
+                    collect(root, org.telegram.ui.ActionBar.ActionBarMenuSubItem.class, items);
+                    for (org.telegram.ui.ActionBar.ActionBarMenuSubItem item : items) {
+                        CharSequence txt = item.getTextView() == null ? null : item.getTextView().getText();
+                        if (item.getVisibility() == View.VISIBLE && txt != null && pinSubText.equals(txt.toString())) {
+                            item.performClick();
+                            pressed[0] = true;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
         sleep(1000);
         boolean[] nowPinned = new boolean[1];
         ui(() -> {
@@ -2677,7 +2706,7 @@ public final class SpiderE2E {
                 if (f != null) {
                     f.dismissCurrentDialog();
                     if (f.getActionBar() != null && f.getActionBar().isActionModeShowed()) {
-                        f.onBackPressed(true);
+                        f.getActionBar().getBackButton().performClick();
                     }
                 }
             }
