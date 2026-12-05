@@ -422,6 +422,9 @@ public final class SpiderRelay {
             tickInternal();
         } catch (Throwable e) {
             FileLog.e(e);
+            if (ApplicationLoader.mainInterfacePaused) {
+                SpiderPush.releaseWakeLock();
+            }
             schedule(SWEEP_DOWN_MS);
         }
     }
@@ -437,10 +440,14 @@ public final class SpiderRelay {
         boolean background = ApplicationLoader.mainInterfacePaused;
         if (background && System.currentTimeMillis() > wakeUntil) {
             flushSeen();
+            SpiderPush.releaseWakeLock();
             return; // onAppResumed or the next push starts again
         }
         List<Long> dialogs = SpiderKeys.dialogsWithKeys();
         if (dialogs.isEmpty()) {
+            if (background) {
+                SpiderPush.releaseWakeLock();
+            }
             return;
         }
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
@@ -488,6 +495,10 @@ public final class SpiderRelay {
         }
         if (!deferred.isEmpty()) {
             next = Math.min(next, 2_000);
+        }
+        if (background && answered && !more && deferred.isEmpty()) {
+            wakeUntil = 0;
+            SpiderPush.releaseWakeLock();
         }
         schedule(more ? 200 : next);
         if (answered && sweep) {

@@ -4854,6 +4854,16 @@ public class MessagesStorage extends BaseController {
                         dialog.pinnedNum = (totalPinnedCount - a) + maxPinnedNum;
                     }
                 }
+                if (org.telegram.messenger.spidergram.SpiderPins.hasAny(currentAccount)) {
+                    for (int a = 0; a < dialogsCount; a++) {
+                        TLRPC.Dialog dialog = dialogsRes.dialogs.get(a);
+                        if (!dialog.pinned && org.telegram.messenger.spidergram.SpiderPins.isLocal(currentAccount, dialog.folder_id, dialog.id)) {
+                            int oldNum = oldPinnedDialogNums.get(dialog.id, 0);
+                            dialog.pinned = true;
+                            dialog.pinnedNum = oldNum > 0 ? oldNum : org.telegram.messenger.spidergram.SpiderPins.fallbackPinnedNum(currentAccount, dialog.folder_id, dialog.id);
+                        }
+                    }
+                }
 
                 putDialogsInternal(dialogsRes, 0);
                 saveDiffParamsInternal(seq, newPts, date, qts);
@@ -17983,6 +17993,17 @@ public class MessagesStorage extends BaseController {
                             continue;
                         }
                     }
+                    if (!dialog.pinned && check != 1 && org.telegram.messenger.spidergram.SpiderPins.isLocal(currentAccount, dialog.folder_id, dialog.id)) {
+                        int keep = 0;
+                        cursor = database.queryFinalized("SELECT pinned FROM dialogs WHERE did = " + dialog.id);
+                        if (cursor.next()) {
+                            keep = cursor.intValue(0);
+                        }
+                        cursor.dispose();
+                        cursor = null;
+                        dialog.pinned = true;
+                        dialog.pinnedNum = keep > 0 ? keep : org.telegram.messenger.spidergram.SpiderPins.fallbackPinnedNum(currentAccount, dialog.folder_id, dialog.id);
+                    }
                     int messageDate = 0;
 
                     TLRPC.Message message = new_dialogMessage.get(dialog.id);
@@ -18374,7 +18395,7 @@ public class MessagesStorage extends BaseController {
                 while (cursor.next()) {
                     long did = cursor.longValue(0);
                     int fid = cursor.intValue(1);
-                    if (fid == folderId && !DialogObject.isEncryptedDialog(did) && !DialogObject.isFolderDialogId(did)) {
+                    if (fid == folderId && !DialogObject.isEncryptedDialog(did) && !DialogObject.isFolderDialogId(did) && !org.telegram.messenger.spidergram.SpiderPins.isLocal(currentAccount, fid, did)) {
                         unpinnedDialogs.add(cursor.longValue(0));
                     }
                 }
