@@ -2660,8 +2660,19 @@ public final class SpiderE2E {
         boolean[] pressed = new boolean[1];
         boolean[] openedMore = new boolean[1];
         ui(() -> {
-            BaseFragment f = LaunchActivity.getLastFragment();
-            View mode = f != null && f.getActionBar() != null ? f.getActionBar().createActionMode() : LaunchActivity.instance.getWindow().getDecorView();
+            ArrayList<org.telegram.ui.ActionBar.ActionBar> bars = new ArrayList<>();
+            collect(LaunchActivity.instance.getWindow().getDecorView(), org.telegram.ui.ActionBar.ActionBar.class, bars);
+            org.telegram.ui.ActionBar.ActionBar activeBar = null;
+            for (org.telegram.ui.ActionBar.ActionBar b : bars) {
+                if (b.isActionModeShowed()) {
+                    activeBar = b;
+                    break;
+                }
+            }
+            if (activeBar == null) {
+                return;
+            }
+            View mode = activeBar.createActionMode();
             ArrayList<View> views = new ArrayList<>();
             collect(mode, View.class, views);
             for (View v : views) {
@@ -2705,8 +2716,12 @@ public final class SpiderE2E {
                 BaseFragment f = LaunchActivity.getLastFragment();
                 if (f != null) {
                     f.dismissCurrentDialog();
-                    if (f.getActionBar() != null && f.getActionBar().isActionModeShowed()) {
-                        f.getActionBar().getBackButton().performClick();
+                }
+                ArrayList<org.telegram.ui.ActionBar.ActionBar> bars = new ArrayList<>();
+                collect(LaunchActivity.instance.getWindow().getDecorView(), org.telegram.ui.ActionBar.ActionBar.class, bars);
+                for (org.telegram.ui.ActionBar.ActionBar b : bars) {
+                    if (b.isActionModeShowed() && b.getBackButton() != null) {
+                        b.getBackButton().performClick();
                     }
                 }
             }
