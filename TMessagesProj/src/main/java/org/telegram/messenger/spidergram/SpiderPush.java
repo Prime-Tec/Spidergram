@@ -192,7 +192,7 @@ public final class SpiderPush {
                             ConnectionsManager.getInstance(a).resumeNetworkMaybe();
                         }
                     }
-                    hasRelay[0] = SpiderKeys.hasAny();
+                    hasRelay[0] = SpiderKeys.hasAny() && ApplicationLoader.mainInterfacePaused;
                     SpiderRelay.onPush(); // the push may be about a message in the backup channel
                 } finally {
                     init.countDown();

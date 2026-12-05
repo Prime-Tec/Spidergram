@@ -384,6 +384,7 @@ public final class SpiderRelay {
                 }
             }
             lastStart = System.currentTimeMillis();
+            SpiderPush.releaseWakeLock();
             sweepNow = true;
             wake();
             if (SpiderKeys.hasAny()) {
