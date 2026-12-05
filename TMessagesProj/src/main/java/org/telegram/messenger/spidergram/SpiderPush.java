@@ -7,16 +7,22 @@ package org.telegram.messenger.spidergram;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.PowerManager;
 import android.util.Base64;
 import android.util.Log;
 
 import org.json.JSONObject;
+import org.telegram.SQLite.SQLiteCursor;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
+import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessagesStorage;
 import org.telegram.messenger.NotificationsController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
 
 import java.math.BigInteger;
@@ -27,6 +33,8 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Push notifications without Telegram's own Firebase project.
@@ -39,8 +47,9 @@ import java.util.Map;
  * "wake up", and the app then fetches the new messages over its normal MTProto connection, decrypts
  * them and shows the notification as usual.
  *
- * Messages that arrived encrypted ring only if they are about this person (a tag, an answer), and
- * their text never gets into a notification, see {@link #notifyMode}.
+ * Encrypted messages ring like ordinary ones (chat mute works as usual; key-exchange messages stay
+ * silent). While the chat's (or forum topic's) lock is closed, notifications hide the message text
+ * and attachments; when the lock is open, decrypted messages show as usual.
  */
 public final class SpiderPush {
 
@@ -133,61 +142,74 @@ public final class SpiderPush {
         return data != null && data.containsKey(WAKE_KEY);
     }
 
+    private static final long WAKE_LOCK_MS = 16_000;
+    private static PowerManager.WakeLock wakeLock;
+
+    private static synchronized void acquireWakeLock() {
+        try {
+            if (wakeLock == null && ApplicationLoader.applicationContext != null) {
+                PowerManager pm = (PowerManager) ApplicationLoader.applicationContext.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "spidergram:push_wake");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null) {
+                wakeLock.acquire(WAKE_LOCK_MS);
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "wakelock acquire", e);
+        }
+    }
+
+    static synchronized void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                wakeLock.release();
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "wakelock release", e);
+        }
+    }
+
     /**
      * What the official app does with a push it cannot read: keep the process alive (KeepAliveJob,
      * up to a minute or until updates arrive) and reconnect every account, which fetches what was missed.
      */
     public static void onWake() {
         Log.i(TAG, "wake");
-        AndroidUtilities.runOnUIThread(() -> {
-            ApplicationLoader.postInitApplication();
-            for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                if (UserConfig.getInstance(a).isClientActivated()) {
-                    ConnectionsManager.onInternalPushReceived(a);
-                    ConnectionsManager.getInstance(a).resumeNetworkMaybe();
+        acquireWakeLock();
+        boolean handoff = false;
+        try {
+            final CountDownLatch init = new CountDownLatch(1);
+            final boolean[] hasRelay = new boolean[1];
+            AndroidUtilities.runOnUIThread(() -> {
+                try {
+                    ApplicationLoader.postInitApplication();
+                    for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                        if (UserConfig.getInstance(a).isClientActivated()) {
+                            ConnectionsManager.onInternalPushReceived(a);
+                            ConnectionsManager.getInstance(a).resumeNetworkMaybe();
+                        }
+                    }
+                    hasRelay[0] = SpiderKeys.hasAny() && ApplicationLoader.mainInterfacePaused;
+                    SpiderRelay.onPush(); // the push may be about a message in the backup channel
+                } finally {
+                    init.countDown();
                 }
+            });
+            init.await(5, TimeUnit.SECONDS);
+            handoff = hasRelay[0];
+        } catch (Throwable e) {
+            Log.w(TAG, "wake", e);
+        } finally {
+            if (!handoff) {
+                releaseWakeLock();
             }
-            SpiderRelay.onPush(); // the push may be about a message in the backup channel
-        });
+        }
     }
 
     // ---- encrypted messages in notifications -----------------------------------------------------
-
-    /** No encrypted message rings. */
-    public static final int NOTIFY_NEVER = 0;
-    /** Those that tag this person or answer them ring. */
-    public static final int NOTIFY_ABOUT_ME = 1;
-    /** All of them ring. */
-    public static final int NOTIFY_ALL = 2;
-    private static final String PREF_NOTIFY = "encrypted";
-    private static volatile int notifyMode = -1;
-
-    /** Which encrypted messages ring. Whatever is chosen, a notification never shows what they say. */
-    public static int notifyMode() {
-        int mode = notifyMode;
-        if (mode < 0) {
-            if (ApplicationLoader.applicationContext == null) {
-                return NOTIFY_ABOUT_ME;
-            }
-            mode = ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(PREF_NOTIFY, NOTIFY_ABOUT_ME);
-            notifyMode = mode;
-        }
-        return mode;
-    }
-
-    public static void setNotifyMode(int mode) {
-        notifyMode = mode;
-        ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(PREF_NOTIFY, mode).apply();
-    }
-
-    public static String notifyTitle() {
-        return SpiderStrings.NOTIFY_TITLE;
-    }
-
-    /** The names of the modes, in their order. */
-    public static CharSequence[] notifyModes() {
-        return new CharSequence[]{SpiderStrings.NOTIFY_NEVER, SpiderStrings.NOTIFY_ABOUT_ME, SpiderStrings.NOTIFY_ALL};
-    }
 
     /** Messages seen encrypted on the wire in this run (control messages included), newest last. */
     private static final Map<String, Boolean> seenEncrypted = new LinkedHashMap<String, Boolean>(256, 0.75f, false) {
@@ -214,39 +236,86 @@ public final class SpiderPush {
                 return true;
             }
         }
-        return SpiderMarks.isEncrypted(dialogId, id) || isUnreadable(messageObject);
+        return SpiderMarks.isEncrypted(dialogId, id) || SpiderCodec.looksEncrypted(messageObject.messageOwner.message) || isControlLine(messageObject.messageOwner.message);
     }
 
-    /** The key exchange, or a ciphertext this phone has no key for. */
-    private static boolean isUnreadable(MessageObject messageObject) {
+    /** Key-exchange messages (ANNOUNCE/KEYS/VOUCH/REJECT) and expired-key notices: never ring. */
+    private static boolean isControl(MessageObject messageObject) {
         String text = messageObject.messageOwner.message;
-        return SpiderCodec.looksEncrypted(text) || isControlLine(text);
+        return SpiderCodec.kind(text) == SpiderCodec.CONTROL || isControlLine(text);
     }
 
-    /** True for an encrypted message that must not ring. */
+    /** True for an encrypted message that must not ring (key exchange or a Telegram duplicate of a mailbox copy). */
     public static boolean isSilent(MessageObject messageObject) {
         if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
             return false;
         }
-        int mode = notifyMode();
-        return mode == NOTIFY_NEVER || SpiderRelay.cameBefore(messageObject.getDialogId(), messageObject.getId()) || isUnreadable(messageObject) || mode == NOTIFY_ABOUT_ME && !messageObject.messageOwner.mentioned;
+        return isControl(messageObject) || SpiderRelay.cameBefore(messageObject.getDialogId(), messageObject.getId());
     }
 
-    /** An encrypted message of the chat on the screen: no notification, but the usual little sound. */
-    public static boolean soundsInChat(MessageObject messageObject) {
-        return messageObject != null && messageObject.messageOwner != null && !isUnreadable(messageObject);
-    }
-
-    /** What a notification says instead of an encrypted message; null for other messages. */
+    /**
+     * What a notification says instead of an encrypted message when the lock is closed (or the message
+     * could not be decrypted); null when the notification should show the message as usual.
+     */
     public static String textOf(MessageObject messageObject) {
         if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
             return null;
         }
+        long dialogId = messageObject.getDialogId();
+        int account = messageObject.currentAccount;
+        boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message);
+        if (!unreadable) {
+            boolean forum = MessagesController.getInstance(account).isForum(messageObject);
+            long topicId = MessageObject.getTopicId(account, messageObject.messageOwner, forum);
+            long source = SpiderForward.sourceOf(dialogId, messageObject.getId());
+            boolean locked = source != dialogId ? Spidergram.isEncrypted(source) : Spidergram.isEncrypted(account, dialogId, topicId);
+            if (!locked) {
+                return null;
+            }
+        }
         if (!messageObject.messageOwner.mentioned) {
             return SpiderStrings.NOTIFY_TEXT;
         }
-        long me = UserConfig.getInstance(messageObject.currentAccount).getClientUserId();
+        long me = UserConfig.getInstance(account).getClientUserId();
         return SpiderMentions.names(messageObject.messageOwner, me) ? SpiderStrings.NOTIFY_TEXT_TAG : SpiderStrings.NOTIFY_TEXT_REPLY;
+    }
+
+    /**
+     * NotificationsController (notificationsQueue): loads a forum topic title from SQLite on a cold
+     * start from a push, before TopicsController has loaded the chat's topics into memory.
+     */
+    public static TLRPC.TL_forumTopic loadTopicSync(int account, long chatId, long topicId) {
+        if (chatId <= 0 || topicId <= 0) {
+            return null;
+        }
+        final TLRPC.TL_forumTopic[] out = new TLRPC.TL_forumTopic[1];
+        final CountDownLatch done = new CountDownLatch(1);
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        storage.getStorageQueue().postRunnable(() -> {
+            SQLiteCursor cursor = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized("SELECT data FROM topics WHERE did = " + (-chatId) + " AND topic_id = " + topicId + " LIMIT 1");
+                if (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data != null) {
+                        out[0] = TLRPC.TL_forumTopic.TLdeserialize(data, data.readInt32(false), false);
+                        data.reuse();
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                done.countDown();
+            }
+        });
+        try {
+            done.await(3, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+        return out[0];
     }
 
     /** SpiderRelay: these messages of the backup channel have been read, their notifications go. */

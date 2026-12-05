@@ -21,8 +21,13 @@ public class AutoMessageHeardReceiver extends BroadcastReceiver {
         ApplicationLoader.postInitApplication();
         long dialogId = intent.getLongExtra("dialog_id", 0);
         int maxId = intent.getIntExtra("max_id", 0);
+        long topicId = intent.getLongExtra("topic_id", 0);
         int currentAccount = intent.getIntExtra("currentAccount", 0);
         if (dialogId == 0 || maxId == 0 || !UserConfig.isValidAccount(currentAccount)) {
+            return;
+        }
+        if (maxId < 0) {
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialogId, topicId);
             return;
         }
         AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);

@@ -2496,6 +2496,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         }
 
                         ArrayList<MessageObject> newMsgs = new_dialogMessage.get(newDialog.id);
+                        org.telegram.messenger.spidergram.SpiderPins.preserve(currentAccount, currentDialog, newDialog);
                         if (currentDialog == null) {
                             dialogs_dict.put(key, newDialog);
                             dialogMessage.put(key, newMsgs);
@@ -10412,6 +10413,7 @@ public class MessagesController extends BaseController implements NotificationCe
             }
             if (onlyHistory == 0) {
                 getMediaDataController().cleanDraft(did, 0, false);
+                org.telegram.messenger.spidergram.SpiderPins.remove(currentAccount, did);
             }
             if (dialog != null) {
                 if (first == 2) {
@@ -12722,6 +12724,9 @@ public class MessagesController extends BaseController implements NotificationCe
                     continue;
                 }
                 added = true;
+                if (dialog.folder_id != folderId) {
+                    org.telegram.messenger.spidergram.SpiderPins.remove(currentAccount, dialog.folder_id, dialogId);
+                }
                 dialog.folder_id = folderId;
                 if (pinnedNum > 0) {
                     dialog.pinned = true;
@@ -13947,6 +13952,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         archivedDialogsCount++;
                     }
                     ArrayList<MessageObject> newMsgs = new_dialogMessage.get(value.id);
+                    if (loadType != DIALOGS_LOAD_TYPE_CACHE) {
+                        org.telegram.messenger.spidergram.SpiderPins.preserve(currentAccount, currentDialog, value);
+                    }
                     if (currentDialog == null) {
                         added = true;
                         dialogs_dict.put(key, value);
@@ -14483,6 +14491,9 @@ public class MessagesController extends BaseController implements NotificationCe
                     TLRPC.Dialog value = new_dialogs_dict.valueAt(a);
                     TLRPC.Dialog currentDialog = dialogs_dict.get(key);
                     ArrayList<MessageObject> newMsgs = new_dialogMessage.get(value.id);
+                    if (!fromCache) {
+                        org.telegram.messenger.spidergram.SpiderPins.preserve(currentAccount, currentDialog, value);
+                    }
                     if (currentDialog == null) {
                         if (BuildVars.LOGS_ENABLED) {
                             FileLog.d("processDialogsUpdate dialog null");
@@ -16484,6 +16495,7 @@ public class MessagesController extends BaseController implements NotificationCe
             getConnectionsManager().cleanup(type == 2);
         }
         org.telegram.messenger.spidergram.SpiderMusic.forget(getUserConfig().getClientUserId());
+        org.telegram.messenger.spidergram.SpiderPins.forget(currentAccount, getUserConfig().getClientUserId());
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 
@@ -16574,6 +16586,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 getUserConfig().registeredForPush = true;
                 SharedConfig.pushString = regid;
                 SharedConfig.pushType = pushType;
+                SharedConfig.saveConfig();
                 getUserConfig().saveConfig(false);
             }
             AndroidUtilities.runOnUIThread(() -> registeringForPush = false);
@@ -17569,6 +17582,8 @@ public class MessagesController extends BaseController implements NotificationCe
             }
 
             int size = 0;
+            int serverLimit = org.telegram.messenger.spidergram.SpiderPins.serverLimit(currentAccount, folderId);
+            ArrayList<Long> localTail = new ArrayList<>();
             ArrayList<Long> dids = new ArrayList<>();
             ArrayList<Integer> pinned = new ArrayList<>();
             for (int a = 0, N = dialogs.size(); a < N; a++) {
@@ -17585,6 +17600,10 @@ public class MessagesController extends BaseController implements NotificationCe
                 dids.add(dialog.id);
                 pinned.add(dialog.pinnedNum);
                 if (!DialogObject.isEncryptedDialog(dialog.id)) {
+                    if (req.order.size() >= serverLimit) {
+                        localTail.add(dialog.id);
+                        continue;
+                    }
                     TLRPC.InputPeer inputPeer = getInputPeer(dialog.id);
                     TLRPC.Chat chat = getMessagesController().getChat(-dialog.id);
                     if (ChatObject.isCommunity(chat)) {
@@ -17600,6 +17619,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     }
                 }
             }
+            org.telegram.messenger.spidergram.SpiderPins.setLocal(currentAccount, folderId, localTail);
             getMessagesStorage().setDialogsPinned(dids, pinned);
 
             NativeByteBuffer data = null;
@@ -17623,6 +17643,9 @@ public class MessagesController extends BaseController implements NotificationCe
         getConnectionsManager().sendRequest(req, (response, error) -> {
             if (newTaskId != 0) {
                 getMessagesStorage().removePendingTask(newTaskId);
+            }
+            if (error != null && "PINNED_DIALOGS_TOO_MUCH".equals(error.text) && taskId == 0) {
+                org.telegram.messenger.spidergram.SpiderPins.onTooMuch(currentAccount, folderId, req.order);
             }
         });
     }
@@ -17660,7 +17683,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
         if (!DialogObject.isEncryptedDialog(dialogId)) {
-            if (taskId != -1) {
+            if (taskId != -1 && !org.telegram.messenger.spidergram.SpiderPins.handleDirectPin(currentAccount, folderId, dialogId, pin, dialogs)) {
                 TLRPC.TL_messages_toggleDialogPin req = new TLRPC.TL_messages_toggleDialogPin();
                 req.pinned = pin;
                 if (peer == null) {
@@ -17838,6 +17861,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         changed = true;
                         pinnedNum++;
                     }
+                    org.telegram.messenger.spidergram.SpiderPins.appendLocal(currentAccount, folderId, newPinnedDialogs, dialogs_dict);
 
                     ArrayList<Long> pinnedDialogs = new ArrayList<>();
                     if (!newPinnedDialogs.isEmpty()) {
@@ -18770,6 +18794,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     continue;
                 }
                 if (dialog.folder_id != folderPeer.folder_id) {
+                    org.telegram.messenger.spidergram.SpiderPins.remove(currentAccount, dialog.folder_id, dialogId);
                     dialog.pinned = false;
                     dialog.pinnedNum = 0;
                     dialog.folder_id = folderPeer.folder_id;
@@ -20422,7 +20447,9 @@ public class MessagesController extends BaseController implements NotificationCe
                         } else {
                             did = 0;
                         }
-                        if (!pinDialog(did, update.pinned, null, -1)) {
+                        if (!update.pinned && org.telegram.messenger.spidergram.SpiderPins.isLocal(currentAccount, update.folder_id, did)) {
+                            // Spidergram: pinned locally beyond the server cap; ignore server unpin.
+                        } else if (!pinDialog(did, update.pinned, null, -1)) {
                             getUserConfig().setPinnedDialogsLoaded(update.folder_id, false);
                             getUserConfig().saveConfig(false);
                             loadPinnedDialogs(update.folder_id, did, null);

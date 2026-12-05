@@ -88,6 +88,7 @@ public class WearReplyReceiver extends BroadcastReceiver {
             topicStartMessage.action = new TLRPC.TL_messageActionTopicCreate();
             topicStartMessage.action.title = "";
             replyToTopMsgId = new MessageObject(accountInstance.getCurrentAccount(), topicStartMessage, false, false);
+            replyToTopMsgId.isTopicMainMessage = true;
         }
 
         accountInstance.getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of(text.toString(), dialog_id, replyToMsgId, replyToTopMsgId, null, true, null, null, null, true, 0, 0, null, false));
@@ -99,8 +100,12 @@ public class WearReplyReceiver extends BroadcastReceiver {
         }
 
         //TODO handle topics
-        if (topicId == 0) {
+        if (max_id < 0) {
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialog_id, topicId);
+        } else if (topicId == 0) {
             accountInstance.getMessagesController().markDialogAsRead(dialog_id, max_id, max_id, 0, false, topicId, 0, true, 0);
+        } else {
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialog_id, topicId);
         }
     }
 }

@@ -545,6 +545,7 @@ public class NotificationsController extends BaseController implements Notificat
             if (messageObject.isReactionPush ||
                 messageObject.messageOwner.mentioned && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionPinMessage ||
                 DialogObject.isEncryptedDialog(dialog_id) ||
+                org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null ||
                 messageObject.messageOwner.peer_id.channel_id != 0 && !messageObject.isSupergroup() ||
                 dialog_id == UserObject.VERIFY ||
                 dialog_id == UserObject.OAUTH
@@ -563,7 +564,9 @@ public class NotificationsController extends BaseController implements Notificat
                 MessageObject messageObject = pushMessages.get(a);
                 long dialog_id = messageObject.getDialogId();
                 if (messageObject.messageOwner.mentioned && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionPinMessage ||
-                        DialogObject.isEncryptedDialog(dialog_id) || messageObject.messageOwner.peer_id.channel_id != 0 && !messageObject.isSupergroup()) {
+                        DialogObject.isEncryptedDialog(dialog_id) ||
+                        org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null ||
+                        messageObject.messageOwner.peer_id.channel_id != 0 && !messageObject.isSupergroup()) {
                     continue;
                 }
                 popupArray.add(0, messageObject);
@@ -1150,10 +1153,7 @@ public class NotificationsController extends BaseController implements Notificat
                     continue;
                 }
                 if (org.telegram.messenger.spidergram.SpiderPush.isSilent(messageObject)) {
-                    // Spidergram: encrypted messages ring only if the settings say so.
-                    if (!isFcm && messageObject.getDialogId() == openedDialogId && ApplicationLoader.isScreenOn && org.telegram.messenger.spidergram.SpiderPush.soundsInChat(messageObject)) {
-                        playInChatSound();
-                    }
+                    // Spidergram: key-exchange messages and Telegram duplicates of mailbox copies stay silent.
                     continue;
                 }
                 if (messageObject.isStoryPush) {
@@ -1588,7 +1588,7 @@ public class NotificationsController extends BaseController implements Notificat
                     NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pushMessagesUpdated);
                 });
             }
-            if (old_unread_count != total_unread_count) {
+            if (old_unread_count != total_unread_count || notifyCheck && !delayedPushMessages.isEmpty()) {
                 if (!notifyCheck) {
                     delayedPushMessages.clear();
                     showOrUpdateNotification(notifyCheck);
@@ -1910,11 +1910,19 @@ public class NotificationsController extends BaseController implements Notificat
         }
         final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject);
         if (spiderText != null) {
-            // Spidergram: what an encrypted message says stays in the app.
+            // Spidergram: what an encrypted message says stays in the app while the lock is closed.
             if (preview != null) {
                 preview[0] = false;
             }
-            userName[0] = getMessagesController().getPeerName(messageObject.getSenderId());
+            long spiderFrom = messageObject.getSenderId();
+            if (spiderFrom == 0) {
+                spiderFrom = messageObject.getDialogId();
+            }
+            if (DialogObject.isChatDialog(messageObject.getDialogId()) || Build.VERSION.SDK_INT > Build.VERSION_CODES.O_MR1) {
+                userName[0] = getMessagesController().getPeerName(spiderFrom);
+            } else {
+                userName[0] = null;
+            }
             return spiderText;
         }
         long dialogId = messageObject.messageOwner.dialog_id;
@@ -2623,7 +2631,11 @@ public class NotificationsController extends BaseController implements Notificat
                 preview[0] = false;
             }
             text[0] = true;
-            final String spiderSender = getMessagesController().getPeerName(messageObject.getSenderId());
+            long spiderFrom = messageObject.getSenderId();
+            if (spiderFrom == 0) {
+                spiderFrom = messageObject.getDialogId();
+            }
+            final String spiderSender = getMessagesController().getPeerName(spiderFrom);
             return DialogObject.isChatDialog(messageObject.getDialogId())
                     ? LocaleController.formatString(R.string.NotificationMessageGroupText, spiderSender, getMessagesController().getPeerName(messageObject.getDialogId()), spiderText)
                     : LocaleController.formatString(R.string.NotificationMessageText, spiderSender, spiderText);
@@ -5180,6 +5192,9 @@ public class NotificationsController extends BaseController implements Notificat
 
                         if (topicId != 0) {
                             TLRPC.TL_forumTopic topic = getMessagesController().getTopicsController().findTopic(chat.id, topicId);
+                            if (topic == null) {
+                                topic = org.telegram.messenger.spidergram.SpiderPush.loadTopicSync(currentAccount, chat.id, topicId);
+                            }
                             if (topic != null) {
                                 name = topic.title + " in " + name;
                             }
@@ -5473,7 +5488,10 @@ public class NotificationsController extends BaseController implements Notificat
 
                     if (person == null || !TextUtils.equals(person.getName(), personName)) {
                         Person.Builder personBuilder = new Person.Builder().setName(personName);
-                        if (preview[0] && !DialogObject.isEncryptedDialog(dialogId) && Build.VERSION.SDK_INT >= 28) {
+                        boolean spiderAvatar = preview[0] || org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null
+                                && preferences.getBoolean("content_preview_" + dialogId, true)
+                                && (DialogObject.isChatDialog(dialogId) ? preferences.getBoolean("EnablePreviewGroup", true) : preferences.getBoolean("EnablePreviewAll", true));
+                        if (spiderAvatar && !DialogObject.isEncryptedDialog(dialogId) && Build.VERSION.SDK_INT >= 28) {
                             File avatar = null;
                             if (DialogObject.isUserDialog(dialogId) || isChannel) {
                                 avatar = avatarFile;
@@ -5684,6 +5702,7 @@ public class NotificationsController extends BaseController implements Notificat
             msgHeardIntent.setAction("org.telegram.messenger.ACTION_MESSAGE_HEARD");
             msgHeardIntent.putExtra("dialog_id", dialogId);
             msgHeardIntent.putExtra("max_id", maxId);
+            msgHeardIntent.putExtra("topic_id", topicId);
             msgHeardIntent.putExtra("currentAccount", currentAccount);
             PendingIntent readPendingIntent = PendingIntent.getBroadcast(ApplicationLoader.applicationContext, internalId, msgHeardIntent, PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             NotificationCompat.Action readAction = new NotificationCompat.Action.Builder(R.drawable.msg_markread, LocaleController.getString(R.string.MarkAsRead), readPendingIntent)

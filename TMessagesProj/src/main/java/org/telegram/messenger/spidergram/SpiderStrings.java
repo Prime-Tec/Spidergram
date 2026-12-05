@@ -159,12 +159,8 @@ final class SpiderStrings {
     static final String APPROVED = "Устройство подтверждено";
     static final String REJECTED_DONE = "Устройство отклонено";
 
-    // ---- notifications (Telegram settings)
+    // ---- notifications
 
-    static final String NOTIFY_TITLE = "Шифрованные сообщения";
-    static final String NOTIFY_NEVER = "Никогда";
-    static final String NOTIFY_ABOUT_ME = "Теги и ответы";
-    static final String NOTIFY_ALL = "Все, без текста";
     static final String NOTIFY_TEXT = "🔒 Шифрованное сообщение";
     static final String NOTIFY_TEXT_TAG = "🔒 Отметил(а) вас в шифрованном сообщении";
     static final String NOTIFY_TEXT_REPLY = "🔒 Ответил(а) вам шифрованным сообщением";
