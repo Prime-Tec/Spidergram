@@ -16,20 +16,12 @@
   <a href="LICENSE"><img alt="Лицензия GPL" src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-GPL%20v2%2B-blue"></a>
 </p>
 
-<table align="center">
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/chat.png" width="300" alt="Зашифрованный чат в Spidergram"><br>
-      <b>Участники со Spidergram</b><br>
-      читают обычный текст
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/raw.png" width="300" alt="Тот же чат без Spidergram"><br>
-      <b>Сервер Telegram и все остальные</b><br>
-      видят замок и иероглифы
-    </td>
-  </tr>
-</table>
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+  <img src="docs/images/hero-light.png" width="722" alt="Слева чат в Spidergram с обычным текстом, справа тот же чат, как его видит сервер: замок и иероглифы">
+</picture>
+</p>
 
 <p align="center"><sub>Слева и справа одни и те же сообщения. Справа расшифровка выключена: так их показывает обычный Telegram.<br>Снимки сделаны в эмуляторе Android, люди в чате выдуманные.</sub></p>
 
@@ -39,17 +31,21 @@
 
 Spidergram добавляет сквозное шифрование туда, где его нет: в группы, темы форумов и обычные личные чаты. Сообщение шифруется на телефоне отправителя, а расшифровать его могут только телефоны участников. Telegram по-прежнему доставляет сообщения, хранит историю и присылает уведомления, но прочитать их не может.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/path-dark.png">
-  <img src="docs/images/path-light.png" alt="Путь одного сообщения: телефон отправителя шифрует, серверы Telegram видят только иероглифы, телефоны участников расшифровывают">
+  <img src="docs/images/path-light.png" width="520" alt="Путь одного сообщения: телефон отправителя шифрует, серверы Telegram видят только иероглифы, телефоны участников расшифровывают">
 </picture>
+</p>
 
 ## Как это выглядит
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/details-dark.png">
-  <img src="docs/images/details-light.png" alt="Замок у скрепки и серый замок у времени">
+  <img src="docs/images/details-light.png" width="520" alt="Замок у скрепки и серый замок у времени">
 </picture>
+</p>
 
 - **Замок слева от скрепки** показывает, шифруются ли ваши сообщения в этом чате или теме. Закрыт — шифруются, нажатие переключает. Долгое нажатие показывает код вашего устройства.
 - **Серый замок у времени** стоит на каждом сообщении, которое пришло зашифрованным.
@@ -62,10 +58,12 @@ Spidergram добавляет сквозное шифрование туда, г
 
 Но Telegram ограничивает сообщение 4096 знаками и считает именно знаки, а не байты. Поэтому выгоднее алфавит, где каждый знак несёт как можно больше информации. В Юникоде больше двадцати тысяч китайских иероглифов идут подряд, начиная с 一 (U+4E00). Spidergram берёт из них 16 384 = 2<sup>14</sup>, и каждый иероглиф несёт ровно 14 бит. Для Telegram это один знак, как буква «а», а информации в нём в 2⅓ раза больше, чем в знаке Base64.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bits-dark.png">
-  <img src="docs/images/bits-light.png" alt="Одни и те же 42 бита: 7 знаков Base64 или 3 иероглифа">
+  <img src="docs/images/bits-light.png" width="520" alt="Одни и те же 42 бита: 7 знаков Base64 или 3 иероглифа">
 </picture>
+</p>
 
 Перед шифрованием текст ещё и сжимается, поэтому зашифрованное сообщение часто короче исходного. Замеры на настоящем коде Spidergram:
 
