@@ -151,10 +151,10 @@ final class SpiderTrust {
                 if (pinned.containsKey(k) && !rank.containsKey(k)) {
                     Long seen = firstSeen == null ? null : firstSeen.get(k);
                     if (seen != null && seen > 0) {
-                        rank.put(k, (1L << 60) + 100_000L + seen);
+                        rank.put(k, (1L << 60) + seen);
                     } else {
-                        // Legacy device seen before firstSeen tracking: senior to newly timed devices.
-                        rank.put(k, (1L << 60) + order++);
+                        // Untimed device: strictly junior to any device with a known/migrated timestamp.
+                        rank.put(k, (1L << 61) + order++);
                     }
                 }
             }
