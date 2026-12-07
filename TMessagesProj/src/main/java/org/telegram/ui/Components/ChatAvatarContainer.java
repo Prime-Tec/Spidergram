@@ -1335,7 +1335,9 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
                 }
             } else {
                 if (chat.megagroup) {
-                    if (info == null) {
+                    if (info == null && org.telegram.messenger.spidergram.SpiderE2E.shotsMode) {
+                        newSubtitle = LocaleController.formatPluralString("Members", 4); // screenshot branch: no server, no member list
+                    } else if (info == null) {
                         newSubtitle = getString(R.string.Loading).toLowerCase();
                     } else {
                         if (chat.has_geo) {

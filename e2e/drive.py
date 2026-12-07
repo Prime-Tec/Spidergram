@@ -80,12 +80,12 @@ def follow():
 threading.Thread(target=follow, daemon=True).start()
 if SHOTS:
     # clean status bar: the phone's own clock, full signal and battery, no notification icons
-    hhmm = adb("shell", "date", "+%H%M").stdout.decode().strip()
+    hhmm = time.strftime("%H%M", time.gmtime(time.time() + 7 * 3600 + 60))  # Tomsk time, see run.sh
     adb("shell", "settings", "put", "global", "sysui_demo_allowed", "1")
     for extra in (["command", "enter"], ["command", "clock", "-e", "hhmm", hhmm],
                   ["command", "battery", "-e", "level", "86", "-e", "plugged", "false"],
-                  ["command", "network", "-e", "wifi", "show", "-e", "level", "4"],
-                  ["command", "network", "-e", "mobile", "show", "-e", "datatype", "lte", "-e", "level", "4"],
+                  ["command", "network", "-e", "wifi", "show", "-e", "level", "4", "-e", "fully", "true"],
+                  ["command", "network", "-e", "mobile", "show", "-e", "datatype", "lte", "-e", "level", "4", "-e", "fully", "true"],
                   ["command", "notifications", "-e", "visible", "false"]):
         adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", "-e", *extra)
     print("== demo status bar", hhmm, flush=True)

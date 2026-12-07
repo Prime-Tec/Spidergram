@@ -62,6 +62,7 @@ adb logcat -c
 adb shell setprop debug.spider.e2e 1
 adb shell setprop debug.spider.shots 1
 adb shell settings put system time_12_24 24
+adb shell setprop persist.sys.timezone Asia/Tomsk; adb shell service call alarm 3 s16 Asia/Tomsk > /dev/null; echo "== timezone $(adb shell getprop persist.sys.timezone)"
 python3 e2e/drive.py
 CODE=$?
 curl -s http://127.0.0.1:8099/; echo
