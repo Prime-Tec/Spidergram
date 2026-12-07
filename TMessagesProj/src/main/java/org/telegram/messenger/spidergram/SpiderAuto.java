@@ -890,8 +890,12 @@ public final class SpiderAuto {
                         break;
                     }
                 }
+                if (st.members.contains(k) && !st.firstSeen.containsKey(k)) {
+                    st.firstSeen.put(k, 1L);
+                }
                 st.members.add(k);
-                noteFirstSeen(st, k, message.date > 0 ? message.date : a.created);
+                // Backup-channel item.date is sender-chosen: never let it backdate seniority before local now.
+                noteFirstSeen(st, k, fromRelay ? now : (message.date > 0 ? message.date : now));
                 if (!fromRelay) {
                     st.removed.remove(a.bundle.userId);
                 }
@@ -942,8 +946,11 @@ public final class SpiderAuto {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 String from = k.sender.key();
+                if (st.members.contains(from) && !st.firstSeen.containsKey(from)) {
+                    st.firstSeen.put(from, 1L);
+                }
                 st.members.add(from);
-                noteFirstSeen(st, from, message.date > 0 ? message.date : k.epochCreated);
+                noteFirstSeen(st, from, fromRelay ? now : (message.date > 0 ? message.date : now));
                 st.served.add(servedKey(k.epochKeyId, k.sender));
                 for (long[] r : k.recipients) {
                     st.served.add(k.epochKeyId + ":" + r[0] + ":" + r[1]);
@@ -1418,6 +1425,12 @@ public final class SpiderAuto {
                             if (sv > 0) {
                                 st.firstSeen.put(sk, sv);
                             }
+                        }
+                    }
+                    // Migration: devices already in members before firstSeen tracking stay senior.
+                    for (String mk : st.members) {
+                        if (!st.firstSeen.containsKey(mk)) {
+                            st.firstSeen.put(mk, 1L);
                         }
                     }
                     chats.put(Long.parseLong(d), st);
