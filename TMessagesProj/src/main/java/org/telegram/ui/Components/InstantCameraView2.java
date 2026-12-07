@@ -401,7 +401,7 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
                 .setFrameRate(SharedSettings.roundVideoFrameRate.get())
                 .setCompositionEnabled(SharedSettings.roundVideoComposition.get())
                 .setListener(sessionListener)
-                .setOutputListener(upload)
+                .setOutputListener(upload != null ? upload : new RoundVideoSession.OutputListener() {})
                 .setScreenFlashController(this::setScreenFlashEnabled)
                 .build();
         MediaController.getInstance().requestRecordAudioFocus(true);

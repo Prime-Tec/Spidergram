@@ -121,6 +121,8 @@ public final class SpiderAuto {
         final LinkedHashSet<Integer> askedKeys = new LinkedHashSet<>();
         /** Device keys whose safety code the user locally marked as verified. */
         final HashSet<String> verified = new HashSet<>();
+        /** Earliest Unix timestamp (Telegram message.date) each device was seen in this chat. */
+        final HashMap<String, Long> firstSeen = new HashMap<>();
         /** Last computed trust; recomputed when null or dirty. */
         SpiderTrust.Result trust;
         boolean trustDirty;
@@ -438,7 +440,7 @@ public final class SpiderAuto {
             all.add(new SpiderControl.Vouch(dialogId, me.bundle.userId, me.bundle.deviceId, me.bundle.ed25519, SpiderControl.VERDICT_REJECT,
                     target.userId, target.deviceId, target.hash(), SpiderKeys.now(), new byte[0]));
             SpiderTrust.Result now = trust(st);
-            SpiderTrust.Result after = SpiderTrust.compute(me.bundle.key(), devices, all, isPrivateChat(dialogId), st.members);
+            SpiderTrust.Result after = SpiderTrust.compute(me.bundle.key(), devices, all, isPrivateChat(dialogId), st.members, st.firstSeen);
             for (String k : now.trusted) {
                 if (!k.equals(deviceKey) && !after.isTrusted(k)) {
                     out.add(SpiderTrust.userOf(k));
@@ -475,6 +477,7 @@ public final class SpiderAuto {
             optedOut.remove(dialogId);
             devices.put(me.bundle.key(), me.bundle);
             st.members.add(me.bundle.key());
+            noteFirstSeen(st, me.bundle.key(), st.announcedAt);
             st.trustDirty = true;
             firstKey = !SpiderKeys.hasKeys(dialogId) && st.unknownSeenAt == 0 && !Spidergram.sawSpiderTraffic(dialogId) && knownOthers(st, me) == 0;
             any = true;
@@ -855,6 +858,7 @@ public final class SpiderAuto {
                     }
                 }
                 st.members.add(k);
+                noteFirstSeen(st, k, message.date > 0 ? message.date : a.created);
                 if (!fromRelay) {
                     st.removed.remove(a.bundle.userId);
                 }
@@ -906,6 +910,7 @@ public final class SpiderAuto {
                 }
                 String from = k.sender.key();
                 st.members.add(from);
+                noteFirstSeen(st, from, message.date > 0 ? message.date : k.epochCreated);
                 st.served.add(servedKey(k.epochKeyId, k.sender));
                 for (long[] r : k.recipients) {
                     st.served.add(k.epochKeyId + ":" + r[0] + ":" + r[1]);
@@ -1066,10 +1071,21 @@ public final class SpiderAuto {
 
     // ---- trust (caller holds lock) --------------------------------------------------------------
 
+    private static void noteFirstSeen(ChatState st, String deviceKey, long date) {
+        if (date <= 0) {
+            return;
+        }
+        Long prev = st.firstSeen.get(deviceKey);
+        if (prev == null || date < prev) {
+            st.firstSeen.put(deviceKey, date);
+            st.trustDirty = true;
+        }
+    }
+
     private static SpiderTrust.Result trust(ChatState st) {
         if (st.trust == null || st.trustDirty) {
             SpiderControl.Identity me = identities.get(st.uid);
-            st.trust = SpiderTrust.compute(me == null ? "" : me.bundle.key(), devices, st.vouches.values(), isPrivateChat(st.dialogId), st.members);
+            st.trust = SpiderTrust.compute(me == null ? "" : me.bundle.key(), devices, st.vouches.values(), isPrivateChat(st.dialogId), st.members, st.firstSeen);
             st.trustDirty = false;
         }
         return st.trust;
@@ -1361,6 +1377,16 @@ public final class SpiderAuto {
                     for (int i = 0; verified != null && i < verified.length(); i++) {
                         st.verified.add(verified.getString(i));
                     }
+                    JSONObject seen = o.optJSONObject("seen");
+                    if (seen != null) {
+                        for (Iterator<String> sit = seen.keys(); sit.hasNext(); ) {
+                            String sk = sit.next();
+                            long sv = seen.optLong(sk);
+                            if (sv > 0) {
+                                st.firstSeen.put(sk, sv);
+                            }
+                        }
+                    }
                     chats.put(Long.parseLong(d), st);
                 }
                 JSONArray out = new JSONArray(SpiderKeys.prefs().getString(PREF_OPT_OUT, "[]"));
@@ -1422,6 +1448,13 @@ public final class SpiderAuto {
                 }
                 if (!st.verified.isEmpty()) {
                     o.put("verified", new JSONArray(st.verified));
+                }
+                if (!st.firstSeen.isEmpty()) {
+                    JSONObject seen = new JSONObject();
+                    for (Map.Entry<String, Long> se : st.firstSeen.entrySet()) {
+                        seen.put(se.getKey(), se.getValue());
+                    }
+                    o.put("seen", seen);
                 }
                 auto.put(Long.toString(e.getKey()), o);
             }
