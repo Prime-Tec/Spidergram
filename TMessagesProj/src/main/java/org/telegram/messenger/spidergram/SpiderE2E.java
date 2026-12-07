@@ -3098,6 +3098,71 @@ public final class SpiderE2E {
         if (restoreDraft != null) restoreDraft.run();
         boolean draftRestored = draft.media != null && (draft.flags & 32) != 0;
         check("wireSaveDraft clears FLAG_5 with media and restores after serialization", draftOk && draftRestored, draftOk + "/" + draftRestored);
+
+        // 7. RoundVideoSession.Builder with no-op OutputListener (encrypted chat path in InstantCameraView2).
+        boolean[] roundOk = new boolean[1];
+        Throwable[] roundErr = new Throwable[1];
+        ui(() -> {
+            try {
+                org.telegram.utils.recorder.round.RoundVideoSession session =
+                        new org.telegram.utils.recorder.round.RoundVideoSession.Builder(
+                                ApplicationLoader.applicationContext,
+                                new android.view.TextureView(ApplicationLoader.applicationContext))
+                                .setOutputDirectory(new File(ApplicationLoader.getFilesDirFixed(), "cache"))
+                                .setInitialFacing(org.telegram.utils.recorder.round.RoundVideoSession.CameraFacing.FRONT)
+                                .setOutputResolution(org.telegram.utils.recorder.round.RoundVideoSession.OutputResolution.P480)
+                                .setVideoBitrate(1_000_000)
+                                .setCameraResolution(org.telegram.utils.recorder.round.RoundVideoSession.CameraResolution.MEDIUM)
+                                .setFrameRate(org.telegram.utils.recorder.round.RoundVideoSession.FrameRate.FPS_30)
+                                .setCompositionEnabled(false)
+                                .setListener(new org.telegram.utils.recorder.round.RoundVideoSession.Listener() {})
+                                .setOutputListener(new org.telegram.utils.recorder.round.RoundVideoSession.OutputListener() {})
+                                .build();
+                session.release();
+                roundOk[0] = true;
+            } catch (Throwable e) {
+                roundErr[0] = e;
+            }
+        });
+        check("RoundVideoSession builds cleanly with no-op OutputListener", roundOk[0], roundErr[0]);
+
+        // 8. DM seniority ignores reverse history load order (firstSeen by message.date).
+        final long dmRev = 888102L;
+        ui(() -> SpiderAuto.enable(0, dmRev));
+        try {
+            SpiderControl.Identity older = SpiderControl.Identity.generate(dmRev);
+            SpiderControl.Identity newer = SpiderControl.Identity.generate(dmRev);
+            TLRPC.TL_message annNew = new TLRPC.TL_message();
+            annNew.date = now();
+            annNew.message = SpiderControl.announce(newer, Spidergram.wireChatId(dmRev), 1L); // spoofed created=1!
+            SpiderAuto.onControl(annNew, dmRev, dmRev);
+
+            TLRPC.TL_message annOld = new TLRPC.TL_message();
+            annOld.date = now() - 3600;
+            annOld.message = SpiderControl.announce(older, Spidergram.wireChatId(dmRev), now() - 3600);
+            SpiderAuto.onControl(annOld, dmRev, dmRev);
+
+            // Newer device (even with spoofed created=1 and loaded first) tries to reject older device -> ignored.
+            TLRPC.TL_message badVouch = new TLRPC.TL_message();
+            badVouch.date = now() + 1;
+            badVouch.message = SpiderControl.vouch(newer, Spidergram.wireChatId(dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
+            SpiderAuto.onControl(badVouch, dmRev, dmRev);
+            check("DM newer device cannot reject older device despite reverse load order and spoofed created",
+                    SpiderAuto.isTrusted(dmRev, dmRev, older.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, older.bundle.deviceId), null);
+
+            // Older device rejects newer device -> applied!
+            TLRPC.TL_message goodVouch = new TLRPC.TL_message();
+            goodVouch.date = now() + 2;
+            goodVouch.message = SpiderControl.vouch(older, Spidergram.wireChatId(dmRev), newer.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
+            SpiderAuto.onControl(goodVouch, dmRev, dmRev);
+            check("DM older device rejects newer device even when loaded second",
+                    !SpiderAuto.isTrusted(dmRev, dmRev, newer.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, newer.bundle.deviceId), null);
+        } finally {
+            SpiderAuto.disable(dmRev);
+            SpiderKeys.removeAll(dmRev);
+        }
     }
 
     private static void pinsAfterRestart() throws Exception {
