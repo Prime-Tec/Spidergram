@@ -18,10 +18,9 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 
 /**
- * The cryptographic primitives Spidergram uses, ported one to one from the Styx messenger
- * (app.styx.crypto.Crypto): AES-256-GCM-SIV (RFC 8452) and HKDF-SHA256 (RFC 5869), both from
- * Bouncy Castle. Nothing here is implemented by hand, so the whole cryptographic surface fits on
- * one screen.
+ * The cryptographic primitives Spidergram uses: AES-256-GCM-SIV (RFC 8452) and HKDF-SHA256
+ * (RFC 5869), both from Bouncy Castle. Nothing here is implemented by hand, so the whole
+ * cryptographic surface fits on one screen.
  */
 public final class SpiderCrypto {
 

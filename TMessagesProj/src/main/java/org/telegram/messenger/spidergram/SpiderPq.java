@@ -24,8 +24,8 @@ import org.bouncycastle.crypto.SecretWithEncapsulation;
 import java.security.SecureRandom;
 
 /**
- * Public-key primitives for the automatic key exchange, ported from the Styx messenger
- * (app.styx.crypto.Crypto): X25519, Ed25519 and ML-KEM-768 (FIPS 203), all from Bouncy Castle.
+ * Public-key primitives for the automatic key exchange: X25519, Ed25519 and ML-KEM-768 (FIPS 203),
+ * all from Bouncy Castle.
  * X25519 and ML-KEM are always used together (hybrid), so the exchange stays secure if either
  * one is broken, including by a quantum computer.
  */

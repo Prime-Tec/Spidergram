@@ -1,95 +1,118 @@
-# Spidergram
+<p align="center">
+  <img src="docs/images/icon.png" width="120" alt="Иконка Spidergram">
+</p>
 
-Неофициальный клиент Telegram для Android: официальный исходный код [DrKLO/Telegram](https://github.com/DrKLO/Telegram)
-плюс сквозное шифрование для выбранных групп. Участники со Spidergram и ключом читают переписку как обычно, у всех остальных
-(и на серверах Telegram) вместо текста лежит `🔒` и шифротекст.
+<h1 align="center">Spidergram</h1>
 
-*An unofficial Telegram client: the official Android sources plus end-to-end encryption of chosen group chats.
-Not affiliated with Telegram.*
+<p align="center">
+  <b>Telegram, в котором переписку не может прочитать даже сервер</b><br>
+  Неофициальный клиент Telegram для Android со сквозным шифрованием групп, тем форумов и личных чатов
+</p>
 
-## Что изменено
+<p align="center">
+  <a href="https://github.com/Prime-Tec/Spidergram/releases/latest"><img alt="Последняя версия" src="https://img.shields.io/github/v/release/Prime-Tec/Spidergram?label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=d3122a"></a>
+  <img alt="Android" src="https://img.shields.io/badge/Android-APK-3ddc84">
+  <img alt="Постквантовый обмен ключами" src="https://img.shields.io/badge/%D0%BE%D0%B1%D0%BC%D0%B5%D0%BD%20%D0%BA%D0%BB%D1%8E%D1%87%D0%B0%D0%BC%D0%B8-X25519%20%2B%20ML--KEM--768-6f42c1">
+  <a href="LICENSE"><img alt="Лицензия GPL" src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-GPL%20v2%2B-blue"></a>
+</p>
 
-Весь дифф с оригиналом: [DrKLO/Telegram...Prime-Tec/Spidergram](https://github.com/DrKLO/Telegram/compare/master...Prime-Tec:Spidergram:master).
-Новый код лежит в одном пакете [`org.telegram.messenger.spidergram`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram);
-в остальных файлах только точечные вызовы в него:
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/chat.png" width="300" alt="Зашифрованный чат в Spidergram"><br>
+      <b>Участники со Spidergram</b><br>
+      читают обычный текст
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/raw.png" width="300" alt="Тот же чат без Spidergram"><br>
+      <b>Сервер Telegram и все остальные</b><br>
+      видят замок и иероглифы
+    </td>
+  </tr>
+</table>
 
-| Файл | Зачем |
-|---|---|
-| `tgnet/ConnectionsManager.java` | перед отправкой запроса в зашифрованный чат текст и подписи заменяются шифротекстом; то, что зашифровать нельзя, не отправляется |
-| `tgnet/TLRPC.java` | входящие сообщения и черновики расшифровываются сразу при чтении из сети или кэша |
-| `ui/ChatActivity.java` | пункт меню «Шифрование Spidergram»; без превью ссылок в зашифрованном чате |
-| `ui/Components/ChatActivityEnterView.java` | подсказка в поле ввода, безопасная длина сообщения |
-| `messenger/SendMessagesHelper.java` | форматирование своего сообщения не теряется после отправки; загрузки для зашифрованного чата помечаются для шифрования, стикеры и гифки перезаливаются |
-| `messenger/FileUploadOperation.java` | файл для зашифрованного чата шифруется по кускам прямо при загрузке |
-| `messenger/FileLoadOperation.java` | зашифрованное вложение скачивается целиком, проверяется и расшифровывается, плеер не читает его до этого |
-| `messenger/ImageLoader.java`, `MessageObject.java` | без потокового воспроизведения зашифрованных видео, гифок и кружков |
-| `ui/Cells/ChatMessageCell.java` | превью карты для зашифрованной геометки не запрашивается у сервера |
-| `BuildVars.java`, `build.gradle`, иконка, название | свой api_id, имя пакета `app.spidergram`, без обновлений до официального APK |
+<p align="center"><sub>Слева и справа одни и те же сообщения. Справа расшифровка выключена: так их показывает обычный Telegram.<br>Снимки сделаны в эмуляторе Android, люди в чате выдуманные.</sub></p>
 
-## Шифрование
+## Зачем это нужно
 
-Примитивы те же, что в мессенджере Styx: AES-256-GCM-SIV (RFC 8452) и HKDF-SHA256 из Bouncy Castle. Шифротекст привязан
-к чату и отправителю (AAD), так что его нельзя перенести в другой чат или выдать за чужое сообщение. Формат описан в
-[`SpiderCodec.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderCodec.java).
+Обычный чат в Telegram зашифрован только по дороге до сервера. На самом сервере переписка лежит так, что Telegram может её прочитать. Настоящее сквозное шифрование там есть только в «секретных чатах», а они бывают лишь один на один, живут на одном телефоне и не работают в группах.
 
-### Автоматический обмен ключами
+Spidergram добавляет сквозное шифрование туда, где его нет: в группы, темы форумов и обычные личные чаты. Сообщение шифруется на телефоне отправителя, а расшифровать его могут только телефоны участников. Telegram по-прежнему доставляет сообщения, хранит историю и присылает уведомления, но прочитать их не может.
 
-Ключ группы раздаётся сам ([`SpiderAuto.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderAuto.java),
-формат в [`SpiderControl.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderControl.java)):
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/path-dark.png">
+  <img src="docs/images/path-light.png" alt="Путь одного сообщения: телефон отправителя шифрует, серверы Telegram видят только иероглифы, телефоны участников расшифровывают">
+</picture>
 
-1. У каждого устройства своя личность: Ed25519 (подпись), X25519 и ML-KEM-768 (постквантовый KEM). Включив шифрование,
-   устройство публикует в группе подписанный открытый ключ (ANNOUNCE).
-2. Кто держит ключ группы, отвечает сообщением KEYS: ключ группы, зашифрованный для этого устройства гибридным KEM
-   (X25519 + ML-KEM-768, в духе X-Wing; чтобы его вскрыть, надо сломать оба) и подписанный Ed25519.
-3. Ключ группы меняется раз в неделю и после выхода участника; старые ключи хранятся, история читается.
-4. Ключи устройств закрепляются при первой встрече (TOFU): другой ключ для известного устройства отвергается
-   с предупреждением. Коды безопасности можно сверить лично — это закрывает и подмену ключей самим сервером.
+## Как это выглядит
 
-### Вложения
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/details-dark.png">
+  <img src="docs/images/details-light.png" alt="Замок у скрепки и серый замок у времени">
+</picture>
 
-Фото, видео, альбомы, голосовые, кружки, файлы, музыка, гифки и стикеры шифруются
-([`SpiderFile.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderFile.java),
-[`SpiderMedia.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderMedia.java)):
+- **Замок слева от скрепки** показывает, шифруются ли ваши сообщения в этом чате или теме. Закрыт — шифруются, нажатие переключает. Долгое нажатие показывает код вашего устройства.
+- **Серый замок у времени** стоит на каждом сообщении, которое пришло зашифрованным.
+- Шифрование в группе включает администратор, у остальных участников со Spidergram оно включается само.
+- Всё остальное работает как в обычном Telegram: ответы, цитаты, пересылка, поиск, фото, видео, голосовые, файлы и стикеры.
 
-1. Для каждого файла новый случайный 256-битный ключ. Файл шифруется при загрузке кусками по 64 КиБ: AES-256-GCM,
-   номер куска и флаг «последний» входят в nonce (конструкция STREAM), так что сервер не может переставить, выкинуть
-   или обрезать куски. Размер дополняется нулями до ближайшей «ступеньки» (~5%), чтобы известный файл, например стикер
-   из каталога, нельзя было узнать по точному размеру.
-2. На сервер уходит безымянный документ `spidergram` (`application/octet-stream`) без превью. Ключ файла, тип медиа,
-   атрибуты (размеры, длительность, волна голосового, имя файла), размытое превью и подпись идут в подписи,
-   зашифрованной ключом группы, как обычное сообщение.
-3. Получатель превращает сообщение обратно в фото, видео и т. д. Файл скачивается целиком, проверяется и
-   расшифровывается, и только потом его видит плеер. Ключ файла хранится у медиа в базе приложения, запечатанный
-   ключом группы, поэтому удаляется вместе с ним через 90 дней.
-4. Стикеры и гифки из панели не отправляются ссылкой на копию на сервере: телефон перезаливает их зашифрованными.
-   Геометка, место и контакт уходят зашифрованным текстом.
-5. Тексты, таблицы, код и 3D-модели перед шифрованием сжимаются без потерь, если это экономит хотя бы десятую часть
-   (фото, видео и офисные файлы уже сжаты). Каждый файл сжимается отдельно, целиком и до дополнения размера.
+## Почему иероглифы
 
-Открытыми остаются метаданные: кто, кому, когда, ответы, реакции, темы, примерный размер вложения и то, что это вложение.
-Опросы, списки задач, трансляция геопозиции и превью ссылок в зашифрованный чат не отправляются вовсе.
+Шифр превращает сообщение в случайные байты, а Telegram пересылает только текст. Значит, байты надо записать какими-то знаками. Обычно для этого берут Base64: 64 знака (латиница, цифры, `+` и `/`), и каждый несёт 6 бит.
 
-### Как с обычными сообщениями
+Но Telegram ограничивает сообщение 4096 знаками и считает именно знаки, а не байты. Поэтому выгоднее алфавит, где каждый знак несёт как можно больше информации. В Юникоде больше двадцати тысяч китайских иероглифов идут подряд, начиная с 一 (U+4E00). Spidergram берёт из них 16 384 = 2<sup>14</sup>, и каждый иероглиф несёт ровно 14 бит. Для Telegram это один знак, как буква «а», а информации в нём в 2⅓ раза больше, чем в знаке Base64.
 
-То, что у обычных сообщений делает сервер, для зашифрованных делает телефон:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bits-dark.png">
+  <img src="docs/images/bits-light.png" alt="Одни и те же 42 бита: 7 знаков Base64 или 3 иероглифа">
+</picture>
 
-- цитаты, отметки, ответы и автор пересланного лежат внутри шифротекста
-  ([`SpiderExtras.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderExtras.java));
-- сообщение из зашифрованного чата и в другом чате остаётся зашифрованным: ключом исходного чата, его прочитают те, кто
-  в нём состоит ([`SpiderForward.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderForward.java));
-- поиск и вкладки профиля («Медиа», «Файлы», «Ссылки»…) дополняются тем, что есть на телефоне
-  ([`SpiderSearch.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderSearch.java),
-  [`SpiderGallery.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderGallery.java));
-- короткие тексты сжимаются по словарю до шифрования, каждое сообщение отдельно
-  ([`SpiderPack.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderPack.java)).
+Перед шифрованием текст ещё и сжимается, поэтому зашифрованное сообщение часто короче исходного. Замеры на настоящем коде Spidergram:
 
-Когда Telegram недоступен, сообщения, правки, реакции, отметки о прочтении и «печатает» идут через запасной канал
-([`relay-yc`](relay-yc)): сервер видит только анонимные ящики и шифротекст.
+| Сообщение | Знаков в тексте | Иероглифов в шифре |
+|---|---:|---:|
+| «Привет!» | 7 | 38 |
+| Абзац о лабораторной работе | 418 | 130 |
+| Текст почти предельной длины | 4026 | 898 |
 
-## Сборка и проверка APK
+Короткие сообщения дополняются до одной длины, чтобы по длине шифра нельзя было угадать, что в нём написано. Поэтому «Привет!» и фраза из 60 знаков выглядят одинаково: 38 иероглифов.
 
-APK собирает только [GitHub Actions](.github/workflows/spidergram.yml) из этого репозитория, и к каждой сборке
-прикладывается подписанная аттестация происхождения (Sigstore). Проверить, что APK собран из этого кода:
+<details>
+<summary><b>Почему не больше 16 384 знаков и почему именно иероглифы</b></summary>
+
+- Эмодзи и редкие знаки за пределами основной плоскости Юникода Telegram считает за два знака, и выигрыш пропадает.
+- Набрать 32 768 подходящих знаков подряд (15 бит на знак) не получается: после иероглифов идут другие письменности, в том числе корейские слоги, а они при нормализации Юникода распадаются на отдельные буквы, и шифротекст бы портился. Да и выигрыш был бы всего 7 %.
+- Иероглифы никто не трогает: их не нормализуют, не обрезают как пробелы и не принимают за разметку. Любое приложение покажет их как есть.
+
+Китаец увидит в шифротексте настоящие иероглифы, только без смысла. На схеме выше, например, получились 柿 «хурма» и 苊, которым в китайской химической номенклатуре обозначают аценафтен.
+</details>
+
+## Как устроена защита
+
+1. **Ключ группы.** Сообщения шифруются общим ключом чата алгоритмом AES-256-GCM-SIV. Шифротекст привязан к чату и отправителю: его нельзя перенести в другой чат или выдать за чужое сообщение.
+2. **Ключи устройств.** У каждого телефона своя пара ключей. Ключ группы передаётся каждому устройству запечатанным лично для него, сразу двумя способами: классическим X25519 и постквантовым ML-KEM-768 (стандарт NIST FIPS 203, 2024 год). Чтобы вскрыть такой конверт, нужно сломать оба. Это защита и от сценария «перехватим сейчас, расшифруем потом, когда появится квантовый компьютер».
+3. **Подтверждение устройств.** Новое устройство получает ключи только после подтверждения: свой новый телефон вы подтверждаете со старого, остальных подтверждает администратор чата. Поэтому ключей не получит ни тот, кто зашёл в ваш аккаунт, ни поддельное устройство, которое мог бы подсунуть сам сервер. Коды устройств (16 цифр) можно сверить при встрече.
+4. **Смена ключей.** Ключ группы меняется раз в неделю и после выхода участника. Ключи старше 90 дней удаляются с телефонов сами.
+5. **Вложения.** Каждый файл шифруется своим ключом, кусками по 64 КиБ, так что сервер не может их переставить или обрезать незаметно. Размер файла округляется, чтобы известный файл, например стикер, нельзя было узнать по точному размеру.
+
+<p align="center">
+  <img src="docs/images/encryption.png" width="300" alt="Экран шифрования: устройства в чате и их коды">
+  <br><sub>Экран шифрования: устройства в чате, их коды и кто их подтвердил</sub>
+</p>
+
+### Что остаётся видно
+
+Метаданные: кто кому пишет и когда, на какое сообщение ответ, реакции, примерный размер вложения. Без них Telegram не смог бы доставлять сообщения. Опросы, трансляция геопозиции и превью ссылок в зашифрованный чат не отправляются вовсе.
+
+### Если Telegram недоступен
+
+Когда Telegram не открывается (например, без VPN), зашифрованные чаты продолжают работать через запасной канал. Это небольшой сервер в Яндекс Облаке: он хранит только шифротекст в анонимных ящиках и прочитать его тоже не может. Сообщения из запасного канала показываются в том же чате, как обычные.
+
+## Установка и проверка
+
+APK лежит в [последнем выпуске](https://github.com/Prime-Tec/Spidergram/releases/latest). Дальше приложение обновляется само и перед установкой проверяет контрольную сумму и подпись обновления.
+
+APK собирает только [GitHub Actions](.github/workflows/spidergram.yml) из кода этого репозитория, и к каждой сборке прикладывается подписанная аттестация происхождения (Sigstore). Проверить, что APK собран из этого кода, а не где-то ещё:
 
 ```
 gh attestation verify Spidergram-*.apk --repo Prime-Tec/Spidergram
@@ -97,53 +120,47 @@ gh attestation verify Spidergram-*.apk --repo Prime-Tec/Spidergram
 
 Сертификат подписи APK (SHA-256): `90:FE:0A:51:99:78:F9:13:59:3C:E5:8E:7E:CE:1B:CE:11:60:67:A6:8B:39:B2:E4:76:59:81:96:65:0B:29:CE`
 
-Ниже — исходный README Telegram.
+## Статус
 
----
+Исследовательский проект. Криптографические примитивы взяты готовыми из библиотеки Bouncy Castle, сами алгоритмы шифрования не переписывались. Независимого аудита пока не было, сертифицированным средством криптозащиты Spidergram не является.
 
-## Telegram messenger for Android
+<details>
+<summary><b>Для разработчиков: где что лежит</b></summary>
 
-[Telegram](https://telegram.org) is a messaging app with a focus on speed and security. It’s superfast, simple and free.
-This repo contains the official source code for [Telegram App for Android](https://play.google.com/store/apps/details?id=org.telegram.messenger).
+<br>
 
-## Creating your Telegram Application
+Spidergram — это официальный исходный код [Telegram для Android](https://github.com/DrKLO/Telegram) плюс шифрование. Весь дифф с оригиналом: [DrKLO/Telegram...Prime-Tec/Spidergram](https://github.com/DrKLO/Telegram/compare/master...Prime-Tec:Spidergram:master).
 
-We welcome all developers to use our API and source code to create applications on our platform.
-There are several things we require from **all developers** for the moment.
+Новый код лежит в одном пакете [`org.telegram.messenger.spidergram`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram), в остальных файлах только точечные вызовы в него.
 
-1. [**Obtain your own api_id**](https://core.telegram.org/api/obtaining_api_id) for your application.
-2. Please **do not** use the name Telegram for your app — or make sure your users understand that it is unofficial.
-3. Kindly **do not** use our standard logo (white paper plane in a blue circle) as your app's logo.
-3. Please study our [**security guidelines**](https://core.telegram.org/mtproto/security_guidelines) and take good care of your users' data and privacy.
-4. Please remember to publish **your** code too in order to comply with the licences.
+| Что | Где |
+|---|---|
+| Формат шифротекста, алфавит из иероглифов | [`SpiderCodec.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderCodec.java) |
+| AES-256-GCM-SIV и HKDF | [`SpiderCrypto.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderCrypto.java) |
+| X25519, Ed25519, ML-KEM-768 | [`SpiderPq.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderPq.java) |
+| Обмен ключами и подтверждение устройств | [`SpiderAuto.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderAuto.java), [`SpiderControl.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderControl.java), [`SpiderTrust.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderTrust.java) |
+| Шифрование вложений | [`SpiderFile.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderFile.java), [`SpiderMedia.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderMedia.java) |
+| Сжатие текста перед шифрованием | [`SpiderPack.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderPack.java) |
+| Запасной канал | [`SpiderRelay.java`](TMessagesProj/src/main/java/org/telegram/messenger/spidergram/SpiderRelay.java), сервер в [`relay-yc`](relay-yc) |
 
-### API, Protocol documentation
+Как ключ группы попадает на новое устройство:
 
-Telegram API manuals: https://core.telegram.org/api
+```mermaid
+sequenceDiagram
+    participant B as Новый телефон Боба
+    participant T as Серверы Telegram
+    participant A as Телефон Алисы (админ)
+    B->>T: ANNOUNCE: открытые ключи устройства с подписью Ed25519
+    T->>A: пересылает как обычное сообщение
+    Note over A: Алиса подтверждает устройство<br>(при желании сверив код)
+    A->>T: VOUCH: подписанное «доверяю»<br>KEYS: ключ группы, запечатанный X25519 + ML-KEM-768
+    T->>B: пересылает
+    Note over B: Боб открывает ключ группы<br>и читает чат
+```
 
-MTproto protocol manuals: https://core.telegram.org/mtproto
+Приложение собирается только в CI. Каждая ветка `spider-*` проходит проверку компиляции, а сквозной тест запускает приложение в эмуляторе Android: там «собеседники» написаны кодом и переписываются с приложением через запасной канал.
+</details>
 
-### Compilation Guide
+## Лицензия
 
-**Note**: In order to support [reproducible builds](https://core.telegram.org/reproducible-builds), this repo contains dummy release.keystore,  google-services.json and filled variables inside BuildVars.java. Before publishing your own APKs please make sure to replace all these files with your own.
-
-You will require Android Studio 2025.1.4, Android NDK 27.2.12479018 and Android SDK 36.
-
-1. Clone the Telegram source code with its submodules:
-   ```bash
-   git clone --recursive --shallow-submodules https://github.com/DrKLO/Telegram.git Telegram
-   ```
-   In case you forgot the `--recursive` flag, change to the `Telegram` directory and run:
-   ```bash
-   git submodule init && git submodule update --init --recursive --depth=1
-   ```
-2. Copy your release.keystore into TMessagesProj/config
-3. Fill out RELEASE_KEY_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_STORE_PASSWORD in gradle.properties to access your  release.keystore
-4.  Go to https://console.firebase.google.com/, create two android apps with application IDs org.telegram.messenger and org.telegram.messenger.beta, turn on firebase messaging and download google-services.json, which should be copied to the same folder as TMessagesProj.
-5. Open the project in the Studio (note that it should be opened, NOT imported).
-6. Fill out values in TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java – there’s a link for each of the variables showing where and which data to obtain.
-7. You are ready to compile Telegram.
-
-### Localization
-
-We moved all translations to https://translations.telegram.org/en/android/. Please use it.
+GPL v2 или новее, как и исходный код Telegram, на котором основан Spidergram. Это неофициальный клиент: он не связан с Telegram и использует собственный api_id.
