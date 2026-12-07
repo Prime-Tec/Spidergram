@@ -1137,8 +1137,11 @@ public final class SpiderAuto {
             ChatState st = chats.get(dialogId);
             SpiderControl.Identity me = st == null ? null : identities.get(st.uid);
             account = st == null ? -1 : accountFor(st.uid);
+            if (st == null || me == null || account < 0 || st.removed.contains(bundle.userId)) {
+                return;
+            }
             SpiderTrust.Result trust = trust(st);
-            if (me == null || account < 0 || st.removed.contains(bundle.userId) || !trust.isTrusted(bundle.key())) {
+            if (!trust.isTrusted(bundle.key())) {
                 return;
             }
             HashSet<Long> current = participants(account, dialogId);
