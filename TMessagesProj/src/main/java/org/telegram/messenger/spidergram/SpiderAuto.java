@@ -194,6 +194,29 @@ public final class SpiderAuto {
         SpiderKeys.setSendEnabled(dialogId, true);
     }
 
+    /** Test branch only: simulates a pre-v29 DM member (in members without firstSeen or vouches), then reloads through ensureLoaded(). */
+    static void e2eAddLegacyMember(long dialogId, SpiderControl.Bundle legacy) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st == null) {
+                return;
+            }
+            devices.put(legacy.key(), legacy);
+            st.members.add(legacy.key());
+            st.firstSeen.remove(legacy.key());
+            st.trustDirty = true;
+            save();
+            // Force a real reload through ensureLoaded() so migration of missing "seen" entries is exercised end-to-end.
+            identities.clear();
+            devices.clear();
+            chats.clear();
+            optedOut.clear();
+            loaded = false;
+        }
+        ensureLoaded();
+    }
+
     // ---- queries --------------------------------------------------------------------------------
 
     public static boolean isPrivateChat(long dialogId) {

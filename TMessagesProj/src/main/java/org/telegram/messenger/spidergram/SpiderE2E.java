@@ -3159,9 +3159,64 @@ public final class SpiderE2E {
             check("DM older device rejects newer device even when loaded second",
                     !SpiderAuto.isTrusted(dmRev, dmRev, newer.bundle.deviceId)
                             && SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, newer.bundle.deviceId), null);
+
+            // (a) Relay ANNOUNCE with backdated timestamp in the past must NOT make attacker senior.
+            SpiderControl.Identity relayAttacker = SpiderControl.Identity.generate(dmRev);
+            SpiderAuto.onRelayControl(dmRev, dmRev,
+                    SpiderControl.announce(relayAttacker, Spidergram.wireChatId(dmRev), 10L), 10L);
+            TLRPC.TL_message relayBadVouch = new TLRPC.TL_message();
+            relayBadVouch.date = now() + 3;
+            relayBadVouch.message = SpiderControl.vouch(relayAttacker, Spidergram.wireChatId(dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 3);
+            SpiderAuto.onControl(relayBadVouch, dmRev, dmRev);
+            check("Relay ANNOUNCE with backdated date cannot make attacker senior",
+                    SpiderAuto.isTrusted(dmRev, dmRev, older.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, older.bundle.deviceId), null);
         } finally {
             SpiderAuto.disable(dmRev);
             SpiderKeys.removeAll(dmRev);
+        }
+
+        // (b) Legacy device without firstSeen stays senior even after sending KEYS later than a new intruder.
+        final long dmLeg = 888103L;
+        ui(() -> SpiderAuto.enable(0, dmLeg));
+        try {
+            SpiderControl.Identity legacyDev = SpiderControl.Identity.generate(dmLeg);
+            SpiderAuto.e2eAddLegacyMember(dmLeg, legacyDev.bundle);
+
+            SpiderControl.Identity intruder = SpiderControl.Identity.generate(dmLeg);
+            TLRPC.TL_message intrAnn = new TLRPC.TL_message();
+            intrAnn.date = now() - 60; // T1
+            intrAnn.message = SpiderControl.announce(intruder, Spidergram.wireChatId(dmLeg), now() - 60);
+            SpiderAuto.onControl(intrAnn, dmLeg, dmLeg);
+
+            // Legacy device sends KEYS at T2 > T1 (e.g. weekly key rotation after upgrade).
+            byte[] fakeSec = SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES);
+            List<String> legacyKeys = SpiderControl.keys(legacyDev, Spidergram.wireChatId(dmLeg), now(), fakeSec, 4242, Collections.singletonList(intruder.bundle));
+            TLRPC.TL_message legKeysMsg = new TLRPC.TL_message();
+            legKeysMsg.date = now(); // T2 > T1
+            legKeysMsg.message = legacyKeys.get(0);
+            SpiderAuto.onControl(legKeysMsg, dmLeg, dmLeg);
+
+            // Intruder tries to reject legacy device -> must be ignored!
+            TLRPC.TL_message intrRej = new TLRPC.TL_message();
+            intrRej.date = now() + 1;
+            intrRej.message = SpiderControl.vouch(intruder, Spidergram.wireChatId(dmLeg), legacyDev.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
+            SpiderAuto.onControl(intrRej, dmLeg, dmLeg);
+            check("Legacy device sending KEYS after intruder ANNOUNCE stays senior (cannot be rejected)",
+                    SpiderAuto.isTrusted(dmLeg, dmLeg, legacyDev.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(dmLeg, dmLeg, legacyDev.bundle.deviceId), null);
+
+            // Legacy device rejects intruder -> must succeed!
+            TLRPC.TL_message legRej = new TLRPC.TL_message();
+            legRej.date = now() + 2;
+            legRej.message = SpiderControl.vouch(legacyDev, Spidergram.wireChatId(dmLeg), intruder.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
+            SpiderAuto.onControl(legRej, dmLeg, dmLeg);
+            check("Legacy device can reject newer intruder after upgrade",
+                    !SpiderAuto.isTrusted(dmLeg, dmLeg, intruder.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(dmLeg, dmLeg, intruder.bundle.deviceId), null);
+        } finally {
+            SpiderAuto.disable(dmLeg);
+            SpiderKeys.removeAll(dmLeg);
         }
     }
 
