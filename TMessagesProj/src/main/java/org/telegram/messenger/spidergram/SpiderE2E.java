@@ -948,6 +948,7 @@ public final class SpiderE2E {
         jumps(peer);
         music(peer);
         pins();
+        securityAndTrust();
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -2870,6 +2871,233 @@ public final class SpiderE2E {
         });
         sleep(400);
         shot("30-pins");
+    }
+
+    private static void securityAndTrust() throws Exception {
+        log("== securityAndTrust");
+        // 1. General topic reply when General lock is open must stay plaintext (no false encryption).
+        SpiderKeys.setTopicPlain(FORUM, 1, true);
+        try {
+            TLRPC.TL_messages_sendMessage genReply = new TLRPC.TL_messages_sendMessage();
+            genReply.peer = MessagesController.getInstance(0).getInputPeer(FORUM);
+            genReply.message = "Ответ в General при открытом замке";
+            genReply.random_id = 9100001L;
+            TLRPC.TL_inputReplyToMessage rto = new TLRPC.TL_inputReplyToMessage();
+            rto.reply_to_msg_id = 999888; // arbitrary message in General (top_msg_id stripped by Telegram)
+            genReply.reply_to = rto;
+            genReply.flags |= 1;
+            Spidergram.noteTopic(0, FORUM, genReply.random_id, 1);
+            Runnable restoreGen = Spidergram.beforeWire(genReply, 0);
+            check("General open-lock reply stays plaintext",
+                    restoreGen == null && "Ответ в General при открытом замке".equals(genReply.message),
+                    "msg=" + genReply.message);
+
+            TLRPC.TL_messages_sendMessage topicReply = new TLRPC.TL_messages_sendMessage();
+            topicReply.peer = MessagesController.getInstance(0).getInputPeer(FORUM);
+            topicReply.message = "Ответ в закрытой теме";
+            topicReply.random_id = 9100002L;
+            TLRPC.TL_inputReplyToMessage rto5 = new TLRPC.TL_inputReplyToMessage();
+            rto5.reply_to_msg_id = 5;
+            topicReply.reply_to = rto5;
+            topicReply.flags |= 1;
+            Spidergram.noteTopic(0, FORUM, topicReply.random_id, 5);
+            Runnable restore5 = Spidergram.beforeWire(topicReply, 0);
+            boolean encryptedTopic = restore5 != null && SpiderCodec.looksEncrypted(topicReply.message);
+            if (restore5 != null) restore5.run();
+            check("Closed topic reply still encrypts", encryptedTopic, topicReply.message);
+        } finally {
+            SpiderKeys.setTopicPlain(FORUM, 1, false);
+        }
+
+        // 2. DM auto-trust (TOFU), optional safety-code verification, new-device alert & reject.
+        final long dmTest = 888101L;
+        ui(() -> SpiderAuto.enable(0, dmTest));
+        try {
+            SpiderControl.Identity dmPeer1 = SpiderControl.Identity.generate(dmTest);
+            TLRPC.TL_message ann1 = new TLRPC.TL_message();
+            ann1.date = now();
+            ann1.message = SpiderControl.announce(dmPeer1, Spidergram.wireChatId(dmTest), now());
+            String shown1 = SpiderAuto.onControl(ann1, dmTest, dmTest);
+            check("DM peer auto-trusted without prompts",
+                    SpiderAuto.isTrusted(dmTest, dmTest, dmPeer1.bundle.deviceId)
+                            && SpiderAuto.needsDecision(0, dmTest).isEmpty()
+                            && shown1 != null && !shown1.contains("⚠️"),
+                    "shown=" + shown1 + " needs=" + SpiderAuto.needsDecision(0, dmTest).size());
+
+            List<SpiderAuto.Device> dmDevs = SpiderAuto.devices(0, dmTest);
+            check("DM device shows autoTrusted=true verified=false initially",
+                    dmDevs.size() == 1 && dmDevs.get(0).autoTrusted && !dmDevs.get(0).verified,
+                    dmDevs.size());
+            SpiderAuto.setVerified(0, dmTest, dmPeer1.bundle.key(), true);
+            dmDevs = SpiderAuto.devices(0, dmTest);
+            check("DM optional safety-code verify marks device verified",
+                    dmDevs.size() == 1 && dmDevs.get(0).verified, dmDevs.size());
+
+            SpiderControl.Identity dmPeer2 = SpiderControl.Identity.generate(dmTest);
+            TLRPC.TL_message ann2 = new TLRPC.TL_message();
+            ann2.date = now();
+            ann2.message = SpiderControl.announce(dmPeer2, Spidergram.wireChatId(dmTest), now());
+            String shown2 = SpiderAuto.onControl(ann2, dmTest, dmTest);
+            check("DM second device triggers warning text",
+                    shown2 != null && shown2.contains("⚠️"), shown2);
+
+            ui(() -> SpiderAuto.reject(0, dmTest, dmPeer2.bundle.key()));
+            check("DM reject blocks second device immediately",
+                    !SpiderAuto.isTrusted(dmTest, dmTest, dmPeer2.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(dmTest, dmTest, dmPeer2.bundle.deviceId)
+                            && SpiderAuto.isTrusted(dmTest, dmTest, dmPeer1.bundle.deviceId),
+                    null);
+        } finally {
+            SpiderAuto.disable(dmTest);
+            SpiderKeys.removeAll(dmTest);
+        }
+
+        // 3. Group admin approval without ownerHasOtherTrusted deadlock + relay removed-member defense.
+        final long grpId = 888201L;
+        final long grpTest = -grpId;
+        final long memUid = 888202L;
+        ui(() -> {
+            TLRPC.TL_chat c = new TLRPC.TL_chat();
+            c.id = grpId;
+            c.title = "E2E Sec Group";
+            c.creator = true;
+            MessagesController.getInstance(0).putChat(c, true);
+            SpiderAuto.enable(0, grpTest);
+        });
+        try {
+            SpiderControl.Identity mem1 = SpiderControl.Identity.generate(memUid);
+            TLRPC.TL_message mAnn1 = new TLRPC.TL_message();
+            mAnn1.date = now();
+            mAnn1.message = SpiderControl.announce(mem1, Spidergram.wireChatId(grpTest), now());
+            SpiderAuto.onControl(mAnn1, grpTest, memUid);
+            check("Group new member starts pending (not auto-trusted)",
+                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
+                            && !SpiderAuto.needsDecision(0, grpTest).isEmpty(), null);
+
+            String[] appRes = new String[1];
+            ui(() -> appRes[0] = SpiderAuto.approve(0, grpTest, mem1.bundle.key()));
+            check("Group admin approves member first device",
+                    appRes[0] == null && SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId), appRes[0]);
+
+            SpiderControl.Identity mem2 = SpiderControl.Identity.generate(memUid);
+            TLRPC.TL_message mAnn2 = new TLRPC.TL_message();
+            mAnn2.date = now();
+            mAnn2.message = SpiderControl.announce(mem2, Spidergram.wireChatId(grpTest), now());
+            SpiderAuto.onControl(mAnn2, grpTest, memUid);
+            boolean listedInNeeds = false;
+            for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, grpTest)) {
+                if (mem2.bundle.key().equals(d.key)) listedInNeeds = true;
+            }
+            check("Group second device appears in needsDecision (no ownerHasOther deadlock)", listedInNeeds, null);
+            ui(() -> appRes[0] = SpiderAuto.approve(0, grpTest, mem2.bundle.key()));
+            check("Group admin approves reinstalled/second device directly",
+                    appRes[0] == null && SpiderAuto.isTrusted(grpTest, memUid, mem2.bundle.deviceId), appRes[0]);
+
+            // Kick member via Telegram service message -> relay ANNOUNCE must NOT un-remove them.
+            TLRPC.TL_messageService kick = new TLRPC.TL_messageService();
+            kick.peer_id = new TLRPC.TL_peerChat();
+            kick.peer_id.chat_id = grpId;
+            kick.date = now() + 5;
+            TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
+            del.user_id = memUid;
+            kick.action = del;
+            SpiderAuto.onService(kick);
+            check("Removed member loses trust immediately",
+                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(grpTest, memUid, mem1.bundle.deviceId), null);
+
+            SpiderAuto.onRelayControl(grpTest, memUid, SpiderControl.announce(mem1, Spidergram.wireChatId(grpTest), now() + 10), now() + 10);
+            check("Relay ANNOUNCE cannot un-remove a kicked member",
+                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(grpTest, memUid, mem1.bundle.deviceId), null);
+
+            // 4. Unknown-key re-announce spam prevention: old messages must not trigger announce; same keyId asked at most once.
+            SpiderAuto.onUnknownKey(grpTest, 0x11223344, now() - 10L * 86400);
+            JSONObject autoOld = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            boolean oldIgnored = autoOld != null && !autoOld.optBoolean("needAnn", false);
+            SpiderAuto.onUnknownKey(grpTest, 0x55667788, now());
+            JSONObject autoFresh = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            boolean freshAsked = autoFresh != null && autoFresh.optBoolean("needAnn", false)
+                    && autoFresh.optJSONArray("asked") != null && autoFresh.optJSONArray("asked").length() == 1;
+            SpiderAuto.onUnknownKey(grpTest, 0x55667788, now());
+            JSONObject autoDup = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            boolean dupIgnored = autoDup != null && autoDup.optJSONArray("asked") != null && autoDup.optJSONArray("asked").length() == 1;
+            check("onUnknownKey ignores old messages and deduplicates repeated keyId",
+                    oldIgnored && freshAsked && dupIgnored, oldIgnored + "/" + freshAsked + "/" + dupIgnored);
+        } finally {
+            SpiderAuto.disable(grpTest);
+            SpiderKeys.removeAll(grpTest);
+        }
+
+        // 5. Saved Messages forwarded encrypted message keeps lock and blocks translate.
+        SpiderMarks.mark(ME, 99123);
+        try {
+            TLRPC.TL_message saved = new TLRPC.TL_message();
+            saved.id = 99123;
+            saved.peer_id = new TLRPC.TL_peerUser();
+            saved.peer_id.user_id = ME;
+            saved.dialog_id = ME;
+            saved.message = "Секрет в Избранном";
+            MessageObject savedObj = new MessageObject(0, saved, false, false);
+            check("Saved Messages forwarded encrypted message reports sealed",
+                    SpiderPremium.isSealed(savedObj), null);
+        } finally {
+            SpiderMarks.forget(ME);
+        }
+
+        // 6. Wire guards: inline bot, ephemeral, quick reply blocked; forged CONTROL encrypted; draft FLAG_5 cleared.
+        boolean blockedInline = false;
+        try {
+            TLRPC.TL_messages_sendInlineBotResult req = new TLRPC.TL_messages_sendInlineBotResult();
+            req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+            Spidergram.beforeWire(req, 0);
+        } catch (Spidergram.Blocked e) {
+            blockedInline = "inline".equals(e.getMessage());
+        }
+        check("beforeWire blocks inline bot result in encrypted chat", blockedInline, null);
+
+        boolean blockedEphemeral = false;
+        try {
+            org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage req = new org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage();
+            req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+            Spidergram.beforeWire(req, 0);
+        } catch (Spidergram.Blocked e) {
+            blockedEphemeral = "ephemeral".equals(e.getMessage());
+        }
+        check("beforeWire blocks ephemeral message in encrypted chat", blockedEphemeral, null);
+
+        boolean blockedQuick = false;
+        try {
+            TLRPC.TL_messages_sendQuickReplyMessages req = new TLRPC.TL_messages_sendQuickReplyMessages();
+            req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+            Spidergram.beforeWire(req, 0);
+        } catch (Spidergram.Blocked e) {
+            blockedQuick = "quick_reply".equals(e.getMessage());
+        }
+        check("beforeWire blocks quick reply in encrypted chat", blockedQuick, null);
+
+        byte[] fakeCtrl = new byte[100];
+        fakeCtrl[0] = SpiderCodec.CONTROL;
+        fakeCtrl[1] = SpiderControl.TYPE_ANNOUNCE;
+        TLRPC.TL_messages_sendMessage spoofCtrl = new TLRPC.TL_messages_sendMessage();
+        spoofCtrl.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+        spoofCtrl.message = SpiderCodec.wrapBytes(fakeCtrl);
+        spoofCtrl.random_id = 9100009L;
+        Runnable restoreSpoof = Spidergram.beforeWire(spoofCtrl, 0);
+        boolean spoofEncrypted = restoreSpoof != null && SpiderCodec.kind(spoofCtrl.message) == SpiderCodec.VERSION;
+        if (restoreSpoof != null) restoreSpoof.run();
+        check("beforeWire encrypts forged CONTROL prefix instead of passing plaintext", spoofEncrypted, null);
+
+        TLRPC.TL_messages_saveDraft draft = new TLRPC.TL_messages_saveDraft();
+        draft.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+        draft.message = "секретный черновик";
+        draft.media = new TLRPC.TL_inputMediaEmpty();
+        draft.flags |= 32;
+        Runnable restoreDraft = Spidergram.beforeWire(draft, 0);
+        boolean draftOk = restoreDraft != null && draft.media == null && (draft.flags & 32) == 0 && SpiderCodec.looksEncrypted(draft.message);
+        if (restoreDraft != null) restoreDraft.run();
+        boolean draftRestored = draft.media != null && (draft.flags & 32) != 0;
+        check("wireSaveDraft clears FLAG_5 with media and restores after serialization", draftOk && draftRestored, draftOk + "/" + draftRestored);
     }
 
     private static void pinsAfterRestart() throws Exception {
