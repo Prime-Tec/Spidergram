@@ -137,6 +137,10 @@ public class EphemeralMessagesHelper extends BaseController {
         if (req instanceof TL_ephemeral.TL_sendMessage) {
             return true;
         }
+        MessageObject first = messages.get(0);
+        if (first != null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, first.getDialogId(), first.getTopicId())) {
+            return true;
+        }
 
         if (req instanceof TLRPC.TL_messages_sendMessage) {
             final TLRPC.TL_messages_sendMessage request = (TLRPC.TL_messages_sendMessage) req;

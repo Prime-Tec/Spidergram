@@ -128,6 +128,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             return;
         }
         final int account = currentAccount;
+        final boolean dm = SpiderAuto.isPrivateChat(dialogId);
         final SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
         final List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
 
@@ -142,7 +143,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             lock = SpiderLockDrawable.CLOSED;
         } else if (status.auto) {
             title = SpiderStrings.SCREEN_WAIT;
-            subtitle = SpiderStrings.SCREEN_WAIT_SUB;
+            subtitle = dm ? SpiderStrings.SCREEN_WAIT_SUB_DM : SpiderStrings.SCREEN_WAIT_SUB;
             lock = SpiderLockDrawable.WAITING;
         } else if (!keys.isEmpty()) {
             title = SpiderStrings.SCREEN_LEGACY;
@@ -158,7 +159,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         if (!status.auto) {
             items.add(UItem.asShadow(null));
             items.add(UItem.asButton(ID_ENABLE, SpiderStrings.ENABLE_AUTO).accent());
-            items.add(UItem.asShadow(keys.isEmpty() ? SpiderStrings.SCREEN_OFF_INFO : SpiderStrings.STATUS_LEGACY));
+            items.add(UItem.asShadow(keys.isEmpty() ? (dm ? SpiderStrings.SCREEN_OFF_INFO_DM : SpiderStrings.SCREEN_OFF_INFO) : SpiderStrings.STATUS_LEGACY));
             if (!keys.isEmpty()) {
                 items.add(UItem.asButton(ID_DELETE, SpiderStrings.DELETE).red());
                 items.add(UItem.asShadow(null));
@@ -193,10 +194,17 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             TLRPC.User user = MessagesController.getInstance(account).getUser(d.userId);
             String name = d.myAccount ? SpiderStrings.DEVICE_MY_ACCOUNT : SpiderAuto.name(account, d.userId);
             String sub;
+            boolean showCheck = false;
             if (d.state == SpiderAuto.STATE_TRUSTED) {
-                sub = d.approvedByUser == 0 ? SpiderStrings.SCREEN_TRUSTED
-                        : d.approvedByUser == UserConfig.getInstance(account).getClientUserId() ? SpiderStrings.SCREEN_TRUSTED_BY_ME
-                        : String.format(SpiderStrings.SCREEN_TRUSTED_BY, SpiderAuto.name(account, d.approvedByUser));
+                if (d.autoTrusted) {
+                    sub = d.verified ? SpiderStrings.SCREEN_VERIFIED : SpiderStrings.SCREEN_AUTO_UNVERIFIED;
+                    showCheck = d.verified;
+                } else {
+                    sub = d.approvedByUser == 0 ? SpiderStrings.SCREEN_TRUSTED
+                            : d.approvedByUser == UserConfig.getInstance(account).getClientUserId() ? SpiderStrings.SCREEN_TRUSTED_BY_ME
+                            : String.format(SpiderStrings.SCREEN_TRUSTED_BY, SpiderAuto.name(account, d.approvedByUser));
+                    showCheck = true;
+                }
             } else if (d.state == SpiderAuto.STATE_REJECTED) {
                 sub = SpiderStrings.SCREEN_REJECTED;
             } else {
@@ -205,7 +213,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             if (d.left) {
                 sub += SpiderStrings.DEVICE_LEFT;
             }
-            items.add(UItem.asCustom(deviceRow(context, user, name, sub, d.state == SpiderAuto.STATE_TRUSTED,
+            items.add(UItem.asCustom(deviceRow(context, user, name, sub, showCheck,
                     v -> SpidergramUi.showDevice(this, account, dialogId, d)), 64));
         }
         items.add(UItem.asShadow(devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : SpiderStrings.SCREEN_DEVICES_INFO));
@@ -226,6 +234,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     @Override
     protected void onClick(UItem item, View view, int position, float x, float y) {
         final int account = currentAccount;
+        if (item.id != ID_DELETE && !SpidergramUi.canManage(account, dialogId)) {
+            return;
+        }
         switch (item.id) {
             case ID_ENABLE:
                 SpiderAuto.enable(account, dialogId);

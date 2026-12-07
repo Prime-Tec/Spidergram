@@ -388,7 +388,9 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         lastVisibleDurationMs = 0L;
         progressView.setProgress(0f);
         showInitialPlaceholder();
-        upload = new TelegramRoundVideoUpload(currentAccount, secretChat);
+        upload = !secretChat && org.telegram.messenger.spidergram.Spidergram.isEncrypted(delegate.getDialogId())
+                ? null
+                : new TelegramRoundVideoUpload(currentAccount, secretChat);
         activeOutputResolution = SharedSettings.roundVideoOutputResolution.get();
         session = new RoundVideoSession.Builder(getContext(), textureView)
                 .setOutputDirectory(new File(ApplicationLoader.getFilesDirFixed(), "cache"))

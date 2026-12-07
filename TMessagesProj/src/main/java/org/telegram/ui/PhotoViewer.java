@@ -5596,6 +5596,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 } else if (id == gallery_menu_savegif) {
                     if (currentMessageObject != null) {
                         TLRPC.Document document = currentMessageObject.getDocument();
+                        if (org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(document)) {
+                            return;
+                        }
                         if (parentChatActivity != null && parentChatActivity.chatActivityEnterView != null) {
                             parentChatActivity.chatActivityEnterView.addRecentGif(document);
                         } else {

@@ -351,6 +351,24 @@ public final class SpiderKeys {
         publish(next);
     }
 
+    /** Clears all stored keys, pruned ids and per-topic switches (when no accounts remain). */
+    static synchronized void forgetAll() {
+        ensureLoaded();
+        chats = Collections.emptyMap();
+        byId = Collections.emptyMap();
+        pruned = Collections.emptySet();
+        plainTopics = Collections.emptyMap();
+        try {
+            prefs().edit()
+                    .remove(PREFS_CHATS)
+                    .remove(PREFS_PRUNED)
+                    .remove(PREFS_PLAIN_TOPICS)
+                    .commit();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
     static byte[] parseExport(String text) {
         if (text == null) {
             return null;
@@ -377,6 +395,11 @@ public final class SpiderKeys {
         return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_';
     }
 
+    private static int compareKeys(Key a, Key b) {
+        int c = Long.compare(b.created, a.created);
+        return c != 0 ? c : Integer.compare(b.keyId, a.keyId);
+    }
+
     private static void addKey(long dialogId, Key key, boolean enableSending) {
         ensureLoaded();
         Chat chat = chats.get(dialogId);
@@ -389,7 +412,7 @@ public final class SpiderKeys {
                 }
             }
         }
-        Collections.sort(list, (a, b) -> Long.compare(b.created, a.created));
+        Collections.sort(list, SpiderKeys::compareKeys);
         Map<Long, Chat> next = new HashMap<>(chats);
         next.put(dialogId, new Chat(enableSending || chat == null || chat.send, list));
         publish(next);
@@ -441,7 +464,7 @@ public final class SpiderKeys {
                                 ids.put(k.keyId, k);
                             }
                         }
-                        Collections.sort(keys, (a, b) -> Long.compare(b.created, a.created));
+                        Collections.sort(keys, SpiderKeys::compareKeys);
                         if (!keys.isEmpty()) {
                             map.put(dialogId, new Chat(entry.optBoolean("send", true), keys));
                         }

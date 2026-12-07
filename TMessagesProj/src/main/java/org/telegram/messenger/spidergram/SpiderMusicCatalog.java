@@ -83,6 +83,23 @@ public final class SpiderMusicCatalog {
         return INSTANCES[account];
     }
 
+    /** On logout: drops in-memory index, pending lookups and requests for this account. */
+    public static void forget(int account) {
+        if (account < 0 || account >= INSTANCES.length) return;
+        SpiderMusicCatalog cat = INSTANCES[account];
+        if (cat == null) return;
+        AndroidUtilities.runOnUIThread(() -> {
+            cat.cancelRequest();
+            cat.pending.clear();
+            cat.index.clear();
+            AndroidUtilities.cancelRunOnUIThread(cat.bufferedPump);
+            cat.pumpAt = Long.MAX_VALUE;
+            cat.userId = 0;
+            cat.channel = 0;
+            cat.budget = new SpiderCatalogDownloadBudget();
+        });
+    }
+
     public static long source(int account) {
         SharedPreferences p = SpiderMusic.prefs(account);
         return p == null ? 0 : p.getLong(CATALOG_PREF, 0);

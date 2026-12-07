@@ -163,6 +163,16 @@ public final class SpiderTheme {
                 own.removeAt(i);
             }
         }
+        // Keep encryption lock and time/header indicators visible against transparent color overrides.
+        for (int k : new int[]{
+                Theme.key_chat_messagePanelIcons, Theme.key_chat_inTimeText, Theme.key_chat_outTimeText,
+                Theme.key_chat_inTimeSelectedText, Theme.key_chat_outTimeSelectedText,
+                Theme.key_actionBarDefaultTitle, Theme.key_actionBarDefaultIcon
+        }) {
+            if (own.indexOfKey(k) >= 0 && (own.get(k) >>> 24) < 0xA0) {
+                own.put(k, own.get(k) | 0xFF000000);
+            }
+        }
         given = own.clone();
         if (!manifest.looks.isEmpty()) {
             SpiderThemeFormat.Look first = manifest.looks.get(0);
