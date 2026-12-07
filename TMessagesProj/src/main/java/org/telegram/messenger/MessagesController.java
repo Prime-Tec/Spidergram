@@ -11743,7 +11743,11 @@ public class MessagesController extends BaseController implements NotificationCe
             if (req.peer == null) {
                 return false;
             }
-            if (action == 0) {
+            final boolean spiderEncrypted = org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialogId, threadMsgId);
+            if (spiderEncrypted && action == 11) {
+                return false;
+            }
+            if (action == 0 || (spiderEncrypted && action != 2)) {
                 req.action = new TLRPC.TL_sendMessageTypingAction();
             } else if (action == 1) {
                 req.action = new TLRPC.TL_sendMessageRecordAudioAction();
@@ -16494,8 +16498,11 @@ public class MessagesController extends BaseController implements NotificationCe
         } else {
             getConnectionsManager().cleanup(type == 2);
         }
-        org.telegram.messenger.spidergram.SpiderMusic.forget(getUserConfig().getClientUserId());
-        org.telegram.messenger.spidergram.SpiderPins.forget(currentAccount, getUserConfig().getClientUserId());
+        long loggedOutUid = getUserConfig().getClientUserId();
+        org.telegram.messenger.spidergram.SpiderMusic.forget(loggedOutUid);
+        org.telegram.messenger.spidergram.SpiderMusicCatalog.forget(currentAccount);
+        org.telegram.messenger.spidergram.SpiderPins.forget(currentAccount, loggedOutUid);
+        org.telegram.messenger.spidergram.SpiderAuto.forgetAccount(loggedOutUid);
         getUserConfig().clearConfig();
         SharedPrefsHelper.cleanupAccount(currentAccount);
 
@@ -22346,7 +22353,8 @@ public class MessagesController extends BaseController implements NotificationCe
                 if (!hasNotOutMessage && !message.isOut()) {
                     hasNotOutMessage = true;
                 }
-                if (message.isOut() && !message.isSending() && !message.isForwarded()) {
+                if (message.isOut() && !message.isSending() && !message.isForwarded()
+                        && (message.messageOwner.media == null || !org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(message.messageOwner.media.document))) {
                     if (message.isNewGif()) {
                         boolean save;
                         if (MessageObject.isDocumentHasAttachedStickers(message.messageOwner.media.document)) {

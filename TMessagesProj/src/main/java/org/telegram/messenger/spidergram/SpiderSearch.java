@@ -137,6 +137,11 @@ public final class SpiderSearch {
             s.maxDate = r.max_date;
             s.run(next);
         }, next -> {
+            if (Spidergram.isEncrypted(account, dialogId, r.top_msg_id)) {
+                // Keep search query off Telegram's servers while this chat/topic is encrypted.
+                next.run(null);
+                return;
+            }
             Plain p = new Plain();
             p.peer = r.peer;
             p.q = r.q;

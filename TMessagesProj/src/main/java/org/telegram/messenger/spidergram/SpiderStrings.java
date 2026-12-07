@@ -25,11 +25,13 @@ final class SpiderStrings {
     static final String LOCK_ON_CHAT = "Шифрование в этом чате включено";
     static final String LOCK_OFF_CHAT = "Шифрование в этом чате выключено: сообщения уходят обычным текстом";
     static final String LOCK_INFO = "Код этого устройства:\n%1$s\n\n%2$s";
-    static final String LOCK_STATE_ON = "Устройство подтверждено, ваши сообщения здесь шифруются.";
-    static final String LOCK_STATE_OFF_TOPIC = "Устройство подтверждено, но в этой теме шифрование выключено. Нажмите на замок, чтобы включить.";
-    static final String LOCK_STATE_OFF_CHAT = "Устройство подтверждено, но в этом чате шифрование выключено. Нажмите на замок, чтобы включить.";
-    static final String LOCK_STATE_WAIT = "Ждём, пока это устройство подтвердит админ (в личке — собеседник). До этого ваши сообщения уходят без шифрования.\n\n"
+    static final String LOCK_STATE_ON = "Шифрование активно, ваши сообщения здесь шифруются.";
+    static final String LOCK_STATE_OFF_TOPIC = "В этой теме шифрование выключено. Нажмите на замок, чтобы включить.";
+    static final String LOCK_STATE_OFF_CHAT = "В этом чате шифрование выключено. Нажмите на замок, чтобы включить.";
+    static final String LOCK_STATE_WAIT = "Ждём ключ чата: в группе новое устройство подтверждает админ, в личке ключ придёт, когда собеседник откроет чат. До этого ваши сообщения уходят без шифрования.\n\n"
             + "У вас могут спросить этот код: сверяйте его голосом или вживую, не в этом чате.";
+    static final String LOCK_STATE_WAIT_DM = "Ждём ключ чата: он придёт автоматически, как только собеседник откроет этот чат в Spidergram. До этого ваши сообщения уходят без шифрования.\n\n"
+            + "По желанию вы можете сверить этот код с собеседником голосом или вживую.";
     static final String RELAY_STATE_OK = "Запасной канал: на связи (ответ %s).";
     static final String RELAY_STATE_ERROR = "Запасной канал не отвечает: %1$s. Последний ответ: %2$s.";
     static final String RELAY_STATE_NEVER = "не было";
@@ -44,13 +46,16 @@ final class SpiderStrings {
     static final String SCREEN_ON = "Шифрование включено";
     static final String SCREEN_ON_SUB = "ключ сменится через %d дн. · %d %s";
     static final String SCREEN_WAIT = "Ждём ключ чата";
-    static final String SCREEN_WAIT_SUB = "его пришлёт другой участник, когда подтвердит это устройство";
+    static final String SCREEN_WAIT_SUB = "его пришлёт админ или другой участник после подтверждения";
+    static final String SCREEN_WAIT_SUB_DM = "он придёт сам, когда собеседник откроет чат";
     static final String SCREEN_LEGACY = "Ключ из старой версии";
     static final String SCREEN_LEGACY_SUB = "создан вручную, сам не меняется";
     static final String SCREEN_OFF = "Шифрование выключено";
     static final String SCREEN_OFF_SUB = "сообщения в этом чате идут обычным текстом";
-    static final String SCREEN_OFF_INFO = "Spidergram у собеседников подключится сам: рядом со скрепкой появится замок. "
-            + "Новые устройства подтверждают админы (в личке — оба собеседника). Без Spidergram вместо текста видно 🔒 и свёрнутые иероглифы.";
+    static final String SCREEN_OFF_INFO = "Spidergram у участников подключится сам: рядом со скрепкой появится замок. "
+            + "В группах новые устройства подтверждают админы, а в личке они подключаются автоматически (код можно сверить в любой момент). Без Spidergram вместо текста видно 🔒 и свёрнутые иероглифы.";
+    static final String SCREEN_OFF_INFO_DM = "Spidergram у собеседника подключится сам, без обязательных подтверждений. "
+            + "Вы в любой момент можете сверить код безопасности, а если у собеседника появится новое устройство — придёт предупреждение. Без Spidergram вместо текста видно 🔒 и свёрнутые иероглифы.";
     static final String SCREEN_PENDING = "Ждёт подтверждения";
     static final String SCREEN_PENDING_INFO = "Код сверяйте голосом или вживую, не в этом чате: у владельца он открывается долгим нажатием на замок у скрепки.";
     static final String SCREEN_NEW_DEVICE = " · новое устройство";
@@ -62,9 +67,11 @@ final class SpiderStrings {
     static final String SCREEN_TRUSTED = "подтверждён";
     static final String SCREEN_TRUSTED_BY_ME = "подтверждён вами";
     static final String SCREEN_TRUSTED_BY = "подтвердил(а): %s";
+    static final String SCREEN_AUTO_UNVERIFIED = "подключено · код не сверялся";
+    static final String SCREEN_VERIFIED = "код проверен вами";
     static final String SCREEN_REJECTED = "отклонён";
     static final String SCREEN_PENDING_SHORT = "ждёт подтверждения";
-    static final String SCREEN_DEVICES_INFO = "Нажмите на устройство, чтобы увидеть его код или отклонить его.";
+    static final String SCREEN_DEVICES_INFO = "Нажмите на устройство, чтобы сверить его код или отклонить его.";
     static final String SCREEN_DEVICES_EMPTY = "Других устройств со Spidergram в этом чате пока нет.";
     static final String SCREEN_MORE = "Дополнительно";
     static final String SCREEN_KEEP = "Ключи старше 90 дней удаляются сами: прочитанное остаётся на телефоне, копии на серверах Telegram больше никто не расшифрует.";
@@ -100,12 +107,19 @@ final class SpiderStrings {
     // ---- what key-exchange messages show in the chat
 
     static final String CONTROL_ANNOUNCE = "🔑 Spidergram: подтверждённое устройство подключилось к шифрованию. Код %s";
+    static final String CONTROL_ANNOUNCE_DM = "🔑 Spidergram: устройство подключилось к шифрованию. Код %s";
+    static final String CONTROL_ANNOUNCE_DM_NEW = "⚠️ Spidergram: у собеседника появилось новое устройство (код %s). "
+            + "Если он не менял телефон и не переустанавливал приложение — уточните у него и при необходимости отклоните устройство в настройках шифрования.";
     static final String CONTROL_ANNOUNCE_SELF = "🔑 Spidergram: это устройство подключилось к шифрованию";
     static final String CONTROL_ANNOUNCE_PENDING = "🔑 Spidergram: новое устройство ждёт подтверждения, код %s. "
-            + "Ключей оно не получит, пока его не подтвердит админ (в личке — собеседник).";
+            + "Ключей оно не получит, пока его не подтвердит админ.";
     static final String CONTROL_ANNOUNCE_MY_ACCOUNT = "⚠️ Spidergram: новое устройство в ВАШЕМ аккаунте, код %s. "
             + "Если это вы, подтвердите его в окне, которое появится в этом чате. "
             + "Если не вы, ваш аккаунт Telegram в чужих руках: отклоните устройство и завершите чужие сеансы в настройках Telegram.";
+    static final String CONTROL_ANNOUNCE_MY_ACCOUNT_DM = "⚠️ Spidergram: новое устройство в ВАШЕМ аккаунте (код %s). "
+            + "Если это не вы — ваш аккаунт Telegram в чужих руках: откройте настройки шифрования, отклоните устройство и завершите чужие сеансы Telegram.";
+    static final String DM_NEW_DEVICE_BULLETIN = "У %1$s новое устройство (код %2$s)";
+    static final String DM_MY_NEW_DEVICE_BULLETIN = "Новое устройство в вашем аккаунте (код %s)";
     static final String CONTROL_ANNOUNCE_REJECTED = "⛔ Spidergram: отклонённое устройство снова просит ключ, ему не ответят. Код %s";
     static final String CONTROL_KEYS = "🔑 Spidergram: ключ чата разослан (%d устр.)";
     static final String CONTROL_KEYS_MINE = "🔑 Spidergram: получен ключ чата";
@@ -131,17 +145,24 @@ final class SpiderStrings {
     static final String DEVICE_CODE = "Код: %s\n\n";
     static final String DEVICE_TRUSTED = "Подтверждено.";
     static final String DEVICE_TRUSTED_BY = "Подтверждено, подтвердил(а): %s.";
+    static final String DEVICE_AUTO_UNVERIFIED = "Подключено автоматически. Код безопасности ещё не сверялся.\n\nПо желанию сверьте код голосом или вживую и нажмите «Код сверен».";
+    static final String DEVICE_VERIFIED = "Код безопасности проверен вами.";
     static final String DEVICE_PENDING = "Ждёт подтверждения. Ключей не получает.";
-    static final String DEVICE_PENDING_OWNER = "Ждёт подтверждения от самого владельца с его старого устройства. Ключей не получает.";
+    static final String DEVICE_PENDING_HAS_OTHER = "Ждёт подтверждения. Ключей не получает.\n\nУ этого участника уже есть другое устройство в чате (возможно, он сменил телефон или переустановил приложение).";
     static final String DEVICE_REJECTED = "Отклонено. Ключей не получает, его ключи не принимаются.";
-    static final String DEVICE_ADMINS_DECIDE = "\n\nНовые устройства подтверждают админы чата (в личке — оба собеседника).";
+    static final String DEVICE_ADMINS_DECIDE = "\n\nНовые устройства в группе подтверждают админы чата.";
     static final String APPROVE = "Подтвердить";
+    static final String VERIFY = "Код сверен";
+    static final String UNVERIFY = "Снять отметку";
+    static final String VERIFIED_DONE = "Код отмечен как проверенный";
+    static final String UNVERIFIED_DONE = "Отметка проверки снята";
     static final String REJECT = "Отклонить";
     static final String LATER = "Позже";
     static final String PROMPT_TITLE = "Новое устройство";
     static final String PROMPT_OTHER = "%1$s подключает к шифрованию новое устройство.\nКод: %2$s\n\n"
             + "Подтвердите, только если это действительно телефон этого человека. Надёжнее всего сверить код голосом или вживую: "
             + "у владельца он открывается долгим нажатием на замок у скрепки. Ваше подтверждение увидят все участники.";
+    static final String PROMPT_OTHER_HAS_OTHER = "\n\nУ %s уже есть другое устройство в этом чате — если старый телефон потерян или переустановлен, его лучше отклонить в списке устройств.";
     static final String PROMPT_SENT_KEY = "%1$s прислал(а) вам ключ этого чата.\nКод устройства: %2$s\n\n"
             + "Примите его, если это действительно ваш собеседник. Надёжнее всего сверить код голосом или вживую: "
             + "у отправителя он открывается долгим нажатием на замок у скрепки.";
@@ -150,12 +171,11 @@ final class SpiderStrings {
             + "Если не вы, ваш аккаунт Telegram в чужих руках: нажмите «Отклонить» и завершите чужие сеансы в настройках Telegram.";
     static final String APPROVE_CONFIRM = "Сверили код %s с владельцем? После подтверждения устройство получит ключи чата, "
             + "а все участники увидят ваше подтверждение.";
+    static final String APPROVE_CONFIRM_HAS_OTHER = "У %1$s уже есть другое устройство в этом чате. Сверили код %2$s с владельцем?\n\n"
+            + "После подтверждения новое устройство получит ключи чата. Если старый телефон потерян или приложение переустановлено, старое устройство лучше отклонить в списке устройств.";
     static final String REJECT_CONFIRM = "Устройство больше не получит ключей, а если оно уже было подтверждено, ключ чата сразу сменится. "
             + "Что оно уже успело прочитать, вернуть нельзя. Отклонение окончательное, его увидят все участники.";
     static final String REJECT_ALSO = "\n\nВместе с ним потеряют подтверждение (их придётся подтвердить заново): %s.";
-    static final String APPROVE_OWNER = "У владельца (%s) уже есть подтверждённое устройство. Новое должен подтвердить он сам со старого "
-            + "устройства: так угонщик аккаунта не получит ключи.\n\nЕсли старый телефон потерян, сначала отклоните старое устройство, "
-            + "а потом подтвердите новое.";
     static final String APPROVED = "Устройство подтверждено";
     static final String REJECTED_DONE = "Устройство отклонено";
 
@@ -198,6 +218,14 @@ final class SpiderStrings {
             return "Spidergram: подпись не помещается рядом с ключом файла, сократите её";
         } else if ("rich".equals(reason)) {
             return "Spidergram: расширенное форматирование не шифруется, отправьте обычным текстом";
+        } else if ("inline".equals(reason)) {
+            return "Spidergram: ответы инлайн-ботов не шифруются, сообщение не отправлено";
+        } else if ("ephemeral".equals(reason)) {
+            return "Spidergram: эфемерные сообщения ботам не шифруются, сообщение не отправлено";
+        } else if ("poll".equals(reason)) {
+            return "Spidergram: варианты опроса не шифруются, действие отменено";
+        } else if ("quick_reply".equals(reason)) {
+            return "Spidergram: быстрые ответы не шифруются, отправьте обычным сообщением";
         } else if ("too_long".equals(reason)) {
             return "Spidergram: в зашифрованном виде текст не помещается, сократите его или уберите часть форматирования";
         }

@@ -1321,8 +1321,14 @@ public final class SpiderRelay {
         if (sender == null) {
             return !item.relayOnly(); // a device not met in the key exchange yet
         }
+        if (SpiderAuto.isRejectedOrRemoved(dialogId, item.userId, item.deviceId)) {
+            return true; // rejected device or removed member must not act via old mailbox keys
+        }
         if (!SpiderRelayCodec.verify(raw, relayKey, sender.ed25519)) {
             return true;
+        }
+        if (item.type != SpiderRelayCodec.TYPE_CONTROL && !SpiderAuto.isTrusted(dialogId, item.userId, item.deviceId)) {
+            return !item.relayOnly(); // untrusted device: wait until approved before showing messages or applying changes
         }
         if (item.type == SpiderRelayCodec.TYPE_DELETE) {
             onDeleteItem(self.account, dialogId, item);
@@ -2084,7 +2090,7 @@ public final class SpiderRelay {
             } catch (Throwable t) {
                 FileLog.e(t);
             }
-            if (live == null || isMyUser(live.userId) || age > HERE_SECONDS || SpiderAuto.pinned(live.userId, live.deviceId) == null) {
+            if (live == null || isMyUser(live.userId) || age > HERE_SECONDS || !SpiderAuto.isTrusted(dialogId, live.userId, live.deviceId)) {
                 continue;
             }
             boolean news;

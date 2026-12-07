@@ -1818,10 +1818,26 @@ public class FileLoadOperation {
         final File ivFile = cacheIvTemp;
         final File preloadFile = cacheFilePreload;
         final org.telegram.messenger.spidergram.SpiderMedia.FileKey key = spiderKey;
+        final boolean localEncrypt = encryptFile;
+        final byte[] localEncKey = encryptKey == null ? null : encryptKey.clone();
+        final byte[] localEncIv = encryptIv == null ? null : encryptIv.clone();
         filesQueue.postRunnable(() -> {
             boolean ok = false;
             try {
                 org.telegram.messenger.spidergram.SpiderMedia.decrypt(cipher, plain, key);
+                if (localEncrypt && localEncKey != null && localEncIv != null) {
+                    try (RandomAccessFile raf = new RandomAccessFile(plain, "rw")) {
+                        byte[] buf = new byte[65536];
+                        int offset = 0;
+                        int read;
+                        while ((read = raf.read(buf)) > 0) {
+                            Utilities.aesCtrDecryptionByteArray(buf, localEncKey, localEncIv, 0, read, offset);
+                            raf.seek(offset);
+                            raf.write(buf, 0, read);
+                            offset += read;
+                        }
+                    }
+                }
                 ok = true;
             } catch (Throwable e) {
                 FileLog.e(e);
@@ -1842,7 +1858,7 @@ public class FileLoadOperation {
             final boolean decrypted = ok;
             Utilities.stageQueue.postRunnable(() -> {
                 spiderDecrypting = false;
-                if (state != stateDownloading && state != stateCancelling) {
+                if (state != stateDownloading) {
                     plain.delete();
                     return;
                 }
@@ -2089,7 +2105,7 @@ public class FileLoadOperation {
                             bytes.limit((int) (limit));
                         }
                     }
-                    if (encryptFile) {
+                    if (encryptFile && spiderKey == null) {
                         long offset = requestInfo.offset / 16;
                         encryptIv[15] = (byte) (offset & 0xff);
                         encryptIv[14] = (byte) ((offset >> 8) & 0xff);
@@ -2139,7 +2155,7 @@ public class FileLoadOperation {
                                 }
                                 fileReadStream.readFully(cdnCheckBytes, 0, (int) availableSize);
 
-                                if (encryptFile) {
+                                if (encryptFile && spiderKey == null) {
                                     long offset = fileOffset / 16;
                                     encryptIv[15] = (byte) (offset & 0xff);
                                     encryptIv[14] = (byte) ((offset >> 8) & 0xff);

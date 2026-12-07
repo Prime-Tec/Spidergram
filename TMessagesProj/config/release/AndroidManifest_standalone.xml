@@ -41,8 +41,9 @@
         android:hardwareAccelerated="true"
         android:largeHeap="true"
         android:supportsRtl="false"
+        android:allowBackup="false"
         android:requestLegacyExternalStorage="true"
-        tools:replace="android:supportsRtl">
+        tools:replace="android:supportsRtl,android:allowBackup">
 
         <activity-alias
             android:enabled="false"

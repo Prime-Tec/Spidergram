@@ -59,6 +59,7 @@ public final class SpiderAuto {
     /** How far in the future a received key may claim to be made (clock differences). */
     private static final long CLOCK_SKEW = 300;
     private static final int MAX_HELD_KEYS = 8;
+    private static final int MAX_ASKED_KEYS = 32;
 
     public static final int STATE_TRUSTED = 0;
     public static final int STATE_PENDING = 1;
@@ -116,6 +117,12 @@ public final class SpiderAuto {
         final HashSet<String> served = new HashSet<>();
         final LinkedHashMap<String, SpiderControl.Vouch> vouches = new LinkedHashMap<>();
         final ArrayList<HeldKey> held = new ArrayList<>();
+        /** Unknown key ids that already triggered one re-announce, so old history never loops. */
+        final LinkedHashSet<Integer> askedKeys = new LinkedHashSet<>();
+        /** Device keys whose safety code the user locally marked as verified. */
+        final HashSet<String> verified = new HashSet<>();
+        /** Earliest Unix timestamp (Telegram message.date) each device was seen in this chat. */
+        final HashMap<String, Long> firstSeen = new HashMap<>();
         /** Last computed trust; recomputed when null or dirty. */
         SpiderTrust.Result trust;
         boolean trustDirty;
@@ -148,9 +155,17 @@ public final class SpiderAuto {
         /** This device sent us a group key that waits for our approval. */
         public boolean sentKey;
         public long approvedByUser;
+        /** True if this phone locally marked the safety code as verified. */
+        public boolean verified;
+        /** True if trusted automatically in a private chat (no manual approval needed). */
+        public boolean autoTrusted;
     }
 
     // ---- queries --------------------------------------------------------------------------------
+
+    public static boolean isPrivateChat(long dialogId) {
+        return dialogId > 0;
+    }
 
     public static boolean isAuto(long dialogId) {
         ensureLoaded();
@@ -268,6 +283,35 @@ public final class SpiderAuto {
         }
     }
 
+    /** True if this device is pinned, currently trusted in this chat, and its owner has not left. */
+    static boolean isTrusted(long dialogId, long userId, long deviceId) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st == null || st.removed.contains(userId)) {
+                return false;
+            }
+            String k = userId + ":" + deviceId;
+            if (!devices.containsKey(k)) {
+                return false;
+            }
+            SpiderTrust.Result t = trust(st);
+            return t.isTrusted(k) && !t.isRejected(k);
+        }
+    }
+
+    /** True if this device was explicitly rejected in this chat or its owner left/was removed. */
+    static boolean isRejectedOrRemoved(long dialogId, long userId, long deviceId) {
+        ensureLoaded();
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st == null) {
+                return false;
+            }
+            return st.removed.contains(userId) || trust(st).isRejected(userId + ":" + deviceId);
+        }
+    }
+
     /**
      * A key-exchange message that came over the backup channel. It is handled like the Telegram
      * copy (which may come later; handling it twice changes nothing), but it is not shown: the
@@ -277,7 +321,7 @@ public final class SpiderAuto {
         TLRPC.TL_message m = new TLRPC.TL_message();
         m.message = wire;
         m.date = (int) date;
-        onControl(m, dialogId, senderId);
+        onControl(m, dialogId, senderId, true);
     }
 
     public static Status status(int account, long dialogId) {
@@ -335,6 +379,8 @@ public final class SpiderAuto {
                 d.sentKey = withKeys.contains(k);
                 String by = trust.approvedBy.get(k);
                 d.approvedByUser = by == null ? 0 : SpiderTrust.userOf(by);
+                d.verified = st.verified.contains(k) || (d.approvedByUser != 0 && d.approvedByUser == self);
+                d.autoTrusted = isPrivateChat(dialogId) && d.state == STATE_TRUSTED && d.approvedByUser == 0;
                 out.add(d);
             }
         }
@@ -342,15 +388,41 @@ public final class SpiderAuto {
         return out;
     }
 
-    /** Devices waiting for a decision this person may take (see {@link #approve}). */
+    /** Devices waiting for a decision this person may take (see {@link #approve}). Private chats auto-trust. */
     public static List<Device> needsDecision(int account, long dialogId) {
+        if (isPrivateChat(dialogId)) {
+            return Collections.emptyList();
+        }
         List<Device> out = new ArrayList<>();
         for (Device d : devices(account, dialogId)) {
-            if (d.state == STATE_PENDING && !d.left && (d.myAccount || !d.ownerHasOther)) {
+            if (d.state == STATE_PENDING && !d.left) {
                 out.add(d);
             }
         }
         return out;
+    }
+
+    /** Optional local safety-code verification toggle. In private chats, verifying also unlocks history keys. */
+    public static void setVerified(int account, long dialogId, String deviceKey, boolean verified) {
+        ensureLoaded();
+        SpiderControl.Bundle serveTarget = null;
+        synchronized (lock) {
+            ChatState st = chats.get(dialogId);
+            if (st == null || deviceKey == null) {
+                return;
+            }
+            boolean changed = verified ? st.verified.add(deviceKey) : st.verified.remove(deviceKey);
+            if (!changed) {
+                return;
+            }
+            if (verified && isPrivateChat(dialogId) && trust(st).isTrusted(deviceKey)) {
+                serveTarget = devices.get(deviceKey);
+            }
+            save();
+        }
+        if (serveTarget != null && SpiderKeys.hasKeys(dialogId)) {
+            serve(dialogId, serveTarget);
+        }
     }
 
     /** Names of devices that would lose their approval together with this one. */
@@ -368,7 +440,7 @@ public final class SpiderAuto {
             all.add(new SpiderControl.Vouch(dialogId, me.bundle.userId, me.bundle.deviceId, me.bundle.ed25519, SpiderControl.VERDICT_REJECT,
                     target.userId, target.deviceId, target.hash(), SpiderKeys.now(), new byte[0]));
             SpiderTrust.Result now = trust(st);
-            SpiderTrust.Result after = SpiderTrust.compute(me.bundle.key(), devices, all);
+            SpiderTrust.Result after = SpiderTrust.compute(me.bundle.key(), devices, all, isPrivateChat(dialogId), st.members, st.firstSeen);
             for (String k : now.trusted) {
                 if (!k.equals(deviceKey) && !after.isTrusted(k)) {
                     out.add(SpiderTrust.userOf(k));
@@ -405,6 +477,7 @@ public final class SpiderAuto {
             optedOut.remove(dialogId);
             devices.put(me.bundle.key(), me.bundle);
             st.members.add(me.bundle.key());
+            noteFirstSeen(st, me.bundle.key(), st.announcedAt);
             st.trustDirty = true;
             firstKey = !SpiderKeys.hasKeys(dialogId) && st.unknownSeenAt == 0 && !Spidergram.sawSpiderTraffic(dialogId) && knownOthers(st, me) == 0;
             any = true;
@@ -425,6 +498,44 @@ public final class SpiderAuto {
             optedOut.add(dialogId);
             any = !chats.isEmpty();
             save();
+        }
+    }
+
+    /** Called on account logout: wipes this account's identity, keys, marks and chat state. */
+    public static void forgetAccount(long userId) {
+        if (userId == 0) {
+            return;
+        }
+        ensureLoaded();
+        List<Long> owned = new ArrayList<>();
+        boolean emptyAfter;
+        synchronized (lock) {
+            identities.remove(userId);
+            for (Iterator<Map.Entry<Long, ChatState>> it = chats.entrySet().iterator(); it.hasNext(); ) {
+                Map.Entry<Long, ChatState> e = it.next();
+                if (e.getValue().uid == userId) {
+                    owned.add(e.getKey());
+                    it.remove();
+                }
+            }
+            emptyAfter = chats.isEmpty() && identities.isEmpty();
+            if (emptyAfter) {
+                devices.clear();
+                optedOut.clear();
+                spiderSenders.clear();
+            }
+            any = !chats.isEmpty();
+            save();
+        }
+        for (Long dialogId : owned) {
+            SpiderKeys.removeAll(dialogId);
+            SpiderMarks.forget(dialogId);
+            SpiderChanges.forgetDialog(dialogId);
+        }
+        if (emptyAfter) {
+            SpiderKeys.forgetAll();
+            SpiderMarks.forgetAll();
+            SpiderChanges.forgetAll();
         }
     }
 
@@ -530,7 +641,7 @@ public final class SpiderAuto {
 
     /**
      * Approves a device: posts the signed decision and gives the device the group keys.
-     * Returns null on success, "owner" if only the device's owner may approve it now.
+     * Returns null on success.
      */
     public static String approve(int account, long dialogId, String deviceKey) {
         ensureLoaded();
@@ -548,8 +659,8 @@ public final class SpiderAuto {
             if (trust.isRejected(deviceKey)) {
                 return "rejected";
             }
-            if (target.userId != uid && trust.ownerHasOtherTrusted(deviceKey)) {
-                return "owner";
+            if (!isPrivateChat(dialogId) && target.userId != uid && !hasHeldFrom(st, deviceKey) && !isChatAdmin(account, dialogId, uid)) {
+                return "admin";
             }
             byte[] raw = SpiderControl.vouchBytes(me, Spidergram.wireChatId(dialogId), target, SpiderControl.VERDICT_APPROVE, SpiderKeys.now());
             SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
@@ -557,6 +668,7 @@ public final class SpiderAuto {
                 return "gone";
             }
             st.vouches.put(v.id(), v);
+            st.verified.add(deviceKey);
             fresh = retrust(st);
             save();
             text = SpiderCodec.wrapBytes(raw);
@@ -566,6 +678,15 @@ public final class SpiderAuto {
             serve(dialogId, b);
         }
         return null;
+    }
+
+    private static boolean hasHeldFrom(ChatState st, String deviceKey) {
+        for (HeldKey h : st.held) {
+            if (deviceKey.equals(h.from)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Rejects a device for good and changes the group key at once. */
@@ -629,6 +750,11 @@ public final class SpiderAuto {
             if (dropped) {
                 save();
             }
+            if (!keys.isEmpty() && st.needAnnounce && st.askedKeys.isEmpty()) {
+                // Clear stale needAnnounce left over from versions that flagged every old unreadable message.
+                st.needAnnounce = false;
+                save();
+            }
             if ((keys.isEmpty() || st.needAnnounce) && now - st.announcedAt > REANNOUNCE_GAP) {
                 st.announcedAt = now;
                 st.needAnnounce = false;
@@ -690,12 +816,18 @@ public final class SpiderAuto {
 
     /** Handles a key-exchange message; returns the text to show instead, or null to leave it. */
     static String onControl(TLRPC.Message message, long dialogId, long senderId) {
+        return onControl(message, dialogId, senderId, false);
+    }
+
+    private static String onControl(TLRPC.Message message, long dialogId, long senderId, boolean fromRelay) {
         byte[] raw = SpiderCodec.unwrapBytes(message.message);
         if (raw == null || raw.length < 2 || !hasAny()) {
             return null;
         }
         String shown = null;
         boolean prompt = false;
+        String noticeKey = null;
+        String noticeText = null;
         List<SpiderControl.Bundle> fresh = Collections.emptyList();
         final int keysBefore = SpiderKeys.keys(dialogId).size();
         synchronized (lock) {
@@ -711,12 +843,29 @@ public final class SpiderAuto {
                 if (a == null || a.chatId != Spidergram.wireChatId(dialogId) || a.bundle.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
+                if (fromRelay && st.removed.contains(a.bundle.userId)) {
+                    return null; // backup channel never restores a removed member
+                }
                 if (!pin(a.bundle)) {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 String k = a.bundle.key();
+                boolean hadOtherOfUser = false;
+                for (String existing : st.members) {
+                    if (!existing.equals(k) && SpiderTrust.userOf(existing) == a.bundle.userId) {
+                        hadOtherOfUser = true;
+                        break;
+                    }
+                }
+                if (st.members.contains(k) && !st.firstSeen.containsKey(k)) {
+                    st.firstSeen.put(k, 1L);
+                }
                 st.members.add(k);
-                st.removed.remove(a.bundle.userId);
+                // Backup-channel item.date is sender-chosen: never let it backdate seniority before local now.
+                noteFirstSeen(st, k, fromRelay ? now : (message.date > 0 ? message.date : now));
+                if (!fromRelay) {
+                    st.removed.remove(a.bundle.userId);
+                }
                 fresh = retrust(st);
                 save();
                 boolean mine = me != null && k.equals(me.bundle.key());
@@ -729,7 +878,25 @@ public final class SpiderAuto {
                     if (me != null && message.date > now - ANSWER_WINDOW) {
                         scheduleServe(dialogId, a.bundle);
                     }
-                    shown = String.format(SpiderStrings.CONTROL_ANNOUNCE, a.bundle.code());
+                    if (isPrivateChat(dialogId)) {
+                        if (a.bundle.userId == st.uid) {
+                            shown = String.format(SpiderStrings.CONTROL_ANNOUNCE_MY_ACCOUNT_DM, a.bundle.code());
+                            if (!fromRelay && message.date > now - ANSWER_WINDOW) {
+                                noticeKey = k;
+                                noticeText = String.format(SpiderStrings.DM_MY_NEW_DEVICE_BULLETIN, a.bundle.code());
+                            }
+                        } else if (hadOtherOfUser) {
+                            shown = String.format(SpiderStrings.CONTROL_ANNOUNCE_DM_NEW, a.bundle.code());
+                            if (!fromRelay && message.date > now - ANSWER_WINDOW) {
+                                noticeKey = k;
+                                noticeText = String.format(SpiderStrings.DM_NEW_DEVICE_BULLETIN, name(account, a.bundle.userId), a.bundle.code());
+                            }
+                        } else {
+                            shown = String.format(SpiderStrings.CONTROL_ANNOUNCE_DM, a.bundle.code());
+                        }
+                    } else {
+                        shown = String.format(SpiderStrings.CONTROL_ANNOUNCE, a.bundle.code());
+                    }
                 } else {
                     prompt = true;
                     shown = String.format(a.bundle.userId == st.uid ? SpiderStrings.CONTROL_ANNOUNCE_MY_ACCOUNT : SpiderStrings.CONTROL_ANNOUNCE_PENDING, a.bundle.code());
@@ -739,11 +906,18 @@ public final class SpiderAuto {
                 if (k == null || k.chatId != Spidergram.wireChatId(dialogId) || k.sender.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
+                if (fromRelay && st.removed.contains(k.sender.userId)) {
+                    return null;
+                }
                 if (!pin(k.sender)) {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 String from = k.sender.key();
+                if (st.members.contains(from) && !st.firstSeen.containsKey(from)) {
+                    st.firstSeen.put(from, 1L);
+                }
                 st.members.add(from);
+                noteFirstSeen(st, from, fromRelay ? now : (message.date > 0 ? message.date : now));
                 st.served.add(servedKey(k.epochKeyId, k.sender));
                 for (long[] r : k.recipients) {
                     st.served.add(k.epochKeyId + ":" + r[0] + ":" + r[1]);
@@ -775,6 +949,9 @@ public final class SpiderAuto {
                 SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
                 if (v == null || v.chatId != Spidergram.wireChatId(dialogId) || v.userId != senderId) {
                     return SpiderStrings.CONTROL_FORGED;
+                }
+                if (fromRelay && st.removed.contains(v.userId)) {
+                    return null;
                 }
                 SpiderControl.Bundle author = devices.get(v.key());
                 if (author != null && !SpiderCrypto.constantTimeEquals(author.ed25519, v.ed25519)) {
@@ -816,8 +993,13 @@ public final class SpiderAuto {
                 scheduleServe(dialogId, b);
             }
         }
-        if (prompt) {
+        if (prompt && !isPrivateChat(dialogId)) {
             AndroidUtilities.runOnUIThread(() -> SpidergramUi.onDecisionNeeded(dialogId));
+        }
+        if (noticeKey != null && noticeText != null) {
+            final String nk = noticeKey;
+            final String nt = noticeText;
+            AndroidUtilities.runOnUIThread(() -> SpidergramUi.onNewDeviceNotice(dialogId, nk, nt));
         }
         if (SpiderKeys.keys(dialogId).size() != keysBefore) {
             // A key arrived: the lock of an open chat stops waiting.
@@ -867,27 +1049,50 @@ public final class SpiderAuto {
         }
     }
 
-    /** A message under a key we do not have: ask again for keys the next time the chat opens. */
-    static void onUnknownKey(long dialogId) {
+    /** A fresh message under a key we do not have: ask once for that keyId the next time the chat opens. */
+    static void onUnknownKey(long dialogId, int keyId, long messageDate) {
         if (!hasAny()) {
             return;
         }
+        long now = SpiderKeys.now();
+        if (SpiderKeys.hasKeys(dialogId) && messageDate > 0 && messageDate < now - ANSWER_WINDOW) {
+            return; // old unreadable history must not cause endless re-announces
+        }
         synchronized (lock) {
             ChatState st = chats.get(dialogId);
-            if (st != null && !st.needAnnounce) {
-                st.needAnnounce = true;
-                st.unknownSeenAt = SpiderKeys.now();
-                save();
+            if (st == null || !st.askedKeys.add(keyId)) {
+                return;
             }
+            while (st.askedKeys.size() > MAX_ASKED_KEYS) {
+                Iterator<Integer> it = st.askedKeys.iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+            st.needAnnounce = true;
+            st.unknownSeenAt = now;
+            save();
         }
     }
 
     // ---- trust (caller holds lock) --------------------------------------------------------------
 
+    private static void noteFirstSeen(ChatState st, String deviceKey, long date) {
+        if (date <= 0) {
+            return;
+        }
+        Long prev = st.firstSeen.get(deviceKey);
+        if (prev == null || date < prev) {
+            st.firstSeen.put(deviceKey, date);
+            st.trustDirty = true;
+        }
+    }
+
     private static SpiderTrust.Result trust(ChatState st) {
         if (st.trust == null || st.trustDirty) {
             SpiderControl.Identity me = identities.get(st.uid);
-            st.trust = SpiderTrust.compute(me == null ? "" : me.bundle.key(), devices, st.vouches.values());
+            st.trust = SpiderTrust.compute(me == null ? "" : me.bundle.key(), devices, st.vouches.values(), isPrivateChat(st.dialogId), st.members, st.firstSeen);
             st.trustDirty = false;
         }
         return st.trust;
@@ -955,7 +1160,11 @@ public final class SpiderAuto {
             ChatState st = chats.get(dialogId);
             SpiderControl.Identity me = st == null ? null : identities.get(st.uid);
             account = st == null ? -1 : accountFor(st.uid);
-            if (me == null || account < 0 || st.removed.contains(bundle.userId) || !trust(st).isTrusted(bundle.key())) {
+            if (st == null || me == null || account < 0 || st.removed.contains(bundle.userId)) {
+                return;
+            }
+            SpiderTrust.Result trust = trust(st);
+            if (!trust.isTrusted(bundle.key())) {
                 return;
             }
             HashSet<Long> current = participants(account, dialogId);
@@ -964,8 +1173,11 @@ public final class SpiderAuto {
             }
             long now = SpiderKeys.now();
             List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+            // In private chats, auto-trusted (unverified) devices receive only the current key, never past epochs.
+            boolean fullHistory = !isPrivateChat(dialogId) || st.verified.contains(bundle.key()) || trust.approvedBy.containsKey(bundle.key());
+            int maxEpochs = fullHistory ? SERVE_MAX_EPOCHS : 1;
             int served = 0;
-            for (int i = 0; i < keys.size() && served < SERVE_MAX_EPOCHS; i++) {
+            for (int i = 0; i < keys.size() && served < maxEpochs; i++) {
                 SpiderKeys.Key key = keys.get(i);
                 if (i > 0 && now - key.created > SERVE_HISTORY) {
                     break;
@@ -1164,6 +1376,30 @@ public final class SpiderAuto {
                             st.held.add(new HeldKey(h.getString("from"), secret, h.optLong("t")));
                         }
                     }
+                    JSONArray asked = o.optJSONArray("asked");
+                    for (int i = 0; asked != null && i < asked.length(); i++) {
+                        st.askedKeys.add(asked.getInt(i));
+                    }
+                    JSONArray verified = o.optJSONArray("verified");
+                    for (int i = 0; verified != null && i < verified.length(); i++) {
+                        st.verified.add(verified.getString(i));
+                    }
+                    JSONObject seen = o.optJSONObject("seen");
+                    if (seen != null) {
+                        for (Iterator<String> sit = seen.keys(); sit.hasNext(); ) {
+                            String sk = sit.next();
+                            long sv = seen.optLong(sk);
+                            if (sv > 0) {
+                                st.firstSeen.put(sk, sv);
+                            }
+                        }
+                    }
+                    // Migration: devices already in members before firstSeen tracking stay senior.
+                    for (String mk : st.members) {
+                        if (!st.firstSeen.containsKey(mk)) {
+                            st.firstSeen.put(mk, 1L);
+                        }
+                    }
                     chats.put(Long.parseLong(d), st);
                 }
                 JSONArray out = new JSONArray(SpiderKeys.prefs().getString(PREF_OPT_OUT, "[]"));
@@ -1220,6 +1456,19 @@ public final class SpiderAuto {
                     held.put(j);
                 }
                 o.put("held", held);
+                if (!st.askedKeys.isEmpty()) {
+                    o.put("asked", new JSONArray(st.askedKeys));
+                }
+                if (!st.verified.isEmpty()) {
+                    o.put("verified", new JSONArray(st.verified));
+                }
+                if (!st.firstSeen.isEmpty()) {
+                    JSONObject seen = new JSONObject();
+                    for (Map.Entry<String, Long> se : st.firstSeen.entrySet()) {
+                        seen.put(se.getKey(), se.getValue());
+                    }
+                    o.put("seen", seen);
+                }
                 auto.put(Long.toString(e.getKey()), o);
             }
             SpiderKeys.prefs().edit()

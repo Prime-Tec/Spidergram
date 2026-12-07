@@ -16318,7 +16318,8 @@ public class ChatActivityEnterView extends FrameLayout implements
                                 params.put("query_id", "" + result.query_id);
                                 params.put("force_gif", "1");
 
-                                if (storyItem == null) {
+                                boolean spiderEncrypted = org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getThreadMessage() != null ? getThreadMessage().getId() : 0);
+                                if (storyItem == null && (!spiderEncrypted || result.document == null)) {
                                     SendMessagesHelper.prepareSendingBotContextResult(parentFragment, accountInstance, result, params, dialog_id, replyingMessageObject, getThreadMessage(), null, replyingQuote, notify, scheduleDate, 0, parentFragment != null ? parentFragment.getMessageChatSendParams() : null, stars, getSendMonoForumPeerId());
                                 } else {
                                     SendMessagesHelper.getInstance(currentAccount).sendSticker(result.document, query, dialog_id, replyingMessageObject, getThreadMessage(), storyItem, replyingQuote, null, notify, scheduleDate, scheduleRepeatPeriod, false, parent, parentFragment != null ? parentFragment.getMessageChatSendParams() : null, stars, getSendMonoForumPeerId(), getSendMessageSuggestionParams());

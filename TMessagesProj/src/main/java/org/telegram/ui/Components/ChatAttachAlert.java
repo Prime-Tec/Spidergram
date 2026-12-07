@@ -2879,6 +2879,9 @@ public class ChatAttachAlert extends BottomSheet implements NotificationCenter.N
                     }
                     showLayout(emojiLayout);
                 } else if (num == LAYOUT_TYPE_RICH) {
+                    if (org.telegram.messenger.spidergram.SpiderPremium.sealedChat(baseFragment)) {
+                        return;
+                    }
                     if (richLayout == null) {
                         layouts[10] = richLayout = new ChatAttachAlertRichLayout(this, getContext(), currentAccount, resourcesProvider);
                     }
@@ -6857,7 +6860,8 @@ public class ChatAttachAlert extends BottomSheet implements NotificationCenter.N
                 if (plainTextEnabled) {
                     locationButton = buttonsCount++;
                 }
-                if (plainTextEnabled && MessagesController.getInstance(currentAccount).richEditorAvailable()) {
+                if (plainTextEnabled && MessagesController.getInstance(currentAccount).richEditorAvailable()
+                        && !org.telegram.messenger.spidergram.SpiderPremium.sealedChat(baseFragment)) {
                     richButton = buttonsCount++;
                 }
 

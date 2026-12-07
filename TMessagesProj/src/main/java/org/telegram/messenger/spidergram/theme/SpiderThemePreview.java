@@ -84,39 +84,44 @@ final class SpiderThemePreview extends View {
             return;
         }
         canvas.save();
-        canvas.clipPath(clip);
-        Drawable wallpaper = theme.wallpaper() != null ? theme.wallpaper() : Theme.getCachedWallpaperNonBlocking();
-        if (wallpaper != null) {
-            if (wallpaper instanceof BitmapDrawable) {
-                float k = Math.max(w / (float) wallpaper.getIntrinsicWidth(), h / (float) wallpaper.getIntrinsicHeight());
-                int width = Math.round(wallpaper.getIntrinsicWidth() * k), height = Math.round(wallpaper.getIntrinsicHeight() * k);
-                wallpaper.setBounds((w - width) / 2, (h - height) / 2, (w - width) / 2 + width, (h - height) / 2 + height);
-            } else {
-                wallpaper.setBounds(0, 0, w, h);
+        try {
+            canvas.clipPath(clip);
+            Drawable wallpaper = theme.wallpaper() != null ? theme.wallpaper() : Theme.getCachedWallpaperNonBlocking();
+            if (wallpaper != null) {
+                if (wallpaper instanceof BitmapDrawable) {
+                    float k = Math.max(w / (float) wallpaper.getIntrinsicWidth(), h / (float) wallpaper.getIntrinsicHeight());
+                    int width = Math.round(wallpaper.getIntrinsicWidth() * k), height = Math.round(wallpaper.getIntrinsicHeight() * k);
+                    wallpaper.setBounds((w - width) / 2, (h - height) / 2, (w - width) / 2 + width, (h - height) / 2 + height);
+                } else {
+                    wallpaper.setBounds(0, 0, w, h);
+                }
+                wallpaper.draw(canvas);
             }
-            wallpaper.draw(canvas);
-        }
-        int y = AndroidUtilities.dp(14);
-        for (int i = 0; i < TEXTS.length; i++) {
-            final boolean near = i + 1 < TEXTS.length && OUT[i + 1] == OUT[i], previousNear = i > 0 && OUT[i - 1] == OUT[i];
-            final MessageDrawable bubble = (MessageDrawable) drawables.get(OUT[i] ? near ? Theme.key_drawable_msgOutMedia : Theme.key_drawable_msgOut : Theme.key_drawable_msgIn);
-            final StaticLayout text = layouts[i];
-            float width = 0;
-            for (int line = 0; line < text.getLineCount(); line++) {
-                width = Math.max(width, text.getLineWidth(line));
+            int y = AndroidUtilities.dp(14);
+            for (int i = 0; i < TEXTS.length; i++) {
+                final boolean near = i + 1 < TEXTS.length && OUT[i + 1] == OUT[i], previousNear = i > 0 && OUT[i - 1] == OUT[i];
+                final MessageDrawable bubble = (MessageDrawable) drawables.get(OUT[i] ? near ? Theme.key_drawable_msgOutMedia : Theme.key_drawable_msgOut : Theme.key_drawable_msgIn);
+                final StaticLayout text = layouts[i];
+                float width = 0;
+                for (int line = 0; line < text.getLineCount(); line++) {
+                    width = Math.max(width, text.getLineWidth(line));
+                }
+                final int height = text.getHeight() + AndroidUtilities.dp(17), boxWidth = (int) Math.ceil(width) + AndroidUtilities.dp(near ? 24 : 30);
+                final int left = OUT[i] ? w - AndroidUtilities.dp(near ? 12 : 6) - boxWidth : AndroidUtilities.dp(6);
+                bubble.setTop(y, w, h, previousNear, near);
+                bubble.setBounds(left, y, left + boxWidth, y + height);
+                bubble.draw(canvas);
+                paint.setColor(color(OUT[i] ? Theme.key_chat_messageTextOut : Theme.key_chat_messageTextIn));
+                canvas.save();
+                canvas.translate(left + AndroidUtilities.dp(OUT[i] ? 11 : 17), y + AndroidUtilities.dp(8));
+                text.draw(canvas);
+                canvas.restore();
+                y += height + AndroidUtilities.dp(near ? 1 + theme.manifest.gapNear : 4 + theme.manifest.gap);
             }
-            final int height = text.getHeight() + AndroidUtilities.dp(17), boxWidth = (int) Math.ceil(width) + AndroidUtilities.dp(near ? 24 : 30);
-            final int left = OUT[i] ? w - AndroidUtilities.dp(near ? 12 : 6) - boxWidth : AndroidUtilities.dp(6);
-            bubble.setTop(y, w, h, previousNear, near);
-            bubble.setBounds(left, y, left + boxWidth, y + height);
-            bubble.draw(canvas);
-            paint.setColor(color(OUT[i] ? Theme.key_chat_messageTextOut : Theme.key_chat_messageTextIn));
-            canvas.save();
-            canvas.translate(left + AndroidUtilities.dp(OUT[i] ? 11 : 17), y + AndroidUtilities.dp(8));
-            text.draw(canvas);
+        } catch (Throwable e) {
+            org.telegram.messenger.FileLog.e(e);
+        } finally {
             canvas.restore();
-            y += height + AndroidUtilities.dp(near ? 1 + theme.manifest.gapNear : 4 + theme.manifest.gap);
         }
-        canvas.restore();
     }
 }

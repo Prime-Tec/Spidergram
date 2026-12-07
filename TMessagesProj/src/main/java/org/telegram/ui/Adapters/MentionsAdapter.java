@@ -927,7 +927,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                 req.geo_point.lat = AndroidUtilities.fixLocationCoord(lastKnownLocation.getLatitude());
                 req.geo_point._long = AndroidUtilities.fixLocationCoord(lastKnownLocation.getLongitude());
             }
-            if (DialogObject.isEncryptedDialog(dialog_id)) {
+            if (DialogObject.isEncryptedDialog(dialog_id) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id)) {
                 req.peer = new TLRPC.TL_inputPeerEmpty();
             } else {
                 req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialog_id);

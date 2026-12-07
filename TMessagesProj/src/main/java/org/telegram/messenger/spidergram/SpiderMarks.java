@@ -126,6 +126,17 @@ public final class SpiderMarks {
         }
     }
 
+    static void forgetAll() {
+        synchronized (lock) {
+            ensureLoaded();
+            marks.clear();
+            if (!saveQueued) {
+                saveQueued = true;
+                Utilities.globalQueue.postRunnable(SpiderMarks::save, 500);
+            }
+        }
+    }
+
     private static File file() {
         return new File(ApplicationLoader.getFilesDirFixed(), FILE);
     }

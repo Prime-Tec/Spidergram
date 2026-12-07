@@ -153,7 +153,7 @@ public final class SpiderThemeImport {
                 if (problem != null) {
                     showError(fragment, problem);
                 } else {
-                    show(fragment, r.theme, t, r.notes, dialogId, true);
+                    show(fragment, r.theme, t, r.notes, r.replacedKeys, dialogId, true);
                 }
                 if (fragment instanceof SpiderThemesActivity) {
                     ((SpiderThemesActivity) fragment).reload();
@@ -198,13 +198,13 @@ public final class SpiderThemeImport {
                 if (problem != null) {
                     showError(fragment, problem);
                 } else {
-                    show(fragment, installed, t, null, dialogId, false);
+                    show(fragment, installed, t, null, null, dialogId, false);
                 }
             });
         });
     }
 
-    private static void show(BaseFragment fragment, SpiderThemes.Installed installed, SpiderTheme theme, List<String> notes, long dialogId, boolean imported) {
+    private static void show(BaseFragment fragment, SpiderThemes.Installed installed, SpiderTheme theme, List<String> notes, List<String> replacedKeys, long dialogId, boolean imported) {
         final Context context = fragment.getParentActivity();
         final Theme.ResourcesProvider colors = fragment.getResourceProvider();
         final SpiderThemeFormat.Manifest m = installed.manifest;
@@ -235,7 +235,7 @@ public final class SpiderThemeImport {
         all.setText("Для всего Telegram", false);
         all.setOnClickListener(v -> {
             sheet[0].dismiss();
-            apply(fragment, 0, installed);
+            apply(fragment, 0, installed, replacedKeys);
         });
         box.addView(all, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 16, 16, 0));
         if (dialogId != 0) {
@@ -243,7 +243,7 @@ public final class SpiderThemeImport {
             one.setText("Только для этого чата", false);
             one.setOnClickListener(v -> {
                 sheet[0].dismiss();
-                apply(fragment, dialogId, installed);
+                apply(fragment, dialogId, installed, replacedKeys);
             });
             box.addView(one, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 48, 16, 8, 16, 0));
         }
@@ -288,9 +288,10 @@ public final class SpiderThemeImport {
         return sb.length() == 0 ? "Тема ничего не меняет" : "Меняет: " + sb;
     }
 
-    private static void apply(BaseFragment fragment, long dialogId, SpiderThemes.Installed theme) {
+    private static void apply(BaseFragment fragment, long dialogId, SpiderThemes.Installed theme, List<String> replacedKeys) {
         final Object before = SpiderThemes.snapshot();
         SpiderThemes.use(dialogId, theme.key);
+        SpiderThemes.finishReplace(replacedKeys, theme.key);
         onChosen(fragment);
         // An open chat is built anew with the theme; the message comes after that.
         AndroidUtilities.runOnUIThread(() -> {

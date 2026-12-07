@@ -4510,7 +4510,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (peer == 0) {
             return;
         }
-        if (richMessage != null && DialogObject.isEncryptedDialog(peer)) {
+        if (richMessage != null && (DialogObject.isEncryptedDialog(peer)
+                || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0))) {
             return;
         }
         if (message == null && caption == null && richMessage == null) {
@@ -4528,7 +4529,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (isWelcomeMessageTemplate) {
             ephemeralReceiverBotId = -1; // input user empty;
         } else {
-            ephemeralReceiverBotId = isGroup ? 0 : replyToMsg != null && replyToMsg.isEphemeral() ?
+            ephemeralReceiverBotId = isGroup || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0) ? 0 : replyToMsg != null && replyToMsg.isEphemeral() ?
                 DialogObject.getPeerDialogId(replyToMsg.getFromPeer()) :
                 (sendMessageParams.ephemeralReceiverBotId != 0 ?
                     sendMessageParams.ephemeralReceiverBotId :
@@ -5335,6 +5336,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 reply = null;
             }
             newMsgObj = new MessageObject(currentAccount, newMsg, reply, true, true);
+            org.telegram.messenger.spidergram.Spidergram.noteTopic(currentAccount, peer, newMsg.random_id, replyToTopMsg != null ? replyToTopMsg.getId() : newMsgObj.getTopicId());
             newMsgObj.sendAnimationData = sendAnimationData;
             newMsgObj.wasJustSent = true;
             newMsgObj.sentHighQuality = sendMessageParams.sendingHighQuality;
