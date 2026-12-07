@@ -77,16 +77,22 @@ final class SpiderTrust {
      * @param vouches every decision seen in the chat, signatures already verified
      */
     static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches) {
-        return compute(self, pinned, vouches, false, null);
+        return compute(self, pinned, vouches, false, null, null);
+    }
+
+    static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
+                          boolean autoTrust, Collection<String> chatMembers) {
+        return compute(self, pinned, vouches, autoTrust, chatMembers, null);
     }
 
     /**
      * @param autoTrust   true for private chats (TOFU: pinned chat members are trusted unless rejected);
      *                    false for groups (requires signed VOUCH approvals).
      * @param chatMembers device keys belonging to this chat (used when {@code autoTrust} is true)
+     * @param firstSeen   earliest message timestamp (Unix seconds) at which each device appeared in this chat
      */
     static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
-                          boolean autoTrust, Collection<String> chatMembers) {
+                          boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen) {
         Map<String, byte[]> hashes = new HashMap<>();
         List<SpiderControl.Vouch> approvals = new ArrayList<>();
         List<SpiderControl.Vouch> rejections = new ArrayList<>();
@@ -140,10 +146,16 @@ final class SpiderTrust {
         }
         final Set<String> explicit = new HashSet<>(rank.keySet());
         if (autoTrust && chatMembers != null) {
-            long order = 1L << 60;
+            long order = 0;
             for (String k : chatMembers) {
                 if (pinned.containsKey(k) && !rank.containsKey(k)) {
-                    rank.put(k, order++);
+                    Long seen = firstSeen == null ? null : firstSeen.get(k);
+                    if (seen != null && seen > 0) {
+                        rank.put(k, (1L << 60) + 100_000L + seen);
+                    } else {
+                        // Legacy device seen before firstSeen tracking: senior to newly timed devices.
+                        rank.put(k, (1L << 60) + order++);
+                    }
                 }
             }
         }
