@@ -1,5 +1,5 @@
 # Starts the app, follows its test log, takes the pictures it asks for, restarts it once.
-import base64, io, re, subprocess, sys, threading, time
+import base64, io, os, re, subprocess, sys, threading, time
 from PIL import Image
 
 PKG = "app.spidergram"
@@ -9,8 +9,19 @@ def adb(*a, **k):
     return subprocess.run(["adb", *a], capture_output=True, timeout=k.get("timeout", 120))
 
 
+SHOTS = os.environ.get("SHOTS") == "1"
+
+
 def shot(name):
     png = adb("exec-out", "screencap", "-p").stdout
+    if SHOTS:
+        # full-size PNG for the README
+        t = base64.b64encode(png).decode()
+        print("IMGBEGIN %s %d" % (name, len(t)))
+        for i in range(0, len(t), 3000):
+            print("IMG %s" % t[i:i + 3000])
+        print("IMGEND %s" % name, flush=True)
+        return
     try:
         im = Image.open(io.BytesIO(png)).convert("RGB")
     except Exception as e:
@@ -67,6 +78,17 @@ def follow():
 
 
 threading.Thread(target=follow, daemon=True).start()
+if SHOTS:
+    # clean status bar: the phone's own clock, full signal and battery, no notification icons
+    hhmm = adb("shell", "date", "+%H%M").stdout.decode().strip()
+    adb("shell", "settings", "put", "global", "sysui_demo_allowed", "1")
+    for extra in (["command", "enter"], ["command", "clock", "-e", "hhmm", hhmm],
+                  ["command", "battery", "-e", "level", "86", "-e", "plugged", "false"],
+                  ["command", "network", "-e", "wifi", "show", "-e", "level", "4"],
+                  ["command", "network", "-e", "mobile", "show", "-e", "datatype", "lte", "-e", "level", "4"],
+                  ["command", "notifications", "-e", "visible", "false"]):
+        adb("shell", "am", "broadcast", "-a", "com.android.systemui.demo", "-e", *extra)
+    print("== demo status bar", hhmm, flush=True)
 launch()
 limit = time.time() + 27 * 60
 second = False
@@ -86,4 +108,4 @@ while time.time() < limit and not state["crash"]:
 time.sleep(3)
 shot("99-last")
 print("== passed %d, failed %d, finished runs %d, crash %s" % (state["passed"], state["failed"], state["done"], state["crash"]))
-sys.exit(0 if state["done"] == 2 and not state["failed"] and not state["crash"] else 1)
+sys.exit(0 if (state["done"] == 2 or SHOTS and state["done"] == 1) and not state["failed"] and not state["crash"] else 1)

@@ -21,6 +21,11 @@ sudo chmod 666 /dev/kvm
 IMAGE=$!
 python3 -m pip install -q --break-system-packages pillow 2>&1 | tail -1
 python3 e2e/libs.py || exit 1
+# Screenshot branch: Telegram's Russian strings go into the APK (the app applies them like a language file)
+export SHOTS=1
+curl -sSf -m 120 -o TMessagesProj_AppStandalone/src/main/assets/e2e_ru.xml https://translations.telegram.org/ru/android/export || exit 1
+sed -i '/name="AppName/d' TMessagesProj_AppStandalone/src/main/assets/e2e_ru.xml
+echo "== russian strings: $(grep -c '<string' TMessagesProj_AppStandalone/src/main/assets/e2e_ru.xml)"
 echo "== gradle $(date +%T)"
 TASK=assembleAfatDebug
 if [ -f e2e/MINIFY ]; then
@@ -37,9 +42,9 @@ tail -3 /tmp/avd.log
 CFG=$(find "$ANDROID_AVD_HOME" -name config.ini 2>/dev/null | head -1)
 echo "== virtual phone: $CFG"; ls "$ANDROID_AVD_HOME"
 [ -n "$CFG" ] || { cat /tmp/avd.log; exit 1; }
-{ echo "hw.ramSize=4096"; echo "disk.dataPartition.size=6G"; echo "hw.keyboard=yes"; echo "hw.lcd.density=320"; echo "hw.lcd.width=720"; echo "hw.lcd.height=1480"; } >> "$CFG"
+{ echo "hw.ramSize=4096"; echo "disk.dataPartition.size=6G"; echo "hw.keyboard=yes"; echo "hw.lcd.density=480"; echo "hw.lcd.width=1080"; echo "hw.lcd.height=2220"; } >> "$CFG"
 python3 e2e/server.py 8099 > /tmp/server.log 2>&1 &
-emulator -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -cores 4 -memory 4096 -skin 720x1480 > /tmp/emu.log 2>&1 &
+emulator -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -cores 4 -memory 4096 -skin 1080x2220 > /tmp/emu.log 2>&1 &
 sleep 5
 kill -0 $! 2>/dev/null || { cat /tmp/emu.log; exit 1; }
 timeout 300 adb wait-for-device
@@ -55,6 +60,8 @@ adb shell "echo -e 'GET / HTTP/1.0\r\n\r\n' | nc -w 3 10.0.2.2 8099 | tail -1"
 adb install -r -g "$APK" | tail -2
 adb logcat -c
 adb shell setprop debug.spider.e2e 1
+adb shell setprop debug.spider.shots 1
+adb shell settings put system time_12_24 24
 python3 e2e/drive.py
 CODE=$?
 curl -s http://127.0.0.1:8099/; echo

@@ -189,6 +189,9 @@ public final class Spidergram {
         if (message == null) {
             return;
         }
+        if (SpiderE2E.isRawShowcase(message)) {
+            return; // screenshot branch: this chat is shown exactly as Telegram without Spidergram shows it
+        }
         // A reply to a backup-channel copy that has since been replaced by its Telegram copy.
         SpiderRelay.redirectReply(message);
         if (message instanceof TLRPC.TL_messageService) {

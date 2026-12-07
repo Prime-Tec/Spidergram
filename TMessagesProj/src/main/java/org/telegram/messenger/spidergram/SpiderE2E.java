@@ -94,6 +94,20 @@ public final class SpiderE2E {
 
     static volatile boolean on;
 
+    // ---- screenshot branch (spider-shots): pictures for the README instead of the test walk ----------------
+    /** debug.spider.shots = 1: build a nice chat, take pictures, nothing else. */
+    public static volatile boolean shotsMode;
+    static final long VIKA = 777005L;
+    /** Alice as somebody else sees her, in the chat shown without Spidergram. */
+    static final long ALICE_SEEN = 777004L;
+    /** Same remainder mod 7 as GROUP_ID: the same avatar colour. */
+    static final long RAW_ID = GROUP_ID + 7;
+    static final long RAW = -RAW_ID;
+
+    static boolean isRawShowcase(TLRPC.Message m) {
+        return shotsMode && m != null && m.peer_id != null && m.peer_id.channel_id == RAW_ID;
+    }
+
     public static boolean isOn() {
         return on || "1".equals(property("debug.spider.e2e"));
     }
@@ -277,10 +291,15 @@ public final class SpiderE2E {
             return;
         }
         on = true;
+        shotsMode = "1".equals(property("debug.spider.shots"));
         if (UserConfig.getInstance(0).isClientActivated()) {
             return;
         }
         try {
+            if (shotsMode) {
+                loginShots();
+                return;
+            }
             login();
         } catch (Throwable e) {
             Log.e(TAG, "login", e);
@@ -368,6 +387,231 @@ public final class SpiderE2E {
         x.last_message_date = now() - ago;
         d.dialogs.add(x);
         d.messages.add(message(id, id > 0 ? id : PEER, top, text, now() - ago));
+    }
+
+    // ---- screenshots for the README ------------------------------------------------------------------------------------
+
+    private static TLRPC.TL_user person(long id, String name, String username) {
+        TLRPC.TL_user u = user(id, name, "x", username);
+        u.last_name = null;
+        u.flags &= ~2;
+        return u;
+    }
+
+    private static TLRPC.TL_channel showGroup(long id) {
+        TLRPC.TL_channel c = group();
+        c.id = id;
+        c.participants_count = 4;
+        return c;
+    }
+
+    /** «Алиса создала группу»: the first line of both chats. */
+    private static TLRPC.TL_messageService created(long dialogId, long by, int date) {
+        TLRPC.TL_messageService m = new TLRPC.TL_messageService();
+        m.id = 1;
+        m.date = date;
+        m.dialog_id = dialogId;
+        m.peer_id = new TLRPC.TL_peerChannel();
+        m.peer_id.channel_id = -dialogId;
+        m.from_id = new TLRPC.TL_peerUser();
+        m.from_id.user_id = by;
+        m.out = by == ME;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        TLRPC.TL_messageActionChannelCreate a = new TLRPC.TL_messageActionChannelCreate();
+        a.title = "Паучий чат";
+        m.action = a;
+        return m;
+    }
+
+    private static void showDialog(TLRPC.TL_messages_dialogs d, long id, TLRPC.Message top) {
+        TLRPC.TL_dialog x = new TLRPC.TL_dialog();
+        x.id = id;
+        x.peer = new TLRPC.TL_peerChannel();
+        x.peer.channel_id = -id;
+        x.pts = 1;
+        x.flags |= 1;
+        x.top_message = top.id;
+        x.read_inbox_max_id = top.id;
+        x.read_outbox_max_id = top.id;
+        x.notify_settings = new TLRPC.TL_peerNotifySettings();
+        x.last_message_date = top.date;
+        d.dialogs.add(x);
+        d.messages.add(top);
+    }
+
+    private static void loginShots() {
+        TLRPC.TL_user me = person(ME, "Алиса", "alice_spider");
+        me.self = true;
+        me.phone = "79990000001";
+        me.flags |= 16 | 1024;
+        ConnectionsManager.getInstance(0).setUserId(ME);
+        UserConfig config = UserConfig.getInstance(0);
+        config.clearConfig();
+        config.syncContacts = false;
+        config.setCurrentUser(me);
+        config.saveConfig(true);
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.cleanup(true);
+
+        TLRPC.TL_messages_dialogs d = new TLRPC.TL_messages_dialogs();
+        d.users.add(me);
+        d.users.add(person(PEER, "Боб", "bob_spider"));
+        d.users.add(person(VIKA, "Вика", "vika_spider"));
+        d.users.add(person(ALICE_SEEN, "Алиса", "alice_seen"));
+        d.chats.add(showGroup(GROUP_ID));
+        d.chats.add(showGroup(RAW_ID));
+        int start = now() - 45 * 60;
+        showDialog(d, GROUP, created(GROUP, ME, start));
+        showDialog(d, RAW, created(RAW, ALICE_SEEN, start));
+        storage.putUsersAndChats(d.users, d.chats, true, true);
+        MessagesController controller = MessagesController.getInstance(0);
+        controller.putUsers(d.users, false);
+        controller.putChats(d.chats, false);
+        storage.putDialogs(d, 0);
+        config.setDialogsLoadOffset(0, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config.setDialogsLoadOffset(1, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config.saveConfig(false);
+        log("logged in for pictures");
+    }
+
+    /** Telegram's Russian strings (e2e/run.sh puts them into the APK): the same as tapping a language file in a chat. */
+    private static void russian() {
+        try {
+            File f = new File(ApplicationLoader.applicationContext.getCacheDir(), "e2e_ru.xml");
+            try (InputStream in = ApplicationLoader.applicationContext.getAssets().open("e2e_ru.xml"); FileOutputStream out = new FileOutputStream(f)) {
+                byte[] b = new byte[65536];
+                int n;
+                while ((n = in.read(b)) > 0) {
+                    out.write(b, 0, n);
+                }
+            }
+            boolean[] ok = new boolean[1];
+            ui(() -> ok[0] = LocaleController.getInstance().applyLanguageFile(f, 0));
+            check("Russian strings applied", ok[0], f.length());
+        } catch (Throwable e) {
+            check("Russian strings applied", false, e);
+        }
+        sleep(4000);
+    }
+
+    /** A message as Telegram delivers it: the wire text with its collapsed quote, maybe a reply. */
+    private static TLRPC.Message showMessage(long dialogId, long from, int id, String wire, int date, int replyTo) {
+        TLRPC.TL_message m = message(dialogId, from, id, wire, date);
+        ArrayList<TLRPC.MessageEntity> entities = Spidergram.wireEntities(wire);
+        if (!entities.isEmpty()) {
+            m.entities = entities;
+            m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        }
+        if (replyTo != 0) {
+            TLRPC.TL_messageReplyHeader r = new TLRPC.TL_messageReplyHeader();
+            r.reply_to_msg_id = replyTo;
+            r.flags |= 16;
+            m.reply_to = r;
+            m.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+        }
+        SerializedData out = new SerializedData();
+        m.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        TLRPC.Message res = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        res.unread = false;
+        return res;
+    }
+
+    private static void deliverAll(long dialogId, ArrayList<TLRPC.Message> list) {
+        ArrayList<TLRPC.Update> updates = new ArrayList<>();
+        int pts = Math.max(MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId), 1);
+        int maxId = 0;
+        for (TLRPC.Message m : list) {
+            TL_update.TL_updateNewChannelMessage u = new TL_update.TL_updateNewChannelMessage();
+            u.message = m;
+            u.pts = ++pts;
+            u.pts_count = 1;
+            updates.add(u);
+            maxId = Math.max(maxId, m.id);
+        }
+        TL_update.TL_updateReadChannelInbox inbox = new TL_update.TL_updateReadChannelInbox();
+        inbox.channel_id = -dialogId;
+        inbox.max_id = maxId;
+        inbox.still_unread_count = 0;
+        inbox.pts = pts;
+        updates.add(inbox);
+        TL_update.TL_updateReadChannelOutbox outbox = new TL_update.TL_updateReadChannelOutbox();
+        outbox.channel_id = -dialogId;
+        outbox.max_id = maxId;
+        updates.add(outbox);
+        SpiderRelay.apply(0, updates);
+    }
+
+    private static int countIn(long dialogId, java.util.function.Predicate<String> p) {
+        int n = 0;
+        for (TLRPC.Message m : all(dialogId)) {
+            if (m.message != null && p.test(m.message)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void showcase() throws Exception {
+        await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 2, () -> MessagesController.getInstance(0).getDialogs(0).size());
+        russian();
+        Peer bob = new Peer(PEER);
+        Peer vika = new Peer(VIKA);
+        SpiderAuto.e2eJoin(GROUP, ME, bob.id.bundle, vika.id.bundle);
+        check("the group has a key", SpiderKeys.hasKeys(GROUP), null);
+        SpiderKeys.Key k = SpiderKeys.keys(GROUP).get(0);
+        long chatId = Spidergram.wireChatId(GROUP);
+        int t0 = now() - 38 * 60;
+        // who, minutes after t0, reply to (index in this list, -1 = none), text
+        Object[][] script = {
+                {PEER, 0, -1, "Всем привет! Проверяем шифрование 🕷"},
+                {VIKA, 1, -1, "Привет! У меня всё расшифровалось 👌"},
+                {ME, 2, -1, "А сервер Telegram сейчас видит только иероглифы 😄"},
+                {PEER, 9, -1, "Завтра встречаемся в 10:40 у лаборатории. Не забудьте халаты и тетради с расчётами"},
+                {VIKA, 11, 3, "Принято! Кто возьмёт калькулятор?"},
+                {ME, 12, 4, "Я возьму 👍"},
+        };
+        ArrayList<TLRPC.Message> inGroup = new ArrayList<>();
+        ArrayList<TLRPC.Message> inRaw = new ArrayList<>();
+        ArrayList<String> texts = new ArrayList<>();
+        for (int i = 0; i < script.length; i++) {
+            long from = (Long) script[i][0];
+            int minute = (Integer) script[i][1];
+            int replyIndex = (Integer) script[i][2];
+            String text = (String) script[i][3];
+            texts.add(text);
+            String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, chatId, from, Spidergram.Body.pack(text, new ArrayList<>(), null, null), false, true);
+            log("WIRE " + i + " text " + text.length() + " wire " + wire.length() + " :: " + wire);
+            int id = 2 + i;
+            int date = t0 + minute * 60;
+            int reply = replyIndex < 0 ? 0 : 2 + replyIndex;
+            inGroup.add(showMessage(GROUP, from, id, wire, date, reply));
+            inRaw.add(showMessage(RAW, from == ME ? ALICE_SEEN : from, id, wire, date, reply));
+        }
+        deliverAll(GROUP, inGroup);
+        deliverAll(RAW, inRaw);
+        await("all six are readable in the encrypted chat", 30000, () -> countIn(GROUP, texts::contains) == texts.size(), () -> dump(GROUP));
+        await("and stay ciphertext in the other one", 30000, () -> countIn(RAW, SpiderCodec::looksEncrypted) == texts.size(), () -> dump(RAW));
+
+        open(GROUP);
+        sleep(3000);
+        shot("a-chat");
+        back();
+
+        open(RAW);
+        sleep(3000);
+        shot("b-raw");
+        back();
+
+        open(GROUP);
+        ui(() -> SpidergramUi.show(chat(), GROUP));
+        sleep(3000);
+        shot("c-encryption");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1500);
+        back();
+        sleep(1500);
+        shot("d-list");
     }
 
     // ---- the other phone ------------------------------------------------------------------------------------------
@@ -907,6 +1151,10 @@ public final class SpiderE2E {
     }
 
     private static void run() throws Exception {
+        if (shotsMode) {
+            showcase();
+            return;
+        }
         boolean second = prefs().getBoolean("second", false);
         await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
         await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);

@@ -1589,6 +1589,9 @@ public class ChatAvatarContainer extends FrameLayout implements FactorAnimator.T
     private boolean spiderCovered;
 
     private boolean isSpiderCovered() {
+        if (org.telegram.messenger.spidergram.SpiderE2E.shotsMode) {
+            return true; // screenshot branch: no «Соединение…» in the pictures
+        }
         return parentFragment != null && org.telegram.messenger.spidergram.SpiderRelay.covers(currentAccount, parentFragment.getDialogId());
     }
 
