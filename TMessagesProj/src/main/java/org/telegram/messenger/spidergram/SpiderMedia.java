@@ -1014,6 +1014,17 @@ public final class SpiderMedia {
      */
     public static void describeLocal(TLObject request, MessageObject single, ArrayList<MessageObject> multi) {
         try {
+            if (single != null && single.messageOwner != null && single.messageOwner.random_id != 0) {
+                Spidergram.noteTopic(single.currentAccount, single.getDialogId(), single.messageOwner.random_id, single.getTopicId());
+            }
+            if (multi != null) {
+                for (int i = 0; i < multi.size(); i++) {
+                    MessageObject m = multi.get(i);
+                    if (m != null && m.messageOwner != null && m.messageOwner.random_id != 0) {
+                        Spidergram.noteTopic(m.currentAccount, m.getDialogId(), m.messageOwner.random_id, m.getTopicId());
+                    }
+                }
+            }
             if (request instanceof TLRPC.TL_messages_sendMedia) {
                 describe(((TLRPC.TL_messages_sendMedia) request).media, single);
             } else if (request instanceof TLRPC.TL_messages_editMessage) {

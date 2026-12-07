@@ -352,13 +352,32 @@ final class SpiderControl {
                     byte[] ssKem = SpiderPq.mlKemDecapsulate(me.mlkemPrivate, ct);
                     byte[] ssX = SpiderPq.x25519(me.x25519Private, ephPub);
                     byte[] kek = kek(ssKem, ssX, ephPub, me.bundle.x25519, ct, chatId, senderUser, senderDevice, userId, deviceId, epochKeyId);
-                    keys.secretForMe = SpiderCrypto.aeadOpen(kek, new byte[SpiderCrypto.NONCE_BYTES], wrapped, label("entry"));
+                    byte[] opened = SpiderCrypto.aeadOpen(kek, new byte[SpiderCrypto.NONCE_BYTES], wrapped, label("entry"));
+                    if (opened != null && opened.length == SpiderCrypto.KEY_BYTES) {
+                        keys.secretForMe = opened;
+                    }
                 } catch (SpiderCrypto.AuthenticationException ignore) {
                     // Not decryptable for us: treat as if it were not addressed to us.
                 }
             }
         }
         return keys;
+    }
+
+    /** True if {@code wire} is a syntactically valid, properly signed key-exchange packet. */
+    static boolean isValidControl(String wire) {
+        byte[] raw = SpiderCodec.unwrapBytes(wire);
+        if (raw == null || raw.length < 2 || raw[0] != SpiderCodec.CONTROL) {
+            return false;
+        }
+        if (raw[1] == TYPE_ANNOUNCE) {
+            return parseAnnounce(raw) != null;
+        } else if (raw[1] == TYPE_KEYS) {
+            return parseKeys(raw, null) != null;
+        } else if (raw[1] == TYPE_VOUCH) {
+            return parseVouch(raw) != null;
+        }
+        return false;
     }
 
     // ---- helpers --------------------------------------------------------------------------------

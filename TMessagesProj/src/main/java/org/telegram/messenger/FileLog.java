@@ -497,6 +497,7 @@ public class FileLog {
 
     private static long dumpedHeap;
     public void dumpMemory(boolean force) {
+        if (!BuildVars.DEBUG_PRIVATE_VERSION && org.telegram.messenger.spidergram.SpiderKeys.hasAny()) return;
         if (!force && System.currentTimeMillis() - dumpedHeap < 30_000) return;
         dumpedHeap = System.currentTimeMillis();
         try {

@@ -104,8 +104,27 @@ final class SpiderApp {
         return loaded != null;
     }
 
+    private static File appDir() {
+        File dir = new File(ApplicationLoader.getFilesDirFixed(), "spiderthemes_app");
+        dir.mkdirs();
+        return dir;
+    }
+
     private static File file(String key) {
-        return new File(SpiderThemes.dir(key), "app" + VERSION + ".colors.txt");
+        return new File(appDir(), key + "_v" + VERSION + ".colors.txt");
+    }
+
+    static void deleteFile(String key) {
+        if (key == null || key.isEmpty()) {
+            return;
+        }
+        file(key).delete();
+        synchronized (SpiderApp.class) {
+            if (key.equals(loadedKey)) {
+                loadedKey = null;
+                loaded = null;
+            }
+        }
     }
 
     // ---- a theme is chosen or not any more --------------------------------------------------------
@@ -298,7 +317,18 @@ final class SpiderApp {
                 result.put(k, e.getValue());
             }
         }
-        // Telegram counts on these being solid
+        // Telegram and Spidergram security indicators count on these being solid/visible
+        for (int k : new int[]{
+                Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundGray,
+                Theme.key_actionBarDefault, Theme.key_actionBarDefaultArchived,
+                Theme.key_actionBarDefaultTitle, Theme.key_actionBarDefaultIcon,
+                Theme.key_windowBackgroundWhiteBlackText, Theme.key_dialogBackground, Theme.key_dialogTextBlack,
+                Theme.key_chats_name, Theme.key_chats_muteIcon, Theme.key_chat_messagePanelIcons
+        }) {
+            if (result.indexOfKey(k) >= 0) {
+                result.put(k, SpiderRamp.opaque(result.get(k)));
+            }
+        }
         for (int k : new int[]{Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundGray, Theme.key_actionBarDefault, Theme.key_actionBarDefaultArchived}) {
             result.put(k, SpiderRamp.opaque(result.get(k, ramp.surface)));
         }
@@ -324,13 +354,17 @@ final class SpiderApp {
             return SpiderRamp.mix(SpiderRamp.mix(colors[0], colors[1], .5f), colors[2], .33f);
         }
         if (wallpaper instanceof BitmapDrawable) {
-            final Bitmap small = Bitmap.createScaledBitmap(((BitmapDrawable) wallpaper).getBitmap(), 16, 16, true);
+            final Bitmap src = ((BitmapDrawable) wallpaper).getBitmap();
+            final Bitmap small = Bitmap.createScaledBitmap(src, 16, 16, true);
             int r = 0, g = 0, b = 0;
             for (int i = 0; i < 256; i++) {
                 final int c = small.getPixel(i % 16, i / 16);
                 r += c >> 16 & 255;
                 g += c >> 8 & 255;
                 b += c & 255;
+            }
+            if (small != src) {
+                small.recycle();
             }
             return 0xff000000 | r / 256 << 16 | g / 256 << 8 | b / 256;
         }

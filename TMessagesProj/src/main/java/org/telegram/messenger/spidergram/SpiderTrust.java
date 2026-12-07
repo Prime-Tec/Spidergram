@@ -77,6 +77,16 @@ final class SpiderTrust {
      * @param vouches every decision seen in the chat, signatures already verified
      */
     static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches) {
+        return compute(self, pinned, vouches, false, null);
+    }
+
+    /**
+     * @param autoTrust   true for private chats (TOFU: pinned chat members are trusted unless rejected);
+     *                    false for groups (requires signed VOUCH approvals).
+     * @param chatMembers device keys belonging to this chat (used when {@code autoTrust} is true)
+     */
+    static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
+                          boolean autoTrust, Collection<String> chatMembers) {
         Map<String, byte[]> hashes = new HashMap<>();
         List<SpiderControl.Vouch> approvals = new ArrayList<>();
         List<SpiderControl.Vouch> rejections = new ArrayList<>();
@@ -128,12 +138,33 @@ final class SpiderTrust {
                 }
             }
         }
+        final Set<String> explicit = new HashSet<>(rank.keySet());
+        if (autoTrust && chatMembers != null) {
+            long order = 1L << 60;
+            for (String k : chatMembers) {
+                if (pinned.containsKey(k) && !rank.containsKey(k)) {
+                    rank.put(k, order++);
+                }
+            }
+        }
 
         List<SpiderControl.Vouch> applicable = new ArrayList<>();
         for (SpiderControl.Vouch v : rejections) {
-            if (rank.containsKey(v.key()) && !v.targetKey().equals(self)) {
-                applicable.add(v);
+            if (!rank.containsKey(v.key()) || v.targetKey().equals(self)) {
+                continue;
             }
+            if (autoTrust && !explicit.contains(v.key())) {
+                // An auto-trusted (unverified) device in a private chat may only revoke a newer
+                // device of its own account, never the other person or an older/verified device.
+                if (userOf(v.key()) != userOf(v.targetKey()) || explicit.contains(v.targetKey())) {
+                    continue;
+                }
+                Long rt = rank.get(v.targetKey());
+                if (rt != null && rank.get(v.key()) >= rt) {
+                    continue;
+                }
+            }
+            applicable.add(v);
         }
         Collections.sort(applicable, (a, b) -> {
             int c = Long.compare(rank.get(a.key()), rank.get(b.key()));
@@ -147,13 +178,20 @@ final class SpiderTrust {
             if (rejected.contains(v.key()) || rejected.contains(v.targetKey())) {
                 continue;
             }
-            if (!closure(self, approvals, rejected, null).contains(v.key())) {
+            if ((!autoTrust || explicit.contains(v.key())) && !closure(self, approvals, rejected, null).contains(v.key())) {
                 continue; // its author lost its trust to an earlier, more senior rejection
             }
             rejected.add(v.targetKey());
         }
         Map<String, String> by = new HashMap<>();
         Set<String> trusted = closure(self, approvals, rejected, by);
+        if (autoTrust && chatMembers != null) {
+            for (String k : chatMembers) {
+                if (pinned.containsKey(k) && !rejected.contains(k)) {
+                    trusted.add(k);
+                }
+            }
+        }
         return new Result(trusted, rejected, by);
     }
 

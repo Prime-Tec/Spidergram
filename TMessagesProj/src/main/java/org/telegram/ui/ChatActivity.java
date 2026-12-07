@@ -35004,6 +35004,9 @@ public class ChatActivity extends BaseFragment implements
             }
             case OPTION_ADD_TO_GIFS: {
                 TLRPC.Document document = selectedObject.getDocument();
+                if (org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(document)) {
+                    break;
+                }
                 getMessagesController().saveGif(selectedObject, document);
                 if (!showGifHint() && getParentActivity() != null) {
                     BulletinFactory.of(this).createDownloadBulletin(BulletinFactory.FileType.GIF, themeDelegate).show();
@@ -35215,6 +35218,9 @@ public class ChatActivity extends BaseFragment implements
                 break;
             }
             case OPTION_ADD_STICKER_TO_FAVORITES: {
+                if (org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(selectedObject.getDocument())) {
+                    break;
+                }
                 getMediaDataController().addRecentSticker(MediaDataController.TYPE_FAVE, selectedObject, selectedObject.getDocument(), (int) (System.currentTimeMillis() / 1000), false);
                 break;
             }

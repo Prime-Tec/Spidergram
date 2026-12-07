@@ -519,6 +519,7 @@ public final class SpiderThemes {
         onChanged();
         Utilities.globalQueue.postRunnable(() -> {
             wipe(new File(folder(), key));
+            SpiderApp.deleteFile(key);
             noteInstalled();
         });
     }
@@ -538,13 +539,15 @@ public final class SpiderThemes {
         public Installed theme;
         /** Nothing to stop for, but worth telling the author. */
         public final List<String> notes = new ArrayList<>();
-        /** The theme replaced an older version of itself. */
+        /** The theme has an older installed version with the same manifest id. */
         public boolean updated;
+        /** Keys of older installed versions with the same manifest id (replaced only if user applies). */
+        public final List<String> replacedKeys = new ArrayList<>();
     }
 
     /**
      * Checks and unpacks a .spidertheme file. Takes a few seconds: not on the UI thread.
-     * The theme is not used anywhere yet, unless an older version of it was.
+     * Never activates or replaces an existing theme automatically: the user must confirm applying it.
      */
     public static Result install(File zip) throws SpiderThemeFormat.ThemeException {
         final Result result = new Result();
@@ -578,6 +581,7 @@ public final class SpiderThemes {
                 }
             }
             wipe(target);
+            SpiderApp.deleteFile(key);
             if (!temp.renameTo(target)) {
                 throw new SpiderThemeFormat.ThemeException("Не получилось сохранить тему: возможно, на телефоне нет места");
             }
@@ -587,7 +591,7 @@ public final class SpiderThemes {
             }
             result.theme = new Installed(target);
             result.updated = !replaced.isEmpty();
-            replace(replaced, key);
+            result.replacedKeys.addAll(replaced);
             noteInstalled();
             return result;
         } catch (IOException e) {
@@ -597,9 +601,9 @@ public final class SpiderThemes {
         }
     }
 
-    /** A new version of a theme takes the place of the old one wherever that was used. */
-    private static void replace(List<String> old, String key) {
-        if (old.isEmpty()) {
+    /** Called only after the user explicitly applies an updated version of a theme. */
+    static void finishReplace(List<String> old, String key) {
+        if (old == null || old.isEmpty()) {
             return;
         }
         active();
@@ -614,9 +618,19 @@ public final class SpiderThemes {
             }
         }
         onChanged();
-        for (String one : old) {
-            wipe(new File(folder(), one));
-        }
+        final List<String> toClean = new ArrayList<>(old);
+        // Delay wiping old folders slightly so the "Отменить" (Undo) bulletin can still restore them.
+        Utilities.globalQueue.postRunnable(() -> {
+            Choice current = choice;
+            for (String one : toClean) {
+                boolean inUse = current != null && (one.equals(current.all) || current.chats.containsValue(one));
+                if (!inUse) {
+                    wipe(new File(folder(), one));
+                    SpiderApp.deleteFile(one);
+                }
+            }
+            noteInstalled();
+        }, 7000);
     }
 
     /** @return the name for the theme's folder: the beginning of the hash of the file */
@@ -639,8 +653,12 @@ public final class SpiderThemes {
         }
         long total = 0;
         int count = 0;
+        int entries = 0;
         try (ZipInputStream in = new ZipInputStream(new BufferedInputStream(new FileInputStream(zip)))) {
             for (ZipEntry entry = in.getNextEntry(); entry != null; entry = in.getNextEntry()) {
+                if (++entries > SpiderThemeFormat.MAX_FILES * 4) {
+                    throw new SpiderThemeFormat.ThemeException("В архиве слишком много записей");
+                }
                 final String name = entry.getName();
                 if (entry.isDirectory()) {
                     continue;
@@ -723,6 +741,25 @@ public final class SpiderThemes {
         if (pixels > SpiderThemeFormat.MAX_TEXTURE_PIXELS) {
             throw new SpiderThemeFormat.ThemeException("Картинки пузырей и иконки вместе больше " + SpiderThemeFormat.MAX_TEXTURE_PIXELS / 1_000_000 + " млн пикселей");
         }
+        if (m.background != null && !m.background.channels.isEmpty()) {
+            long channelPixels = 0;
+            for (String name : m.background.channels) {
+                if (name == null || name.isEmpty()) {
+                    continue;
+                }
+                final BitmapFactory.Options size = new BitmapFactory.Options();
+                size.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(new File(dir, name).getPath(), size);
+                if (size.outWidth <= 0 || size.outHeight <= 0 || Math.max(size.outWidth, size.outHeight) > SpiderThemeFormat.MAX_TEXTURE_SIDE * 2) {
+                    throw new SpiderThemeFormat.ThemeException("«" + name + "»: картинка для шейдера больше "
+                            + (SpiderThemeFormat.MAX_TEXTURE_SIDE * 2) + " пикселей по большей стороне");
+                }
+                channelPixels += (long) size.outWidth * size.outHeight;
+            }
+            if (channelPixels > SpiderThemeFormat.MAX_TEXTURE_PIXELS * 2) {
+                throw new SpiderThemeFormat.ThemeException("Картинки для шейдера вместе слишком большие");
+            }
+        }
         for (SpiderThemeFormat.Look look : m.looks) {
             checkShaders(dir, look.in, notes);
             checkShaders(dir, look.out, notes);
@@ -747,8 +784,13 @@ public final class SpiderThemes {
                     final Bitmap frame = i > 0 && at >= duration ? null : video.getFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST);
                     final double detail = frame == null ? -1 : detail(frame);
                     if (detail > best) {
+                        if (poster != null) {
+                            poster.recycle();
+                        }
                         best = detail;
                         poster = frame;
+                    } else if (frame != null) {
+                        frame.recycle();
                     }
                 }
             } catch (RuntimeException e) {
@@ -783,6 +825,9 @@ public final class SpiderThemes {
                 poster.compress(Bitmap.CompressFormat.JPEG, 90, out);
             }
         }
+        if (poster != null) {
+            poster.recycle();
+        }
     }
 
     /** How much there is to see in a picture: the sum of the differences between neighbours. */
@@ -797,6 +842,9 @@ public final class SpiderThemes {
                 sum += x == 0 ? 0 : Math.abs(light - before);
                 before = light;
             }
+        }
+        if (small != frame) {
+            small.recycle();
         }
         return sum;
     }

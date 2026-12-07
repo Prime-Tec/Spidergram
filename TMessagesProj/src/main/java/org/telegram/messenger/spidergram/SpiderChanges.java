@@ -572,6 +572,30 @@ public final class SpiderChanges {
         }
     }
 
+    static void forgetDialog(long dialogId) {
+        boolean removed = false;
+        synchronized (lock) {
+            ensureLoaded();
+            for (Iterator<Map.Entry<String, Known>> it = entries.entrySet().iterator(); it.hasNext(); ) {
+                if (it.next().getValue().dialogId == dialogId) {
+                    it.remove();
+                    removed = true;
+                }
+            }
+        }
+        if (removed) {
+            scheduleSave();
+        }
+    }
+
+    static void forgetAll() {
+        synchronized (lock) {
+            ensureLoaded();
+            entries.clear();
+        }
+        scheduleSave();
+    }
+
     private static void scheduleSave() {
         synchronized (lock) {
             if (saveQueued) {

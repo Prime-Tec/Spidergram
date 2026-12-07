@@ -2943,7 +2943,8 @@ public class InstantCameraView extends InstantCameraViewBase implements Notifica
 
         private void handleStopRecording(final int send, final SendOptions sendOptions) {
             final boolean runDone;
-            if (send == ENCODER_SEND_SEND && (videoEditedInfo == null || !videoEditedInfo.needConvert()) && !delegate.isInScheduleMode()) {
+            if (send == ENCODER_SEND_SEND && (videoEditedInfo == null || !videoEditedInfo.needConvert()) && !delegate.isInScheduleMode()
+                    && (isSecretChat || !org.telegram.messenger.spidergram.Spidergram.isEncrypted(delegate.getDialogId()))) {
                 runDone = false;
                 if (!sentMedia) {
                     sentMedia = true;
@@ -3103,6 +3104,9 @@ public class InstantCameraView extends InstantCameraViewBase implements Notifica
                             FileLoader.getInstance(currentAccount).cancelFileUpload(cameraFile.getAbsolutePath(), false);
                         } else {
                             videoEditedInfo.estimatedSize = Math.max(1, size);
+                            if (videoEditedInfo.estimatedDuration <= 0) {
+                                videoEditedInfo.estimatedDuration = recordedTime;
+                            }
                         }
                         videoEditedInfo.roundVideo = true;
                         videoEditedInfo.file = file;
@@ -3435,6 +3439,9 @@ public class InstantCameraView extends InstantCameraViewBase implements Notifica
         }
 
         private void didWriteData(File file, long availableSize, boolean last) {
+            if (!isSecretChat && org.telegram.messenger.spidergram.Spidergram.isEncrypted(delegate.getDialogId())) {
+                return; // Spidergram: avoid plaintext pre-upload; SendMessagesHelper uploads encrypted once finished
+            }
             if (videoConvertFirstWrite) {
                 FileLoader.getInstance(currentAccount).uploadFile(file.toString(), isSecretChat, false, 1, ConnectionsManager.FileTypeVideo, false);
                 videoConvertFirstWrite = false;

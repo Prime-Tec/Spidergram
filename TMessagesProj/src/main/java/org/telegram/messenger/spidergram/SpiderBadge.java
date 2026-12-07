@@ -96,13 +96,17 @@ public final class SpiderBadge {
         return sb;
     }
 
+    private static int visibleColor(int color) {
+        return (color >>> 24) < 0x80 ? (color | 0xFF000000) : color;
+    }
+
     private static final class Span extends ReplacementSpan {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path path = new Path();
         private final RectF rect = new RectF();
 
         Span(int color) {
-            paint.setColor(color);
+            paint.setColor(visibleColor(color));
         }
 
         @Override
@@ -127,7 +131,7 @@ public final class SpiderBadge {
 
         public Icon(Drawable next, int color) {
             this.next = next;
-            paint.setColor(color);
+            paint.setColor(visibleColor(color));
         }
 
         /** For screen readers: the chat is muted too. */

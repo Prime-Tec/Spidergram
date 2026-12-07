@@ -62,6 +62,10 @@ public final class SpiderLockSpan extends ReplacementSpan {
         float strokeWidth = paint.getStrokeWidth();
         Paint.Cap cap = paint.getStrokeCap();
         boolean aa = paint.isAntiAlias();
+        int prevAlpha = paint.getAlpha();
+        if (prevAlpha < 0x80) {
+            paint.setAlpha(0xFF); // a custom theme must not hide the encryption lock via transparency
+        }
         paint.setAntiAlias(true);
 
         float stroke = Math.max(1f, size * 0.105f);
@@ -96,5 +100,6 @@ public final class SpiderLockSpan extends ReplacementSpan {
         paint.setStrokeWidth(strokeWidth);
         paint.setStrokeCap(cap);
         paint.setAntiAlias(aa);
+        paint.setAlpha(prevAlpha);
     }
 }
