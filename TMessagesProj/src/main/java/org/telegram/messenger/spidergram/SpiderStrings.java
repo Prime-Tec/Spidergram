@@ -149,6 +149,7 @@ final class SpiderStrings {
     static final String CONTROL_REJECT_NO_CODE = "⛔ Spidergram: отклонено устройство: %s.";
     static final String CONTROL_REJECT_ME = "⛔ Spidergram: это устройство отклонено участником чата. Новые ключи чата ему не выдаются.";
     static final String CONTROL_FORGED = "⚠️ Spidergram: служебное сообщение не прошло проверку подписи и проигнорировано";
+    static final String CONTROL_ANON_UNKNOWN = "⚠️ Spidergram: неизвестное анонимное устройство проигнорировано — выключите анонимность, чтобы подключить устройство";
     static final String CONTROL_KEY_CHANGED = "⚠️ Spidergram: у этого устройства сменились ключи, сообщение проигнорировано. "
             + "Если участник не переустанавливал Spidergram, сверьте коды устройств.";
 

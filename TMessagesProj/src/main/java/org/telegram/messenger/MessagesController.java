@@ -7872,6 +7872,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         AndroidUtilities.runOnUIThread(() -> {
             channelAdmins.put(chatId, array);
+            org.telegram.messenger.spidergram.SpiderAuto.onGroupAdminsLoaded(currentAccount, -chatId);
             if (cache) {
                 loadingChannelAdmins.delete(chatId);
                 loadChannelAdmins(chatId, false);
@@ -7973,6 +7974,7 @@ public class MessagesController extends BaseController implements NotificationCe
 
                     putUsers(res.users, false);
                     putChats(res.chats, false);
+                    org.telegram.messenger.spidergram.SpiderAuto.onGroupAdminsLoaded(currentAccount, -chatId);
                     if (res.full_chat.stickerset != null) {
                         getMediaDataController().getGroupStickerSetById(res.full_chat.stickerset);
                     }
@@ -10737,6 +10739,7 @@ public class MessagesController extends BaseController implements NotificationCe
     public void putChatFull(TLRPC.ChatFull chatFull) {
         fullChats.put(chatFull.id, chatFull);
         getTranslateController().updateDialogFull(-chatFull.id);
+        org.telegram.messenger.spidergram.SpiderAuto.onGroupAdminsLoaded(currentAccount, -chatFull.id);
     }
 
     public void processChatInfo(long chatId, TLRPC.ChatFull info, ArrayList<TLRPC.User> usersArr, ArrayList<TLRPC.Chat> chatsArr, boolean fromCache, boolean force, boolean byChannelUsers, ArrayList<Integer> pinnedMessages, HashMap<Integer, MessageObject> pinnedMessagesMap, int totalPinnedCount, boolean pinnedEndReached) {
@@ -10754,6 +10757,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 putUsers(usersArr, fromCache);
                 putChats(chatsArr, fromCache);
+                org.telegram.messenger.spidergram.SpiderAuto.onGroupAdminsLoaded(currentAccount, -chatId);
                 if (info.stickerset != null) {
                     getMediaDataController().getGroupStickerSetById(info.stickerset);
                 }
