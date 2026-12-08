@@ -11537,7 +11537,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             text = AndroidUtilities.getTrimmedString(text);
         }
         boolean supportsNewEntities = supportsSendingNewEntities();
-        int maxLength = org.telegram.messenger.spidergram.Spidergram.limitText(dialog_id, accountInstance.getMessagesController().getMaxMessageLength(), text);
+        int maxLength = org.telegram.messenger.spidergram.Spidergram.limitText(accountInstance.getCurrentAccount(), dialog_id, accountInstance.getMessagesController().getMaxMessageLength(), text);
         if (text.length() != 0) {
             if (delegate != null && parentFragment != null && (scheduleDate != 0) == parentFragment.isInScheduleMode()) {
                 delegate.prepareMessageSending();

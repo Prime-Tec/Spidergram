@@ -62,9 +62,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         return dialogId;
     }
 
-    static void onStateChanged(long dialogId) {
+    static void onStateChanged(long ownerUid, long dialogId) {
         SpiderEncryptionActivity screen = open.get();
-        if (screen != null && screen.dialogId == dialogId) {
+        if (screen != null && screen.dialogId == dialogId && SpiderKeys.uidOf(screen.currentAccount) == ownerUid) {
             screen.update();
         }
     }
@@ -130,7 +130,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         final int account = currentAccount;
         final boolean dm = SpiderAuto.isPrivateChat(dialogId);
         final SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
-        final List<SpiderKeys.Key> keys = SpiderKeys.keys(dialogId);
+        final List<SpiderKeys.Key> keys = SpiderKeys.keysForAccount(account, dialogId);
 
         // status card
         String title;
@@ -169,11 +169,10 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         items.add(UItem.asShadow(null));
 
         List<SpiderAuto.Device> devices = SpiderAuto.devices(account, dialogId);
-        ArrayList<SpiderAuto.Device> pending = new ArrayList<>();
-        for (SpiderAuto.Device d : devices) {
-            if (d.state == SpiderAuto.STATE_PENDING && !d.left) {
-                pending.add(d);
-            }
+        List<SpiderAuto.Device> pending = SpiderAuto.needsDecision(account, dialogId);
+        java.util.HashSet<String> pendingKeys = new java.util.HashSet<>();
+        for (SpiderAuto.Device d : pending) {
+            pendingKeys.add(d.key);
         }
         if (!pending.isEmpty()) {
             items.add(UItem.asHeader(SpiderStrings.SCREEN_PENDING));
@@ -188,11 +187,11 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         items.add(UItem.asCustom(deviceRow(context, self, SpiderStrings.SCREEN_THIS_PHONE,
                 String.format(SpiderStrings.SCREEN_MY_CODE, status.myCode == null ? "—" : status.myCode), false, null), 64));
         for (SpiderAuto.Device d : devices) {
-            if (d.state == SpiderAuto.STATE_PENDING && !d.left) {
+            if (pendingKeys.contains(d.key)) {
                 continue; // listed above, with buttons
             }
             TLRPC.User user = MessagesController.getInstance(account).getUser(d.userId);
-            String name = d.myAccount ? SpiderStrings.DEVICE_MY_ACCOUNT : SpiderAuto.name(account, d.userId);
+            String name = d.myAccount ? (d.historical ? SpiderStrings.DEVICE_MY_OLD_ACCOUNT : SpiderStrings.DEVICE_MY_ACCOUNT) : SpiderAuto.name(account, d.userId);
             String sub;
             boolean showCheck = false;
             if (d.state == SpiderAuto.STATE_TRUSTED) {
@@ -256,15 +255,16 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 break;
             case ID_DISABLE:
                 SpidergramUi.confirm(this, SpiderStrings.DISABLE_AUTO, SpiderStrings.DISABLE_AUTO_CONFIRM, () -> {
-                    SpiderAuto.disable(dialogId);
+                    SpiderAuto.disable(account, dialogId);
                     SpidergramUi.refresh(this);
                 });
                 break;
             case ID_DELETE:
                 SpidergramUi.confirm(this, SpiderStrings.DELETE, SpiderStrings.DELETE_CONFIRM, () -> {
-                    SpiderAuto.disable(dialogId);
-                    SpiderKeys.removeAll(dialogId);
-                    SpiderMarks.forget(dialogId);
+                    long uid = SpiderKeys.uidOf(account);
+                    SpiderAuto.disable(uid, dialogId);
+                    SpiderKeys.removeAll(uid, dialogId);
+                    SpiderMarks.forget(uid, dialogId);
                     SpidergramUi.refresh(this);
                 });
                 break;
@@ -341,7 +341,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         final int account = currentAccount;
         FrameLayout row = new FrameLayout(context);
         TLRPC.User user = MessagesController.getInstance(account).getUser(d.userId);
-        String name = d.myAccount ? SpiderStrings.SCREEN_MY_NEW_DEVICE : SpiderAuto.name(account, d.userId) + SpiderStrings.SCREEN_NEW_DEVICE;
+        String name = d.myAccount
+                ? (d.historical ? SpiderStrings.SCREEN_MY_OLD_DEVICE : SpiderStrings.SCREEN_MY_NEW_DEVICE)
+                : SpiderAuto.name(account, d.userId) + (d.historical ? SpiderStrings.SCREEN_OLD_DEVICE : SpiderStrings.SCREEN_NEW_DEVICE);
         row.addView(avatar(context, user), LayoutHelper.createFrame(42, 42, Gravity.LEFT | Gravity.TOP, 16, 12, 0, 0));
         row.addView(text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, true), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 12, 16, 0));
         row.addView(text(context, String.format(SpiderStrings.SCREEN_CODE, d.code), 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 36, 16, 0));

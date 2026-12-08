@@ -34,44 +34,48 @@ final class SpiderCaps {
 
     private static boolean loaded;
     private static final Map<String, Integer> levels = new HashMap<>();
-    /** When this device first had the new level in a chat. */
-    private static final Map<Long, Long> since = new HashMap<>();
-    /** dialog -> {time computed (ms), 1 or 0} */
-    private static final ConcurrentHashMap<Long, long[]> cache = new ConcurrentHashMap<>();
+    /** When this device first had the new level in a chat ("ownerUid:dialogId"). */
+    private static final Map<String, Long> since = new HashMap<>();
+    /** "ownerUid:dialogId" -> {time computed (ms), 1 or 0} */
+    private static final ConcurrentHashMap<String, long[]> cache = new ConcurrentHashMap<>();
 
     private SpiderCaps() {
     }
 
     /** May texts and files of this chat be packed in the new way? */
-    static boolean canPack(long dialogId) {
-        return ready(dialogId);
+    static boolean canPack(long ownerUid, long dialogId) {
+        return ready(ownerUid, dialogId);
     }
 
-    static boolean ready(long dialogId) {
+    static boolean ready(long ownerUid, long dialogId) {
+        if (ownerUid == 0) {
+            return false;
+        }
+        String ck = SpiderKeys.chatKey(ownerUid, dialogId);
         long now = System.currentTimeMillis();
-        long[] c = cache.get(dialogId);
+        long[] c = cache.get(ck);
         if (c != null && now - c[0] < CACHE_MS && now >= c[0]) {
             return c[1] == 1;
         }
         boolean ready = false;
         try {
-            ready = compute(dialogId);
+            ready = compute(ownerUid, dialogId, ck);
         } catch (Throwable e) {
             FileLog.e(e);
         }
-        cache.put(dialogId, new long[]{now, ready ? 1 : 0});
+        cache.put(ck, new long[]{now, ready ? 1 : 0});
         return ready;
     }
 
-    private static synchronized boolean compute(long dialogId) {
+    private static synchronized boolean compute(long ownerUid, long dialogId, String ck) {
         load();
-        List<String> others = SpiderAuto.trustedOthers(dialogId);
+        List<String> others = SpiderAuto.trustedOthers(ownerUid, dialogId);
         if (others == null) {
             return false; // a key entered by hand: nothing is known about who else has it
         }
-        Long first = since.get(dialogId);
+        Long first = since.get(ck);
         if (first == null) {
-            since.put(dialogId, first = SpiderKeys.now());
+            since.put(ck, first = SpiderKeys.now());
             save();
         }
         if (SpiderKeys.now() - first > PATIENCE) {
@@ -98,6 +102,29 @@ final class SpiderCaps {
         }
     }
 
+    static synchronized void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        load();
+        String prefix = ownerUid + ":";
+        boolean changed = false;
+        for (Iterator<String> it = since.keySet().iterator(); it.hasNext(); ) {
+            if (it.next().startsWith(prefix)) {
+                it.remove();
+                changed = true;
+            }
+        }
+        for (String k : cache.keySet()) {
+            if (k.startsWith(prefix)) {
+                cache.remove(k);
+            }
+        }
+        if (changed) {
+            save();
+        }
+    }
+
     private static void load() {
         if (loaded) {
             return;
@@ -112,7 +139,15 @@ final class SpiderCaps {
             o = new JSONObject(SpiderKeys.prefs().getString(PREF_SINCE, "{}"));
             for (Iterator<String> it = o.keys(); it.hasNext(); ) {
                 String k = it.next();
-                since.put(Long.parseLong(k), o.getLong(k));
+                if (k.indexOf(':') > 0) {
+                    since.put(k, o.getLong(k));
+                } else {
+                    long d = Long.parseLong(k);
+                    long uid = SpiderKeys.legacyOwnerOf(d);
+                    if (uid != 0) {
+                        since.put(SpiderKeys.chatKey(uid, d), o.getLong(k));
+                    }
+                }
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -126,8 +161,8 @@ final class SpiderCaps {
                 a.put(e.getKey(), e.getValue());
             }
             JSONObject b = new JSONObject();
-            for (Map.Entry<Long, Long> e : since.entrySet()) {
-                b.put(Long.toString(e.getKey()), e.getValue());
+            for (Map.Entry<String, Long> e : since.entrySet()) {
+                b.put(e.getKey(), e.getValue());
             }
             SpiderKeys.prefs().edit().putString(PREF_LEVELS, a.toString()).putString(PREF_SINCE, b.toString()).apply();
         } catch (Throwable e) {

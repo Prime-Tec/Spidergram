@@ -1105,7 +1105,7 @@ public class FileLoader extends BaseController {
             int flag;
             long dialogId = metadata.dialogId;
             if (getMessagesController().isPeerNoForwards(dialogId) || DialogObject.isEncryptedDialog(dialogId)
-                    || org.telegram.messenger.spidergram.SpiderKeys.hasKeys(dialogId)
+                    || org.telegram.messenger.spidergram.SpiderKeys.hasKeys(currentAccount, dialogId)
                     || (parentObject instanceof MessageObject && org.telegram.messenger.spidergram.SpiderPremium.isSealed((MessageObject) parentObject))) {
                 return false;
             }

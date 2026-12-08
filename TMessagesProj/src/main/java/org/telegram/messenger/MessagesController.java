@@ -1534,7 +1534,7 @@ public class MessagesController extends BaseController implements NotificationCe
             final int[] counts = topicsController.getForumUnreadCount(chat.id);
             return counts[0] > 0 || counts[1] > 0 && !chat.monoforum;
         }
-        return d.unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(d.id, 0) > 0 || d.unread_mentions_count > 0 && !ChatObject.isMonoForum(chat);
+        return d.unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, d.id, 0) > 0 || d.unread_mentions_count > 0 && !ChatObject.isMonoForum(chat);
     }
 
     /**
@@ -15019,7 +15019,7 @@ public class MessagesController extends BaseController implements NotificationCe
     public void markDialogAsRead(long dialogId, int maxPositiveId, int maxNegativeId, int maxDate, boolean popup, long threadId, int countDiff, boolean readNow, int scheduledCount) {
         boolean createReadTask;
         if (countDiff == 0 && readNow && !popup) {
-            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialogId, threadId); // Spidergram: all of it
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(currentAccount, dialogId, threadId); // Spidergram: all of it
         }
 
         if (threadId != 0) {
@@ -20004,7 +20004,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 long dialogId = MessageObject.getPeerId(update.peer);
 
                 // Spidergram: reactions of people who cannot reach Telegram right now.
-                org.telegram.messenger.spidergram.SpiderChanges.mergeReactions(dialogId, update.msg_id, update.reactions);
+                org.telegram.messenger.spidergram.SpiderChanges.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
                 getMessagesStorage().updateMessageReactions(dialogId, update.msg_id, update.reactions);
 
                 if (update.updateUnreadState) {
@@ -23965,7 +23965,7 @@ public class MessagesController extends BaseController implements NotificationCe
         if (d == null) {
             return 0;
         }
-        int unreadCount = d.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(d.id, 0); // Spidergram: with those of the backup channel
+        int unreadCount = d.unread_count + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, d.id, 0); // Spidergram: with those of the backup channel
         TLRPC.Chat chatLocal = getChat(-d.id);
         if (chatLocal != null && (chatLocal.forum || chatLocal.monoforum)) {
             unreadCount = topicsController.getForumUnreadCount(-d.id)[0];

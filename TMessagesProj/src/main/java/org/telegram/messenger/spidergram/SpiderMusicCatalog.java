@@ -208,7 +208,7 @@ public final class SpiderMusicCatalog {
         for (MessageObject message : messages) {
             if (message == null || message.messageOwner == null || message.getId() <= 0 ||
                     message.scheduled || message.isEphemeral() || message.isHiddenSensitive() ||
-                    SpiderMarks.isEncrypted(message.getDialogId(), message.getId()) ||
+                    SpiderMarks.isEncrypted(account, message.getDialogId(), message.getId()) ||
                     Spidergram.isEncrypted(account, dialogId, message.getTopicId())) continue;
             for (String key : keys(message)) enqueue(key, dialogId, false);
         }
@@ -242,7 +242,7 @@ public final class SpiderMusicCatalog {
         for (MessageObject track : tracks) {
             if (!SpiderMusic.canSave(track) || track.getDialogId() != channel || track.messageOwner.noforwards ||
                     track.isHiddenSensitive() || track.shouldEncryptPhotoOrVideo() ||
-                    SpiderMarks.isEncrypted(track.getDialogId(), track.getId()) ||
+                    SpiderMarks.isEncrypted(account, track.getDialogId(), track.getId()) ||
                     SpiderMedia.forDocument(track.getDocument()) != null) continue;
             for (String key : keys(track)) {
                 MessageObject old = index.get(key);

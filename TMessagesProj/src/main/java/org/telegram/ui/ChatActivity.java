@@ -3306,9 +3306,9 @@ public class ChatActivity extends BaseFragment implements
         }
         firstMessagesLoaded = true;
         if (chatMode == MODE_DEFAULT && startLoadFromMessageId == 0) {
-            spiderUnreadId = org.telegram.messenger.spidergram.SpiderRelay.firstUnread(dialog_id, isTopic ? getTopicId() : 0);
+            spiderUnreadId = org.telegram.messenger.spidergram.SpiderRelay.firstUnread(currentAccount, dialog_id, isTopic ? getTopicId() : 0);
             if (spiderUnreadId != 0) {
-                initialMessagesSize = Math.max(initialMessagesSize, Math.min(100, 12 + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog_id, isTopic ? getTopicId() : 0)));
+                initialMessagesSize = Math.max(initialMessagesSize, Math.min(100, 12 + org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialog_id, isTopic ? getTopicId() : 0)));
             }
         }
         final Runnable load = () -> {
@@ -22355,7 +22355,7 @@ public class ChatActivity extends BaseFragment implements
                 } else if ((approximateHeightSum > AndroidUtilities.displaySize.y / 2 || isThreadChat()) || !forwardEndReached[0]) {
                     if (spiderUnread) {
                         spiderUnreadId = 0;
-                        unread_to_load = Math.max(unread_to_load, org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialog_id, isTopic ? getTopicId() : 0));
+                        unread_to_load = Math.max(unread_to_load, org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialog_id, isTopic ? getTopicId() : 0));
                     }
                     if (!isThreadChat() || threadMaxInboxReadId != 0 || spiderUnread) {
                         TLRPC.Message dateMsg = new TLRPC.TL_message();
@@ -45627,7 +45627,7 @@ public class ChatActivity extends BaseFragment implements
                 !isPeerNoForwards() && !messageObject.messageOwner.noforwards && !messageObject.isEphemeral() &&
                 !messageObject.isHiddenSensitive() && !messageObject.isSponsored() &&
                 currentEncryptedChat == null &&
-                !org.telegram.messenger.spidergram.SpiderMarks.isEncrypted(messageObject.getDialogId(), messageObject.getId()) &&
+                !org.telegram.messenger.spidergram.SpiderMarks.isEncrypted(messageObject.currentAccount, messageObject.getDialogId(), messageObject.getId()) &&
                 !org.telegram.messenger.spidergram.Spidergram.isEncrypted(messageObject.currentAccount,
                     messageObject.getDialogId(), messageObject.getTopicId()) &&
                 !org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getTopicId())) {
@@ -47968,7 +47968,7 @@ public class ChatActivity extends BaseFragment implements
 
     private void loadLastUnreadMention() {
         // Spidergram: who is named in an encrypted message only the phones know, so they are asked first.
-        loadLastUnreadMention(hasAllMentionsLocal || org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialog_id));
+        loadLastUnreadMention(hasAllMentionsLocal || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id));
     }
 
     private void loadLastUnreadMention(boolean local) {

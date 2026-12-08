@@ -320,7 +320,7 @@ public final class SpiderMedia {
             b.putLong(d.realSize);
         }
         byte[] body = b.array();
-        return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0, body);
+        return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.ownerUid, key.dialogId), 0, body);
     }
 
     private static FileKey openMarker(String marker, long id) {
@@ -332,30 +332,35 @@ public final class SpiderMedia {
             return cached;
         }
         SpiderCodec.Envelope envelope = SpiderCodec.parse(marker.substring(MARKER_PREFIX.length()));
-        SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(envelope.keyId);
-        if (key == null) {
+        if (envelope == null) {
             return NO_KEY;
         }
-        try {
-            byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.dialogId), 0);
-            if (body.length != 24 + SpiderFile.KEY_BYTES && body.length != 32 + SpiderFile.KEY_BYTES) {
-                return NO_KEY;
-            }
-            ByteBuffer b = ByteBuffer.wrap(body);
-            long markedId = b.getLong();
-            long plain = b.getLong();
-            long cipher = b.getLong();
-            byte[] fileKey = new byte[SpiderFile.KEY_BYTES];
-            b.get(fileKey);
-            if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
-                return NO_KEY;
-            }
-            FileKey result = new FileKey(fileKey, plain, cipher, b.remaining() == 8 ? b.getLong() : -1);
-            openedKeys.put(id, result);
-            return result;
-        } catch (Throwable e) {
+        java.util.List<SpiderKeys.Key> candidates = SpiderKeys.allById(envelope.keyId);
+        if (candidates.isEmpty()) {
             return NO_KEY;
         }
+        for (SpiderKeys.Key key : candidates) {
+            try {
+                byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.ownerUid, key.dialogId), 0);
+                if (body.length != 24 + SpiderFile.KEY_BYTES && body.length != 32 + SpiderFile.KEY_BYTES) {
+                    continue;
+                }
+                ByteBuffer b = ByteBuffer.wrap(body);
+                long markedId = b.getLong();
+                long plain = b.getLong();
+                long cipher = b.getLong();
+                byte[] fileKey = new byte[SpiderFile.KEY_BYTES];
+                b.get(fileKey);
+                if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
+                    continue;
+                }
+                FileKey result = new FileKey(fileKey, plain, cipher, b.remaining() == 8 ? b.getLong() : -1);
+                openedKeys.put(id, result);
+                return result;
+            } catch (Throwable ignore) {
+            }
+        }
+        return NO_KEY;
     }
 
     private static String findMarker(ArrayList<TLRPC.PhotoSize> sizes) {
@@ -811,9 +816,9 @@ public final class SpiderMedia {
     private static final ConcurrentHashMap<String, Boolean> packMarks = new ConcurrentHashMap<>();
 
     /** The next upload of this path goes to this encrypted chat. */
-    public static void markUpload(String path, long dialogId) {
+    public static void markUpload(int account, String path, long dialogId) {
         if (!TextUtils.isEmpty(path)) {
-            if (SpiderCaps.canPack(dialogId)) {
+            if (SpiderCaps.canPack(SpiderKeys.uidOf(account), dialogId)) {
                 packMarks.putIfAbsent(path, true);
             } else {
                 packMarks.put(path, false);

@@ -168,6 +168,8 @@ public class MediaDataController extends BaseController {
         }
         final ArrayList<TLRPC.Message> replyMessageOwners = new ArrayList<>();
         Map<String, ?> values = draftPreferences.getAll();
+        final int spiderPrevAccount = org.telegram.messenger.spidergram.Spidergram.pushAccount(currentAccount);
+        try {
         for (Map.Entry<String, ?> entry : values.entrySet()) {
             try {
                 String key = entry.getKey();
@@ -206,6 +208,9 @@ public class MediaDataController extends BaseController {
             } catch (Exception e) {
                 //igonre
             }
+        }
+        } finally {
+            org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
         }
         loadRepliesOfDraftReplies(replyMessageOwners);
 
@@ -4165,7 +4170,7 @@ public class MediaDataController extends BaseController {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load media did " + dialogId + " count = " + count + " max_id " + max_id + " type = " + type + " cache = " + fromCache + " classGuid = " + classGuid);
         }
-        if (fromCache != 0 && tag == null && org.telegram.messenger.spidergram.SpiderGallery.skipsCache(dialogId, type)) {
+        if (fromCache != 0 && tag == null && org.telegram.messenger.spidergram.SpiderGallery.skipsCache(currentAccount, dialogId, type)) {
             fromCache = 0;
         }
         if (fromCache != 0 && TextUtils.isEmpty(query) || DialogObject.isEncryptedDialog(dialogId)) {

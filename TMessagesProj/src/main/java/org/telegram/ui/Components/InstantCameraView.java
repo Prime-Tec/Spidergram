@@ -2944,7 +2944,7 @@ public class InstantCameraView extends InstantCameraViewBase implements Notifica
         private void handleStopRecording(final int send, final SendOptions sendOptions) {
             final boolean runDone;
             if (send == ENCODER_SEND_SEND && (videoEditedInfo == null || !videoEditedInfo.needConvert()) && !delegate.isInScheduleMode()
-                    && (isSecretChat || !org.telegram.messenger.spidergram.Spidergram.isEncrypted(delegate.getDialogId()))) {
+                    && (isSecretChat || !org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, delegate.getDialogId()))) {
                 runDone = false;
                 if (!sentMedia) {
                     sentMedia = true;
@@ -3439,7 +3439,7 @@ public class InstantCameraView extends InstantCameraViewBase implements Notifica
         }
 
         private void didWriteData(File file, long availableSize, boolean last) {
-            if (!isSecretChat && org.telegram.messenger.spidergram.Spidergram.isEncrypted(delegate.getDialogId())) {
+            if (!isSecretChat && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, delegate.getDialogId())) {
                 return; // Spidergram: avoid plaintext pre-upload; SendMessagesHelper uploads encrypted once finished
             }
             if (videoConvertFirstWrite) {

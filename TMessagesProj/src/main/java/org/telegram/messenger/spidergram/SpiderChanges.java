@@ -64,6 +64,7 @@ public final class SpiderChanges {
 
     /** What Telegram does not know about one message. */
     private static final class Known {
+        final long ownerUid;
         final long dialogId;
         long touched;
         /** The newest text, still sealed; null if it was not edited. */
@@ -72,7 +73,8 @@ public final class SpiderChanges {
         long edited;
         final TreeMap<Long, Reacted> reactions = new TreeMap<>();
 
-        Known(long dialogId) {
+        Known(long ownerUid, long dialogId) {
+            this.ownerUid = ownerUid;
             this.dialogId = dialogId;
         }
 
@@ -97,19 +99,19 @@ public final class SpiderChanges {
 
     // ---- what Telegram does not know ----------------------------------------------------------------
 
-    private static Known known(String id, long dialogId) {
+    private static Known known(String id, long ownerUid, long dialogId) {
         ensureLoaded();
         Known e = entries.get(id);
         if (e == null) {
-            entries.put(id, e = new Known(dialogId));
+            entries.put(id, e = new Known(ownerUid, dialogId));
         }
         e.touched = SpiderKeys.now();
         return e;
     }
 
-    static void rememberEdit(long dialogId, String id, long editor, String wire, long date) {
+    static void rememberEdit(long ownerUid, long dialogId, String id, long editor, String wire, long date) {
         synchronized (lock) {
-            Known e = known(id, dialogId);
+            Known e = known(id, ownerUid, dialogId);
             if (e.wire == null || e.edited <= date) {
                 e.wire = wire;
                 e.editor = editor;
@@ -119,9 +121,9 @@ public final class SpiderChanges {
         scheduleSave();
     }
 
-    static void rememberReaction(long dialogId, String id, long userId, ArrayList<SpiderRelayCodec.Reaction> list, long date) {
+    static void rememberReaction(long ownerUid, long dialogId, String id, long userId, ArrayList<SpiderRelayCodec.Reaction> list, long date) {
         synchronized (lock) {
-            Known e = known(id, dialogId);
+            Known e = known(id, ownerUid, dialogId);
             Reacted before = e.reactions.get(userId);
             if (before == null || before.date <= date) {
                 e.reactions.put(userId, new Reacted(date, list));
@@ -160,14 +162,17 @@ public final class SpiderChanges {
     }
 
     /** Spidergram.onMessage: an encrypted message came from Telegram and is readable now. */
-    static void merge(TLRPC.Message message, long dialogId) {
+    static void merge(long ownerUid, TLRPC.Message message, long dialogId) {
+        if (ownerUid == 0) {
+            return;
+        }
         synchronized (lock) {
             ensureLoaded();
             if (entries.isEmpty()) {
                 return;
             }
         }
-        String id = SpiderRelay.wireOf(dialogId, message.id);
+        String id = SpiderRelay.wireOf(ownerUid, dialogId, message.id);
         if (id == null) {
             return;
         }
@@ -176,7 +181,7 @@ public final class SpiderChanges {
         long edited;
         synchronized (lock) {
             Known e = entries.get(id);
-            if (e == null || e.dialogId != dialogId) {
+            if (e == null || e.dialogId != dialogId || e.ownerUid != ownerUid) {
                 return;
             }
             wire = e.wire;
@@ -186,43 +191,47 @@ public final class SpiderChanges {
         if (wire != null) {
             if (message.edit_date > edited) {
                 forgetEdit(id);
-            } else if (isAuthor(message, dialogId, editor)) {
-                Spidergram.Body body = Spidergram.openRelay(dialogId, editor, wire);
+            } else if (isAuthor(ownerUid, message, dialogId, editor)) {
+                Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, editor, wire);
                 if (body != null) {
                     setText(message, body.text, body.entities, edited);
                 }
             }
         }
         TLRPC.TL_messageReactions reactions = message.reactions == null ? new TLRPC.TL_messageReactions() : message.reactions;
-        if (mergeReactions(id, reactions)) {
+        if (mergeReactions(ownerUid, id, reactions)) {
             message.reactions = reactions;
             message.flags |= FLAG_REACTIONS;
         }
     }
 
     /** MessagesController: Telegram says what reactions a message has (the update is changed in place). */
-    public static void mergeReactions(long dialogId, int msgId, TLRPC.TL_messageReactions reactions) {
+    public static void mergeReactions(int account, long dialogId, int msgId, TLRPC.TL_messageReactions reactions) {
         try {
+            long ownerUid = SpiderKeys.uidOf(account);
+            if (ownerUid == 0) {
+                return;
+            }
             synchronized (lock) {
                 ensureLoaded();
                 if (entries.isEmpty() || reactions == null || msgId <= 0) {
                     return;
                 }
             }
-            String id = SpiderRelay.wireOf(dialogId, msgId);
+            String id = SpiderRelay.wireOf(ownerUid, dialogId, msgId);
             if (id != null) {
-                mergeReactions(id, reactions);
+                mergeReactions(ownerUid, id, reactions);
             }
         } catch (Throwable e) {
             FileLog.e(e);
         }
     }
 
-    private static boolean mergeReactions(String id, TLRPC.TL_messageReactions reactions) {
+    private static boolean mergeReactions(long ownerUid, String id, TLRPC.TL_messageReactions reactions) {
         boolean changed = false;
         synchronized (lock) {
             Known e = entries.get(id);
-            if (e == null || e.reactions.isEmpty()) {
+            if (e == null || e.ownerUid != ownerUid || e.reactions.isEmpty()) {
                 return false;
             }
             for (Iterator<Map.Entry<Long, Reacted>> it = e.reactions.entrySet().iterator(); it.hasNext(); ) {
@@ -238,7 +247,7 @@ public final class SpiderChanges {
                     it.remove(); // they have reacted anew, with Telegram
                     scheduleSave();
                 } else if (known != r.getValue().date || r.getValue().list.isEmpty()) {
-                    put(reactions, userId, r.getValue().list, r.getValue().date, Spidergram.isMyUser(userId));
+                    put(reactions, userId, r.getValue().list, r.getValue().date, userId == ownerUid);
                     changed = true;
                 }
             }
@@ -255,9 +264,9 @@ public final class SpiderChanges {
         boolean run(TLRPC.Message message);
     }
 
-    private static boolean isAuthor(TLRPC.Message m, long dialogId, long userId) {
+    private static boolean isAuthor(long ownerUid, TLRPC.Message m, long dialogId, long userId) {
         if (dialogId > 0) {
-            return m.out ? Spidergram.isMyUser(userId) : userId == dialogId;
+            return m.out ? userId == ownerUid : userId == dialogId;
         }
         return m.from_id != null && m.from_id.user_id == userId;
     }
@@ -278,8 +287,9 @@ public final class SpiderChanges {
 
     /** The author gave a message another text (or caption). */
     static void applyEdit(final int account, final long dialogId, final int msgId, final long editor, final String text, final ArrayList<TLRPC.MessageEntity> entities, final long date) {
+        final long ownerUid = SpiderKeys.uidOf(account);
         change(account, dialogId, msgId, m -> {
-            if (!isAuthor(m, dialogId, editor) || m.edit_date > date) {
+            if (!isAuthor(ownerUid, m, dialogId, editor) || m.edit_date > date) {
                 return false;
             }
             setText(m, text, entities, date);
@@ -310,6 +320,7 @@ public final class SpiderChanges {
 
     /** From now on these are all the reactions of this person to the message. */
     static void applyReaction(final int account, final long dialogId, final int msgId, final long userId, final ArrayList<SpiderRelayCodec.Reaction> list, final long date) {
+        final long ownerUid = SpiderKeys.uidOf(account);
         change(account, dialogId, msgId, m -> {
             TLRPC.TL_messageReactions reactions = copy(m.reactions);
             for (TLRPC.MessagePeerReaction p : reactions.recent_reactions) {
@@ -317,7 +328,7 @@ public final class SpiderChanges {
                     return false; // newer ones are here already
                 }
             }
-            put(reactions, userId, list, date, Spidergram.isMyUser(userId));
+            put(reactions, userId, list, date, userId == ownerUid);
             m.reactions = reactions;
             m.flags |= FLAG_REACTIONS;
             return true;
@@ -547,7 +558,12 @@ public final class SpiderChanges {
                 if (o.optLong("t") < cutoff) {
                     continue;
                 }
-                Known e = new Known(o.getLong("d"));
+                long d = o.getLong("d");
+                long ownerUid = o.optLong("a");
+                if (ownerUid == 0) {
+                    ownerUid = SpiderKeys.legacyOwnerOf(d);
+                }
+                Known e = new Known(ownerUid, d);
                 e.touched = o.getLong("t");
                 if (o.has("w")) {
                     e.wire = o.getString("w");
@@ -572,12 +588,32 @@ public final class SpiderChanges {
         }
     }
 
-    static void forgetDialog(long dialogId) {
+    static void forgetDialog(long ownerUid, long dialogId) {
         boolean removed = false;
         synchronized (lock) {
             ensureLoaded();
             for (Iterator<Map.Entry<String, Known>> it = entries.entrySet().iterator(); it.hasNext(); ) {
-                if (it.next().getValue().dialogId == dialogId) {
+                Known e = it.next().getValue();
+                if (e.ownerUid == ownerUid && e.dialogId == dialogId) {
+                    it.remove();
+                    removed = true;
+                }
+            }
+        }
+        if (removed) {
+            scheduleSave();
+        }
+    }
+
+    static void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        boolean removed = false;
+        synchronized (lock) {
+            ensureLoaded();
+            for (Iterator<Map.Entry<String, Known>> it = entries.entrySet().iterator(); it.hasNext(); ) {
+                if (it.next().getValue().ownerUid == ownerUid) {
                     it.remove();
                     removed = true;
                 }
@@ -614,7 +650,7 @@ public final class SpiderChanges {
                 JSONObject all = new JSONObject();
                 for (Map.Entry<String, Known> m : entries.entrySet()) {
                     Known e = m.getValue();
-                    JSONObject o = new JSONObject().put("d", e.dialogId).put("t", e.touched);
+                    JSONObject o = new JSONObject().put("a", e.ownerUid).put("d", e.dialogId).put("t", e.touched);
                     if (e.wire != null) {
                         o.put("w", e.wire).put("u", e.editor).put("e", e.edited);
                     }

@@ -8433,7 +8433,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             if ((res.media instanceof TLRPC.TL_messageMediaGame || res.media instanceof TLRPC.TL_messageMediaInvoice) && !TextUtils.isEmpty(res.message)) {
                                 newMsgObj.message = res.message;
                             }
-                            org.telegram.messenger.spidergram.Spidergram.onSent(msgObj, newMsgObj); // the lock, key-exchange texts
+                            org.telegram.messenger.spidergram.Spidergram.onSent(currentAccount, msgObj, newMsgObj); // the lock, key-exchange texts
                             if (!newMsgObj.entities.isEmpty()) {
                                 newMsgObj.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
                             }
@@ -8581,7 +8581,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 existFlags = msgObj.getMediaExistanceFlags();
                                 newMsgObj.id = message.id;
                                 if (!currentSchedule && !scheduled) {
-                                    org.telegram.messenger.spidergram.Spidergram.onSent(msgObj, newMsgObj);
+                                    org.telegram.messenger.spidergram.Spidergram.onSent(currentAccount, msgObj, newMsgObj);
                                 }
                             } else {
                                 isSentError = true;
@@ -9252,7 +9252,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     private void putToDelayedMessages(String location, DelayedMessage message) {
         if (message != null && message.sendEncryptedRequest == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, message.peer, spiderTopicOf(message))) {
             // Spidergram: this file goes to an encrypted chat (and a topic whose lock is closed), so its upload is encrypted.
-            org.telegram.messenger.spidergram.SpiderMedia.markUpload(location, message.peer);
+            org.telegram.messenger.spidergram.SpiderMedia.markUpload(currentAccount, location, message.peer);
         } else if (message != null && message.sendEncryptedRequest == null && (org.telegram.messenger.spidergram.SpiderForward.isOurs(message.obj)
                 || message.messageObjects != null && !message.messageObjects.isEmpty() && org.telegram.messenger.spidergram.SpiderForward.isOurs(message.messageObjects.get(0)))) {
             // Spidergram: part of an encrypted message that is sent on into a chat without encryption.
@@ -9689,7 +9689,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         final boolean forceDisableCheckSentMedia = pollSendParams != null;
         TLRPC.TL_document document = null;
         String parentObject = null;
-        if (!sendNew && !isEncrypted && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId)) {
+        if (!sendNew && !isEncrypted && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId)) {
             Object[] sentData = accountInstance.getMessagesStorage().getSentFile(originalPath, !isEncrypted ? MessagesStorage.SENT_FILE_TYPE_AUDIO : MessagesStorage.SENT_FILE_TYPE_AUDIO_ENCRYPTED);
             if (sentData != null && sentData[0] instanceof TLRPC.TL_document) {
                 document = (TLRPC.TL_document) sentData[0];
@@ -10131,7 +10131,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
                 TLRPC.TL_document document = null;
                 String parentObject = null;
-                if (!isEncrypted && !TextUtils.isEmpty(originalPath) && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId)) {
+                if (!isEncrypted && !TextUtils.isEmpty(originalPath) && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId)) {
                     Object[] sentData = accountInstance.getMessagesStorage().getSentFile(originalPath, !isEncrypted ? MessagesStorage.SENT_FILE_TYPE_AUDIO : MessagesStorage.SENT_FILE_TYPE_AUDIO_ENCRYPTED);
                     if (sentData != null && sentData[0] instanceof TLRPC.TL_document) {
                         document = (TLRPC.TL_document) sentData[0];
@@ -10865,7 +10865,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     public static void prepareSendingText(AccountInstance accountInstance, CharSequence text, long dialogId, long topicId, boolean notify, int scheduleDate, int scheduleRepeatPeriod, long effectId) {
         accountInstance.getMessagesStorage().getStorageQueue().postRunnable(() -> Utilities.stageQueue.postRunnable(() -> AndroidUtilities.runOnUIThread(() -> {
             CharSequence textFinal = getTrimmedString(text);
-            final int limit = org.telegram.messenger.spidergram.Spidergram.limitText(dialogId, accountInstance.getMessagesController().getMaxMessageLength(), textFinal);
+            final int limit = org.telegram.messenger.spidergram.Spidergram.limitText(accountInstance.getCurrentAccount(), dialogId, accountInstance.getMessagesController().getMaxMessageLength(), textFinal);
             if (textFinal != null && textFinal.length() != 0) {
                 int count = (int) Math.ceil(textFinal.length() / (float) limit);
                 MessageObject replyToMsg = null;
@@ -11121,7 +11121,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         }
                         TLRPC.TL_photo photo = null;
                         String parentObject = null;
-                        if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId)) {
+                        if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId)) {
                             int sentFileType = info.highQuality ? (!isEncrypted ? MessagesStorage.SENT_FILE_TYPE_PHOTO_HIGH_QUALITY : MessagesStorage.SENT_FILE_TYPE_PHOTO_HIGH_QUALITY_ENCRYPTED) : (!isEncrypted ? MessagesStorage.SENT_FILE_TYPE_PHOTO : MessagesStorage.SENT_FILE_TYPE_PHOTO_ENCRYPTED);
                             if (info.discardLivePhoto) {
                                 sentFileType = info.highQuality ? MessagesStorage.SENT_FILE_TYPE_PHOTO_HIGH_QUALITY : MessagesStorage.SENT_FILE_TYPE_PHOTO;
@@ -11418,7 +11418,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             }
                             TLRPC.TL_document document = null;
                             String parentObject = null;
-                            if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId) && (videoEditedInfo == null || videoEditedInfo.filterState == null && videoEditedInfo.paintPath == null && videoEditedInfo.mediaEntities == null && videoEditedInfo.cropState == null)) {
+                            if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId) && (videoEditedInfo == null || videoEditedInfo.filterState == null && videoEditedInfo.paintPath == null && videoEditedInfo.mediaEntities == null && videoEditedInfo.cropState == null)) {
                                 Object[] sentData = accountInstance.getMessagesStorage().getSentFile(originalPath, !isEncrypted ? MessagesStorage.SENT_FILE_TYPE_VIDEO : MessagesStorage.SENT_FILE_TYPE_VIDEO_ENCRYPTED);
                                 if (sentData != null && sentData[0] instanceof TLRPC.TL_document) {
                                     document = (TLRPC.TL_document) sentData[0];
@@ -11775,7 +11775,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                     parentObject = worker.parentObject;
                                 }
                             } else {
-                                if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId)) {
+                                if (!isEncrypted && info.ttl == 0 && !forceDisableCheckSentMedia && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId)) {
                                     final int sentFileType = info.highQuality ? (!isEncrypted ? MessagesStorage.SENT_FILE_TYPE_PHOTO_HIGH_QUALITY : MessagesStorage.SENT_FILE_TYPE_PHOTO_HIGH_QUALITY_ENCRYPTED) : !isEncrypted ? MessagesStorage.SENT_FILE_TYPE_PHOTO : MessagesStorage.SENT_FILE_TYPE_PHOTO_ENCRYPTED;
                                     Object[] sentData = accountInstance.getMessagesStorage().getSentFile(originalPath, sentFileType);
                                     if (sentData != null && sentData[0] instanceof TLRPC.TL_photo) {
@@ -12260,7 +12260,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 }
                 TLRPC.TL_document document = null;
                 String parentObject = null;
-                if (!isEncrypted && ttl == 0 && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(dialogId) && (videoEditedInfo == null || videoEditedInfo.filterState == null && videoEditedInfo.paintPath == null && videoEditedInfo.mediaEntities == null && videoEditedInfo.cropState == null)) {
+                if (!isEncrypted && ttl == 0 && !org.telegram.messenger.spidergram.Spidergram.isEncrypted(accountInstance.getCurrentAccount(), dialogId) && (videoEditedInfo == null || videoEditedInfo.filterState == null && videoEditedInfo.paintPath == null && videoEditedInfo.mediaEntities == null && videoEditedInfo.cropState == null)) {
                     Object[] sentData = accountInstance.getMessagesStorage().getSentFile(originalPath, !isEncrypted ? MessagesStorage.SENT_FILE_TYPE_VIDEO : MessagesStorage.SENT_FILE_TYPE_VIDEO_ENCRYPTED);
                     if (sentData != null && sentData[0] instanceof TLRPC.TL_document) {
                         document = (TLRPC.TL_document) sentData[0];
