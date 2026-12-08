@@ -252,6 +252,9 @@ public final class SpiderAuto {
             st.firstSeen.remove(legacy.key());
             st.trustDirty = true;
             save();
+        }
+        flushSave();
+        synchronized (lock) {
             // Force a real reload through ensureLoaded() so migration of missing "seen" entries is exercised end-to-end.
             identities.clear();
             devices.clear();

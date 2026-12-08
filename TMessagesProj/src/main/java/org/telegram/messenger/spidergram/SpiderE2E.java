@@ -97,6 +97,8 @@ public final class SpiderE2E {
     static final long GROUP_REKEY = -GROUP_REKEY_ID;
     static final long GROUP_JOIN_ID = 1999000002L;
     static final long GROUP_JOIN = -GROUP_JOIN_ID;
+    static final long GROUP_TRUST_SYNC_ID = 1999000003L;
+    static final long GROUP_TRUST_SYNC = -GROUP_TRUST_SYNC_ID;
 
     static volatile boolean on;
 
@@ -347,8 +349,13 @@ public final class SpiderE2E {
             m.peer_id = new TLRPC.TL_peerChannel();
             m.peer_id.channel_id = -dialogId;
         }
-        m.from_id = new TLRPC.TL_peerUser();
-        m.from_id.user_id = from;
+        if (from < 0) {
+            m.from_id = new TLRPC.TL_peerChannel();
+            m.from_id.channel_id = -from;
+        } else {
+            m.from_id = new TLRPC.TL_peerUser();
+            m.from_id.user_id = from;
+        }
         m.out = from == ME;
         m.media = new TLRPC.TL_messageMediaEmpty();
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID | TLRPC.MESSAGE_FLAG_HAS_MEDIA;
@@ -3491,12 +3498,15 @@ public final class SpiderE2E {
         }
         check("non-admin local rejection of auto-accepted admin does not broadcast group VOUCH", !nonAdminBroadcastVouch, wires.size());
 
-        // 4. Second admin key rotation auto-accepts (TOFU) even after device already holds keys
+        // 4. Group admin TOFU once keys are already held: ONLY pre-existing (historical) admin devices auto-accept;
+        //    brand-new admin devices are held with a prompt and autoAccepted stays empty.
         final long admin2Uid = 888005L;
+        final long admin3Uid = 888008L;
         ui(() -> {
             MessagesController mc = MessagesController.getInstance(0);
             ArrayList<TLRPC.User> u = new ArrayList<>();
             u.add(user(admin2Uid, "Второй", "Админ", "admin2_test"));
+            u.add(user(admin3Uid, "Новый", "Админ", "admin3_test"));
             mc.putUsers(u, false);
             androidx.collection.LongSparseArray<TLRPC.ChannelParticipant> admins2 = new androidx.collection.LongSparseArray<>();
             TLRPC.TL_channelParticipantCreator c1 = new TLRPC.TL_channelParticipantCreator();
@@ -3509,17 +3519,96 @@ public final class SpiderE2E {
             c2.peer = new TLRPC.TL_peerUser();
             c2.peer.user_id = admin2Uid;
             admins2.put(admin2Uid, c2);
+            TLRPC.TL_channelParticipantAdmin c3 = new TLRPC.TL_channelParticipantAdmin();
+            c3.user_id = admin3Uid;
+            c3.peer = new TLRPC.TL_peerUser();
+            c3.peer.user_id = admin3Uid;
+            admins2.put(admin3Uid, c3);
             mc.processLoadedChannelAdmins(admins2, GROUP_JOIN_ID, false);
         });
         sleep(300);
+
+        // 4a. Negative test: brand-new admin device (first appeared after join) while this phone already has keys -> HELD, prompted, autoAccepted empty
+        SpiderControl.Identity newAdminPeer = SpiderControl.Identity.generate(admin3Uid);
+        byte[] newAdminSecret = SpiderCrypto.randomBytes(32);
+        int newAdminKeyId = new SpiderKeys.Key(0, GROUP_JOIN, newAdminSecret, 0).keyId;
+        String newAdmKeys = SpiderControl.keys(newAdminPeer, GROUP_JOIN, now(), newAdminSecret, newAdminKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message newAdmMsg = fromTelegram(0, GROUP_JOIN, admin3Uid, 93008, newAdmKeys, now());
+        boolean newAdminPrompted = false;
+        for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, GROUP_JOIN)) {
+            if (newAdminPeer.bundle.key().equals(d.key) && d.sentKey) {
+                newAdminPrompted = true;
+            }
+        }
+        boolean anyAutoAccepted = false;
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (d.autoAccepted) {
+                anyAutoAccepted = true;
+            }
+        }
+        check("new admin device after join is held with prompt and autoAccepted stays empty when keys already exist",
+                SpiderKeys.byId(ME, newAdminKeyId) == null
+                        && newAdmMsg.message != null && newAdmMsg.message.contains("подтвердите отправителя")
+                        && newAdminPrompted && !anyAutoAccepted,
+                "hasKey=" + (SpiderKeys.byId(ME, newAdminKeyId) != null) + " prompted=" + newAdminPrompted
+                        + " autoAcc=" + anyAutoAccepted + " msg=" + newAdmMsg.message);
+        // Spoofed backdated backup-channel ANNOUNCE must NOT turn newAdminPeer into a historical device
+        SpiderAuto.onRelayControl(ME, GROUP_JOIN, admin3Uid, SpiderControl.announce(newAdminPeer, GROUP_JOIN, now() - 5000), now() - 5000);
+        SpiderAuto.onChatOpened(0, GROUP_JOIN);
+        check("backdated backup-channel ANNOUNCE cannot bypass historical check for new admin device",
+                SpiderKeys.byId(ME, newAdminKeyId) == null, null);
+
+        // 4b. Positive test: second admin device that ALREADY existed in Telegram history before this phone joined auto-accepts rotation
         SpiderControl.Identity admin2Peer = SpiderControl.Identity.generate(admin2Uid);
+        fromTelegram(0, GROUP_JOIN, admin2Uid, 93009, SpiderControl.announce(admin2Peer, GROUP_JOIN, now() - 3600), now() - 3600);
         byte[] admin2Secret = SpiderCrypto.randomBytes(32);
         int admin2KeyId = new SpiderKeys.Key(0, GROUP_JOIN, admin2Secret, 0).keyId;
-        String adm2Keys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now(), admin2Secret, admin2KeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
-        TLRPC.Message adm2Msg = fromTelegram(0, GROUP_JOIN, admin2Uid, 93008, adm2Keys, now());
-        check("second admin key rotation auto-accepts without prompt when device already has keys",
+        String adm2Keys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now() - 5, admin2Secret, admin2KeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message adm2Msg = fromTelegram(0, GROUP_JOIN, admin2Uid, 93010, adm2Keys, now() - 5);
+        check("second admin (pre-existing before join) key rotation auto-accepts without prompt when device already has keys",
                 SpiderKeys.byId(ME, admin2KeyId) != null && SpiderStrings.CONTROL_KEYS_MINE.equals(adm2Msg.message),
                 "hasKey=" + (SpiderKeys.byId(ME, admin2KeyId) != null) + " msg=" + adm2Msg.message);
+
+        // 4c. Anonymous admins: reject new unpinned devices/keys; accept KEYS only from an already-pinned admin device
+        SpiderControl.Identity anonNewPeer = SpiderControl.Identity.generate(admin2Uid);
+        TLRPC.Message anonNewMsg = fromTelegram(0, GROUP_JOIN, GROUP_JOIN, 93011,
+                SpiderControl.announce(anonNewPeer, GROUP_JOIN, now()), now());
+        boolean anonNewInDevices = false;
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (anonNewPeer.bundle.key().equals(d.key)) {
+                anonNewInDevices = true;
+            }
+        }
+        check("anonymous ANNOUNCE with new key is rejected and never pinned",
+                SpiderStrings.CONTROL_ANON_UNKNOWN.equals(anonNewMsg.message)
+                        && SpiderAuto.pinned(admin2Uid, anonNewPeer.bundle.deviceId) == null
+                        && !anonNewInDevices,
+                anonNewMsg.message);
+        // Spoofed anonymous ANNOUNCE reusing pinned admin2Peer's deviceId with a different Ed25519 key -> CONTROL_FORGED
+        SpiderControl.Identity spoofGen = SpiderControl.Identity.generate(admin2Uid);
+        SpiderControl.Identity spoofSameId = new SpiderControl.Identity(
+                new SpiderControl.Bundle(admin2Uid, admin2Peer.bundle.deviceId, spoofGen.bundle.ed25519, spoofGen.bundle.x25519, spoofGen.bundle.mlkem),
+                spoofGen.ed25519Private, spoofGen.x25519Private, spoofGen.mlkemPrivate);
+        TLRPC.Message anonSpoofMsg = fromTelegram(0, GROUP_JOIN, GROUP_JOIN, 93012,
+                SpiderControl.announce(spoofSameId, GROUP_JOIN, now()), now());
+        check("anonymous ANNOUNCE spoofing pinned deviceId with wrong key is rejected as forged",
+                SpiderStrings.CONTROL_FORGED.equals(anonSpoofMsg.message), anonSpoofMsg.message);
+        // Anonymous KEYS from already-pinned non-admin when admin list is known -> CONTROL_FORGED
+        byte[] anonRegSecret = SpiderCrypto.randomBytes(32);
+        int anonRegKeyId = new SpiderKeys.Key(0, GROUP_JOIN, anonRegSecret, 0).keyId;
+        String anonRegKeys = SpiderControl.keys(regularPeer, GROUP_JOIN, now(), anonRegSecret, anonRegKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message anonRegMsg = fromTelegram(0, GROUP_JOIN, GROUP_JOIN, 93013, anonRegKeys, now());
+        check("anonymous KEYS claiming non-admin is rejected as forged when admins are known",
+                SpiderStrings.CONTROL_FORGED.equals(anonRegMsg.message) && SpiderKeys.byId(ME, anonRegKeyId) == null,
+                anonRegMsg.message);
+        // Anonymous KEYS from already-pinned admin2Peer (same userId:deviceId + Ed25519) -> accepted!
+        byte[] anonAdmSecret = SpiderCrypto.randomBytes(32);
+        int anonAdmKeyId = new SpiderKeys.Key(0, GROUP_JOIN, anonAdmSecret, 0).keyId;
+        String anonAdmKeys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now(), anonAdmSecret, anonAdmKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message anonAdmMsg = fromTelegram(0, GROUP_JOIN, GROUP_JOIN, 93014, anonAdmKeys, now());
+        check("anonymous KEYS from already-pinned admin device is accepted",
+                SpiderKeys.byId(ME, anonAdmKeyId) != null && SpiderStrings.CONTROL_KEYS_MINE.equals(anonAdmMsg.message),
+                "hasKey=" + (SpiderKeys.byId(ME, anonAdmKeyId) != null) + " msg=" + anonAdmMsg.message);
 
         // 5. Late backup-channel ANNOUNCE (fromRelay) must NOT trigger duplicate KEYS after an earlier serve
         wires.clear();
@@ -3708,6 +3797,62 @@ public final class SpiderE2E {
             return false;
         }, () -> "hasKeys=" + SpiderKeys.hasKeys(0, fastDmUid) + " wires=" + wires.size());
 
+        // 12. Group trust convergence: trust computed without admin list recomputes automatically once admins load
+        final long seniorMemUid = 888011L;
+        final long juniorAdmUid = 888012L;
+        final long juniorMemUid = 888013L;
+        ui(() -> {
+            MessagesController mc = MessagesController.getInstance(0);
+            TLRPC.TL_channel syncChat = group();
+            syncChat.id = GROUP_TRUST_SYNC_ID;
+            syncChat.title = "Тест сходимости доверия";
+            syncChat.creator = false;
+            syncChat.admin_rights = null;
+            ArrayList<TLRPC.Chat> sc = new ArrayList<>();
+            sc.add(syncChat);
+            mc.putChats(sc, false);
+            ArrayList<TLRPC.User> su = new ArrayList<>();
+            su.add(user(seniorMemUid, "Старший", "Участник", "sen_mem"));
+            su.add(user(juniorAdmUid, "Младший", "Админ", "jun_adm"));
+            su.add(user(juniorMemUid, "Младший", "Участник", "jun_mem"));
+            mc.putUsers(su, false);
+        });
+        sleep(300);
+        SpiderAuto.e2eJoin(GROUP_TRUST_SYNC, ME);
+        SpiderAuto.Self syncSelf = SpiderAuto.self(ME, GROUP_TRUST_SYNC);
+        SpiderControl.Identity seniorMem = SpiderControl.Identity.generate(seniorMemUid);
+        SpiderControl.Identity juniorAdm = SpiderControl.Identity.generate(juniorAdmUid);
+        SpiderControl.Identity juniorMem = SpiderControl.Identity.generate(juniorMemUid);
+        fromTelegram(0, GROUP_TRUST_SYNC, seniorMemUid, 95001, SpiderControl.announce(seniorMem, GROUP_TRUST_SYNC, now() - 3100), now() - 3100);
+        fromTelegram(0, GROUP_TRUST_SYNC, juniorAdmUid, 95002, SpiderControl.announce(juniorAdm, GROUP_TRUST_SYNC, now() - 2100), now() - 2100);
+        fromTelegram(0, GROUP_TRUST_SYNC, juniorMemUid, 95003, SpiderControl.announce(juniorMem, GROUP_TRUST_SYNC, now() - 1100), now() - 1100);
+        // Approve with distinct seniority: seniorMem (-3000) < juniorAdm (-2000) < juniorMem (-1000)
+        fromTelegram(0, GROUP_TRUST_SYNC, ME, 95004, SpiderControl.vouch(syncSelf.identity, GROUP_TRUST_SYNC, seniorMem.bundle, SpiderControl.VERDICT_APPROVE, now() - 3000), now() - 3000);
+        fromTelegram(0, GROUP_TRUST_SYNC, ME, 95005, SpiderControl.vouch(syncSelf.identity, GROUP_TRUST_SYNC, juniorAdm.bundle, SpiderControl.VERDICT_APPROVE, now() - 2000), now() - 2000);
+        fromTelegram(0, GROUP_TRUST_SYNC, ME, 95006, SpiderControl.vouch(syncSelf.identity, GROUP_TRUST_SYNC, juniorMem.bundle, SpiderControl.VERDICT_APPROVE, now() - 1000), now() - 1000);
+        // Before admin list loads: juniorAdm rejects seniorMem (ignored by seniority fallback), seniorMem rejects juniorMem (allowed by seniority fallback)
+        fromTelegram(0, GROUP_TRUST_SYNC, juniorAdmUid, 95007, SpiderControl.vouch(juniorAdm, GROUP_TRUST_SYNC, seniorMem.bundle, SpiderControl.VERDICT_REJECT, now() - 100), now() - 100);
+        fromTelegram(0, GROUP_TRUST_SYNC, seniorMemUid, 95008, SpiderControl.vouch(seniorMem, GROUP_TRUST_SYNC, juniorMem.bundle, SpiderControl.VERDICT_REJECT, now() - 90), now() - 90);
+        check("before admin list loads, group trust uses seniority fallback",
+                SpiderAuto.isTrusted(ME, GROUP_TRUST_SYNC, seniorMemUid, seniorMem.bundle.deviceId)
+                        && SpiderAuto.isRejectedOrRemoved(ME, GROUP_TRUST_SYNC, juniorMemUid, juniorMem.bundle.deviceId),
+                null);
+        // Now admin list arrives with juniorAdm as admin -> trustDirty + immediate recompute!
+        ui(() -> {
+            androidx.collection.LongSparseArray<TLRPC.ChannelParticipant> syncAdmins = new androidx.collection.LongSparseArray<>();
+            TLRPC.TL_channelParticipantAdmin adm = new TLRPC.TL_channelParticipantAdmin();
+            adm.user_id = juniorAdmUid;
+            adm.peer = new TLRPC.TL_peerUser();
+            adm.peer.user_id = juniorAdmUid;
+            syncAdmins.put(juniorAdmUid, adm);
+            MessagesController.getInstance(0).processLoadedChannelAdmins(syncAdmins, GROUP_TRUST_SYNC_ID, false);
+        });
+        await("group trust converges automatically once admin list loads", 5000, () ->
+                SpiderAuto.isRejectedOrRemoved(ME, GROUP_TRUST_SYNC, seniorMemUid, seniorMem.bundle.deviceId)
+                        && SpiderAuto.isTrusted(ME, GROUP_TRUST_SYNC, juniorMemUid, juniorMem.bundle.deviceId),
+                () -> "seniorRej=" + SpiderAuto.isRejectedOrRemoved(ME, GROUP_TRUST_SYNC, seniorMemUid, seniorMem.bundle.deviceId)
+                        + " juniorTrusted=" + SpiderAuto.isTrusted(ME, GROUP_TRUST_SYNC, juniorMemUid, juniorMem.bundle.deviceId));
+
         // Clean up temporary synthetic groups/DMs so they don't affect later relay/badge assertions
         SpiderAuto.disable(ME, GROUP_REKEY);
         SpiderKeys.removeAll(ME, GROUP_REKEY);
@@ -3715,10 +3860,13 @@ public final class SpiderE2E {
         SpiderAuto.disable(ME, GROUP_JOIN);
         SpiderKeys.removeAll(ME, GROUP_JOIN);
         SpiderMarks.forget(ME, GROUP_JOIN);
+        SpiderAuto.disable(ME, GROUP_TRUST_SYNC);
+        SpiderKeys.removeAll(ME, GROUP_TRUST_SYNC);
+        SpiderMarks.forget(ME, GROUP_TRUST_SYNC);
         SpiderAuto.disable(ME, fastDmUid);
         SpiderKeys.removeAll(ME, fastDmUid);
         SpiderMarks.forget(ME, fastDmUid);
-        sleep(500);
+        sleep(600);
     }
 
     private static void multiAccountBeforeLogout() {
