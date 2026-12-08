@@ -15,6 +15,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.UserConfig;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +23,7 @@ import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -35,24 +37,27 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * Group keys, one or more per chat. The newest key of a chat encrypts what is sent, every key of
- * the chat decrypts. Keys live in app-private preferences, wrapped by an AES key that never leaves
- * the Android Keystore. Reads are lock-free (copy-on-write snapshots), because the message
- * deserializer asks for keys on network and storage threads.
+ * Group keys, one or more per chat, isolated per logged-in Telegram account ({@code ownerUid}).
+ * The newest key of a chat encrypts what is sent, every key of the chat decrypts. Keys live in
+ * app-private preferences, wrapped by an AES key that never leaves the Android Keystore. Reads are
+ * lock-free (copy-on-write snapshots), because the message deserializer asks for keys on network and
+ * storage threads.
  */
 public final class SpiderKeys {
 
     public static final String EXPORT_PREFIX = "spidergram1:";
 
     private static final String PREFS = "spidergram";
+    /** Legacy v1 keys (unscoped by account). Migrated once into {@link #PREFS_V2}. */
     private static final String PREFS_CHATS = "chats";
+    private static final String PREFS_PRUNED = "pruned";
+    private static final String PREFS_PLAIN_TOPICS = "plainTopics";
+    /** Per-account storage: {"ownerUid": {"chats": {...}, "pruned": [...], "plainTopics": {...}}}. */
+    private static final String PREFS_V2 = "chats_v2";
     private static final String KEYSTORE = "AndroidKeyStore";
     private static final String WRAP_ALIAS = "spidergram-wrap";
     private static final String WRAPPED = "k1:";
     private static final String PLAIN = "p1:";
-    private static final String PREFS_PRUNED = "pruned";
-    /** Forum topics (or whole chats, topic 0) where this device sends without encryption: {"dialogId": [topicId, ...]}. */
-    private static final String PREFS_PLAIN_TOPICS = "plainTopics";
 
     /**
      * Keys older than this are deleted (each chat's newest key is always kept). Messages already
@@ -62,7 +67,36 @@ public final class SpiderKeys {
     public static final long KEEP_SECONDS = 90L * 24 * 3600;
     private static final int MAX_PRUNED_IDS = 2000;
 
+    /** Identifies one chat belonging to one account on this phone. */
+    public static final class ChatRef {
+        public final long ownerUid;
+        public final long dialogId;
+
+        public ChatRef(long ownerUid, long dialogId) {
+            this.ownerUid = ownerUid;
+            this.dialogId = dialogId;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof ChatRef)) {
+                return false;
+            }
+            ChatRef other = (ChatRef) o;
+            return ownerUid == other.ownerUid && dialogId == other.dialogId;
+        }
+
+        @Override
+        public int hashCode() {
+            return (int) (ownerUid * 31L ^ dialogId);
+        }
+    }
+
     public static final class Key {
+        public final long ownerUid;
         public final long dialogId;
         public final int keyId;
         /** Unix time the key was created; the newest key of a chat is the one used for sending. */
@@ -70,7 +104,8 @@ public final class SpiderKeys {
         final byte[] secret;
         final byte[] aeadKey;
 
-        Key(long dialogId, byte[] secret, long created) {
+        Key(long ownerUid, long dialogId, byte[] secret, long created) {
+            this.ownerUid = ownerUid;
             this.dialogId = dialogId;
             this.secret = secret;
             this.created = created;
@@ -89,13 +124,38 @@ public final class SpiderKeys {
         }
     }
 
+    private static final class AccountKeys {
+        final Map<Long, Chat> chats;
+        final Map<Integer, Key> byId;
+        final Set<Integer> pruned;
+        final Map<Long, Set<Long>> plainTopics;
+
+        AccountKeys(Map<Long, Chat> chats, Set<Integer> pruned, Map<Long, Set<Long>> plainTopics) {
+            Map<Integer, Key> ids = new HashMap<>();
+            for (Chat chat : chats.values()) {
+                for (Key k : chat.keys) {
+                    ids.put(k.keyId, k);
+                }
+            }
+            this.chats = Collections.unmodifiableMap(chats);
+            this.byId = Collections.unmodifiableMap(ids);
+            this.pruned = Collections.unmodifiableSet(pruned);
+            this.plainTopics = Collections.unmodifiableMap(plainTopics);
+        }
+
+        boolean isEmpty() {
+            return chats.isEmpty() && pruned.isEmpty() && plainTopics.isEmpty();
+        }
+    }
+
+    private static final AccountKeys EMPTY_ACCOUNT = new AccountKeys(
+            Collections.<Long, Chat>emptyMap(),
+            Collections.<Integer>emptySet(),
+            Collections.<Long, Set<Long>>emptyMap());
+
     private static volatile boolean loaded;
-    private static volatile Map<Long, Chat> chats = Collections.emptyMap();
-    private static volatile Map<Integer, Key> byId = Collections.emptyMap();
-    /** Ids of keys deleted by age, so their messages are labelled instead of asked for again. */
-    private static volatile Set<Integer> pruned = Collections.emptySet();
-    /** Topics switched to plain sending with the lock button; every other topic is encrypted. */
-    private static volatile Map<Long, Set<Long>> plainTopics = Collections.emptyMap();
+    private static volatile Map<Long, AccountKeys> accounts = Collections.emptyMap();
+    private static volatile boolean anyKeys;
 
     private SpiderKeys() {
     }
@@ -104,72 +164,178 @@ public final class SpiderKeys {
         return ("spidergram/1/" + name).getBytes(StandardCharsets.US_ASCII);
     }
 
+    /** The Telegram user id of an account slot, or 0 if not logged in / invalid. */
+    public static long uidOf(int account) {
+        if (account < 0 || account >= UserConfig.MAX_ACCOUNT_COUNT) {
+            return 0;
+        }
+        try {
+            return UserConfig.getInstance(account).getClientUserId();
+        } catch (Throwable e) {
+            return 0;
+        }
+    }
+
+    /** Stable string key for maps shared across accounts. */
+    static String chatKey(long ownerUid, long dialogId) {
+        return ownerUid + ":" + dialogId;
+    }
+
+    /** Best-effort owner lookup for one-time migration of legacy dialogId-only storage. */
+    static long legacyOwnerOf(long dialogId) {
+        try {
+            String rawAuto = prefs().getString("auto", null);
+            if (rawAuto != null) {
+                JSONObject auto = new JSONObject(rawAuto);
+                String direct = Long.toString(dialogId);
+                if (auto.has(direct)) {
+                    long u = auto.getJSONObject(direct).optLong("uid");
+                    if (u != 0) {
+                        return u;
+                    }
+                }
+                String suffix = ":" + dialogId;
+                for (Iterator<String> it = auto.keys(); it.hasNext(); ) {
+                    String k = it.next();
+                    if (k.endsWith(suffix)) {
+                        long u = auto.getJSONObject(k).optLong("uid");
+                        if (u != 0) {
+                            return u;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return defaultOwnerUid();
+    }
+
+    static long defaultOwnerUid() {
+        long uid = uidOf(UserConfig.selectedAccount);
+        if (uid != 0) {
+            return uid;
+        }
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            long u = uidOf(a);
+            if (u != 0) {
+                return u;
+            }
+        }
+        try {
+            String rawIds = prefs().getString("identities", null);
+            if (rawIds != null) {
+                JSONObject ids = new JSONObject(rawIds);
+                Iterator<String> it = ids.keys();
+                if (it.hasNext()) {
+                    return Long.parseLong(it.next());
+                }
+            }
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+        return 0;
+    }
+
+    private static AccountKeys of(long ownerUid) {
+        if (ownerUid == 0) {
+            return EMPTY_ACCOUNT;
+        }
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        return ak == null ? EMPTY_ACCOUNT : ak;
+    }
+
     // ---- reads (any thread) ---------------------------------------------------------------------
 
     public static boolean hasAny() {
         ensureLoaded();
-        return !byId.isEmpty();
+        return anyKeys;
     }
 
-    public static Key byId(int keyId) {
-        ensureLoaded();
-        return byId.get(keyId);
+    static boolean hasAny(long ownerUid) {
+        return !of(ownerUid).byId.isEmpty();
     }
 
-    public static boolean hasKeys(long dialogId) {
+    public static Key byId(long ownerUid, int keyId) {
+        return of(ownerUid).byId.get(keyId);
+    }
+
+    /** All keys matching this keyId across logged-in accounts (used where only the document/draft is known). */
+    static List<Key> allById(int keyId) {
         ensureLoaded();
-        Chat chat = chats.get(dialogId);
+        List<Key> out = null;
+        for (AccountKeys ak : accounts.values()) {
+            Key k = ak.byId.get(keyId);
+            if (k != null) {
+                if (out == null) {
+                    out = new ArrayList<>(2);
+                }
+                out.add(k);
+            }
+        }
+        return out == null ? Collections.<Key>emptyList() : out;
+    }
+
+    public static boolean hasKeys(int account, long dialogId) {
+        return hasKeysForUid(uidOf(account), dialogId);
+    }
+
+    public static boolean hasKeysForUid(long ownerUid, long dialogId) {
+        Chat chat = of(ownerUid).chats.get(dialogId);
         return chat != null && !chat.keys.isEmpty();
     }
 
-    public static boolean isSendEnabled(long dialogId) {
-        ensureLoaded();
-        Chat chat = chats.get(dialogId);
+    public static boolean isSendEnabled(long ownerUid, long dialogId) {
+        Chat chat = of(ownerUid).chats.get(dialogId);
         return chat != null && chat.send && !chat.keys.isEmpty();
     }
 
     /** The key outgoing messages of this chat are encrypted with, or null if sending is plain. */
-    public static Key currentForSending(long dialogId) {
-        if (dialogId == 0) {
+    public static Key currentForSending(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
             return null;
         }
-        ensureLoaded();
-        Chat chat = chats.get(dialogId);
+        Chat chat = of(ownerUid).chats.get(dialogId);
         return chat != null && chat.send && !chat.keys.isEmpty() ? chat.keys.get(0) : null;
     }
 
     /** The sending key for one forum topic (0 = a chat without topics), or null if that topic sends plain. */
-    public static Key currentForSending(long dialogId, long topicId) {
-        Key key = currentForSending(dialogId);
-        return key != null && !isTopicPlain(dialogId, topicId) ? key : null;
+    public static Key currentForSending(long ownerUid, long dialogId, long topicId) {
+        Key key = currentForSending(ownerUid, dialogId);
+        return key != null && !isTopicPlain(ownerUid, dialogId, topicId) ? key : null;
     }
 
-    public static boolean isTopicPlain(long dialogId, long topicId) {
-        ensureLoaded();
-        Set<Long> topics = plainTopics.get(dialogId);
+    public static boolean isTopicPlain(long ownerUid, long dialogId, long topicId) {
+        Set<Long> topics = of(ownerUid).plainTopics.get(dialogId);
         return topics != null && topics.contains(topicId);
     }
 
     /** True if some topic of this chat was switched to plain sending. */
-    public static boolean hasPlainTopics(long dialogId) {
-        ensureLoaded();
-        Set<Long> topics = plainTopics.get(dialogId);
+    public static boolean hasPlainTopics(long ownerUid, long dialogId) {
+        Set<Long> topics = of(ownerUid).plainTopics.get(dialogId);
         return topics != null && !topics.isEmpty();
     }
 
-    public static List<Key> keys(long dialogId) {
-        ensureLoaded();
-        Chat chat = chats.get(dialogId);
+    public static List<Key> keys(long ownerUid, long dialogId) {
+        Chat chat = of(ownerUid).chats.get(dialogId);
         return chat == null ? Collections.<Key>emptyList() : chat.keys;
     }
 
-    /** Chats that have at least one key (the backup channel polls their mailboxes). */
-    static List<Long> dialogsWithKeys() {
+    public static List<Key> keysForAccount(int account, long dialogId) {
+        return keys(uidOf(account), dialogId);
+    }
+
+    /** Chats that have at least one key across all accounts (the backup channel polls their mailboxes). */
+    static List<ChatRef> dialogsWithKeys() {
         ensureLoaded();
-        List<Long> out = new ArrayList<>();
-        for (Map.Entry<Long, Chat> e : chats.entrySet()) {
-            if (!e.getValue().keys.isEmpty()) {
-                out.add(e.getKey());
+        List<ChatRef> out = new ArrayList<>();
+        for (Map.Entry<Long, AccountKeys> ae : accounts.entrySet()) {
+            long uid = ae.getKey();
+            for (Map.Entry<Long, Chat> e : ae.getValue().chats.entrySet()) {
+                if (!e.getValue().keys.isEmpty()) {
+                    out.add(new ChatRef(uid, e.getKey()));
+                }
             }
         }
         return out;
@@ -192,30 +358,37 @@ public final class SpiderKeys {
         return sb.toString();
     }
 
-    // ---- writes (UI thread) ---------------------------------------------------------------------
+    // ---- writes (UI / control threads) ----------------------------------------------------------
 
-    public static synchronized Key generate(long dialogId) {
-        Key key = new Key(dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), now());
-        addKey(dialogId, key, true);
+    public static synchronized Key generate(long ownerUid, long dialogId) {
+        if (ownerUid == 0) {
+            return null;
+        }
+        Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), now());
+        addKey(ownerUid, dialogId, key, true);
         return key;
     }
 
     /**
      * Adds a key that arrived through the automatic exchange. Keys are ordered by creation time,
      * so a newer key becomes the sending key and an older one is kept only for reading.
-     * Returns null if the key belongs to another chat or was already deleted by age.
+     * Returns null if the key belongs to another chat of this account or was already deleted by age.
      */
-    static synchronized Key addEpoch(long dialogId, byte[] secret, long created) {
+    static synchronized Key addEpoch(long ownerUid, long dialogId, byte[] secret, long created) {
+        if (ownerUid == 0) {
+            return null;
+        }
         ensureLoaded();
-        Key key = new Key(dialogId, secret, created);
-        if (pruned.contains(key.keyId)) {
+        AccountKeys ak = accounts.get(ownerUid);
+        Key key = new Key(ownerUid, dialogId, secret, created);
+        if (ak != null && ak.pruned.contains(key.keyId)) {
             return null; // deleted on purpose: someone sending it again must not bring it back
         }
-        Key existing = byId.get(key.keyId);
+        Key existing = ak == null ? null : ak.byId.get(key.keyId);
         if (existing != null) {
             return existing.dialogId == dialogId ? existing : null;
         }
-        addKey(dialogId, key, false);
+        addKey(ownerUid, dialogId, key, false);
         pruneLocked();
         return key;
     }
@@ -224,10 +397,9 @@ public final class SpiderKeys {
         return System.currentTimeMillis() / 1000;
     }
 
-    /** True if a key with this id was deleted because of its age. */
-    public static boolean wasPruned(int keyId) {
-        ensureLoaded();
-        return pruned.contains(keyId);
+    /** True if a key with this id was deleted because of its age for this account. */
+    public static boolean wasPruned(long ownerUid, int keyId) {
+        return of(ownerUid).pruned.contains(keyId);
     }
 
     /** Deletes keys older than {@link #KEEP_SECONDS}, except the newest key of each chat. */
@@ -239,82 +411,109 @@ public final class SpiderKeys {
     /** Caller holds the class lock. */
     private static int pruneLocked() {
         long cutoff = now() - KEEP_SECONDS;
-        Map<Long, Chat> next = null;
-        List<Integer> gone = new ArrayList<>();
-        for (Map.Entry<Long, Chat> e : chats.entrySet()) {
-            Chat chat = e.getValue();
-            List<Key> kept = new ArrayList<>();
-            for (int i = 0; i < chat.keys.size(); i++) {
-                Key k = chat.keys.get(i);
-                if (i > 0 && k.created > 0 && k.created < cutoff) {
-                    gone.add(k.keyId);
-                } else {
-                    kept.add(k);
+        Map<Long, AccountKeys> nextAccounts = null;
+        int totalGone = 0;
+        for (Map.Entry<Long, AccountKeys> ae : accounts.entrySet()) {
+            long uid = ae.getKey();
+            AccountKeys ak = ae.getValue();
+            Map<Long, Chat> nextChats = null;
+            List<Integer> gone = new ArrayList<>();
+            for (Map.Entry<Long, Chat> e : ak.chats.entrySet()) {
+                Chat chat = e.getValue();
+                List<Key> kept = new ArrayList<>();
+                for (int i = 0; i < chat.keys.size(); i++) {
+                    Key k = chat.keys.get(i);
+                    if (i > 0 && k.created > 0 && k.created < cutoff) {
+                        gone.add(k.keyId);
+                    } else {
+                        kept.add(k);
+                    }
+                }
+                if (kept.size() != chat.keys.size()) {
+                    if (nextChats == null) {
+                        nextChats = new HashMap<>(ak.chats);
+                    }
+                    nextChats.put(e.getKey(), new Chat(chat.send, kept));
                 }
             }
-            if (kept.size() != chat.keys.size()) {
-                if (next == null) {
-                    next = new HashMap<>(chats);
-                }
-                next.put(e.getKey(), new Chat(chat.send, kept));
+            if (nextChats == null) {
+                continue;
             }
+            LinkedHashSet<Integer> ids = new LinkedHashSet<>(ak.pruned);
+            ids.addAll(gone);
+            Iterator<Integer> it = ids.iterator();
+            while (ids.size() > MAX_PRUNED_IDS && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+            if (nextAccounts == null) {
+                nextAccounts = new HashMap<>(accounts);
+            }
+            nextAccounts.put(uid, new AccountKeys(nextChats, ids, ak.plainTopics));
+            totalGone += gone.size();
         }
-        if (next == null) {
+        if (nextAccounts == null) {
             return 0;
         }
-        LinkedHashSet<Integer> ids = new LinkedHashSet<>(pruned);
-        ids.addAll(gone);
-        Iterator<Integer> it = ids.iterator();
-        while (ids.size() > MAX_PRUNED_IDS && it.hasNext()) {
-            it.next();
-            it.remove();
-        }
-        pruned = Collections.unmodifiableSet(ids);
-        try {
-            prefs().edit().putString(PREFS_PRUNED, new JSONArray(ids).toString()).commit();
-        } catch (Exception ex) {
-            FileLog.e(ex);
-        }
-        publish(next);
-        return gone.size();
+        publish(nextAccounts);
+        return totalGone;
     }
 
     /** Adds a key received from a friend; it becomes the key used for sending. */
-    public static synchronized Key importKey(long dialogId, String text) {
+    public static synchronized Key importKey(long ownerUid, long dialogId, String text) {
         byte[] secret = parseExport(text);
-        if (secret == null) {
+        if (secret == null || ownerUid == 0) {
             throw new IllegalArgumentException("format");
         }
-        Key key = new Key(dialogId, secret, now());
-        Key existing = byId.get(key.keyId);
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        Key key = new Key(ownerUid, dialogId, secret, now());
+        Key existing = ak == null ? null : ak.byId.get(key.keyId);
         if (existing != null && existing.dialogId != dialogId) {
             throw new IllegalStateException("other_chat");
         }
         if (existing != null) {
             return existing;
         }
-        addKey(dialogId, key, true);
+        addKey(ownerUid, dialogId, key, true);
         return key;
     }
 
-    public static synchronized void setSendEnabled(long dialogId, boolean send) {
+    public static synchronized void setSendEnabled(long ownerUid, long dialogId, boolean send) {
+        if (ownerUid == 0) {
+            return;
+        }
         ensureLoaded();
-        Chat chat = chats.get(dialogId);
+        AccountKeys ak = accounts.get(ownerUid);
+        Chat chat = ak == null ? null : ak.chats.get(dialogId);
         if (chat == null) {
             return;
         }
-        Map<Long, Chat> next = new HashMap<>(chats);
-        next.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
-        publish(next);
+        Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
+        nextChats.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        publish(nextAccounts);
     }
 
     /** The lock button: encrypt (plain = false) or not what this device sends to one topic. */
-    public static synchronized void setTopicPlain(long dialogId, long topicId, boolean plain) {
+    public static synchronized void setTopicPlain(int account, long dialogId, long topicId, boolean plain) {
+        setTopicPlain(uidOf(account), dialogId, topicId, plain);
+    }
+
+    public static synchronized void setTopicPlain(long ownerUid, long dialogId, long topicId, boolean plain) {
+        if (ownerUid == 0) {
+            return;
+        }
         ensureLoaded();
-        Map<Long, Set<Long>> next = new HashMap<>(plainTopics);
-        Set<Long> topics = new java.util.HashSet<>();
-        if (next.containsKey(dialogId)) {
-            topics.addAll(next.get(dialogId));
+        AccountKeys ak = accounts.get(ownerUid);
+        if (ak == null) {
+            ak = EMPTY_ACCOUNT;
+        }
+        Map<Long, Set<Long>> nextPlain = new HashMap<>(ak.plainTopics);
+        Set<Long> topics = new HashSet<>();
+        if (nextPlain.containsKey(dialogId)) {
+            topics.addAll(nextPlain.get(dialogId));
         }
         if (plain) {
             topics.add(topicId);
@@ -322,44 +521,84 @@ public final class SpiderKeys {
             topics.remove(topicId);
         }
         if (topics.isEmpty()) {
-            next.remove(dialogId);
+            nextPlain.remove(dialogId);
         } else {
-            next.put(dialogId, Collections.unmodifiableSet(topics));
+            nextPlain.put(dialogId, Collections.unmodifiableSet(topics));
         }
-        plainTopics = Collections.unmodifiableMap(next);
-        savePlainTopics(next);
-        Chat chat = chats.get(dialogId);
+        Map<Long, Chat> nextChats = ak.chats;
+        Chat chat = ak.chats.get(dialogId);
         if (!plain && chat != null && !chat.send) {
             // Sending used to be off for the whole chat (older versions): the lock turns it back on.
-            setSendEnabled(dialogId, true);
+            nextChats = new HashMap<>(ak.chats);
+            nextChats.put(dialogId, new Chat(true, new ArrayList<>(chat.keys)));
         }
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain);
+        if (updated.isEmpty()) {
+            nextAccounts.remove(ownerUid);
+        } else {
+            nextAccounts.put(ownerUid, updated);
+        }
+        publish(nextAccounts);
     }
 
-    public static synchronized void removeAll(long dialogId) {
-        ensureLoaded();
-        if (plainTopics.containsKey(dialogId)) {
-            Map<Long, Set<Long>> topics = new HashMap<>(plainTopics);
-            topics.remove(dialogId);
-            plainTopics = Collections.unmodifiableMap(topics);
-            savePlainTopics(topics);
-        }
-        if (!chats.containsKey(dialogId)) {
+    public static synchronized void removeAll(long ownerUid, long dialogId) {
+        if (ownerUid == 0) {
             return;
         }
-        Map<Long, Chat> next = new HashMap<>(chats);
-        next.remove(dialogId);
-        publish(next);
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        if (ak == null) {
+            return;
+        }
+        boolean changed = false;
+        Map<Long, Chat> nextChats = ak.chats;
+        if (ak.chats.containsKey(dialogId)) {
+            nextChats = new HashMap<>(ak.chats);
+            nextChats.remove(dialogId);
+            changed = true;
+        }
+        Map<Long, Set<Long>> nextPlain = ak.plainTopics;
+        if (ak.plainTopics.containsKey(dialogId)) {
+            nextPlain = new HashMap<>(ak.plainTopics);
+            nextPlain.remove(dialogId);
+            changed = true;
+        }
+        if (!changed) {
+            return;
+        }
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain);
+        if (updated.isEmpty()) {
+            nextAccounts.remove(ownerUid);
+        } else {
+            nextAccounts.put(ownerUid, updated);
+        }
+        publish(nextAccounts);
     }
 
-    /** Clears all stored keys, pruned ids and per-topic switches (when no accounts remain). */
+    /** Clears all stored keys, pruned ids and per-topic switches for ONE account only. */
+    static synchronized void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        ensureLoaded();
+        if (!accounts.containsKey(ownerUid)) {
+            return;
+        }
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.remove(ownerUid);
+        publish(nextAccounts);
+    }
+
+    /** Clears all stored keys, pruned ids and per-topic switches across all accounts. */
     static synchronized void forgetAll() {
         ensureLoaded();
-        chats = Collections.emptyMap();
-        byId = Collections.emptyMap();
-        pruned = Collections.emptySet();
-        plainTopics = Collections.emptyMap();
+        accounts = Collections.emptyMap();
+        anyKeys = false;
         try {
             prefs().edit()
+                    .remove(PREFS_V2)
                     .remove(PREFS_CHATS)
                     .remove(PREFS_PRUNED)
                     .remove(PREFS_PLAIN_TOPICS)
@@ -400,9 +639,13 @@ public final class SpiderKeys {
         return c != 0 ? c : Integer.compare(b.keyId, a.keyId);
     }
 
-    private static void addKey(long dialogId, Key key, boolean enableSending) {
+    private static void addKey(long ownerUid, long dialogId, Key key, boolean enableSending) {
         ensureLoaded();
-        Chat chat = chats.get(dialogId);
+        AccountKeys ak = accounts.get(ownerUid);
+        if (ak == null) {
+            ak = EMPTY_ACCOUNT;
+        }
+        Chat chat = ak.chats.get(dialogId);
         List<Key> list = new ArrayList<>();
         list.add(key);
         if (chat != null) {
@@ -413,20 +656,23 @@ public final class SpiderKeys {
             }
         }
         Collections.sort(list, SpiderKeys::compareKeys);
-        Map<Long, Chat> next = new HashMap<>(chats);
-        next.put(dialogId, new Chat(enableSending || chat == null || chat.send, list));
-        publish(next);
+        Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
+        nextChats.put(dialogId, new Chat(enableSending || chat == null || chat.send, list));
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        publish(nextAccounts);
     }
 
-    private static void publish(Map<Long, Chat> next) {
-        Map<Integer, Key> ids = new HashMap<>();
-        for (Chat chat : next.values()) {
-            for (Key k : chat.keys) {
-                ids.put(k.keyId, k);
+    private static void publish(Map<Long, AccountKeys> next) {
+        boolean any = false;
+        for (AccountKeys ak : next.values()) {
+            if (!ak.byId.isEmpty()) {
+                any = true;
+                break;
             }
         }
-        chats = Collections.unmodifiableMap(next);
-        byId = Collections.unmodifiableMap(ids);
+        accounts = Collections.unmodifiableMap(next);
+        anyKeys = any;
         save(next);
     }
 
@@ -440,103 +686,235 @@ public final class SpiderKeys {
             if (loaded || ApplicationLoader.applicationContext == null) {
                 return;
             }
-            Map<Long, Chat> map = new HashMap<>();
-            Map<Integer, Key> ids = new HashMap<>();
+            Map<Long, AccountKeys> map = new HashMap<>();
+            boolean migrated = false;
             try {
-                String json = prefs().getString(PREFS_CHATS, null);
-                if (json != null) {
-                    JSONObject root = new JSONObject(json);
-                    Iterator<String> it = root.keys();
-                    while (it.hasNext()) {
-                        String dialog = it.next();
-                        long dialogId = Long.parseLong(dialog);
-                        JSONObject entry = root.getJSONObject(dialog);
-                        JSONArray array = entry.getJSONArray("keys");
-                        List<Key> keys = new ArrayList<>();
-                        for (int i = 0; i < array.length(); i++) {
-                            Object item = array.get(i);
-                            String stored = item instanceof JSONObject ? ((JSONObject) item).getString("k") : String.valueOf(item);
-                            long created = item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0;
-                            byte[] secret = unwrap(stored);
-                            if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
-                                Key k = new Key(dialogId, secret, created);
-                                keys.add(k);
-                                ids.put(k.keyId, k);
-                            }
+                SharedPreferences sp = prefs();
+                String v2 = sp.getString(PREFS_V2, null);
+                if (v2 != null) {
+                    JSONObject root = new JSONObject(v2);
+                    for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+                        String uidStr = it.next();
+                        long ownerUid = Long.parseLong(uidStr);
+                        if (ownerUid == 0) {
+                            continue;
                         }
-                        Collections.sort(keys, SpiderKeys::compareKeys);
-                        if (!keys.isEmpty()) {
-                            map.put(dialogId, new Chat(entry.optBoolean("send", true), keys));
+                        JSONObject accObj = root.getJSONObject(uidStr);
+                        Map<Long, Chat> chats = readChats(ownerUid, accObj.optJSONObject("chats"));
+                        Set<Integer> pruned = readPruned(accObj.optJSONArray("pruned"));
+                        Map<Long, Set<Long>> plain = readPlainTopics(accObj.optJSONObject("plainTopics"));
+                        AccountKeys ak = new AccountKeys(chats, pruned, plain);
+                        if (!ak.isEmpty()) {
+                            map.put(ownerUid, ak);
                         }
                     }
+                } else if (sp.contains(PREFS_CHATS) || sp.contains(PREFS_PRUNED) || sp.contains(PREFS_PLAIN_TOPICS)) {
+                    migrated = migrateLegacy(sp, map);
                 }
             } catch (Exception e) {
                 FileLog.e(e);
             }
-            LinkedHashSet<Integer> gone = new LinkedHashSet<>();
-            try {
-                JSONArray array = new JSONArray(prefs().getString(PREFS_PRUNED, "[]"));
-                for (int i = 0; i < array.length(); i++) {
-                    gone.add(array.getInt(i));
+            boolean any = false;
+            for (AccountKeys ak : map.values()) {
+                if (!ak.byId.isEmpty()) {
+                    any = true;
+                    break;
                 }
-            } catch (Exception e) {
-                FileLog.e(e);
             }
-            Map<Long, Set<Long>> plain = new HashMap<>();
-            try {
-                JSONObject root = new JSONObject(prefs().getString(PREFS_PLAIN_TOPICS, "{}"));
-                for (Iterator<String> it = root.keys(); it.hasNext(); ) {
-                    String dialog = it.next();
-                    JSONArray array = root.getJSONArray(dialog);
-                    Set<Long> topics = new java.util.HashSet<>();
-                    for (int i = 0; i < array.length(); i++) {
-                        topics.add(array.getLong(i));
-                    }
-                    if (!topics.isEmpty()) {
-                        plain.put(Long.parseLong(dialog), Collections.unmodifiableSet(topics));
-                    }
-                }
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
-            chats = Collections.unmodifiableMap(map);
-            byId = Collections.unmodifiableMap(ids);
-            pruned = Collections.unmodifiableSet(gone);
-            plainTopics = Collections.unmodifiableMap(plain);
+            accounts = Collections.unmodifiableMap(map);
+            anyKeys = any;
             loaded = true;
+            if (migrated) {
+                save(map);
+                try {
+                    prefs().edit()
+                            .remove(PREFS_CHATS)
+                            .remove(PREFS_PRUNED)
+                            .remove(PREFS_PLAIN_TOPICS)
+                            .commit();
+                } catch (Exception e) {
+                    FileLog.e(e);
+                }
+            }
             pruneLocked();
         }
     }
 
-    private static void save(Map<Long, Chat> map) {
+    private static boolean migrateLegacy(SharedPreferences sp, Map<Long, AccountKeys> out) {
+        Map<Long, Map<Long, Chat>> chatsByUid = new HashMap<>();
+        Map<Long, Map<Long, Set<Long>>> plainByUid = new HashMap<>();
+        Set<Integer> legacyPruned = new LinkedHashSet<>();
         try {
-            JSONObject root = new JSONObject();
-            for (Map.Entry<Long, Chat> e : map.entrySet()) {
-                JSONArray keys = new JSONArray();
-                for (Key k : e.getValue().keys) {
-                    JSONObject item = new JSONObject();
-                    item.put("k", wrap(k.secret));
-                    item.put("t", k.created);
-                    keys.put(item);
+            String json = sp.getString(PREFS_CHATS, null);
+            if (json != null) {
+                JSONObject root = new JSONObject(json);
+                for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+                    String dialog = it.next();
+                    long dialogId = Long.parseLong(dialog);
+                    long ownerUid = legacyOwnerOf(dialogId);
+                    if (ownerUid == 0) {
+                        continue;
+                    }
+                    JSONObject entry = root.getJSONObject(dialog);
+                    Chat chat = readOneChat(ownerUid, dialogId, entry);
+                    if (chat != null) {
+                        Map<Long, Chat> m = chatsByUid.get(ownerUid);
+                        if (m == null) {
+                            chatsByUid.put(ownerUid, m = new HashMap<>());
+                        }
+                        m.put(dialogId, chat);
+                    }
                 }
-                JSONObject entry = new JSONObject();
-                entry.put("send", e.getValue().send);
-                entry.put("keys", keys);
-                root.put(Long.toString(e.getKey()), entry);
             }
-            prefs().edit().putString(PREFS_CHATS, root.toString()).commit();
+            String prunedJson = sp.getString(PREFS_PRUNED, null);
+            if (prunedJson != null) {
+                legacyPruned = readPruned(new JSONArray(prunedJson));
+            }
+            String plainJson = sp.getString(PREFS_PLAIN_TOPICS, null);
+            if (plainJson != null) {
+                JSONObject root = new JSONObject(plainJson);
+                for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+                    String dialog = it.next();
+                    long dialogId = Long.parseLong(dialog);
+                    long ownerUid = legacyOwnerOf(dialogId);
+                    if (ownerUid == 0) {
+                        continue;
+                    }
+                    JSONArray array = root.getJSONArray(dialog);
+                    Set<Long> topics = new HashSet<>();
+                    for (int i = 0; i < array.length(); i++) {
+                        topics.add(array.getLong(i));
+                    }
+                    if (!topics.isEmpty()) {
+                        Map<Long, Set<Long>> pm = plainByUid.get(ownerUid);
+                        if (pm == null) {
+                            plainByUid.put(ownerUid, pm = new HashMap<>());
+                        }
+                        pm.put(dialogId, Collections.unmodifiableSet(topics));
+                    }
+                }
+            }
         } catch (Exception e) {
             FileLog.e(e);
         }
+        Set<Long> uids = new HashSet<>();
+        uids.addAll(chatsByUid.keySet());
+        uids.addAll(plainByUid.keySet());
+        if (uids.isEmpty() && !legacyPruned.isEmpty()) {
+            long def = defaultOwnerUid();
+            if (def != 0) {
+                uids.add(def);
+            }
+        }
+        for (long uid : uids) {
+            Map<Long, Chat> cm = chatsByUid.containsKey(uid) ? chatsByUid.get(uid) : Collections.<Long, Chat>emptyMap();
+            Map<Long, Set<Long>> pm = plainByUid.containsKey(uid) ? plainByUid.get(uid) : Collections.<Long, Set<Long>>emptyMap();
+            AccountKeys ak = new AccountKeys(cm, new LinkedHashSet<>(legacyPruned), pm);
+            if (!ak.isEmpty()) {
+                out.put(uid, ak);
+            }
+        }
+        return !uids.isEmpty() || defaultOwnerUid() != 0;
     }
 
-    private static void savePlainTopics(Map<Long, Set<Long>> map) {
+    private static Map<Long, Chat> readChats(long ownerUid, JSONObject root) throws Exception {
+        Map<Long, Chat> map = new HashMap<>();
+        if (root == null) {
+            return map;
+        }
+        for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+            String dialog = it.next();
+            long dialogId = Long.parseLong(dialog);
+            Chat chat = readOneChat(ownerUid, dialogId, root.getJSONObject(dialog));
+            if (chat != null) {
+                map.put(dialogId, chat);
+            }
+        }
+        return map;
+    }
+
+    private static Chat readOneChat(long ownerUid, long dialogId, JSONObject entry) throws Exception {
+        JSONArray array = entry.getJSONArray("keys");
+        List<Key> keys = new ArrayList<>();
+        for (int i = 0; i < array.length(); i++) {
+            Object item = array.get(i);
+            String stored = item instanceof JSONObject ? ((JSONObject) item).getString("k") : String.valueOf(item);
+            long created = item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0;
+            byte[] secret = unwrap(stored);
+            if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
+                keys.add(new Key(ownerUid, dialogId, secret, created));
+            }
+        }
+        Collections.sort(keys, SpiderKeys::compareKeys);
+        return keys.isEmpty() ? null : new Chat(entry.optBoolean("send", true), keys);
+    }
+
+    private static Set<Integer> readPruned(JSONArray array) throws Exception {
+        LinkedHashSet<Integer> gone = new LinkedHashSet<>();
+        if (array != null) {
+            for (int i = 0; i < array.length(); i++) {
+                gone.add(array.getInt(i));
+            }
+        }
+        return gone;
+    }
+
+    private static Map<Long, Set<Long>> readPlainTopics(JSONObject root) throws Exception {
+        Map<Long, Set<Long>> plain = new HashMap<>();
+        if (root == null) {
+            return plain;
+        }
+        for (Iterator<String> it = root.keys(); it.hasNext(); ) {
+            String dialog = it.next();
+            JSONArray array = root.getJSONArray(dialog);
+            Set<Long> topics = new HashSet<>();
+            for (int i = 0; i < array.length(); i++) {
+                topics.add(array.getLong(i));
+            }
+            if (!topics.isEmpty()) {
+                plain.put(Long.parseLong(dialog), Collections.unmodifiableSet(topics));
+            }
+        }
+        return plain;
+    }
+
+    private static void save(Map<Long, AccountKeys> map) {
         try {
             JSONObject root = new JSONObject();
-            for (Map.Entry<Long, Set<Long>> e : map.entrySet()) {
-                root.put(Long.toString(e.getKey()), new JSONArray(e.getValue()));
+            for (Map.Entry<Long, AccountKeys> ae : map.entrySet()) {
+                AccountKeys ak = ae.getValue();
+                if (ak.isEmpty()) {
+                    continue;
+                }
+                JSONObject accObj = new JSONObject();
+                JSONObject chatsObj = new JSONObject();
+                for (Map.Entry<Long, Chat> e : ak.chats.entrySet()) {
+                    JSONArray keys = new JSONArray();
+                    for (Key k : e.getValue().keys) {
+                        JSONObject item = new JSONObject();
+                        item.put("k", wrap(k.secret));
+                        item.put("t", k.created);
+                        keys.put(item);
+                    }
+                    JSONObject entry = new JSONObject();
+                    entry.put("send", e.getValue().send);
+                    entry.put("keys", keys);
+                    chatsObj.put(Long.toString(e.getKey()), entry);
+                }
+                accObj.put("chats", chatsObj);
+                if (!ak.pruned.isEmpty()) {
+                    accObj.put("pruned", new JSONArray(ak.pruned));
+                }
+                if (!ak.plainTopics.isEmpty()) {
+                    JSONObject plainObj = new JSONObject();
+                    for (Map.Entry<Long, Set<Long>> e : ak.plainTopics.entrySet()) {
+                        plainObj.put(Long.toString(e.getKey()), new JSONArray(e.getValue()));
+                    }
+                    accObj.put("plainTopics", plainObj);
+                }
+                root.put(Long.toString(ae.getKey()), accObj);
             }
-            prefs().edit().putString(PREFS_PLAIN_TOPICS, root.toString()).apply();
+            prefs().edit().putString(PREFS_V2, root.toString()).commit();
         } catch (Exception e) {
             FileLog.e(e);
         }

@@ -149,7 +149,7 @@ public final class SpiderHistory {
      */
     public static ArrayList<TLRPC.Message> beside(int account, long dialogId, long topicId, int loadType, int maxId, int count, ArrayList<TLRPC.Message> page) {
         ArrayList<TLRPC.Message> out = new ArrayList<>();
-        if (loadType == MessagesController.LOAD_BACKWARD || !SpiderKeys.hasAny() || !SpiderKeys.hasKeys(dialogId)) {
+        if (loadType == MessagesController.LOAD_BACKWARD || !SpiderKeys.hasAny() || !SpiderKeys.hasKeys(account, dialogId)) {
             return out; // back in time the phone's own pages have all of them already
         }
         int since = Integer.MAX_VALUE;

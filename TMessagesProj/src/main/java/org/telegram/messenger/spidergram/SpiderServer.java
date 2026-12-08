@@ -39,9 +39,9 @@ final class SpiderServer {
             TLRPC.TL_messages_getMessageEditData r = (TLRPC.TL_messages_getMessageEditData) request;
             return isOurs(account, r.peer, r.id) ? new TLRPC.TL_messages_messageEditData() : null;
         } else if (request instanceof TLRPC.TL_messages_getMessageReadParticipants) {
-            return readers((TLRPC.TL_messages_getMessageReadParticipants) request);
+            return readers(account, (TLRPC.TL_messages_getMessageReadParticipants) request);
         } else if (request instanceof TLRPC.TL_messages_getOutboxReadDate) {
-            return readDate((TLRPC.TL_messages_getOutboxReadDate) request);
+            return readDate(account, (TLRPC.TL_messages_getOutboxReadDate) request);
         } else if (request instanceof TLRPC.TL_messages_getMessageReactionsList) {
             return reactions(account, (TLRPC.TL_messages_getMessageReactionsList) request);
         } else if (request instanceof TLRPC.TL_channels_readMessageContents) {
@@ -60,7 +60,8 @@ final class SpiderServer {
     /** An encrypted message that Telegram does not have, or cannot be asked about now. */
     private static boolean isOurs(int account, TLRPC.InputPeer peer, int id) {
         long dialogId = org.telegram.messenger.DialogObject.getPeerDialogId(peer);
-        return dialogId != 0 && SpiderKeys.hasKeys(dialogId) && SpiderRelay.wireOf(dialogId, id) != null && (id < 0 || SpiderRelay.telegramDown(account));
+        long uid = SpiderKeys.uidOf(account);
+        return dialogId != 0 && SpiderKeys.hasKeysForUid(uid, dialogId) && SpiderRelay.wireOf(uid, dialogId, id) != null && (id < 0 || SpiderRelay.telegramDown(account));
     }
 
     private static TLRPC.TL_updates done(int account) {
@@ -88,14 +89,14 @@ final class SpiderServer {
 
     private static TLObject react(int account, TLRPC.TL_messages_sendReaction r) {
         long dialogId = org.telegram.messenger.DialogObject.getPeerDialogId(r.peer);
-        String id = dialogId == 0 || !SpiderKeys.hasKeys(dialogId) ? null : SpiderRelay.wireOf(dialogId, r.msg_id);
+        long me = UserConfig.getInstance(account).getClientUserId();
+        String id = dialogId == 0 || !SpiderKeys.hasKeysForUid(me, dialogId) ? null : SpiderRelay.wireOf(me, dialogId, r.msg_id);
         if (id == null) {
             return null;
         }
         ArrayList<SpiderRelayCodec.Reaction> list = SpiderChanges.fromTelegram(r.reaction);
         boolean telegram = r.msg_id > 0 && !SpiderRelay.telegramDown(account);
-        long me = UserConfig.getInstance(account).getClientUserId();
-        if (!SpiderRelay.postChange(dialogId, r.msg_id, SpiderRelayCodec.TYPE_REACTION, !telegram, SpiderRelayCodec.packReactions(list))) {
+        if (!SpiderRelay.postChange(me, dialogId, r.msg_id, SpiderRelayCodec.TYPE_REACTION, !telegram, SpiderRelayCodec.packReactions(list))) {
             return null;
         }
         if (telegram) {
@@ -103,8 +104,8 @@ final class SpiderServer {
             return null; // the others got a copy, for those who cannot reach Telegram
         }
         long now = SpiderKeys.now();
-        if (!SpiderRelay.isRelayOnly(dialogId, r.msg_id)) {
-            SpiderChanges.rememberReaction(dialogId, id, me, list, now);
+        if (!SpiderRelay.isRelayOnly(me, dialogId, r.msg_id)) {
+            SpiderChanges.rememberReaction(me, dialogId, id, me, list, now);
         }
         SpiderChanges.applyReaction(account, dialogId, r.msg_id, me, list, now);
         return done(account);
@@ -121,10 +122,10 @@ final class SpiderServer {
             return done(account);
         }
         long dialogId = org.telegram.messenger.DialogObject.getPeerDialogId(r.peer);
-        String id = SpiderRelay.wireOf(dialogId, r.id);
+        long me = UserConfig.getInstance(account).getClientUserId();
+        String id = SpiderRelay.wireOf(me, dialogId, r.id);
         String text = r.message == null ? "" : r.message;
         ArrayList<TLRPC.MessageEntity> entities = r.entities == null ? new ArrayList<>() : new ArrayList<>(r.entities);
-        long me = UserConfig.getInstance(account).getClientUserId();
         String wire;
         try {
             wire = Spidergram.sealEdit(account, dialogId, text, entities);
@@ -132,23 +133,23 @@ final class SpiderServer {
             Spidergram.notifyBlocked(e.getMessage());
             return error("SPIDERGRAM_BLOCKED_" + e.getMessage());
         }
-        if (id == null || wire == null || !SpiderRelay.postChange(dialogId, r.id, SpiderRelayCodec.TYPE_EDIT, true, SpiderCodec.unwrapBytes(wire))) {
+        if (id == null || wire == null || !SpiderRelay.postChange(me, dialogId, r.id, SpiderRelayCodec.TYPE_EDIT, true, SpiderCodec.unwrapBytes(wire))) {
             return r.id > 0 ? null : error("SPIDERGRAM_BLOCKED_error");
         }
         long now = SpiderKeys.now();
-        if (!SpiderRelay.isRelayOnly(dialogId, r.id)) {
-            SpiderChanges.rememberEdit(dialogId, id, me, wire, now);
+        if (!SpiderRelay.isRelayOnly(me, dialogId, r.id)) {
+            SpiderChanges.rememberEdit(me, dialogId, id, me, wire, now);
         }
         SpiderChanges.applyEdit(account, dialogId, r.id, me, text, entities, now);
         return done(account);
     }
 
     /** «Кто прочитал» of a message of ours that Telegram does not have. */
-    private static TLObject readers(TLRPC.TL_messages_getMessageReadParticipants r) {
+    private static TLObject readers(int account, TLRPC.TL_messages_getMessageReadParticipants r) {
         if (r.msg_id >= 0) {
             return null;
         }
-        Map<Long, Long> readers = SpiderRelay.readersOf(org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.msg_id);
+        Map<Long, Long> readers = SpiderRelay.readersOf(SpiderKeys.uidOf(account), org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.msg_id);
         if (readers == null) {
             return null;
         }
@@ -163,8 +164,8 @@ final class SpiderServer {
     }
 
     /** In a private chat: when the other person read it. */
-    private static TLObject readDate(TLRPC.TL_messages_getOutboxReadDate r) {
-        Map<Long, Long> readers = r.msg_id >= 0 ? null : SpiderRelay.readersOf(org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.msg_id);
+    private static TLObject readDate(int account, TLRPC.TL_messages_getOutboxReadDate r) {
+        Map<Long, Long> readers = r.msg_id >= 0 ? null : SpiderRelay.readersOf(SpiderKeys.uidOf(account), org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.msg_id);
         if (readers == null || readers.isEmpty()) {
             return r.msg_id >= 0 ? null : error("MESSAGE_NOT_READ_YET");
         }

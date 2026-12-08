@@ -63,8 +63,8 @@ public final class SpiderGallery {
     // ---- what the app asks ------------------------------------------------------------------------------
 
     /** MediaDataController: lists by photos or videos alone are not in the app's own cache with everything. */
-    public static boolean skipsCache(long dialogId, int type) {
-        return (type == MediaDataController.MEDIA_PHOTOS_ONLY || type == MediaDataController.MEDIA_VIDEOS_ONLY) && SpiderKeys.hasKeys(dialogId);
+    public static boolean skipsCache(int account, long dialogId, int type) {
+        return (type == MediaDataController.MEDIA_PHOTOS_ONLY || type == MediaDataController.MEDIA_VIDEOS_ONLY) && SpiderKeys.hasKeys(account, dialogId);
     }
 
     /** MediaDataController: whether a list ends with this answer (Telegram says so with an empty page only). */
@@ -98,7 +98,7 @@ public final class SpiderGallery {
             TLRPC.TL_messages_search r = (TLRPC.TL_messages_search) request;
             long dialogId = DialogObject.getPeerDialogId(r.peer);
             if (typeOf(r.filter) == -1 || r.q != null && !r.q.trim().isEmpty() || r.from_id != null || r.saved_peer_id != null
-                    || r.saved_reaction != null && !r.saved_reaction.isEmpty() || dialogId == 0 || !SpiderKeys.hasKeys(dialogId)) {
+                    || r.saved_reaction != null && !r.saved_reaction.isEmpty() || dialogId == 0 || !SpiderKeys.hasKeys(account, dialogId)) {
                 return false;
             }
             new Load(account, dialogId, r, done).start();
@@ -106,7 +106,7 @@ public final class SpiderGallery {
         } else if (request.getClass() == TLRPC.TL_messages_getSearchCounters.class) {
             TLRPC.TL_messages_getSearchCounters r = (TLRPC.TL_messages_getSearchCounters) request;
             long dialogId = DialogObject.getPeerDialogId(r.peer);
-            if (r.saved_peer_id != null || dialogId == 0 || !SpiderKeys.hasKeys(dialogId)) {
+            if (r.saved_peer_id != null || dialogId == 0 || !SpiderKeys.hasKeys(account, dialogId)) {
                 return false;
             }
             counters(account, dialogId, r, done);
@@ -114,7 +114,7 @@ public final class SpiderGallery {
         } else if (request.getClass() == TLRPC.TL_messages_getSearchResultsPositions.class) {
             TLRPC.TL_messages_getSearchResultsPositions r = (TLRPC.TL_messages_getSearchResultsPositions) request;
             long dialogId = DialogObject.getPeerDialogId(r.peer);
-            if (r.saved_peer_id != null || dialogId == 0 || !SpiderKeys.hasKeys(dialogId)) {
+            if (r.saved_peer_id != null || dialogId == 0 || !SpiderKeys.hasKeys(account, dialogId)) {
                 return false;
             }
             positions(account, dialogId, r, done);
@@ -162,8 +162,8 @@ public final class SpiderGallery {
         return t == type;
     }
 
-    private static boolean isEncrypted(long dialogId, int id) {
-        return id < 0 || SpiderMarks.isEncrypted(dialogId, id);
+    private static boolean isEncrypted(int account, long dialogId, int id) {
+        return id < 0 || SpiderMarks.isEncrypted(account, dialogId, id);
     }
 
     private static void sort(ArrayList<TLRPC.Message> messages) {
@@ -223,7 +223,7 @@ public final class SpiderGallery {
             cursor = MessagesStorage.getInstance(account).getDatabase().queryFinalized("SELECT data, mid FROM " + table(topicId) + " WHERE " + place(dialogId, topicId)
                     + " AND type = " + rowType(type) + where + " ORDER BY date " + order + ", mid " + order);
             while (out.size() < max && cursor.next()) {
-                if (encryptedOnly && !isEncrypted(dialogId, cursor.intValue(1))) {
+                if (encryptedOnly && !isEncrypted(account, dialogId, cursor.intValue(1))) {
                     continue;
                 }
                 TLRPC.Message m = read(account, dialogId, cursor);
@@ -246,7 +246,7 @@ public final class SpiderGallery {
      * Telegram are in it already, those of the backup channel are added.
      */
     public static void complete(int account, TLRPC.messages_Messages res, long dialogId, long topicId, int type, int maxId, int minId, boolean end) {
-        if (!SpiderKeys.hasAny() || !SpiderKeys.hasKeys(dialogId)) {
+        if (!SpiderKeys.hasAny() || !SpiderKeys.hasKeys(account, dialogId)) {
             return;
         }
         try {
@@ -486,7 +486,7 @@ public final class SpiderGallery {
             while (cursor.next()) {
                 int id = cursor.intValue(1);
                 int type = cursor.intValue(2);
-                if (type < 0 || type > MediaDataController.MEDIA_GIF || !alone && !isEncrypted(dialogId, id)) {
+                if (type < 0 || type > MediaDataController.MEDIA_GIF || !alone && !isEncrypted(account, dialogId, id)) {
                     continue;
                 }
                 if (type == MediaDataController.MEDIA_FILE) {
@@ -577,11 +577,12 @@ public final class SpiderGallery {
                 return;
             }
             SpiderKeys.prefs().edit().putBoolean(PREF_RECOUNTED, true).apply();
-            for (long dialogId : SpiderKeys.dialogsWithKeys()) {
-                SpiderAuto.Self self = SpiderAuto.self(dialogId);
+            for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+                SpiderAuto.Self self = SpiderAuto.self(ref.ownerUid, ref.dialogId);
                 if (self == null) {
                     continue;
                 }
+                final long dialogId = ref.dialogId;
                 MessagesStorage storage = MessagesStorage.getInstance(self.account);
                 storage.getStorageQueue().postRunnable(() -> {
                     try {

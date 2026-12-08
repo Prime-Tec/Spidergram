@@ -59,7 +59,9 @@ final class SpiderStrings {
     static final String SCREEN_PENDING = "Ждёт подтверждения";
     static final String SCREEN_PENDING_INFO = "Код сверяйте голосом или вживую, не в этом чате: у владельца он открывается долгим нажатием на замок у скрепки.";
     static final String SCREEN_NEW_DEVICE = " · новое устройство";
+    static final String SCREEN_OLD_DEVICE = " · прежнее устройство";
     static final String SCREEN_MY_NEW_DEVICE = "Вы · новое устройство";
+    static final String SCREEN_MY_OLD_DEVICE = "Вы · прежнее устройство";
     static final String SCREEN_CODE = "код %s";
     static final String SCREEN_DEVICES = "Устройства в чате";
     static final String SCREEN_THIS_PHONE = "Этот телефон";
@@ -116,6 +118,7 @@ final class SpiderStrings {
     static final String CONTROL_ANNOUNCE_MY_ACCOUNT = "⚠️ Spidergram: новое устройство в ВАШЕМ аккаунте, код %s. "
             + "Если это вы, подтвердите его в окне, которое появится в этом чате. "
             + "Если не вы, ваш аккаунт Telegram в чужих руках: отклоните устройство и завершите чужие сеансы в настройках Telegram.";
+    static final String CONTROL_ANNOUNCE_OLD_MY_ACCOUNT = "🔑 Spidergram: прежнее устройство вашего аккаунта, код %s";
     static final String CONTROL_ANNOUNCE_MY_ACCOUNT_DM = "⚠️ Spidergram: новое устройство в ВАШЕМ аккаунте (код %s). "
             + "Если это не вы — ваш аккаунт Telegram в чужих руках: откройте настройки шифрования, отклоните устройство и завершите чужие сеансы Telegram.";
     static final String DM_NEW_DEVICE_BULLETIN = "У %1$s новое устройство (код %2$s)";
@@ -123,8 +126,9 @@ final class SpiderStrings {
     static final String CONTROL_ANNOUNCE_REJECTED = "⛔ Spidergram: отклонённое устройство снова просит ключ, ему не ответят. Код %s";
     static final String CONTROL_KEYS = "🔑 Spidergram: ключ чата разослан (%d устр.)";
     static final String CONTROL_KEYS_MINE = "🔑 Spidergram: получен ключ чата";
-    static final String CONTROL_KEYS_HELD = "🔑 Spidergram: пришёл ключ чата от неподтверждённого устройства. "
-            + "Он не используется, пока вы не подтвердите отправителя.";
+    static final String CONTROL_KEYS_HISTORY = "🔑 Spidergram: получен ключ истории чата";
+    static final String CONTROL_KEYS_HELD = "🔑 Spidergram: %s прислал(а) ключ чата — подтвердите отправителя, чтобы принять ключ.";
+    static final String CONTROL_KEYS_HELD_EXTRA = "🔑 Spidergram: ключ истории чата (ждёт принятия)";
     static final String CONTROL_VOUCH = "✅ Spidergram: подтверждено устройство: %s, код %s";
     static final String CONTROL_VOUCH_ME = "✅ Spidergram: это устройство подтверждено";
     static final String CONTROL_VOUCH_MY_ACCOUNT = "⚠️ Spidergram: подтверждено новое устройство в вашем аккаунте, код %s. "
@@ -141,6 +145,7 @@ final class SpiderStrings {
     static final String DEVICES_HEAD = "Код этого устройства: %s\n\n✅ подтверждено · ⏳ ждёт · ⛔ отклонено";
     static final String DEVICES_EMPTY = "\n\nДругих устройств со Spidergram в этом чате пока нет.";
     static final String DEVICE_MY_ACCOUNT = "Вы (другое устройство)";
+    static final String DEVICE_MY_OLD_ACCOUNT = "Вы (прежнее устройство)";
     static final String DEVICE_LEFT = " (вышел из чата)";
     static final String DEVICE_CODE = "Код: %s\n\n";
     static final String DEVICE_TRUSTED = "Подтверждено.";
@@ -148,6 +153,8 @@ final class SpiderStrings {
     static final String DEVICE_AUTO_UNVERIFIED = "Подключено автоматически. Код безопасности ещё не сверялся.\n\nПо желанию сверьте код голосом или вживую и нажмите «Код сверен».";
     static final String DEVICE_VERIFIED = "Код безопасности проверен вами.";
     static final String DEVICE_PENDING = "Ждёт подтверждения. Ключей не получает.";
+    static final String DEVICE_PENDING_OLD_MY = "Прежнее устройство вашего аккаунта (подключалось до этого телефона). Если вы вышли из аккаунта или переустановили приложение, подтверждать его не нужно — его можно отклонить.";
+    static final String DEVICE_PENDING_WAIT_KEY = "Доступно после получения ключа чата этим устройством.";
     static final String DEVICE_PENDING_HAS_OTHER = "Ждёт подтверждения. Ключей не получает.\n\nУ этого участника уже есть другое устройство в чате (возможно, он сменил телефон или переустановил приложение).";
     static final String DEVICE_REJECTED = "Отклонено. Ключей не получает, его ключи не принимаются.";
     static final String DEVICE_ADMINS_DECIDE = "\n\nНовые устройства в группе подтверждают админы чата.";

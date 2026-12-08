@@ -2943,7 +2943,7 @@ public class MessagesStorage extends BaseController {
                 }
             }
             cursor.dispose();
-            final ArrayList<Long> spiderUnread = org.telegram.messenger.spidergram.SpiderRelay.unreadDialogs(); // Spidergram: unread because of the backup channel
+            final ArrayList<Long> spiderUnread = org.telegram.messenger.spidergram.SpiderRelay.unreadDialogs(currentAccount); // Spidergram: unread because of the backup channel
             for (int a = 0; a < spiderUnread.size(); a++) {
                 if (isForum(spiderUnread.get(a), FORUM_TYPE_CHAT | FORUM_TYPE_BOT | FORUM_TYPE_DIRECT)) {
                     forumUnreadCount.put(spiderUnread.get(a), 1);
@@ -6397,7 +6397,7 @@ public class MessagesStorage extends BaseController {
                     cursor = null;
                     mentions = false;
                 }
-                boolean unread = org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogId, 0) > 0;
+                boolean unread = org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialogId, 0) > 0;
                 if (known || unread == (dialogsWithUnread.indexOfKey(dialogId) >= 0) || mentions && !unread) {
                     if (!known && mentions && !unread) {
                         dialogsWithUnread.remove(dialogId); // still counted, for the tag
@@ -6423,7 +6423,7 @@ public class MessagesStorage extends BaseController {
         LongSparseIntArray out = null;
         for (int a = 0; dialogs != null && a < dialogs.size(); a++) {
             long did = dialogs.keyAt(a);
-            if (org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0 && dialogsWithUnread.indexOfKey(did) >= 0) {
+            if (org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, did, 0) > 0 && dialogsWithUnread.indexOfKey(did) >= 0) {
                 if (out == null) {
                     out = new LongSparseIntArray();
                     for (int b = 0; b < dialogs.size(); b++) {
@@ -6440,7 +6440,7 @@ public class MessagesStorage extends BaseController {
         dialogsToUpdate = withoutSpiderUnread(dialogsToUpdate);
         for (int a = 0; read && dialogsToUpdateMentions != null && a < dialogsToUpdateMentions.size(); a++) {
             final long did = dialogsToUpdateMentions.keyAt(a);
-            if (dialogsToUpdateMentions.valueAt(a) == 0 && dialogsWithMentions.indexOfKey(did) >= 0 && dialogsWithUnread.indexOfKey(did) < 0 && org.telegram.messenger.spidergram.SpiderRelay.unreadCount(did, 0) > 0) {
+            if (dialogsToUpdateMentions.valueAt(a) == 0 && dialogsWithMentions.indexOfKey(did) >= 0 && dialogsWithUnread.indexOfKey(did) < 0 && org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, did, 0) > 0) {
                 dialogsWithUnread.put(did, 1); // Spidergram: counted for its tag so far, from now on for the messages of the backup channel
             }
         }
@@ -12770,7 +12770,7 @@ public class MessagesStorage extends BaseController {
                         }
                     }
 
-                    if (!(message.action instanceof TLRPC.TL_messageActionHistoryClear) && (!MessageObject.isOut(message) || message.from_scheduled || topicId != 0) && (message.id > 0 || MessageObject.isUnread(message) && !org.telegram.messenger.spidergram.SpiderRelay.isLocal(message)) && !(isForum(message.dialog_id, FORUM_TYPE_CHAT) && topicId == 0)) {
+                    if (!(message.action instanceof TLRPC.TL_messageActionHistoryClear) && (!MessageObject.isOut(message) || message.from_scheduled || topicId != 0) && (message.id > 0 || MessageObject.isUnread(message) && !org.telegram.messenger.spidergram.SpiderRelay.isLocal(currentAccount, message)) && !(isForum(message.dialog_id, FORUM_TYPE_CHAT) && topicId == 0)) {
                         int currentMaxId = dialogsReadMax.get(message.dialog_id, -1);
                         if (currentMaxId == -1) {
                             cursor = database.queryFinalized("SELECT inbox_max FROM dialogs WHERE did = " + message.dialog_id);
@@ -13574,7 +13574,7 @@ public class MessagesStorage extends BaseController {
                     dids.add(key);
                     if (exists) {
                         // Spidergram: a message of the backup channel has its place by its date, its id says nothing.
-                        final boolean spiderByDate = message != null && (message.id < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocal(message) || last_mid < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocalId(key, last_mid));
+                        final boolean spiderByDate = message != null && (message.id < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocal(currentAccount, message) || last_mid < 0 && org.telegram.messenger.spidergram.SpiderRelay.isLocalId(currentAccount, key, last_mid));
                         if (message == null || (DialogObject.isEncryptedDialog(key) ? message.date > dialog_date : spiderByDate ? message.date >= dialog_date : message.id >= last_mid) || message.send_state != 0 && (message.flags & TLRPC.MESSAGE_FLAG_EDITED) == 0) {
                             state_dialogs_update.requery();
                             state_dialogs_update.bindInteger(1, message != null && (!doNotUpdateDialogDate || dialog_date == 0) ? message.date : dialog_date);

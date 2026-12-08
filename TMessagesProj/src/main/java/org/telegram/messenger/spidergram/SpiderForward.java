@@ -162,13 +162,13 @@ public final class SpiderForward {
         }
     }
 
-    static void noteForeign(long dialogId, int messageId, long source) {
-        if (messageId == 0 || source == 0 || source == dialogId) {
+    static void noteForeign(long ownerUid, long dialogId, int messageId, long source) {
+        if (ownerUid == 0 || messageId == 0 || source == 0 || source == dialogId) {
             return;
         }
         synchronized (foreign) {
             loadForeign();
-            Long before = foreign.put(dialogId + ":" + messageId, source);
+            Long before = foreign.put(ownerUid + ":" + dialogId + ":" + messageId, source);
             if (before != null && before == source || foreignSaveQueued) {
                 return;
             }
@@ -188,10 +188,13 @@ public final class SpiderForward {
     }
 
     /** The chat whose key this message was sealed with: its own chat, unless it is a copy forwarded out of another one. */
-    static long sourceOf(long dialogId, int messageId) {
+    static long sourceOf(long ownerUid, long dialogId, int messageId) {
         synchronized (foreign) {
             loadForeign();
-            Long source = foreign.get(dialogId + ":" + messageId);
+            Long source = ownerUid == 0 ? null : foreign.get(ownerUid + ":" + dialogId + ":" + messageId);
+            if (source == null) {
+                source = foreign.get(dialogId + ":" + messageId);
+            }
             return source == null ? dialogId : source;
         }
     }
@@ -199,7 +202,7 @@ public final class SpiderForward {
     /** True if this message arrived (or left) encrypted: it must not leave this phone in the clear by itself. */
     static boolean isSealed(MessageObject m) {
         return m != null && m.messageOwner != null && m.messageOwner.action == null && m.getId() != 0 && !m.scheduled
-                && SpiderMarks.isEncrypted(m.getDialogId(), m.getId());
+                && SpiderMarks.isEncrypted(m.currentAccount, m.getDialogId(), m.getId());
     }
 
     // ---- taking over a forward ------------------------------------------------------------------------
@@ -394,10 +397,10 @@ public final class SpiderForward {
             return true; // a secret chat has its own encryption; a file in the clear must not be named to the server
         }
         boolean inRelay = (media.photo != null ? SpiderMedia.relayObject(media.photo) : SpiderMedia.relayObject(media.document)) != null;
-        boolean down = SpiderRelay.telegramDown(account) && o.scheduleDate == 0 && Spidergram.isEncrypted(o.peer);
+        boolean down = SpiderRelay.telegramDown(account) && o.scheduleDate == 0 && Spidergram.isEncrypted(account, o.peer);
         if (inRelay) {
             // The channel keeps files for days only: with Telegram here, the copy goes there if the file is on this phone.
-            return !Spidergram.isEncrypted(o.peer) || o.scheduleDate != 0 || !down && localFile(account, m) != null;
+            return !Spidergram.isEncrypted(account, o.peer) || o.scheduleDate != 0 || !down && localFile(account, m) != null;
         }
         return down && localFile(account, m) != null;
     }
@@ -492,7 +495,7 @@ public final class SpiderForward {
         TLRPC.MessageMedia media = MessageObject.getMedia(owner);
         HashMap<String, String> params = new HashMap<>();
         if (!DialogObject.isEncryptedDialog(o.peer)) {
-            params.put(PARAM, toParam(new Info(isSealed(m) ? sourceOf(m.getDialogId(), m.getId()) : o.peer, header(account, m, o))));
+            params.put(PARAM, toParam(new Info(isSealed(m) ? sourceOf(SpiderKeys.uidOf(m.currentAccount), m.getDialogId(), m.getId()) : o.peer, header(account, m, o))));
         }
         if (groupId != 0) {
             params.put("groupId", Long.toString(groupId));
@@ -626,7 +629,7 @@ public final class SpiderForward {
      * Spidergram.beforeWire: an ordinary (not encrypted) message answers an encrypted one, maybe in
      * another chat. The quoted words would leave the phone in the clear, so they are left out.
      */
-    static boolean quotesSealed(long dialogId, TLRPC.InputReplyTo replyTo) {
+    static boolean quotesSealed(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
         if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage) || (replyTo.flags & (4 | 8 | 16)) == 0 && replyTo.quote_rich == null) {
             return false;
         }
@@ -634,7 +637,7 @@ public final class SpiderForward {
         if ((replyTo.flags & 2) != 0 && replyTo.reply_to_peer_id != null) {
             from = DialogObject.getPeerDialogId(replyTo.reply_to_peer_id);
         }
-        return SpiderMarks.isEncrypted(from, replyTo.reply_to_msg_id);
+        return SpiderMarks.isEncrypted(account, from, replyTo.reply_to_msg_id);
     }
 
     /**

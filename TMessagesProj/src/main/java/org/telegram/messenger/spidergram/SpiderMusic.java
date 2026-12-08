@@ -156,7 +156,7 @@ public final class SpiderMusic {
         if (snapshot.isEmpty()) return null;
         try {
             SpiderCodec.Envelope envelope = SpiderCodec.parse(snapshot);
-            SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(envelope.keyId);
+            SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(owner, envelope.keyId);
             if (key == null || key.dialogId != ref.dialogId) return null;
             byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_PLAYLIST, ref.dialogId, owner);
             SerializedData data = new SerializedData(body);
