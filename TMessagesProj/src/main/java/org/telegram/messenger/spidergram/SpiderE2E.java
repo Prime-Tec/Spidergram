@@ -3040,13 +3040,16 @@ public final class SpiderE2E {
             // 4. Unknown-key re-announce spam prevention: old messages must not trigger announce; same keyId asked at most once.
             String grpKey = SpiderKeys.chatKey(ME, grpTest);
             SpiderAuto.onUnknownKey(ME, grpTest, 0x11223344, now() - 10L * 86400);
+            SpiderAuto.flushSave();
             JSONObject autoOld = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean oldIgnored = autoOld != null && !autoOld.optBoolean("needAnn", false);
             SpiderAuto.onUnknownKey(ME, grpTest, 0x55667788, now());
+            SpiderAuto.flushSave();
             JSONObject autoFresh = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean freshAsked = autoFresh != null && autoFresh.optBoolean("needAnn", false)
                     && autoFresh.optJSONArray("asked") != null && autoFresh.optJSONArray("asked").length() == 1;
             SpiderAuto.onUnknownKey(ME, grpTest, 0x55667788, now());
+            SpiderAuto.flushSave();
             JSONObject autoDup = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean dupIgnored = autoDup != null && autoDup.optJSONArray("asked") != null && autoDup.optJSONArray("asked").length() == 1;
             check("onUnknownKey ignores old messages and deduplicates repeated keyId",
