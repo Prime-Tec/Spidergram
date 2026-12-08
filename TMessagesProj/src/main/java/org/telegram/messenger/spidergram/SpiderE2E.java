@@ -3398,14 +3398,17 @@ public final class SpiderE2E {
         });
         sleep(300);
 
-        SpiderAuto.enable(0, GROUP_JOIN);
-        check("fresh group has no keys yet", !SpiderKeys.hasKeys(0, GROUP_JOIN), null);
+        // Admin had already started encryption in GROUP_JOIN -> seeing admin's traffic makes maybeJoin() join keyless
+        SpiderControl.Identity adminPeer = SpiderControl.Identity.generate(adminUid);
+        fromTelegram(0, GROUP_JOIN, adminUid, 93000, SpiderControl.announce(adminPeer, GROUP_JOIN, now() - 4000), now() - 4000);
+        int joinRes = SpiderAuto.maybeJoin(0, GROUP_JOIN);
+        check("fresh group joins keyless via maybeJoin", joinRes == SpiderAuto.JOINED && !SpiderKeys.hasKeys(0, GROUP_JOIN), "joinRes=" + joinRes);
         // Feed historical ANNOUNCE from our own pre-logout device (1 hour before join)
         SpiderControl.Identity oldSelf = SpiderControl.Identity.generate(ME);
         String oldSelfAnn = SpiderControl.announce(oldSelf, GROUP_JOIN, now() - 3600);
         TLRPC.Message oldSelfMsg = fromTelegram(0, GROUP_JOIN, ME, 93001, oldSelfAnn, now() - 3600);
         check("historical self ANNOUNCE shows old-device label",
-                oldSelfMsg.message != null && oldSelfMsg.message.contains("предыдущее устройство"), oldSelfMsg.message);
+                oldSelfMsg.message != null && oldSelfMsg.message.contains("прежнее устройство"), oldSelfMsg.message);
         check("keyless device does not prompt to approve historical self device",
                 SpiderAuto.needsDecision(0, GROUP_JOIN).isEmpty(), SpiderAuto.needsDecision(0, GROUP_JOIN).size());
         boolean foundOldFlag = false;
@@ -3439,7 +3442,6 @@ public final class SpiderE2E {
                 pendingAfterReg.size());
 
         // Admin sends current key + history key, plus had previously vouched for memberPeer
-        SpiderControl.Identity adminPeer = SpiderControl.Identity.generate(adminUid);
         SpiderControl.Identity memberPeer = SpiderControl.Identity.generate(memberUid);
         fromTelegram(0, GROUP_JOIN, memberUid, 93004, SpiderControl.announce(memberPeer, GROUP_JOIN, now() - 500), now() - 500);
         byte[] vouchRaw = SpiderControl.vouchBytes(adminPeer, GROUP_JOIN, memberPeer.bundle, SpiderControl.VERDICT_APPROVE, now() - 400);
