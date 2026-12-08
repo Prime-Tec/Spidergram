@@ -54,7 +54,7 @@ public final class SpidergramUi {
 
     /** Admins (and the creator) of the chat get the encryption menu; everyone else only the lock. */
     public static boolean canManage(int account, long dialogId) {
-        if (!Spidergram.isSupportedDialog(dialogId)) {
+        if (!Spidergram.isSupportedDialog(account, dialogId)) {
             return false;
         }
         if (dialogId > 0) {
@@ -74,12 +74,12 @@ public final class SpidergramUi {
 
     /** The lock is shown in chats where this device takes part in encryption. */
     public static boolean showsLock(int account, long dialogId) {
-        return Spidergram.isSupportedDialog(dialogId) && (SpiderAuto.isAuto(dialogId) || SpiderKeys.hasKeys(dialogId));
+        return Spidergram.isSupportedDialog(account, dialogId) && (SpiderAuto.isAuto(account, dialogId) || SpiderKeys.hasKeys(account, dialogId));
     }
 
     /** {@link SpiderLockDrawable#CLOSED}, OPEN or WAITING for this chat and topic. */
     public static int lockState(int account, long dialogId, long topicId) {
-        if (!SpiderKeys.hasKeys(dialogId)) {
+        if (!SpiderKeys.hasKeys(account, dialogId)) {
             return SpiderLockDrawable.WAITING;
         }
         return Spidergram.isEncrypted(account, dialogId, topicId) ? SpiderLockDrawable.CLOSED : SpiderLockDrawable.OPEN;
@@ -97,7 +97,7 @@ public final class SpidergramUi {
         final int account = fragment.getCurrentAccount();
         final long dialogId = fragment.getDialogId();
         final long topic = Spidergram.normalizeTopic(account, dialogId, fragment.getTopicId());
-        if (!SpiderKeys.hasKeys(dialogId)) {
+        if (!SpiderKeys.hasKeys(account, dialogId)) {
             // Often it is this person who has to approve the other device first: ask right here.
             if (!showPrompt(fragment, true)) {
                 showLockInfo(fragment);
@@ -105,7 +105,7 @@ public final class SpidergramUi {
             return;
         }
         boolean plainNow = !Spidergram.isEncrypted(account, dialogId, topic);
-        SpiderKeys.setTopicPlain(dialogId, topic, !plainNow);
+        SpiderKeys.setTopicPlain(account, dialogId, topic, !plainNow);
         refresh(fragment);
         boolean forum = Spidergram.isForum(account, dialogId);
         String text = plainNow
@@ -125,7 +125,7 @@ public final class SpidergramUi {
         SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
         String code = status.myCode == null ? "—" : status.myCode;
         String state;
-        if (!SpiderKeys.hasKeys(dialogId)) {
+        if (!SpiderKeys.hasKeys(account, dialogId)) {
             state = SpiderAuto.isPrivateChat(dialogId) ? SpiderStrings.LOCK_STATE_WAIT_DM : SpiderStrings.LOCK_STATE_WAIT;
         } else if (Spidergram.isEncrypted(account, dialogId, fragment.getTopicId())) {
             state = SpiderStrings.LOCK_STATE_ON;
@@ -134,14 +134,14 @@ public final class SpidergramUi {
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(SpiderStrings.TITLE);
-        if (SpiderKeys.hasKeys(dialogId)) {
+        if (SpiderKeys.hasKeys(account, dialogId)) {
             state += "\n\n" + SpiderRelay.stateLine();
         }
         builder.setMessage(String.format(SpiderStrings.LOCK_INFO, code, state));
         builder.setPositiveButton(SpiderStrings.OK, null);
         if (canManage(account, dialogId)) {
             builder.setNeutralButton(SpiderStrings.LOCK_SETTINGS, (dialog, which) -> show(fragment, dialogId));
-        } else if (SpiderAuto.isAuto(dialogId)) {
+        } else if (SpiderAuto.isAuto(account, dialogId)) {
             builder.setNeutralButton(SpiderStrings.DEVICES_SHORT, (dialog, which) -> showDevices(fragment, account, dialogId));
         }
         fragment.showDialog(builder.create());
@@ -191,9 +191,10 @@ public final class SpidergramUi {
         if (message == null || message.messageOwner == null || message.scheduled) {
             return false;
         }
+        int account = message.currentAccount;
         long dialogId = message.getDialogId();
         int id = message.getId();
-        if (id != 0 && SpiderMarks.isEncrypted(dialogId, id)) {
+        if (id != 0 && SpiderMarks.isEncrypted(account, dialogId, id)) {
             return true; // also covers encrypted messages forwarded into Saved Messages or other chats
         }
         if (id > 0) {
@@ -202,11 +203,11 @@ public final class SpidergramUi {
         if (Spidergram.leftEncrypted(message.messageOwner)) {
             return true;
         }
-        if (!Spidergram.isSupportedDialog(dialogId)) {
+        if (!Spidergram.isSupportedDialog(account, dialogId)) {
             return false;
         }
         // Still being sent: it goes out the way this topic sends now.
-        return message.isOut() && Spidergram.isEncrypted(message.currentAccount, dialogId, message.getTopicId());
+        return message.isOut() && Spidergram.isEncrypted(account, dialogId, message.getTopicId());
     }
 
     // ---- admins' menu ---------------------------------------------------------------------------
@@ -223,39 +224,54 @@ public final class SpidergramUi {
 
     /** The chat that is on screen now, to show approval prompts while it is open. */
     private static WeakReference<ChatActivity> current = new WeakReference<>(null);
-    /** Prompts already shown in this run of the app ("dialogId/deviceKey"), so a "Позже" sticks. */
+    /** Prompts already shown in this run of the app ("ownerUid:dialogId/deviceKey"), so a "Позже" sticks. */
     private static final HashSet<String> prompted = new HashSet<>();
-    /** New-device bulletins already shown in this run ("dialogId/deviceKey"). */
+    /** New-device bulletins already shown in this run ("ownerUid:dialogId/deviceKey"). */
     private static final HashSet<String> noticed = new HashSet<>();
-    /** Chats where joining waited for the admin list once in this run. */
-    private static final HashSet<Long> joinRetried = new HashSet<>();
+    /** Chats ("ownerUid:dialogId") where joining waited for the admin list once in this run. */
+    private static final HashSet<String> joinRetried = new HashSet<>();
+
+    static void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        final String prefix = ownerUid + ":";
+        AndroidUtilities.runOnUIThread(() -> {
+            prompted.removeIf(s -> s.startsWith(prefix));
+            noticed.removeIf(s -> s.startsWith(prefix));
+            joinRetried.removeIf(s -> s.startsWith(prefix));
+        });
+    }
 
     /** ChatActivity.onResume. */
     public static void onChatResumed(ChatActivity fragment) {
         if (fragment == null) {
             return;
         }
+        int account = fragment.getCurrentAccount();
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
         SpiderRelay.wake();
         SpiderKeys.prune();
         tryJoin(fragment, dialogId);
-        SpiderAuto.onChatOpened(fragment.getCurrentAccount(), dialogId);
-        if (SpiderAuto.isAuto(dialogId)) {
+        SpiderAuto.onChatOpened(account, dialogId);
+        if (SpiderAuto.isAuto(account, dialogId)) {
             AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
         }
     }
 
-    /** The chat on screen (0 if none): the backup channel polls faster while one is open. */
-    static long openDialogId() {
+    /** The chat on screen (null if none): the backup channel polls faster while one is open. */
+    static SpiderKeys.ChatRef openChatRef() {
         try {
             ChatActivity fragment = current.get();
             if (fragment == null || fragment.isFinished || fragment.getParentLayout() == null || fragment.getParentLayout().getLastFragment() != fragment) {
-                return 0;
+                return null;
             }
-            return fragment.getDialogId();
+            long uid = SpiderKeys.uidOf(fragment.getCurrentAccount());
+            long dialogId = fragment.getDialogId();
+            return uid == 0 || dialogId == 0 ? null : new SpiderKeys.ChatRef(uid, dialogId);
         } catch (Exception e) {
-            return 0; // read from the backup channel's thread while the screens change
+            return null; // read from the backup channel's thread while the screens change
         }
     }
 
@@ -279,10 +295,14 @@ public final class SpidergramUi {
         }
     }
 
+    private static boolean matchesOpen(ChatActivity fragment, long ownerUid, long dialogId) {
+        return fragment != null && fragment.getDialogId() == dialogId && SpiderKeys.uidOf(fragment.getCurrentAccount()) == ownerUid;
+    }
+
     /** These messages have been read (ours by somebody: the second tick), shown if their chat is open. */
-    static void showRead(long dialogId, List<Integer> ids) {
+    static void showRead(long ownerUid, long dialogId, List<Integer> ids) {
         ChatActivity fragment = current.get();
-        if (fragment == null || fragment.getDialogId() != dialogId) {
+        if (!matchesOpen(fragment, ownerUid, dialogId)) {
             return;
         }
         for (MessageObject o : fragment.messages) {
@@ -296,18 +316,19 @@ public final class SpidergramUi {
     /** An admin turned encryption on here: this device joins by itself (and the lock appears). */
     private static void tryJoin(ChatActivity fragment, long dialogId) {
         int account = fragment.getCurrentAccount();
+        long uid = SpiderKeys.uidOf(account);
         int result = SpiderAuto.maybeJoin(account, dialogId);
         if (result == SpiderAuto.JOINED) {
             refresh(fragment);
             bulletin(fragment, SpiderStrings.AUTO_JOINED);
-            rereadOpenChat(dialogId);
-        } else if (result == SpiderAuto.JOIN_LATER && joinRetried.add(dialogId)) {
+            rereadOpenChat(uid, dialogId);
+        } else if (result == SpiderAuto.JOIN_LATER && joinRetried.add(SpiderKeys.chatKey(uid, dialogId))) {
             // The admin list is being loaded: look again in a moment.
             AndroidUtilities.runOnUIThread(() -> {
-                if (!fragment.isPaused() && fragment.getDialogId() == dialogId && SpiderAuto.maybeJoin(account, dialogId) == SpiderAuto.JOINED) {
+                if (!fragment.isPaused() && matchesOpen(fragment, uid, dialogId) && SpiderAuto.maybeJoin(account, dialogId) == SpiderAuto.JOINED) {
                     refresh(fragment);
                     bulletin(fragment, SpiderStrings.AUTO_JOINED);
-                    rereadOpenChat(dialogId);
+                    rereadOpenChat(uid, dialogId);
                     AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
                 }
             }, 3000);
@@ -315,24 +336,24 @@ public final class SpidergramUi {
     }
 
     /** Someone new was seen using Spidergram in a chat (UI thread): if it is open, maybe join now. */
-    static void onSpiderSender(long dialogId) {
+    static void onSpiderSender(long ownerUid, long dialogId) {
         ChatActivity fragment = current.get();
-        if (fragment != null && !fragment.isPaused() && fragment.getDialogId() == dialogId && !SpiderAuto.isAuto(dialogId)) {
+        if (matchesOpen(fragment, ownerUid, dialogId) && !fragment.isPaused() && !SpiderAuto.isAuto(ownerUid, dialogId)) {
             tryJoin(fragment, dialogId);
-            if (SpiderAuto.isAuto(dialogId)) {
+            if (SpiderAuto.isAuto(ownerUid, dialogId)) {
                 AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
             }
         }
     }
 
     /** The keys of a chat changed (called on the UI thread): refresh the lock if that chat is open. */
-    static void onKeysChanged(long dialogId) {
+    static void onKeysChanged(long ownerUid, long dialogId) {
         ChatActivity fragment = current.get();
-        if (fragment != null && fragment.getDialogId() == dialogId) {
+        if (matchesOpen(fragment, ownerUid, dialogId)) {
             refresh(fragment);
-            rereadOpenChat(dialogId);
+            rereadOpenChat(ownerUid, dialogId);
         }
-        SpiderEncryptionActivity.onStateChanged(dialogId);
+        SpiderEncryptionActivity.onStateChanged(ownerUid, dialogId);
     }
 
     /**
@@ -340,11 +361,11 @@ public final class SpidergramUi {
      * are read from the database again (reading decrypts them and handles the key exchange), so
      * nobody has to leave the chat and come back.
      */
-    private static void rereadOpenChat(final long dialogId) {
+    private static void rereadOpenChat(final long ownerUid, final long dialogId) {
         // A moment later: what came last has to be in the database first.
         AndroidUtilities.runOnUIThread(() -> {
             final ChatActivity fragment = current.get();
-            if (fragment == null || fragment.getDialogId() != dialogId || fragment.isFinished) {
+            if (!matchesOpen(fragment, ownerUid, dialogId) || fragment.isFinished) {
                 return;
             }
             final int account = fragment.getCurrentAccount();
@@ -386,20 +407,20 @@ public final class SpidergramUi {
     }
 
     /** A device asks for a decision in this chat (called on the UI thread). */
-    static void onDecisionNeeded(long dialogId) {
+    static void onDecisionNeeded(long ownerUid, long dialogId) {
         ChatActivity fragment = current.get();
-        if (fragment != null && !fragment.isPaused() && fragment.getDialogId() == dialogId) {
+        if (matchesOpen(fragment, ownerUid, dialogId) && !fragment.isPaused()) {
             showPrompt(fragment);
         }
     }
 
     /** A private-chat peer (or our own account) connected a new device: show a non-blocking alert once. */
-    static void onNewDeviceNotice(long dialogId, String deviceKey, String text) {
-        if (!noticed.add(dialogId + "/" + deviceKey)) {
+    static void onNewDeviceNotice(long ownerUid, long dialogId, String deviceKey, String text) {
+        if (!noticed.add(SpiderKeys.chatKey(ownerUid, dialogId) + "/" + deviceKey)) {
             return;
         }
         ChatActivity fragment = current.get();
-        if (fragment != null && !fragment.isPaused() && fragment.getDialogId() == dialogId) {
+        if (matchesOpen(fragment, ownerUid, dialogId) && !fragment.isPaused()) {
             bulletin(fragment, text);
         }
     }
@@ -428,10 +449,15 @@ public final class SpidergramUi {
             return false;
         }
         final int account = fragment.getCurrentAccount();
+        final long uid = SpiderKeys.uidOf(account);
         final long dialogId = fragment.getDialogId();
+        final String keyPrefix = SpiderKeys.chatKey(uid, dialogId) + "/";
         SpiderAuto.Device next = null;
         for (SpiderAuto.Device d : SpiderAuto.needsDecision(account, dialogId)) {
-            if (mayDecide(account, dialogId, d) && (asked || !prompted.contains(dialogId + "/" + d.key))) {
+            if (!asked && d.historical && !d.sentKey) {
+                continue; // old pre-existing device from history must not trigger a "new device" popup
+            }
+            if (mayDecide(account, dialogId, d) && (asked || !prompted.contains(keyPrefix + d.key))) {
                 next = d;
                 break;
             }
@@ -449,7 +475,7 @@ public final class SpidergramUi {
             return false;
         }
         final SpiderAuto.Device d = next;
-        prompted.add(dialogId + "/" + d.key);
+        prompted.add(keyPrefix + d.key);
         String text;
         if (d.myAccount) {
             text = String.format(SpiderStrings.PROMPT_MY_ACCOUNT, d.code);
@@ -505,6 +531,7 @@ public final class SpidergramUi {
         if (context == null) {
             return;
         }
+        boolean hasKeys = SpiderKeys.hasKeys(account, dialogId);
         String state;
         if (d.state == SpiderAuto.STATE_TRUSTED) {
             if (d.autoTrusted) {
@@ -517,14 +544,20 @@ public final class SpidergramUi {
             }
         } else if (d.state == SpiderAuto.STATE_REJECTED) {
             state = SpiderStrings.DEVICE_REJECTED;
+        } else if (d.myAccount && d.historical) {
+            state = SpiderStrings.DEVICE_PENDING_OLD_MY;
         } else {
             state = d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
         }
         boolean decide = mayDecide(account, dialogId, d);
+        boolean canAct = decide && (hasKeys || d.sentKey);
+        if (decide && !canAct && d.state == SpiderAuto.STATE_PENDING) {
+            state += "\n\n" + SpiderStrings.DEVICE_PENDING_WAIT_KEY;
+        }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(deviceName(account, d));
         builder.setMessage(String.format(SpiderStrings.DEVICE_CODE, d.code) + state + (decide || SpiderAuto.isPrivateChat(dialogId) ? "" : SpiderStrings.DEVICE_ADMINS_DECIDE));
-        if (decide && d.state == SpiderAuto.STATE_PENDING) {
+        if (canAct && d.state == SpiderAuto.STATE_PENDING) {
             builder.setPositiveButton(SpiderStrings.APPROVE, (dialog, which) -> askApprove(fragment, account, dialogId, d));
         } else if (d.state == SpiderAuto.STATE_TRUSTED) {
             final boolean nextVerified = !d.verified;
@@ -534,10 +567,10 @@ public final class SpidergramUi {
                 bulletin(fragment, nextVerified ? SpiderStrings.VERIFIED_DONE : SpiderStrings.UNVERIFIED_DONE);
             });
         }
-        if (decide && d.state != SpiderAuto.STATE_REJECTED) {
+        if (canAct && d.state != SpiderAuto.STATE_REJECTED) {
             builder.setNeutralButton(SpiderStrings.REJECT, (dialog, which) -> askReject(fragment, account, dialogId, d));
         }
-        builder.setNegativeButton(decide || d.state == SpiderAuto.STATE_TRUSTED ? SpiderStrings.CANCEL : SpiderStrings.OK, null);
+        builder.setNegativeButton(canAct || d.state == SpiderAuto.STATE_TRUSTED ? SpiderStrings.CANCEL : SpiderStrings.OK, null);
         fragment.showDialog(builder.create());
     }
 
@@ -552,7 +585,7 @@ public final class SpidergramUi {
         String result = SpiderAuto.approve(account, dialogId, d.key);
         if (result == null) {
             refresh(fragment);
-            rereadOpenChat(dialogId); // the key that device sent may have been waiting for this
+            rereadOpenChat(SpiderKeys.uidOf(account), dialogId); // the key that device sent may have been waiting for this
             bulletin(fragment, SpiderStrings.APPROVED);
         }
     }
@@ -578,7 +611,7 @@ public final class SpidergramUi {
     }
 
     private static String deviceName(int account, SpiderAuto.Device d) {
-        return d.myAccount ? SpiderStrings.DEVICE_MY_ACCOUNT : SpiderAuto.name(account, d.userId);
+        return d.myAccount ? (d.historical ? SpiderStrings.DEVICE_MY_OLD_ACCOUNT : SpiderStrings.DEVICE_MY_ACCOUNT) : SpiderAuto.name(account, d.userId);
     }
 
     private static String approverName(int account, long uid) {
@@ -649,7 +682,7 @@ public final class SpidergramUi {
             }
             chat.updateSpiderBadge();
             NotificationCenter.getInstance(chat.getCurrentAccount()).postNotificationName(NotificationCenter.dialogsNeedReload); // the lock in the chat list
-            SpiderEncryptionActivity.onStateChanged(chat.getDialogId());
+            SpiderEncryptionActivity.onStateChanged(SpiderKeys.uidOf(chat.getCurrentAccount()), chat.getDialogId());
         }
         if (fragment instanceof SpiderEncryptionActivity) {
             ((SpiderEncryptionActivity) fragment).update();

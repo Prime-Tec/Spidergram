@@ -219,24 +219,26 @@ public final class SpiderPush {
         }
     };
 
-    static void noteEncrypted(long dialogId, int messageId) {
-        if (dialogId == 0 || messageId <= 0) {
+    static void noteEncrypted(long ownerUid, long dialogId, int messageId) {
+        if (ownerUid == 0 || dialogId == 0 || messageId <= 0) {
             return;
         }
         synchronized (seenEncrypted) {
-            seenEncrypted.put(dialogId + ":" + messageId, Boolean.TRUE);
+            seenEncrypted.put(ownerUid + ":" + dialogId + ":" + messageId, Boolean.TRUE);
         }
     }
 
     private static boolean arrivedEncrypted(MessageObject messageObject) {
+        int account = messageObject.currentAccount;
+        long uid = SpiderKeys.uidOf(account);
         long dialogId = messageObject.getDialogId();
         int id = messageObject.getId();
         synchronized (seenEncrypted) {
-            if (seenEncrypted.containsKey(dialogId + ":" + id)) {
+            if (uid != 0 && seenEncrypted.containsKey(uid + ":" + dialogId + ":" + id)) {
                 return true;
             }
         }
-        return SpiderMarks.isEncrypted(dialogId, id) || SpiderCodec.looksEncrypted(messageObject.messageOwner.message) || isControlLine(messageObject.messageOwner.message);
+        return SpiderMarks.isEncrypted(account, dialogId, id) || SpiderCodec.looksEncrypted(messageObject.messageOwner.message) || isControlLine(messageObject.messageOwner.message);
     }
 
     /** Key-exchange messages (ANNOUNCE/KEYS/VOUCH/REJECT) and expired-key notices: never ring. */
@@ -250,7 +252,8 @@ public final class SpiderPush {
         if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
             return false;
         }
-        return isControl(messageObject) || SpiderRelay.cameBefore(messageObject.getDialogId(), messageObject.getId());
+        long uid = SpiderKeys.uidOf(messageObject.currentAccount);
+        return isControl(messageObject) || SpiderRelay.cameBefore(uid, messageObject.getDialogId(), messageObject.getId());
     }
 
     /**
@@ -263,12 +266,13 @@ public final class SpiderPush {
         }
         long dialogId = messageObject.getDialogId();
         int account = messageObject.currentAccount;
+        long me = UserConfig.getInstance(account).getClientUserId();
         boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message);
         if (!unreadable) {
             boolean forum = MessagesController.getInstance(account).isForum(messageObject);
             long topicId = MessageObject.getTopicId(account, messageObject.messageOwner, forum);
-            long source = SpiderForward.sourceOf(dialogId, messageObject.getId());
-            boolean locked = source != dialogId ? Spidergram.isEncrypted(source) : Spidergram.isEncrypted(account, dialogId, topicId);
+            long source = SpiderForward.sourceOf(me, dialogId, messageObject.getId());
+            boolean locked = source != dialogId ? Spidergram.isEncrypted(account, source) : Spidergram.isEncrypted(account, dialogId, topicId);
             if (!locked) {
                 return null;
             }
@@ -276,7 +280,6 @@ public final class SpiderPush {
         if (!messageObject.messageOwner.mentioned) {
             return SpiderStrings.NOTIFY_TEXT;
         }
-        long me = UserConfig.getInstance(account).getClientUserId();
         return SpiderMentions.names(messageObject.messageOwner, me) ? SpiderStrings.NOTIFY_TEXT_TAG : SpiderStrings.NOTIFY_TEXT_REPLY;
     }
 

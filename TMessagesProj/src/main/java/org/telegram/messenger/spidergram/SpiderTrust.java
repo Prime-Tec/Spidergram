@@ -85,14 +85,21 @@ final class SpiderTrust {
         return compute(self, pinned, vouches, autoTrust, chatMembers, null);
     }
 
+    static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
+                          boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen) {
+        return compute(self, pinned, vouches, autoTrust, chatMembers, firstSeen, null);
+    }
+
     /**
      * @param autoTrust   true for private chats (TOFU: pinned chat members are trusted unless rejected);
      *                    false for groups (requires signed VOUCH approvals).
      * @param chatMembers device keys belonging to this chat (used when {@code autoTrust} is true)
      * @param firstSeen   earliest message timestamp (Unix seconds) at which each device appeared in this chat
+     * @param localTrust  optional local trust roots (e.g. group admins whose key was auto-accepted on join)
      */
     static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
-                          boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen) {
+                          boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen,
+                          Collection<String> localTrust) {
         Map<String, byte[]> hashes = new HashMap<>();
         List<SpiderControl.Vouch> approvals = new ArrayList<>();
         List<SpiderControl.Vouch> rejections = new ArrayList<>();
@@ -128,6 +135,13 @@ final class SpiderTrust {
         // as late as its latest approval. This device is the oldest of all.
         final Map<String, Long> rank = new HashMap<>();
         rank.put(self, Long.MIN_VALUE);
+        if (localTrust != null) {
+            for (String k : localTrust) {
+                if (k != null && !k.equals(self) && pinned.containsKey(k)) {
+                    rank.put(k, Long.MIN_VALUE + 1);
+                }
+            }
+        }
         boolean changed = true;
         while (changed) {
             changed = false;
@@ -190,13 +204,13 @@ final class SpiderTrust {
             if (rejected.contains(v.key()) || rejected.contains(v.targetKey())) {
                 continue;
             }
-            if ((!autoTrust || explicit.contains(v.key())) && !closure(self, approvals, rejected, null).contains(v.key())) {
+            if ((!autoTrust || explicit.contains(v.key())) && !closure(self, localTrust, pinned, approvals, rejected, null).contains(v.key())) {
                 continue; // its author lost its trust to an earlier, more senior rejection
             }
             rejected.add(v.targetKey());
         }
         Map<String, String> by = new HashMap<>();
-        Set<String> trusted = closure(self, approvals, rejected, by);
+        Set<String> trusted = closure(self, localTrust, pinned, approvals, rejected, by);
         if (autoTrust && chatMembers != null) {
             for (String k : chatMembers) {
                 if (pinned.containsKey(k) && !rejected.contains(k)) {
@@ -207,9 +221,17 @@ final class SpiderTrust {
         return new Result(trusted, rejected, by);
     }
 
-    private static Set<String> closure(String self, List<SpiderControl.Vouch> approvals, Set<String> excluded, Map<String, String> by) {
+    private static Set<String> closure(String self, Collection<String> localTrust, Map<String, SpiderControl.Bundle> pinned,
+                                       List<SpiderControl.Vouch> approvals, Set<String> excluded, Map<String, String> by) {
         Set<String> t = new LinkedHashSet<>();
         t.add(self);
+        if (localTrust != null) {
+            for (String k : localTrust) {
+                if (k != null && !k.equals(self) && !excluded.contains(k) && pinned.containsKey(k)) {
+                    t.add(k);
+                }
+            }
+        }
         boolean changed = true;
         while (changed) {
             changed = false;

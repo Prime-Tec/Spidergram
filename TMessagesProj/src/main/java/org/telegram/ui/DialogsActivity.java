@@ -2217,7 +2217,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                                         } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
                                             ArrayList<Long> selectedDialogs = new ArrayList<>();
                                             selectedDialogs.add(dialogId);
-                                            canReadCount = dialog.unread_count > 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogId, 0) > 0 ? 1 : 0;
+                                            canReadCount = dialog.unread_count > 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialogId, 0) > 0 ? 1 : 0;
                                             performSelectedDialogsAction(selectedDialogs, read, true, false);
                                         } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE) {
                                             if (!getMessagesController().isDialogMuted(dialogId, 0)) {
@@ -2523,7 +2523,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 if (!getMessagesController().isPromoDialog(dialogId, false) && folderId == 0 && SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
                     ArrayList<Long> selectedDialogs = new ArrayList<>();
                     selectedDialogs.add(dialogId);
-                    canReadCount = dialog.unread_count > 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogId, 0) > 0 ? 1 : 0;
+                    canReadCount = dialog.unread_count > 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialogId, 0) > 0 ? 1 : 0;
                     performSelectedDialogsAction(selectedDialogs, read, true, false);
                     return;
                 }
@@ -3699,7 +3699,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     }
                     final boolean unreadOnly = unreadOnlyFilter != null && getMessagesController().filterHidesRead(unreadOnlyFilter);
                     for (int i = 0; i < dialogs.size(); i++) {
-                        if (dialogs.get(i).unread_mark || dialogs.get(i).unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(dialogs.get(i).id, 0) > 0) {
+                        if (dialogs.get(i).unread_mark || dialogs.get(i).unread_count > 0 || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, dialogs.get(i).id, 0) > 0) {
                             hasUnread = true;
                         }
                     }
@@ -9907,7 +9907,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
             long selectedDialog = dialog.id;
             boolean pinned = isDialogPinned(dialog);
-            boolean hasUnread = dialog.unread_count != 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(selectedDialog, 0) != 0;
+            boolean hasUnread = dialog.unread_count != 0 || dialog.unread_mark || org.telegram.messenger.spidergram.SpiderRelay.unreadCount(currentAccount, selectedDialog, 0) != 0;
 
             if (getMessagesController().isForum(selectedDialog)) {
                 forumCount++;

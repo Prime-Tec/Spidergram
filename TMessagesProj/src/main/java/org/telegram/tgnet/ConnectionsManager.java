@@ -493,6 +493,7 @@ public class ConnectionsManager extends BaseController {
                         buff.reused = true;
                         responseSize = buff.limit();
                         int magic = buff.readInt32(true);
+                        final int spiderPrevAccount = org.telegram.messenger.spidergram.Spidergram.pushAccount(currentAccount);
                         try {
                             resp = object.deserializeResponse(buff, magic, true);
                         } catch (Exception e2) {
@@ -501,6 +502,8 @@ public class ConnectionsManager extends BaseController {
                             }
                             FileLog.fatal(e2);
                             return;
+                        } finally {
+                            org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
                         }
                     } else if (errorText != null) {
                         error = new TLRPC.TL_error();
@@ -883,7 +886,13 @@ public class ConnectionsManager extends BaseController {
             buff.setDataSourceType(TLDataSourceType.NETWORK);
             buff.reused = true;
             int constructor = buff.readInt32(true);
-            final TLRPC.Updates message = TLRPC.Updates.TLdeserialize(buff, constructor, true);
+            final TLRPC.Updates message;
+            final int spiderPrevAccount = org.telegram.messenger.spidergram.Spidergram.pushAccount(currentAccount);
+            try {
+                message = TLRPC.Updates.TLdeserialize(buff, constructor, true);
+            } finally {
+                org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
+            }
             FileLog.dumpUnparsedMessage(message, messageId, currentAccount);
             if (message != null) {
                 if (BuildVars.LOGS_ENABLED) {

@@ -27,7 +27,7 @@ public class AutoMessageHeardReceiver extends BroadcastReceiver {
             return;
         }
         if (maxId < 0) {
-            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialogId, topicId);
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(currentAccount, dialogId, topicId);
             return;
         }
         AccountInstance accountInstance = AccountInstance.getInstance(currentAccount);

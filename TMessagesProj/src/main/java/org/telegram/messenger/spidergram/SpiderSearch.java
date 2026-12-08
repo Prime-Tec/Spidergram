@@ -114,7 +114,7 @@ public final class SpiderSearch {
         long dialogId = DialogObject.getPeerDialogId(r.peer);
         int type = SpiderGallery.typeOf(r.filter); // a search in one of the chat's tabs
         if (TextUtils.isEmpty(r.q) || r.q.trim().isEmpty() || type == -1 && !(r.filter instanceof TLRPC.TL_inputMessagesFilterEmpty) || r.saved_peer_id != null
-                || r.saved_reaction != null && !r.saved_reaction.isEmpty() || dialogId == 0 || !SpiderKeys.hasKeys(dialogId)) {
+                || r.saved_reaction != null && !r.saved_reaction.isEmpty() || dialogId == 0 || !SpiderKeys.hasKeys(account, dialogId)) {
             return false;
         }
         long from = r.from_id == null ? 0 : DialogObject.getPeerDialogId(r.from_id);
@@ -203,8 +203,13 @@ public final class SpiderSearch {
             Utilities.stageQueue.postRunnable(() -> done.run(new TLRPC.TL_messages_messages(), null));
             return true;
         }
+        long uid = SpiderKeys.uidOf(account);
         ArrayList<Long> dialogs = new ArrayList<>();
-        for (long d : SpiderKeys.dialogsWithKeys()) {
+        for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+            if (ref.ownerUid != uid) {
+                continue;
+            }
+            long d = ref.dialogId;
             TLRPC.Dialog dialog = MessagesController.getInstance(account).dialogs_dict.get(d);
             if (dialog != null && !(r.users_only && d < 0) && !(r.groups_only && d > 0) && !(r.folder_id == 1 && dialog.folder_id != 1)) {
                 dialogs.add(d);

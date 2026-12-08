@@ -26,7 +26,7 @@ final class SpiderMentions {
     }
 
     /** A decrypted message (from Telegram, before it is stored): links and names are marked, a tag of this person is noticed. */
-    static void onMessage(TLRPC.Message message, long dialogId, long sender) {
+    static void onMessage(long ownerUid, TLRPC.Message message, long dialogId, long sender) {
         try {
             SpiderEntities.complete(message.message, message.entities);
             if (!message.entities.isEmpty()) {
@@ -35,7 +35,7 @@ final class SpiderMentions {
             if (dialogId >= 0 || message.out || message.mentioned) {
                 return; // Telegram itself knows about answers to this person's messages
             }
-            long me = SpiderAuto.uidOf(dialogId);
+            long me = ownerUid;
             if (me == 0 || sender == me || !names(message, me)) {
                 return;
             }

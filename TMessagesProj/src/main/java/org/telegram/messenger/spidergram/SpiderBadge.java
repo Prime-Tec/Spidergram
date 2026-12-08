@@ -34,13 +34,13 @@ public final class SpiderBadge {
     }
 
     /** Chat list: the messages of this chat are encrypted (in a forum, at least in some topics). */
-    public static boolean shows(long dialogId) {
-        return Spidergram.isSupportedDialog(dialogId) && SpiderKeys.hasKeys(dialogId);
+    public static boolean shows(int account, long dialogId) {
+        return Spidergram.isSupportedDialog(account, dialogId) && SpiderKeys.hasKeys(account, dialogId);
     }
 
     /** Header: what is written here, in this topic, is encrypted. */
     public static boolean shows(int account, long dialogId, long topicId) {
-        return Spidergram.isSupportedDialog(dialogId) && Spidergram.isEncrypted(account, dialogId, topicId);
+        return Spidergram.isSupportedDialog(account, dialogId) && Spidergram.isEncrypted(account, dialogId, topicId);
     }
 
     /** A reaction from the app's own emoji: without Telegram its picture may not be on the phone. */

@@ -101,11 +101,11 @@ public class WearReplyReceiver extends BroadcastReceiver {
 
         //TODO handle topics
         if (max_id < 0) {
-            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialog_id, topicId);
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(accountInstance.getCurrentAccount(), dialog_id, topicId);
         } else if (topicId == 0) {
             accountInstance.getMessagesController().markDialogAsRead(dialog_id, max_id, max_id, 0, false, topicId, 0, true, 0);
         } else {
-            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(dialog_id, topicId);
+            org.telegram.messenger.spidergram.SpiderRelay.onChatRead(accountInstance.getCurrentAccount(), dialog_id, topicId);
         }
     }
 }
