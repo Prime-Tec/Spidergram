@@ -3470,24 +3470,254 @@ public final class SpiderE2E {
                 adminState == SpiderAuto.STATE_TRUSTED && memberState == SpiderAuto.STATE_TRUSTED,
                 "admin=" + adminState + " member=" + memberState);
 
-        // Self can still override/reject the auto-accepted admin and cascade to member
+        // Self (non-admin) can still locally reject the auto-accepted admin and cascade to member without broadcasting a group VOUCH
+        wires.clear();
         SpiderAuto.reject(0, GROUP_JOIN, adminPeer.bundle.key());
         int adminAfter = -1, memberAfter = -1;
         for (SpiderAuto.Device dev : SpiderAuto.devices(0, GROUP_JOIN)) {
             if (adminPeer.bundle.key().equals(dev.key)) adminAfter = dev.state;
             if (memberPeer.bundle.key().equals(dev.key)) memberAfter = dev.state;
         }
-        check("rejecting auto-accepted admin revokes admin and cascades to member",
+        check("non-admin rejecting auto-accepted admin revokes locally and cascades to member",
                 adminAfter == SpiderAuto.STATE_REJECTED && memberAfter != SpiderAuto.STATE_TRUSTED,
                 "admin=" + adminAfter + " member=" + memberAfter);
+        sleep(300);
+        boolean nonAdminBroadcastVouch = false;
+        for (String w : wires) {
+            byte[] raw = SpiderCodec.unwrapBytes(w);
+            if (raw != null && raw.length >= 2 && raw[1] == SpiderControl.TYPE_VOUCH) {
+                nonAdminBroadcastVouch = true;
+            }
+        }
+        check("non-admin local rejection of auto-accepted admin does not broadcast group VOUCH", !nonAdminBroadcastVouch, wires.size());
 
-        // Clean up temporary synthetic groups so they don't affect later relay/badge assertions
+        // 4. Second admin key rotation auto-accepts (TOFU) even after device already holds keys
+        final long admin2Uid = 888005L;
+        ui(() -> {
+            MessagesController mc = MessagesController.getInstance(0);
+            ArrayList<TLRPC.User> u = new ArrayList<>();
+            u.add(user(admin2Uid, "Второй", "Админ", "admin2_test"));
+            mc.putUsers(u, false);
+            androidx.collection.LongSparseArray<TLRPC.ChannelParticipant> admins2 = new androidx.collection.LongSparseArray<>();
+            TLRPC.TL_channelParticipantCreator c1 = new TLRPC.TL_channelParticipantCreator();
+            c1.user_id = adminUid;
+            c1.peer = new TLRPC.TL_peerUser();
+            c1.peer.user_id = adminUid;
+            admins2.put(adminUid, c1);
+            TLRPC.TL_channelParticipantAdmin c2 = new TLRPC.TL_channelParticipantAdmin();
+            c2.user_id = admin2Uid;
+            c2.peer = new TLRPC.TL_peerUser();
+            c2.peer.user_id = admin2Uid;
+            admins2.put(admin2Uid, c2);
+            mc.processLoadedChannelAdmins(admins2, GROUP_JOIN_ID, false);
+        });
+        sleep(300);
+        SpiderControl.Identity admin2Peer = SpiderControl.Identity.generate(admin2Uid);
+        byte[] admin2Secret = SpiderCrypto.randomBytes(32);
+        int admin2KeyId = new SpiderKeys.Key(0, GROUP_JOIN, admin2Secret, 0).keyId;
+        String adm2Keys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now(), admin2Secret, admin2KeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message adm2Msg = fromTelegram(0, GROUP_JOIN, admin2Uid, 93008, adm2Keys, now());
+        check("second admin key rotation auto-accepts without prompt when device already has keys",
+                SpiderKeys.byId(ME, admin2KeyId) != null && SpiderStrings.CONTROL_KEYS_MINE.equals(adm2Msg.message),
+                "hasKey=" + (SpiderKeys.byId(ME, admin2KeyId) != null) + " msg=" + adm2Msg.message);
+
+        // 5. Late backup-channel ANNOUNCE (fromRelay) must NOT trigger duplicate KEYS after an earlier serve
+        wires.clear();
+        String staleRelayAnn = SpiderControl.announce(rekeyPeer, GROUP_REKEY, now() - 600);
+        // Pretend another member already served rekeyKey to rekeyPeer at now - 200 (after now - 600)
+        List<String> servedAt200 = SpiderControl.keys(myRekey.identity, GROUP_REKEY, rekeyKey.created, rekeyKey.secret, rekeyKey.keyId, Collections.singletonList(rekeyPeer.bundle));
+        fromTelegram(0, GROUP_REKEY, ME, 92003, servedAt200.get(0), now() - 200);
+        wires.clear();
+        SpiderAuto.onRelayControl(ME, GROUP_REKEY, 888001L, staleRelayAnn, now() - 600);
+        sleep(6000);
+        boolean dupRelayServe = false;
+        for (String w : wires) {
+            byte[] raw = SpiderCodec.unwrapBytes(w);
+            if (raw != null && raw.length >= 2 && raw[1] == SpiderControl.TYPE_KEYS) {
+                SpiderControl.Keys parsed = SpiderControl.parseKeys(raw, rekeyPeer);
+                if (parsed != null && parsed.chatId == GROUP_REKEY) {
+                    dupRelayServe = true;
+                }
+            }
+        }
+        check("late backup-channel ANNOUNCE older than last serve does NOT spam duplicate KEYS", !dupRelayServe, wires.size());
+
+        // 6. Unknown-key ciphertext arriving before its KEYS (newest-first) clears askedKeys/needAnnounce once key arrives
+        byte[] rotSecret = SpiderCrypto.randomBytes(32);
+        SpiderKeys.Key rotKeyObj = new SpiderKeys.Key(ME, GROUP_REKEY, rotSecret, now());
+        String rotCipher = SpiderCodec.seal(rotKeyObj.aeadKey, rotKeyObj.keyId, SpiderCodec.CONTEXT_MESSAGE, GROUP_REKEY, 888001L,
+                Spidergram.Body.pack(888001L, "after rotate", null, null, null));
+        fromTelegram(0, GROUP_REKEY, 888001L, 92004, rotCipher, now());
+        // Now the KEYS packet for rotKeyObj arrives
+        String rotKeysMsg = SpiderControl.keys(rekeyPeer, GROUP_REKEY, now(), rotSecret, rotKeyObj.keyId, Collections.singletonList(myRekey.identity.bundle)).get(0);
+        TLRPC.Message rotKeysFirst = fromTelegram(0, GROUP_REKEY, 888001L, 92005, rotKeysMsg, now());
+        TLRPC.Message rotKeysDup = fromTelegram(0, GROUP_REKEY, 888001L, 92006, rotKeysMsg, now());
+        check("rotated key accepted once and duplicate KEYS does not re-show key-received",
+                SpiderKeys.byId(ME, rotKeyObj.keyId) != null
+                        && SpiderStrings.CONTROL_KEYS_MINE.equals(rotKeysFirst.message)
+                        && !SpiderStrings.CONTROL_KEYS_MINE.equals(rotKeysDup.message),
+                "first=" + rotKeysFirst.message + " dup=" + rotKeysDup.message);
+
+        // 7. Forwarded encrypted ciphertext & foreign CONTROL into an unencrypted DM must NOT auto-join
+        final long plainDmUid = 888009L;
+        ui(() -> {
+            ArrayList<TLRPC.User> u = new ArrayList<>();
+            u.add(user(plainDmUid, "Обычный", "Собеседник", "plain_dm_test"));
+            MessagesController.getInstance(0).putUsers(u, false);
+        });
+        sleep(200);
+        TLRPC.TL_message fwdEncrypted = new TLRPC.TL_message();
+        fwdEncrypted.id = 94001;
+        fwdEncrypted.date = now();
+        fwdEncrypted.peer_id = new TLRPC.TL_peerUser();
+        fwdEncrypted.peer_id.user_id = plainDmUid;
+        fwdEncrypted.from_id = fwdEncrypted.peer_id;
+        fwdEncrypted.fwd_from = new TLRPC.TL_messageFwdHeader();
+        fwdEncrypted.fwd_from.date = now() - 60;
+        fwdEncrypted.message = rotCipher;
+        int prevAccFwd = Spidergram.pushAccount(0);
+        try {
+            Spidergram.onMessage(fwdEncrypted);
+        } finally {
+            Spidergram.popAccount(prevAccFwd);
+        }
+        // Foreign GROUP_REKEY ANNOUNCE forwarded into plainDmUid without fwd_from
+        fromTelegram(0, plainDmUid, plainDmUid, 94002, freshAnn, now());
+        check("forwarded ciphertext and foreign CONTROL do not auto-join unencrypted DM",
+                SpiderAuto.maybeJoin(0, plainDmUid) == SpiderAuto.NOT_JOINED && !SpiderAuto.isAuto(ME, plainDmUid), null);
+
+        // 8. Outgoing DM message with server-omitted from_id (TLdeserialize fills peer_id) still decrypts as ownerUid
+        SpiderKeys.Key dmKey = SpiderKeys.keys(ME, PEER).get(0);
+        String outDmCipher = SpiderCodec.seal(dmKey.aeadKey, dmKey.keyId, SpiderCodec.CONTEXT_MESSAGE,
+                Spidergram.wireChatId(ME, PEER), ME, Spidergram.Body.pack(ME, "Исходящее из истории", null, null, null));
+        TLRPC.TL_message outDmMsg = new TLRPC.TL_message();
+        outDmMsg.id = 94010;
+        outDmMsg.date = now();
+        outDmMsg.out = true;
+        outDmMsg.peer_id = new TLRPC.TL_peerUser();
+        outDmMsg.peer_id.user_id = PEER;
+        outDmMsg.from_id = outDmMsg.peer_id; // exact TLRPC.Message.TLdeserialize fallback when from_id was omitted
+        outDmMsg.message = outDmCipher;
+        int prevAccOut = Spidergram.pushAccount(0);
+        try {
+            Spidergram.onMessage(outDmMsg);
+        } finally {
+            Spidergram.popAccount(prevAccOut);
+        }
+        check("outgoing DM message with omitted from_id decrypts cleanly",
+                "Исходящее из истории".equals(outDmMsg.message), outDmMsg.message);
+
+        // 9. disable() + enable() preserves rejected devices (never resurrects rejected attacker)
+        SpiderAuto.disable(ME, GROUP_JOIN);
+        check("GROUP_JOIN reports isAuto=false when disabled", !SpiderAuto.isAuto(ME, GROUP_JOIN), null);
+        SpiderAuto.enable(0, GROUP_JOIN);
+        int adminAfterReenable = -1;
+        for (SpiderAuto.Device dev : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (adminPeer.bundle.key().equals(dev.key)) adminAfterReenable = dev.state;
+        }
+        check("re-enabling auto-exchange preserves previously rejected devices",
+                adminAfterReenable == SpiderAuto.STATE_REJECTED, "state=" + adminAfterReenable);
+
+        // 10. Timestamped removedAt: old ANNOUNCE does not resurrect kicked user; old delete does not remove rejoined user
+        final long kickedUid = 888006L;
+        final long rejoinedUid = 888007L;
+        TLRPC.TL_messageService kickSvc = new TLRPC.TL_messageService();
+        kickSvc.peer_id = new TLRPC.TL_peerChannel();
+        kickSvc.peer_id.channel_id = GROUP_REKEY_ID;
+        kickSvc.date = now() - 100;
+        TLRPC.TL_messageActionChatDeleteUser kickAct = new TLRPC.TL_messageActionChatDeleteUser();
+        kickAct.user_id = kickedUid;
+        kickSvc.action = kickAct;
+        SpiderAuto.onService(ME, kickSvc);
+        SpiderControl.Identity kickedPeer = SpiderControl.Identity.generate(kickedUid);
+        fromTelegram(0, GROUP_REKEY, kickedUid, 92010, SpiderControl.announce(kickedPeer, GROUP_REKEY, now() - 500), now() - 500);
+        check("old ANNOUNCE in history does not resurrect kicked user",
+                SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, kickedUid, kickedPeer.bundle.deviceId), null);
+
+        TLRPC.TL_messageService addSvc = new TLRPC.TL_messageService();
+        addSvc.peer_id = new TLRPC.TL_peerChannel();
+        addSvc.peer_id.channel_id = GROUP_REKEY_ID;
+        addSvc.date = now() - 50;
+        TLRPC.TL_messageActionChatAddUser addAct = new TLRPC.TL_messageActionChatAddUser();
+        addAct.users.add(rejoinedUid);
+        addSvc.action = addAct;
+        SpiderAuto.onService(ME, addSvc);
+        TLRPC.TL_messageService oldKickSvc = new TLRPC.TL_messageService();
+        oldKickSvc.peer_id = new TLRPC.TL_peerChannel();
+        oldKickSvc.peer_id.channel_id = GROUP_REKEY_ID;
+        oldKickSvc.date = now() - 200;
+        TLRPC.TL_messageActionChatDeleteUser oldKickAct = new TLRPC.TL_messageActionChatDeleteUser();
+        oldKickAct.user_id = rejoinedUid;
+        oldKickSvc.action = oldKickAct;
+        SpiderAuto.onService(ME, oldKickSvc);
+        check("older leave event in newest-first history does not mark rejoined user as removed",
+                !SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, rejoinedUid, 1L), null);
+
+        // 11. DM fast serve (<2s, no 3-20s jitter) & DM deadlock breaker
+        final long fastDmUid = 600001L; // < ME (777001), so ME is higher-uid for deadlock test too
+        ui(() -> {
+            ArrayList<TLRPC.User> u = new ArrayList<>();
+            u.add(user(fastDmUid, "Быстрая", "Личка", "fast_dm_test"));
+            MessagesController.getInstance(0).putUsers(u, false);
+        });
+        sleep(200);
+        // 11a: DM fast serve when ME holds key
+        SpiderControl.Identity fastDmPeer = SpiderControl.Identity.generate(fastDmUid);
+        SpiderAuto.enable(0, fastDmUid);
+        check("manual DM enable creates first key immediately", SpiderKeys.hasKeys(0, fastDmUid), null);
+        wires.clear();
+        String fastDmAnn = SpiderControl.announce(fastDmPeer, Spidergram.wireChatId(ME, fastDmUid), now());
+        long t0 = System.currentTimeMillis();
+        fromTelegram(0, fastDmUid, fastDmUid, 94020, fastDmAnn, now());
+        await("DM answers fresh ANNOUNCE fast (<2s, no 3-20s jitter)", 2000, () -> {
+            for (String w : wires) {
+                byte[] raw = SpiderCodec.unwrapBytes(w);
+                if (raw != null && raw.length >= 2 && raw[1] == SpiderControl.TYPE_KEYS) {
+                    SpiderControl.Keys parsed = SpiderControl.parseKeys(raw, fastDmPeer);
+                    if (parsed != null && parsed.secretForMe != null) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, () -> "elapsed=" + (System.currentTimeMillis() - t0) + "ms wires=" + wires.size());
+
+        // 11b: DM deadlock breaker when BOTH sides have no keys (e.g. after deleting keys with old traffic)
+        SpiderAuto.disable(ME, fastDmUid);
+        SpiderKeys.removeAll(ME, fastDmUid);
+        SpiderMarks.forget(ME, fastDmUid);
+        SpiderControl.Identity deadlockPeer = SpiderControl.Identity.generate(fastDmUid);
+        // Seed peer's fresh ANNOUNCE before our enable -> simulates old traffic so manual enable starts keyless
+        String dlPeerAnn = SpiderControl.announce(deadlockPeer, Spidergram.wireChatId(ME, fastDmUid), now());
+        fromTelegram(0, fastDmUid, fastDmUid, 94021, dlPeerAnn, now());
+        SpiderAuto.enable(0, fastDmUid);
+        // Feed peer's ANNOUNCE now that we are enabled without a key
+        wires.clear();
+        fromTelegram(0, fastDmUid, fastDmUid, 94022, dlPeerAnn, now());
+        await("DM deadlock breaker generates key and sends KEYS to waiting peer", 12000, () -> {
+            if (!SpiderKeys.hasKeys(0, fastDmUid)) return false;
+            for (String w : wires) {
+                byte[] raw = SpiderCodec.unwrapBytes(w);
+                if (raw != null && raw.length >= 2 && raw[1] == SpiderControl.TYPE_KEYS) {
+                    SpiderControl.Keys parsed = SpiderControl.parseKeys(raw, deadlockPeer);
+                    if (parsed != null && parsed.secretForMe != null) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, () -> "hasKeys=" + SpiderKeys.hasKeys(0, fastDmUid) + " wires=" + wires.size());
+
+        // Clean up temporary synthetic groups/DMs so they don't affect later relay/badge assertions
         SpiderAuto.disable(ME, GROUP_REKEY);
         SpiderKeys.removeAll(ME, GROUP_REKEY);
         SpiderMarks.forget(ME, GROUP_REKEY);
         SpiderAuto.disable(ME, GROUP_JOIN);
         SpiderKeys.removeAll(ME, GROUP_JOIN);
         SpiderMarks.forget(ME, GROUP_JOIN);
+        SpiderAuto.disable(ME, fastDmUid);
+        SpiderKeys.removeAll(ME, fastDmUid);
+        SpiderMarks.forget(ME, fastDmUid);
         sleep(500);
     }
 
