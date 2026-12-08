@@ -1187,6 +1187,9 @@ public final class SpiderAuto {
             }
             SpiderControl.Identity me = identities.get(st.uid);
             long now = SpiderKeys.now();
+            // Edited messages keep their original message.date in Telegram: use max(date, edit_date) so an admin
+            // cannot edit a pre-join message into a new device's ANNOUNCE/KEYS to backdate firstSeen.
+            long effectiveDate = Math.max(message.date, message.edit_date);
             int account = accountFor(st.uid);
             if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
                 SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
@@ -1219,8 +1222,8 @@ public final class SpiderAuto {
                 st.members.add(k);
                 // Backup-channel item.date is sender-chosen: never let it backdate firstSeen seniority before local now,
                 // but keep the real announce timestamp (clamped to now) for wantedAfter so late relay reads never re-serve keys.
-                long firstSeenDate = fromRelay ? now : (message.date > 0 ? message.date : now);
-                long rawAnnDate = message.date > 0 ? message.date : (a.created > 0 ? a.created : now);
+                long firstSeenDate = fromRelay ? now : (effectiveDate > 0 ? effectiveDate : now);
+                long rawAnnDate = effectiveDate > 0 ? effectiveDate : (a.created > 0 ? a.created : now);
                 long announceDate = fromRelay ? Math.min(rawAnnDate, now) : Math.min(rawAnnDate, now + CLOCK_SKEW);
                 noteFirstSeen(st, k, firstSeenDate);
                 if (!fromRelay) {
@@ -1335,7 +1338,7 @@ public final class SpiderAuto {
                     st.firstSeen.put(from, 1L);
                 }
                 st.members.add(from);
-                long keyMsgDate = message.date > 0 ? Math.min(message.date, now + CLOCK_SKEW) : now;
+                long keyMsgDate = effectiveDate > 0 ? Math.min(effectiveDate, now + CLOCK_SKEW) : now;
                 if (fromRelay) {
                     keyMsgDate = Math.min(keyMsgDate, now);
                 }
@@ -1447,7 +1450,7 @@ public final class SpiderAuto {
                     // Someone lost access: the key they had must go (the one who rejected
                     // usually changes it at once; this is the fallback).
                     st.rotate = true;
-                    st.rotateSince = Math.max(st.rotateSince, Math.max(1, message.date));
+                    st.rotateSince = Math.max(st.rotateSince, Math.max(1, effectiveDate));
                 }
                 save();
                 SpiderControl.Bundle target = devices.get(v.targetKey());
