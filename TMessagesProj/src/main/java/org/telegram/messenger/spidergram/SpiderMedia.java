@@ -335,7 +335,17 @@ public final class SpiderMedia {
         if (envelope == null) {
             return NO_KEY;
         }
-        java.util.List<SpiderKeys.Key> candidates = SpiderKeys.allById(envelope.keyId);
+        long ownerUid = SpiderKeys.uidOf(Spidergram.deserializingAccount());
+        SpiderKeys.Key preferred = ownerUid == 0 ? null : SpiderKeys.byId(ownerUid, envelope.keyId);
+        java.util.List<SpiderKeys.Key> candidates = new ArrayList<>(2);
+        if (preferred != null) {
+            candidates.add(preferred);
+        }
+        for (SpiderKeys.Key k : SpiderKeys.allById(envelope.keyId)) {
+            if (k != preferred) {
+                candidates.add(k);
+            }
+        }
         if (candidates.isEmpty()) {
             return NO_KEY;
         }
@@ -607,7 +617,7 @@ public final class SpiderMedia {
         } else {
             message.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         }
-        rememberMessage(dialogId, message);
+        rememberMessage(key == null ? 0 : key.ownerUid, dialogId, message);
         return true;
     }
 
@@ -754,12 +764,26 @@ public final class SpiderMedia {
 
     // ---- registry for caption edits -------------------------------------------------------------
 
-    /** Encrypted attachments by message ("dialog:id"), so a caption edit re-seals the whole descriptor. */
+    /** Encrypted attachments by message ("ownerUid:dialog:id"), so a caption edit re-seals the whole descriptor. */
     private static final ConcurrentHashMap<String, TLRPC.Message> messages = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, TLRPC.MessageMedia> mediaById = new ConcurrentHashMap<>();
     private static final int MAX_REMEMBERED = 20000;
 
-    static void rememberMessage(long dialogId, TLRPC.Message message) {
+    static void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        // Flush cached decrypted file keys so a logged-out account's keys cannot stay usable in RAM.
+        openedKeys.clear();
+        String prefix = ownerUid + ":";
+        for (String k : messages.keySet()) {
+            if (k.startsWith(prefix)) {
+                messages.remove(k);
+            }
+        }
+    }
+
+    static void rememberMessage(long ownerUid, long dialogId, TLRPC.Message message) {
         if (message == null || message.id == 0 || !isEncrypted(message.media)) {
             return;
         }
@@ -770,20 +794,24 @@ public final class SpiderMedia {
         if (mediaById.size() > MAX_REMEMBERED) {
             mediaById.clear();
         }
-        messages.put(dialogId + ":" + message.id, message);
+        String key = ownerUid == 0 ? (dialogId + ":" + message.id) : (ownerUid + ":" + dialogId + ":" + message.id);
+        messages.put(key, message);
         mediaById.put(id, message.media);
     }
 
     /** Called with every message read from the network or the database. */
-    static void onMessageRead(long dialogId, TLRPC.Message message) {
+    static void onMessageRead(long ownerUid, long dialogId, TLRPC.Message message) {
         if (message != null && message.media != null && (message.media.photo != null || message.media.document != null)) {
-            rememberMessage(dialogId, message);
+            rememberMessage(ownerUid, dialogId, message);
         }
     }
 
     /** The descriptor (with its current caption) of an encrypted attachment message, or null. */
-    static Descriptor forEdit(long dialogId, int messageId) {
-        TLRPC.Message message = messages.get(dialogId + ":" + messageId);
+    static Descriptor forEdit(long ownerUid, long dialogId, int messageId) {
+        TLRPC.Message message = ownerUid == 0 ? null : messages.get(ownerUid + ":" + dialogId + ":" + messageId);
+        if (message == null) {
+            message = messages.get(dialogId + ":" + messageId);
+        }
         if (message == null) {
             return null;
         }
@@ -803,7 +831,7 @@ public final class SpiderMedia {
 
     public static void noteEdit(MessageObject messageObject) {
         if (messageObject != null && messageObject.messageOwner != null) {
-            rememberMessage(messageObject.getDialogId(), messageObject.messageOwner);
+            rememberMessage(SpiderKeys.uidOf(messageObject.currentAccount), messageObject.getDialogId(), messageObject.messageOwner);
             Spidergram.noteEdit(messageObject);
         }
     }

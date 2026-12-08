@@ -224,12 +224,13 @@ public final class SpidergramUi {
 
     /** The chat that is on screen now, to show approval prompts while it is open. */
     private static WeakReference<ChatActivity> current = new WeakReference<>(null);
-    /** Prompts already shown in this run of the app ("ownerUid:dialogId/deviceKey"), so a "Позже" sticks. */
+    /** Prompts already shown in this run of the app ("ownerUid:dialogId/deviceKey:sentKey"), so a "Позже" sticks. */
     private static final HashSet<String> prompted = new HashSet<>();
     /** New-device bulletins already shown in this run ("ownerUid:dialogId/deviceKey"). */
     private static final HashSet<String> noticed = new HashSet<>();
-    /** Chats ("ownerUid:dialogId") where joining waited for the admin list once in this run. */
-    private static final HashSet<String> joinRetried = new HashSet<>();
+    /** Last time ("ownerUid:dialogId" -> uptime ms) joining waited for the admin list. */
+    private static final java.util.HashMap<String, Long> joinRetriedAt = new java.util.HashMap<>();
+    private static final long JOIN_RETRY_COOLDOWN_MS = 10_000;
 
     static void forgetAccount(long ownerUid) {
         if (ownerUid == 0) {
@@ -239,23 +240,32 @@ public final class SpidergramUi {
         AndroidUtilities.runOnUIThread(() -> {
             prompted.removeIf(s -> s.startsWith(prefix));
             noticed.removeIf(s -> s.startsWith(prefix));
-            joinRetried.removeIf(s -> s.startsWith(prefix));
+            joinRetriedAt.keySet().removeIf(s -> s.startsWith(prefix));
         });
+    }
+
+    static void clearPrompted(long ownerUid, long dialogId) {
+        if (ownerUid == 0) {
+            return;
+        }
+        final String prefix = SpiderKeys.chatKey(ownerUid, dialogId) + "/";
+        AndroidUtilities.runOnUIThread(() -> prompted.removeIf(s -> s.startsWith(prefix)));
     }
 
     /** ChatActivity.onResume. */
     public static void onChatResumed(ChatActivity fragment) {
-        if (fragment == null) {
+        if (fragment == null || fragment.isInPreviewMode() || fragment.getChatMode() != ChatActivity.MODE_DEFAULT) {
             return;
         }
         int account = fragment.getCurrentAccount();
+        long uid = SpiderKeys.uidOf(account);
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
         SpiderRelay.wake();
         SpiderKeys.prune();
         tryJoin(fragment, dialogId);
         SpiderAuto.onChatOpened(account, dialogId);
-        if (SpiderAuto.isAuto(account, dialogId)) {
+        if (SpiderAuto.isAuto(account, dialogId) && !SpiderAuto.isCheckingAdmins(uid, dialogId)) {
             AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
         }
     }
@@ -322,16 +332,22 @@ public final class SpidergramUi {
             refresh(fragment);
             bulletin(fragment, SpiderStrings.AUTO_JOINED);
             rereadOpenChat(uid, dialogId);
-        } else if (result == SpiderAuto.JOIN_LATER && joinRetried.add(SpiderKeys.chatKey(uid, dialogId))) {
-            // The admin list is being loaded: look again in a moment.
-            AndroidUtilities.runOnUIThread(() -> {
-                if (!fragment.isPaused() && matchesOpen(fragment, uid, dialogId) && SpiderAuto.maybeJoin(account, dialogId) == SpiderAuto.JOINED) {
-                    refresh(fragment);
-                    bulletin(fragment, SpiderStrings.AUTO_JOINED);
-                    rereadOpenChat(uid, dialogId);
-                    AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
-                }
-            }, 3000);
+        } else if (result == SpiderAuto.JOIN_LATER) {
+            String ck = SpiderKeys.chatKey(uid, dialogId);
+            long nowMs = android.os.SystemClock.uptimeMillis();
+            Long prev = joinRetriedAt.get(ck);
+            if (prev == null || nowMs - prev >= JOIN_RETRY_COOLDOWN_MS) {
+                joinRetriedAt.put(ck, nowMs);
+                // The admin/participant list is being loaded: look again in a moment.
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!fragment.isPaused() && matchesOpen(fragment, uid, dialogId) && SpiderAuto.maybeJoin(account, dialogId) == SpiderAuto.JOINED) {
+                        refresh(fragment);
+                        bulletin(fragment, SpiderStrings.AUTO_JOINED);
+                        rereadOpenChat(uid, dialogId);
+                        AndroidUtilities.runOnUIThread(() -> showPrompt(fragment), 600);
+                    }
+                }, 3000);
+            }
         }
     }
 
@@ -362,6 +378,10 @@ public final class SpidergramUi {
      * nobody has to leave the chat and come back.
      */
     private static void rereadOpenChat(final long ownerUid, final long dialogId) {
+        rereadOpenChat(ownerUid, dialogId, false);
+    }
+
+    private static void rereadOpenChat(final long ownerUid, final long dialogId, final boolean retried) {
         // A moment later: what came last has to be in the database first.
         AndroidUtilities.runOnUIThread(() -> {
             final ChatActivity fragment = current.get();
@@ -380,12 +400,17 @@ public final class SpidergramUi {
             }
             Utilities.globalQueue.postRunnable(() -> {
                 final ArrayList<MessageObject> fresh = new ArrayList<>();
+                boolean hadMissing = false;
                 // Oldest first: a key has to be read before the messages under it.
                 for (int i = old.size() - 1; i >= 0; i--) {
                     try {
                         TLRPC.Message before = old.get(i).messageOwner;
                         TLRPC.Message m = MessagesStorage.getInstance(account).getMessage(dialogId, before.id);
-                        if (m == null || SpiderCodec.looksEncrypted(m.message)) {
+                        if (m == null) {
+                            hadMissing = true;
+                            continue;
+                        }
+                        if (SpiderCodec.looksEncrypted(m.message)) {
                             continue;
                         }
                         m.id = before.id;
@@ -402,8 +427,12 @@ public final class SpidergramUi {
                 if (!fresh.isEmpty()) {
                     AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.replaceMessagesObjects, dialogId, fresh, false));
                 }
+                if (hadMissing && !retried) {
+                    // Messages just received from network may not have flushed to SQLite yet: retry once.
+                    AndroidUtilities.runOnUIThread(() -> rereadOpenChat(ownerUid, dialogId, true), 1500);
+                }
             });
-        }, 700);
+        }, retried ? 0 : 700);
     }
 
     /** A device asks for a decision in this chat (called on the UI thread). */
@@ -433,6 +462,11 @@ public final class SpidergramUi {
         return d.myAccount || d.sentKey || canManage(account, dialogId);
     }
 
+    /** Non-admins in groups may also locally reject an auto-accepted admin whose key they took on join. */
+    private static boolean mayReject(int account, long dialogId, SpiderAuto.Device d) {
+        return mayDecide(account, dialogId, d) || d.autoAccepted;
+    }
+
     private static Runnable promptRetry;
 
     private static void showPrompt(ChatActivity fragment) {
@@ -445,19 +479,23 @@ public final class SpidergramUi {
      */
     private static boolean showPrompt(ChatActivity fragment, boolean asked) {
         Context context = fragment.getParentActivity();
-        if (context == null || fragment.isPaused()) {
+        if (context == null || fragment.isPaused() || fragment.isInPreviewMode()) {
             return false;
         }
         final int account = fragment.getCurrentAccount();
         final long uid = SpiderKeys.uidOf(account);
         final long dialogId = fragment.getDialogId();
+        if (!asked && SpiderAuto.isCheckingAdmins(uid, dialogId)) {
+            return false;
+        }
         final String keyPrefix = SpiderKeys.chatKey(uid, dialogId) + "/";
         SpiderAuto.Device next = null;
         for (SpiderAuto.Device d : SpiderAuto.needsDecision(account, dialogId)) {
             if (!asked && d.historical && !d.sentKey) {
                 continue; // old pre-existing device from history must not trigger a "new device" popup
             }
-            if (mayDecide(account, dialogId, d) && (asked || !prompted.contains(keyPrefix + d.key))) {
+            String pk = keyPrefix + d.key + (d.sentKey ? ":k" : "");
+            if (mayDecide(account, dialogId, d) && (asked || !prompted.contains(pk))) {
                 next = d;
                 break;
             }
@@ -475,7 +513,7 @@ public final class SpidergramUi {
             return false;
         }
         final SpiderAuto.Device d = next;
-        prompted.add(keyPrefix + d.key);
+        prompted.add(keyPrefix + d.key + (d.sentKey ? ":k" : ""));
         String text;
         if (d.myAccount) {
             text = String.format(SpiderStrings.PROMPT_MY_ACCOUNT, d.code);
@@ -511,7 +549,14 @@ public final class SpidergramUi {
         CharSequence[] items = new CharSequence[list.size()];
         for (int i = 0; i < list.size(); i++) {
             SpiderAuto.Device d = list.get(i);
-            String mark = d.state == SpiderAuto.STATE_TRUSTED ? "✅ " : d.state == SpiderAuto.STATE_REJECTED ? "⛔ " : "⏳ ";
+            String mark;
+            if (d.state == SpiderAuto.STATE_TRUSTED) {
+                mark = d.autoTrusted && !d.verified ? "🔓 " : "✅ ";
+            } else if (d.state == SpiderAuto.STATE_REJECTED) {
+                mark = "⛔ ";
+            } else {
+                mark = "⏳ ";
+            }
             items[i] = mark + deviceName(account, d) + " · " + d.code + (d.left ? SpiderStrings.DEVICE_LEFT : "");
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
@@ -532,6 +577,9 @@ public final class SpidergramUi {
             return;
         }
         boolean hasKeys = SpiderKeys.hasKeys(account, dialogId);
+        boolean decide = mayDecide(account, dialogId, d);
+        boolean canAct = decide && (hasKeys || d.sentKey);
+        boolean canReject = mayReject(account, dialogId, d) && (hasKeys || d.sentKey);
         String state;
         if (d.state == SpiderAuto.STATE_TRUSTED) {
             if (d.autoTrusted) {
@@ -545,18 +593,16 @@ public final class SpidergramUi {
         } else if (d.state == SpiderAuto.STATE_REJECTED) {
             state = SpiderStrings.DEVICE_REJECTED;
         } else if (d.myAccount && d.historical) {
-            state = SpiderStrings.DEVICE_PENDING_OLD_MY;
+            state = canReject ? SpiderStrings.DEVICE_PENDING_OLD_MY : SpiderStrings.DEVICE_PENDING_OLD_MY_NO_ACT;
         } else {
             state = d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
         }
-        boolean decide = mayDecide(account, dialogId, d);
-        boolean canAct = decide && (hasKeys || d.sentKey);
         if (decide && !canAct && d.state == SpiderAuto.STATE_PENDING) {
             state += "\n\n" + SpiderStrings.DEVICE_PENDING_WAIT_KEY;
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(deviceName(account, d));
-        builder.setMessage(String.format(SpiderStrings.DEVICE_CODE, d.code) + state + (decide || SpiderAuto.isPrivateChat(dialogId) ? "" : SpiderStrings.DEVICE_ADMINS_DECIDE));
+        builder.setMessage(String.format(SpiderStrings.DEVICE_CODE, d.code) + state + (decide || d.autoAccepted || SpiderAuto.isPrivateChat(dialogId) ? "" : SpiderStrings.DEVICE_ADMINS_DECIDE));
         if (canAct && d.state == SpiderAuto.STATE_PENDING) {
             builder.setPositiveButton(SpiderStrings.APPROVE, (dialog, which) -> askApprove(fragment, account, dialogId, d));
         } else if (d.state == SpiderAuto.STATE_TRUSTED) {
@@ -567,10 +613,10 @@ public final class SpidergramUi {
                 bulletin(fragment, nextVerified ? SpiderStrings.VERIFIED_DONE : SpiderStrings.UNVERIFIED_DONE);
             });
         }
-        if (canAct && d.state != SpiderAuto.STATE_REJECTED) {
+        if (canReject && d.state != SpiderAuto.STATE_REJECTED) {
             builder.setNeutralButton(SpiderStrings.REJECT, (dialog, which) -> askReject(fragment, account, dialogId, d));
         }
-        builder.setNegativeButton(canAct || d.state == SpiderAuto.STATE_TRUSTED ? SpiderStrings.CANCEL : SpiderStrings.OK, null);
+        builder.setNegativeButton(canAct || canReject || d.state == SpiderAuto.STATE_TRUSTED ? SpiderStrings.CANCEL : SpiderStrings.OK, null);
         fragment.showDialog(builder.create());
     }
 
@@ -583,15 +629,35 @@ public final class SpidergramUi {
 
     private static void doApprove(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
         String result = SpiderAuto.approve(account, dialogId, d.key);
+        refresh(fragment);
         if (result == null) {
-            refresh(fragment);
             rereadOpenChat(SpiderKeys.uidOf(account), dialogId); // the key that device sent may have been waiting for this
             bulletin(fragment, SpiderStrings.APPROVED);
+        } else if ("admin".equals(result)) {
+            bulletin(fragment, SpiderStrings.APPROVE_ERR_ADMIN);
+        } else if ("no_key".equals(result)) {
+            bulletin(fragment, SpiderStrings.APPROVE_ERR_NO_KEY);
+        } else if ("rejected".equals(result)) {
+            bulletin(fragment, SpiderStrings.APPROVE_ERR_REJECTED);
+        } else {
+            bulletin(fragment, SpiderStrings.APPROVE_ERR_GONE);
         }
     }
 
     static void askReject(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
-        String text = SpiderStrings.REJECT_CONFIRM;
+        boolean dm = SpiderAuto.isPrivateChat(dialogId);
+        boolean localOnly = !dm && !d.myAccount && !canManage(account, dialogId);
+        String text;
+        if (dm) {
+            text = SpiderStrings.REJECT_CONFIRM_DM;
+            if (d.myAccount && d.historical) {
+                text += SpiderStrings.REJECT_CONFIRM_DM_OLD_MY;
+            }
+        } else if (localOnly) {
+            text = SpiderStrings.REJECT_CONFIRM_LOCAL;
+        } else {
+            text = SpiderStrings.REJECT_CONFIRM;
+        }
         List<Long> also = SpiderAuto.wouldAlsoLose(account, dialogId, d.key);
         if (!also.isEmpty()) {
             StringBuilder names = new StringBuilder();

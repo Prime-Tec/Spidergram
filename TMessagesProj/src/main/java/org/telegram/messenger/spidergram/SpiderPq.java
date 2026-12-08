@@ -38,8 +38,47 @@ final class SpiderPq {
     static final int MLKEM_CIPHERTEXT_BYTES = 1088;
 
     private static final SecureRandom random = new SecureRandom();
+    /** Fixed valid X25519 scalar used only to validate incoming X25519 public keys against low-order points. */
+    private static final byte[] X25519_CHECK_SCALAR = new byte[]{
+            0x48, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+            0x18, 0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x0f,
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x07,
+            0x08, 0x19, 0x2a, 0x3b, 0x4c, 0x5d, 0x6e, 0x5f
+    };
 
     private SpiderPq() {
+    }
+
+    /** True if {@code publicKey} is a valid 32-byte X25519 key (not a low-order point). */
+    static boolean isValidX25519Public(byte[] publicKey) {
+        if (publicKey == null || publicKey.length != X25519_BYTES) {
+            return false;
+        }
+        try {
+            x25519(X25519_CHECK_SCALAR, publicKey);
+            return true;
+        } catch (SpiderCrypto.AuthenticationException e) {
+            return false;
+        }
+    }
+
+    /** FIPS 203 ML-KEM-768 encapsulation key check: exact length and every 12-bit coefficient < 3329. */
+    static boolean isValidMlKemPublic(byte[] publicKey) {
+        if (publicKey == null || publicKey.length != MLKEM_PUBLIC_BYTES) {
+            return false;
+        }
+        // 3 polynomials * 256 coefficients = 768 12-bit integers packed into the first 1152 bytes.
+        for (int i = 0; i < 1152; i += 3) {
+            int b0 = publicKey[i] & 0xff;
+            int b1 = publicKey[i + 1] & 0xff;
+            int b2 = publicKey[i + 2] & 0xff;
+            int c0 = b0 | ((b1 & 0x0f) << 8);
+            int c1 = (b1 >>> 4) | (b2 << 4);
+            if (c0 >= 3329 || c1 >= 3329) {
+                return false;
+            }
+        }
+        return true;
     }
 
     static final class KeyPair {
