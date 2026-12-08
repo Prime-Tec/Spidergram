@@ -100,7 +100,7 @@ final class SpiderServer {
             return null;
         }
         if (telegram) {
-            SpiderChanges.forgetReaction(id, me);
+            SpiderChanges.forgetReaction(me, id, me);
             return null; // the others got a copy, for those who cannot reach Telegram
         }
         long now = SpiderKeys.now();

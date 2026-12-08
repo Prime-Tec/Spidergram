@@ -90,16 +90,24 @@ final class SpiderTrust {
         return compute(self, pinned, vouches, autoTrust, chatMembers, firstSeen, null);
     }
 
-    /**
-     * @param autoTrust   true for private chats (TOFU: pinned chat members are trusted unless rejected);
-     *                    false for groups (requires signed VOUCH approvals).
-     * @param chatMembers device keys belonging to this chat (used when {@code autoTrust} is true)
-     * @param firstSeen   earliest message timestamp (Unix seconds) at which each device appeared in this chat
-     * @param localTrust  optional local trust roots (e.g. group admins whose key was auto-accepted on join)
-     */
     static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
                           boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen,
                           Collection<String> localTrust) {
+        return compute(self, pinned, vouches, autoTrust, chatMembers, firstSeen, localTrust, null, null);
+    }
+
+    /**
+     * @param autoTrust     true for private chats (TOFU: pinned chat members are trusted unless rejected);
+     *                      false for groups (requires signed VOUCH approvals).
+     * @param chatMembers   device keys belonging to this chat (used when {@code autoTrust} is true)
+     * @param firstSeen     earliest message timestamp (Unix seconds) at which each device appeared in this chat
+     * @param localTrust    optional local trust roots (e.g. group admins whose key was auto-accepted on join)
+     * @param localRejected optional locally rejected device keys (never broadcast to the group)
+     * @param groupAdmins   optional set of current group admin userIds when cached (null if unknown or DM)
+     */
+    static Result compute(String self, Map<String, SpiderControl.Bundle> pinned, Collection<SpiderControl.Vouch> vouches,
+                          boolean autoTrust, Collection<String> chatMembers, Map<String, Long> firstSeen,
+                          Collection<String> localTrust, Collection<String> localRejected, Set<Long> groupAdmins) {
         Map<String, byte[]> hashes = new HashMap<>();
         List<SpiderControl.Vouch> approvals = new ArrayList<>();
         List<SpiderControl.Vouch> rejections = new ArrayList<>();
@@ -131,13 +139,22 @@ final class SpiderTrust {
         // Deterministic order, so "approved by" is the same on every device.
         Collections.sort(approvals, (a, b) -> a.created != b.created ? Long.compare(a.created, b.created) : a.id().compareTo(b.id()));
 
+        Set<String> seedRejected = new HashSet<>();
+        if (localRejected != null) {
+            for (String k : localRejected) {
+                if (k != null && !k.equals(self)) {
+                    seedRejected.add(k);
+                }
+            }
+        }
+
         // Seniority: the earliest moment each device could have become trusted, where a path is
         // as late as its latest approval. This device is the oldest of all.
         final Map<String, Long> rank = new HashMap<>();
         rank.put(self, Long.MIN_VALUE);
         if (localTrust != null) {
             for (String k : localTrust) {
-                if (k != null && !k.equals(self) && pinned.containsKey(k)) {
+                if (k != null && !k.equals(self) && !seedRejected.contains(k) && pinned.containsKey(k)) {
                     rank.put(k, Long.MIN_VALUE + 1);
                 }
             }
@@ -146,6 +163,9 @@ final class SpiderTrust {
         while (changed) {
             changed = false;
             for (SpiderControl.Vouch a : approvals) {
+                if (seedRejected.contains(a.key()) || seedRejected.contains(a.targetKey())) {
+                    continue;
+                }
                 Long ra = rank.get(a.key());
                 if (ra == null) {
                     continue;
@@ -189,6 +209,28 @@ final class SpiderTrust {
                 if (rt != null && rank.get(v.key()) >= rt) {
                     continue;
                 }
+            } else if (!autoTrust && !v.key().equals(self)) {
+                // In groups, prevent a junior/non-admin device from revoking a senior member or an admin.
+                Long ra = rank.get(v.key());
+                Long rt = rank.get(v.targetKey());
+                long authorUid = userOf(v.key());
+                long targetUid = userOf(v.targetKey());
+                if (groupAdmins != null) {
+                    boolean authorAdmin = groupAdmins.contains(authorUid);
+                    boolean targetAdmin = groupAdmins.contains(targetUid);
+                    if (!authorAdmin) {
+                        // Non-admin may only revoke a newer device of their own account.
+                        if (authorUid != targetUid || (rt != null && ra >= rt)) {
+                            continue;
+                        }
+                    } else if (targetAdmin && rt != null && ra >= rt) {
+                        // A junior admin cannot revoke a senior admin.
+                        continue;
+                    }
+                } else if (rt != null && ra >= rt) {
+                    // Admin list unknown: fall back to strict seniority (never revoke an older/ancestor device).
+                    continue;
+                }
             }
             applicable.add(v);
         }
@@ -199,7 +241,7 @@ final class SpiderTrust {
             }
             return c != 0 ? c : a.id().compareTo(b.id());
         });
-        Set<String> rejected = new HashSet<>();
+        Set<String> rejected = new HashSet<>(seedRejected);
         for (SpiderControl.Vouch v : applicable) {
             if (rejected.contains(v.key()) || rejected.contains(v.targetKey())) {
                 continue;

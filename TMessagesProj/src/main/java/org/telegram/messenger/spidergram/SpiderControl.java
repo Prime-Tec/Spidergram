@@ -273,38 +273,58 @@ final class SpiderControl {
         if (!SpiderPq.ed25519Verify(ed, concat(label("announce"), SpiderCodec.slice(raw, 0, signedLength)), sig)) {
             return null;
         }
+        if (!SpiderPq.isValidX25519Public(x) || !SpiderPq.isValidMlKemPublic(kem)) {
+            return null;
+        }
         return new Announce(chatId, created, new Bundle(userId, deviceId, ed, x, kem));
     }
 
     // ---- KEYS -----------------------------------------------------------------------------------
 
-    /** One message per at most {@link #MAX_ENTRIES_PER_MESSAGE} recipients. */
+    /** One message per at most {@link #MAX_ENTRIES_PER_MESSAGE} recipients. Skips any recipient with invalid keys. */
     static List<String> keys(Identity me, long chatId, long epochCreated, byte[] groupSecret, int epochKeyId, List<Bundle> recipients) {
+        List<Bundle> valid = new ArrayList<>(recipients.size());
+        for (Bundle r : recipients) {
+            if (r != null && SpiderPq.isValidX25519Public(r.x25519) && SpiderPq.isValidMlKemPublic(r.mlkem)) {
+                valid.add(r);
+            }
+        }
         List<String> out = new ArrayList<>();
-        for (int from = 0; from < recipients.size(); from += MAX_ENTRIES_PER_MESSAGE) {
-            List<Bundle> part = recipients.subList(from, Math.min(recipients.size(), from + MAX_ENTRIES_PER_MESSAGE));
-            out.add(keysMessage(me, chatId, epochCreated, groupSecret, epochKeyId, part));
+        for (int from = 0; from < valid.size(); from += MAX_ENTRIES_PER_MESSAGE) {
+            List<Bundle> part = valid.subList(from, Math.min(valid.size(), from + MAX_ENTRIES_PER_MESSAGE));
+            String msg = keysMessage(me, chatId, epochCreated, groupSecret, epochKeyId, part);
+            if (msg != null) {
+                out.add(msg);
+            }
         }
         return out;
     }
 
     private static String keysMessage(Identity me, long chatId, long epochCreated, byte[] groupSecret, int epochKeyId, List<Bundle> part) {
         SpiderPq.KeyPair eph = SpiderPq.x25519Generate();
-        ByteBuffer b = ByteBuffer.allocate(KEYS_FIXED_BYTES + part.size() * ENTRY_BYTES);
+        List<byte[]> entries = new ArrayList<>(part.size());
+        for (Bundle r : part) {
+            try {
+                byte[][] kem = SpiderPq.mlKemEncapsulate(r.mlkem);
+                byte[] ssX = SpiderPq.x25519(eph.privateKey, r.x25519);
+                byte[] kek = kek(kem[1], ssX, eph.publicKey, r.x25519, kem[0], chatId, me.bundle.userId, me.bundle.deviceId, r.userId, r.deviceId, epochKeyId);
+                byte[] wrapped = SpiderCrypto.aeadSeal(kek, new byte[SpiderCrypto.NONCE_BYTES], groupSecret, label("entry"));
+                ByteBuffer eb = ByteBuffer.allocate(ENTRY_BYTES);
+                eb.putLong(r.userId).putLong(r.deviceId).put(kem[0]).put(wrapped);
+                entries.add(eb.array());
+            } catch (Throwable ignore) {
+                // Skip a corrupted/malicious recipient key rather than crashing or aborting other recipients.
+            }
+        }
+        if (entries.isEmpty()) {
+            return null;
+        }
+        ByteBuffer b = ByteBuffer.allocate(KEYS_FIXED_BYTES + entries.size() * ENTRY_BYTES);
         b.put(SpiderCodec.CONTROL).put(TYPE_KEYS);
         b.putLong(chatId).putLong(me.bundle.userId).putLong(me.bundle.deviceId).put(me.bundle.ed25519).put(me.bundle.x25519).put(me.bundle.mlkem);
-        b.putLong(epochCreated).putInt(epochKeyId).put(eph.publicKey).put((byte) part.size());
-        for (Bundle r : part) {
-            byte[][] kem = SpiderPq.mlKemEncapsulate(r.mlkem);
-            byte[] ssX;
-            try {
-                ssX = SpiderPq.x25519(eph.privateKey, r.x25519);
-            } catch (SpiderCrypto.AuthenticationException e) {
-                throw new IllegalArgumentException("bad recipient key");
-            }
-            byte[] kek = kek(kem[1], ssX, eph.publicKey, r.x25519, kem[0], chatId, me.bundle.userId, me.bundle.deviceId, r.userId, r.deviceId, epochKeyId);
-            byte[] wrapped = SpiderCrypto.aeadSeal(kek, new byte[SpiderCrypto.NONCE_BYTES], groupSecret, label("entry"));
-            b.putLong(r.userId).putLong(r.deviceId).put(kem[0]).put(wrapped);
+        b.putLong(epochCreated).putInt(epochKeyId).put(eph.publicKey).put((byte) entries.size());
+        for (byte[] entry : entries) {
+            b.put(entry);
         }
         byte[] signed = SpiderCodec.slice(b.array(), 0, b.position());
         b.put(SpiderPq.ed25519Sign(me.ed25519Private, concat(label("keys"), signed)));
@@ -338,6 +358,9 @@ final class SpiderControl {
         int signedLength = entriesAt + count * ENTRY_BYTES;
         byte[] sig = SpiderCodec.slice(raw, signedLength, SpiderPq.ED25519_SIGNATURE_BYTES);
         if (!SpiderPq.ed25519Verify(senderEd, concat(label("keys"), SpiderCodec.slice(raw, 0, signedLength)), sig)) {
+            return null;
+        }
+        if (!SpiderPq.isValidX25519Public(senderX) || !SpiderPq.isValidMlKemPublic(senderKem)) {
             return null;
         }
         Keys keys = new Keys(chatId, new Bundle(senderUser, senderDevice, senderEd, senderX, senderKem), epochCreated, epochKeyId);
@@ -378,6 +401,19 @@ final class SpiderControl {
             return parseVouch(raw) != null;
         }
         return false;
+    }
+
+    /** Extracts the chatId header of a CONTROL packet without full signature verification, or 0 if malformed. */
+    static long chatIdOf(String wire) {
+        byte[] raw = SpiderCodec.unwrapBytes(wire);
+        if (raw == null || raw.length < 10 || raw[0] != SpiderCodec.CONTROL) {
+            return 0;
+        }
+        byte t = raw[1];
+        if (t != TYPE_ANNOUNCE && t != TYPE_KEYS && t != TYPE_VOUCH) {
+            return 0;
+        }
+        return ByteBuffer.wrap(raw, 2, 8).getLong();
     }
 
     // ---- helpers --------------------------------------------------------------------------------

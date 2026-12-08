@@ -2283,7 +2283,7 @@ public final class SpiderRelay {
             synchronized (lock) {
                 versions.put(SpiderRelayCodec.wireId(wire), id);
             }
-            SpiderChanges.forgetEdit(id);
+            SpiderChanges.forgetEdit(ownerUid, id);
             postChange(ownerUid, dialogId, msgId, SpiderRelayCodec.TYPE_EDIT, false, SpiderCodec.unwrapBytes(wire));
             scheduleSave();
         } catch (Throwable e) {
@@ -2345,7 +2345,7 @@ public final class SpiderRelay {
             if (remember) {
                 SpiderChanges.rememberReaction(ownerUid, dialogId, id, item.userId, list, item.date);
             } else {
-                SpiderChanges.forgetReaction(id, item.userId);
+                SpiderChanges.forgetReaction(ownerUid, id, item.userId);
             }
             if (!byTelegram) {
                 SpiderChanges.applyReaction(account, dialogId, msgId, item.userId, list, item.date);
@@ -2360,7 +2360,7 @@ public final class SpiderRelay {
         if (remember) {
             SpiderChanges.rememberEdit(ownerUid, dialogId, id, item.userId, wire, item.date);
         } else {
-            SpiderChanges.forgetEdit(id);
+            SpiderChanges.forgetEdit(ownerUid, id);
         }
         if (!byTelegram) {
             SpiderChanges.applyEdit(account, dialogId, msgId, item.userId, body != null ? body.text : media.caption, body != null ? body.entities : media.entities, item.date);

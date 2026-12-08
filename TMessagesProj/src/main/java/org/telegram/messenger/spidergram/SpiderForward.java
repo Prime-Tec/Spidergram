@@ -199,6 +199,38 @@ public final class SpiderForward {
         }
     }
 
+    static void forgetAccount(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        String prefix = ownerUid + ":";
+        boolean changed = false;
+        synchronized (foreign) {
+            loadForeign();
+            for (java.util.Iterator<String> it = foreign.keySet().iterator(); it.hasNext(); ) {
+                if (it.next().startsWith(prefix)) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+            if (!changed || foreignSaveQueued) {
+                return;
+            }
+            foreignSaveQueued = true;
+        }
+        Utilities.globalQueue.postRunnable(() -> {
+            JSONArray a = new JSONArray();
+            synchronized (foreign) {
+                foreignSaveQueued = false;
+                for (Map.Entry<String, Long> e : foreign.entrySet()) {
+                    a.put(e.getKey());
+                    a.put((long) e.getValue());
+                }
+            }
+            SpiderKeys.prefs().edit().putString(PREF_FOREIGN, a.toString()).apply();
+        }, 500);
+    }
+
     /** True if this message arrived (or left) encrypted: it must not leave this phone in the clear by itself. */
     static boolean isSealed(MessageObject m) {
         return m != null && m.messageOwner != null && m.messageOwner.action == null && m.getId() != 0 && !m.scheduled

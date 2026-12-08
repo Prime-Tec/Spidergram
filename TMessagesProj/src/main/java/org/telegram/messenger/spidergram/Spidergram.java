@@ -109,11 +109,57 @@ public final class Spidergram {
         return UserConfig.selectedAccount;
     }
 
-    /** Chats ("ownerUid:dialogId") where Spidergram messages were seen in this session, even without keys. */
-    private static final java.util.Set<String> spiderTraffic = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    /** Chats ("ownerUid:dialogId") -> latest message timestamp where Spidergram traffic of THIS chat was seen. */
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> spiderTraffic = new java.util.concurrent.ConcurrentHashMap<>();
 
     static boolean sawSpiderTraffic(long ownerUid, long dialogId) {
-        return ownerUid != 0 && spiderTraffic.contains(SpiderKeys.chatKey(ownerUid, dialogId));
+        return ownerUid != 0 && spiderTraffic.containsKey(SpiderKeys.chatKey(ownerUid, dialogId));
+    }
+
+    static boolean sawRecentSpiderTraffic(long ownerUid, long dialogId, long maxAgeSeconds) {
+        if (ownerUid == 0) {
+            return false;
+        }
+        Long ts = spiderTraffic.get(SpiderKeys.chatKey(ownerUid, dialogId));
+        if (ts == null) {
+            return false;
+        }
+        return ts == Long.MAX_VALUE || SpiderKeys.now() - ts <= maxAgeSeconds;
+    }
+
+    private static void noteChatTraffic(long ownerUid, long dialogId, long from, int kind, String text, TLRPC.MessageFwdHeader fwd, long msgDate) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return;
+        }
+        if (kind == SpiderCodec.CONTROL) {
+            if (SpiderControl.chatIdOf(text) != wireChatId(ownerUid, dialogId)) {
+                return; // forwarded control message from another chat must never enable encryption here
+            }
+        } else if (kind == SpiderCodec.VERSION) {
+            if (fwd != null) {
+                return; // forwarded ciphertext from another chat must never trigger auto-join or deadlock
+            }
+            SpiderCodec.Envelope env = SpiderCodec.parse(text);
+            if (env != null) {
+                SpiderKeys.Key key = SpiderKeys.byId(ownerUid, env.keyId);
+                if (key != null && key.dialogId != dialogId) {
+                    return; // SpiderForward copy sealed under another chat's key
+                }
+            }
+        } else {
+            return;
+        }
+        long now = SpiderKeys.now();
+        long ts = msgDate > 0 ? msgDate : now;
+        String ck = SpiderKeys.chatKey(ownerUid, dialogId);
+        Long prev = spiderTraffic.get(ck);
+        if (prev == null || ts > prev) {
+            spiderTraffic.put(ck, ts);
+        }
+        if (msgDate <= 0 || msgDate > now - SpiderKeys.KEEP_SECONDS) {
+            // Somebody here uses Spidergram recently: if an admin turned encryption on, this device joins when the chat opens.
+            SpiderAuto.noteSpiderSender(ownerUid, dialogId, from);
+        }
     }
 
     static void forgetAccount(long ownerUid) {
@@ -121,7 +167,7 @@ public final class Spidergram {
             return;
         }
         String prefix = ownerUid + ":";
-        for (String k : spiderTraffic) {
+        for (String k : spiderTraffic.keySet()) {
             if (k.startsWith(prefix)) {
                 spiderTraffic.remove(k);
             }
@@ -253,7 +299,7 @@ public final class Spidergram {
                 long dialogId = dialogOf(ownerUid, message);
                 if (dialogId != 0) {
                     // An attachment decrypted earlier and read back from the database: keep it editable.
-                    SpiderMedia.onMessageRead(dialogId, message);
+                    SpiderMedia.onMessageRead(ownerUid, dialogId, message);
                 }
             }
             return;
@@ -274,13 +320,7 @@ public final class Spidergram {
         // The Telegram copy is here: a copy shown from the backup channel can go.
         SpiderRelay.onTelegramCopy(ownerUid, message.message, dialogId, message.id);
         int kind = SpiderCodec.kind(message.message);
-        if (ownerUid != 0 && (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION)) {
-            spiderTraffic.add(SpiderKeys.chatKey(ownerUid, dialogId));
-        }
-        if (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION) {
-            // Somebody here uses Spidergram: if an admin turned encryption on, this device joins when the chat opens.
-            SpiderAuto.noteSpiderSender(ownerUid, dialogId, from);
-        }
+        noteChatTraffic(ownerUid, dialogId, from, kind, message.message, message.fwd_from, message.date);
         if (ownerUid == 0 || !SpiderKeys.hasAny(ownerUid) && !SpiderAuto.hasAny()) {
             return;
         }
@@ -432,10 +472,7 @@ public final class Spidergram {
      */
     private static boolean onShortControl(long ownerUid, TLRPC.Updates update, long dialogId, long sender) {
         int kind = SpiderCodec.kind(update.message);
-        if (ownerUid != 0 && (kind == SpiderCodec.CONTROL || kind == SpiderCodec.VERSION)) {
-            spiderTraffic.add(SpiderKeys.chatKey(ownerUid, dialogId));
-            SpiderAuto.noteSpiderSender(ownerUid, dialogId, sender);
-        }
+        noteChatTraffic(ownerUid, dialogId, sender, kind, update.message, update.fwd_from, update.date);
         SpiderPush.noteEncrypted(ownerUid, dialogId, update.id);
         SpiderRelay.onTelegramCopy(ownerUid, update.message, dialogId, update.id);
         if (kind != SpiderCodec.CONTROL) {
@@ -488,17 +525,16 @@ public final class Spidergram {
         }
         long ownerUid = SpiderKeys.uidOf(deserializingAccount());
         Body body = null;
-        SpiderKeys.Key key = ownerUid == 0 ? null : SpiderKeys.byId(ownerUid, envelope.keyId);
-        if (key != null) {
-            body = open(envelope, key, SpiderCodec.CONTEXT_DRAFT, 0);
-        }
-        if (body == null) {
+        if (ownerUid != 0) {
+            SpiderKeys.Key key = SpiderKeys.byId(ownerUid, envelope.keyId);
+            if (key != null) {
+                body = open(envelope, key, SpiderCodec.CONTEXT_DRAFT, 0);
+            }
+        } else {
             for (SpiderKeys.Key k : SpiderKeys.allById(envelope.keyId)) {
-                if (k != key) {
-                    body = open(envelope, k, SpiderCodec.CONTEXT_DRAFT, 0);
-                    if (body != null) {
-                        break;
-                    }
+                body = open(envelope, k, SpiderCodec.CONTEXT_DRAFT, 0);
+                if (body != null) {
+                    break;
                 }
             }
         }
@@ -1163,7 +1199,7 @@ public final class Spidergram {
                 a.descriptor.caption = r.message == null ? "" : r.message;
                 a.descriptor.entities = r.entities == null ? new ArrayList<>() : r.entities;
             } else {
-                SpiderMedia.Descriptor previous = SpiderMedia.forEdit(dialogId, r.id);
+                SpiderMedia.Descriptor previous = SpiderMedia.forEdit(uid, dialogId, r.id);
                 if (previous != null) {
                     a.descriptor.caption = previous.caption;
                     a.descriptor.entities = previous.entities;
@@ -1191,7 +1227,7 @@ public final class Spidergram {
         if ((r.flags & 2048) == 0) {
             return null;
         }
-        SpiderMedia.Descriptor attachment = SpiderMedia.forEdit(dialogId, r.id);
+        SpiderMedia.Descriptor attachment = SpiderMedia.forEdit(uid, dialogId, r.id);
         if (attachment != null) {
             // New caption of an encrypted attachment: the caption carries the file key, so re-seal it all.
             attachment.caption = r.message == null ? "" : r.message;
@@ -1959,15 +1995,23 @@ public final class Spidergram {
         return message.from_id == null || message.out ? message.peer_id.user_id : DialogIdOf.peer(message.from_id);
     }
 
-    /** Who wrote a message: in a private chat always a person; in a group as before (0 = the group itself). */
+    /** Who wrote a message: in a private chat always determined by out/dialogId; in a group by from_id. */
     private static long senderOf(long ownerUid, TLRPC.Message message, long dialogId) {
         if (dialogId < 0) {
             return DialogIdOf.peer(message.from_id);
         }
+        // In private chats Telegram often omits from_id and TLRPC.Message.TLdeserialize fills it with peer_id;
+        // always trust message.out over message.from_id so outgoing DM messages use ownerUid, not dialogId.
+        if (message.out && ownerUid != 0) {
+            return ownerUid;
+        }
+        if (!message.out) {
+            return dialogId;
+        }
         if (message.from_id != null && message.from_id.user_id != 0) {
             return message.from_id.user_id;
         }
-        return message.out ? ownerUid : dialogId;
+        return ownerUid;
     }
 
     private static long chatDialogId(TLRPC.Peer peer) {

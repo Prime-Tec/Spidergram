@@ -142,7 +142,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             subtitle = String.format(SpiderStrings.SCREEN_ON_SUB, left, status.devices, plural(status.devices, "устройство", "устройства", "устройств"));
             lock = SpiderLockDrawable.CLOSED;
         } else if (status.auto) {
-            title = SpiderStrings.SCREEN_WAIT;
+            title = dm ? SpiderStrings.SCREEN_WAIT_DM : SpiderStrings.SCREEN_WAIT;
             subtitle = dm ? SpiderStrings.SCREEN_WAIT_SUB_DM : SpiderStrings.SCREEN_WAIT_SUB;
             lock = SpiderLockDrawable.WAITING;
         } else if (!keys.isEmpty()) {
@@ -186,10 +186,12 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         TLRPC.User self = MessagesController.getInstance(account).getUser(UserConfig.getInstance(account).getClientUserId());
         items.add(UItem.asCustom(deviceRow(context, self, SpiderStrings.SCREEN_THIS_PHONE,
                 String.format(SpiderStrings.SCREEN_MY_CODE, status.myCode == null ? "—" : status.myCode), false, null), 64));
+        int shownDevices = 0;
         for (SpiderAuto.Device d : devices) {
             if (pendingKeys.contains(d.key)) {
                 continue; // listed above, with buttons
             }
+            shownDevices++;
             TLRPC.User user = MessagesController.getInstance(account).getUser(d.userId);
             String name = d.myAccount ? (d.historical ? SpiderStrings.DEVICE_MY_OLD_ACCOUNT : SpiderStrings.DEVICE_MY_ACCOUNT) : SpiderAuto.name(account, d.userId);
             String sub;
@@ -215,11 +217,11 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             items.add(UItem.asCustom(deviceRow(context, user, name, sub, showCheck,
                     v -> SpidergramUi.showDevice(this, account, dialogId, d)), 64));
         }
-        items.add(UItem.asShadow(devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : SpiderStrings.SCREEN_DEVICES_INFO));
+        items.add(UItem.asShadow(shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null)));
 
         items.add(UItem.asHeader(SpiderStrings.SCREEN_MORE));
         if (keys.isEmpty()) {
-            items.add(UItem.asButton(ID_CREATE_KEY, SpiderStrings.CREATE_GROUP_KEY));
+            items.add(UItem.asButton(ID_CREATE_KEY, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY));
         } else {
             items.add(UItem.asButton(ID_ROTATE, SpiderStrings.ROTATE_NOW));
         }
@@ -242,10 +244,16 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 SpidergramUi.refresh(this);
                 SpidergramUi.bulletin(this, SpiderStrings.ENABLED);
                 break;
-            case ID_CREATE_KEY:
-                SpiderAuto.rotate(account, dialogId);
-                SpidergramUi.refresh(this);
+            case ID_CREATE_KEY: {
+                boolean dm = SpiderAuto.isPrivateChat(dialogId);
+                SpidergramUi.confirm(this, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY,
+                        dm ? SpiderStrings.CREATE_KEY_DM_CONFIRM : SpiderStrings.CREATE_GROUP_KEY_CONFIRM, () -> {
+                    SpiderAuto.rotate(account, dialogId);
+                    SpidergramUi.refresh(this);
+                    SpidergramUi.bulletin(this, SpiderStrings.ROTATED);
+                });
                 break;
+            }
             case ID_ROTATE:
                 SpidergramUi.confirm(this, SpiderStrings.ROTATE_NOW, SpiderStrings.ROTATE_NOW_CONFIRM, () -> {
                     SpiderAuto.rotate(account, dialogId);
@@ -260,7 +268,8 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 });
                 break;
             case ID_DELETE:
-                SpidergramUi.confirm(this, SpiderStrings.DELETE, SpiderStrings.DELETE_CONFIRM, () -> {
+                SpidergramUi.confirm(this, SpiderStrings.DELETE,
+                        SpiderAuto.isPrivateChat(dialogId) ? SpiderStrings.DELETE_CONFIRM_DM : SpiderStrings.DELETE_CONFIRM, () -> {
                     long uid = SpiderKeys.uidOf(account);
                     SpiderAuto.disable(uid, dialogId);
                     SpiderKeys.removeAll(uid, dialogId);
@@ -348,6 +357,10 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         row.addView(text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, true), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 12, 16, 0));
         row.addView(text(context, String.format(SpiderStrings.SCREEN_CODE, d.code), 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 36, 16, 0));
 
+        LinearLayout buttons = new LinearLayout(context);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
+
         TextView approve = new TextView(context);
         approve.setText(SpiderStrings.APPROVE);
         approve.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
@@ -357,7 +370,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         approve.setPadding(AndroidUtilities.dp(18), 0, AndroidUtilities.dp(18), 0);
         approve.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), getThemedColor(Theme.key_featuredStickers_addButton), getThemedColor(Theme.key_featuredStickers_addButtonPressed)));
         approve.setOnClickListener(v -> SpidergramUi.askApprove(this, account, dialogId, d));
-        row.addView(approve, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 72, 66, 0, 0));
+        buttons.addView(approve, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36));
 
         TextView reject = new TextView(context);
         reject.setText(SpiderStrings.REJECT);
@@ -368,7 +381,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         reject.setPadding(AndroidUtilities.dp(14), 0, AndroidUtilities.dp(14), 0);
         reject.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8), 0, Theme.multAlpha(getThemedColor(Theme.key_text_RedRegular), 0.12f)));
         reject.setOnClickListener(v -> SpidergramUi.askReject(this, account, dialogId, d));
-        row.addView(reject, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 72 + 150, 66, 0, 0));
+        buttons.addView(reject, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 8, 0, 0, 0));
+
+        row.addView(buttons, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 72, 66, 16, 0));
         return row;
     }
 
