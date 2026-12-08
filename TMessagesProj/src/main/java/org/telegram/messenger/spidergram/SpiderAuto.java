@@ -182,10 +182,10 @@ public final class SpiderAuto {
                 me = SpiderControl.Identity.generate(uid);
                 identities.put(uid, me);
             }
-            ChatState st = new ChatState(dialogId);
-            st.uid = uid;
+            ChatState st = new ChatState(uid, dialogId);
             st.announcedAt = SpiderKeys.now();
-            chats.put(dialogId, st);
+            st.joinedAt = st.announcedAt;
+            chats.put(SpiderKeys.chatKey(uid, dialogId), st);
             devices.put(me.bundle.key(), me.bundle);
             st.members.add(me.bundle.key());
             for (SpiderControl.Bundle b : others) {
@@ -194,23 +194,23 @@ public final class SpiderAuto {
             }
             any = true;
             for (SpiderControl.Bundle b : others) {
-                SpiderControl.Vouch v = SpiderControl.parseVouch(SpiderControl.vouchBytes(me, Spidergram.wireChatId(dialogId), b, SpiderControl.VERDICT_APPROVE, SpiderKeys.now()));
+                SpiderControl.Vouch v = SpiderControl.parseVouch(SpiderControl.vouchBytes(me, Spidergram.wireChatId(uid, dialogId), b, SpiderControl.VERDICT_APPROVE, SpiderKeys.now()));
                 st.vouches.put(v.id(), v);
             }
             st.trustDirty = true;
             save();
         }
-        if (!SpiderKeys.hasKeys(dialogId)) {
-            SpiderKeys.generate(dialogId);
+        if (!SpiderKeys.hasKeysForUid(uid, dialogId)) {
+            SpiderKeys.generate(uid, dialogId);
         }
-        SpiderKeys.setSendEnabled(dialogId, true);
+        SpiderKeys.setSendEnabled(uid, dialogId, true);
     }
 
     /** Test branch only: simulates a pre-v29 DM member (in members without firstSeen or vouches), then reloads through ensureLoaded(). */
-    static void e2eAddLegacyMember(long dialogId, SpiderControl.Bundle legacy) {
+    static void e2eAddLegacyMember(long ownerUid, long dialogId, SpiderControl.Bundle legacy) {
         ensureLoaded();
         synchronized (lock) {
-            ChatState st = chats.get(dialogId);
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
             if (st == null) {
                 return;
             }

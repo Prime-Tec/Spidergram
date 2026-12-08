@@ -85,12 +85,18 @@ public final class SpiderE2E {
 
     private static final String TAG = "E2E";
     static final long ME = 777001L;
+    static final long ME2 = 777099L;
+    static final long ME3 = 777098L;
     static final long PEER = 777002L;
     static final long PLAIN = 777003L;
     static final long GROUP_ID = 1234567890L;
     static final long GROUP = -GROUP_ID;
     static final long FORUM_ID = 2234567890L;
     static final long FORUM = -FORUM_ID;
+    static final long GROUP_REKEY_ID = 1999000001L;
+    static final long GROUP_REKEY = -GROUP_REKEY_ID;
+    static final long GROUP_JOIN_ID = 1999000002L;
+    static final long GROUP_JOIN = -GROUP_JOIN_ID;
 
     static volatile boolean on;
 
@@ -398,13 +404,13 @@ public final class SpiderE2E {
         }
 
         private static SpiderKeys.Key key(long dialogId) {
-            return SpiderKeys.keys(dialogId).get(0);
+            return SpiderKeys.keys(ME, dialogId).get(0);
         }
 
         String seal(long dialogId, String text, Spidergram.Ref ref, SpiderExtras extras) {
             SpiderKeys.Key k = key(dialogId);
             ArrayList<TLRPC.MessageEntity> none = new ArrayList<>();
-            return SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(dialogId), uid, Spidergram.Body.pack(text, none, ref, extras), false, true);
+            return SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, dialogId), uid, Spidergram.Body.pack(text, none, ref, extras), false, true);
         }
 
         void post(long dialogId, byte type, int flags, String target, byte[] envelope) throws Exception {
@@ -497,7 +503,7 @@ public final class SpiderE2E {
                 if (item == null || item.userId != ME) {
                     continue;
                 }
-                if (!SpiderRelayCodec.verify(raw, relayKey, SpiderAuto.self(dialogId).identity.bundle.ed25519)) {
+                if (!SpiderRelayCodec.verify(raw, relayKey, SpiderAuto.self(ME, dialogId).identity.bundle.ed25519)) {
                     check("signature of item " + item.type, false, "bad");
                 }
                 inbox.add(item);
@@ -519,7 +525,7 @@ public final class SpiderE2E {
         Spidergram.Body open(long dialogId, SpiderRelayCodec.Item item) throws Exception {
             SpiderKeys.Key k = key(dialogId);
             SpiderCodec.Envelope e = SpiderCodec.parse(SpiderCodec.wrapBytes(item.envelope));
-            return Spidergram.Body.unpack(SpiderCodec.open(e, k.aeadKey, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(dialogId), item.userId));
+            return Spidergram.Body.unpack(SpiderCodec.open(e, k.aeadKey, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, dialogId), item.userId));
         }
     }
 
@@ -616,7 +622,7 @@ public final class SpiderE2E {
         StringBuilder sb = new StringBuilder("counts " + when + ": badge " + MessagesStorage.getInstance(0).getMainUnreadCount() + ", in memory");
         for (long d : new long[]{PEER, GROUP, PLAIN, FORUM}) {
             TLRPC.Dialog x = MessagesController.getInstance(0).dialogs_dict.get(d);
-            sb.append(" ").append(d).append("=").append(x == null ? "none" : x.unread_count + "/" + x.unread_mentions_count + "+" + SpiderRelay.unreadCount(d, 0) + " top " + x.top_message);
+            sb.append(" ").append(d).append("=").append(x == null ? "none" : x.unread_count + "/" + x.unread_mentions_count + "+" + SpiderRelay.unreadCount(0, d, 0) + " top " + x.top_message);
         }
         log(sb.toString());
         log("  dialogs did unread mentions flags last inbox:" + rows("SELECT did, unread_count, unread_count_i, flags, last_mid, inbox_max FROM dialogs", 6));
@@ -879,11 +885,23 @@ public final class SpiderE2E {
 
     /** A message as it comes from Telegram's servers. */
     private static TLRPC.Message fromTelegram(long dialogId, long from, int id, String text, int date) {
+        return fromTelegram(0, dialogId, from, id, text, date);
+    }
+
+    private static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date) {
+        TLRPC.TL_message raw = message(dialogId, from, id, text, date);
+        raw.out = from == SpiderKeys.uidOf(account);
         SerializedData out = new SerializedData();
-        message(dialogId, from, id, text, date).serializeToStream(out);
+        raw.serializeToStream(out);
         SerializedData in = new SerializedData(out.toByteArray());
-        TLRPC.Message m = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
-        m.unread = from != ME;
+        int prev = Spidergram.pushAccount(account);
+        TLRPC.Message m;
+        try {
+            m = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(prev);
+        }
+        m.unread = from != SpiderKeys.uidOf(account);
         return m;
     }
 
@@ -926,7 +944,7 @@ public final class SpiderE2E {
         await("the other phone can read the new formats", 40000, () -> {
             SpiderRelay.wake();
             sleep(2000);
-            return SpiderCaps.ready(PEER) && SpiderCaps.ready(GROUP) && SpiderCaps.ready(FORUM);
+            return SpiderCaps.ready(ME, PEER) && SpiderCaps.ready(ME, GROUP) && SpiderCaps.ready(ME, FORUM);
         }, null);
         sleep(8000); // Telegram counts as gone only after a while
 
@@ -949,6 +967,7 @@ public final class SpiderE2E {
         music(peer);
         pins();
         securityAndTrust();
+        multiAccountAndTrust();
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -959,8 +978,8 @@ public final class SpiderE2E {
         peer.say(PEER, "Ссылка https://example.com/паук и тег #паук");
         peer.say(GROUP, "@dima_test глянь сюда, это секрет");
         SpiderRelay.wake();
-        await("two unread in the private chat", 60000, () -> SpiderRelay.unreadCount(PEER, 0) == 2, () -> SpiderRelay.unreadCount(PEER, 0));
-        await("one unread in the group", 60000, () -> SpiderRelay.unreadCount(GROUP, 0) == 1, () -> SpiderRelay.unreadCount(GROUP, 0));
+        await("two unread in the private chat", 60000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 2, () -> SpiderRelay.unreadCount(0, PEER, 0));
+        await("one unread in the group", 60000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 1, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         await("links and hashtags are marked", 10000, () -> {
             TLRPC.Message link = find(PEER, "Ссылка https://example.com/паук и тег #паук");
             return link != null && link.entities.size() == 2;
@@ -985,7 +1004,7 @@ public final class SpiderE2E {
         open(PEER);
         await("the header is as usual", 20000, () -> !header().contains("onnect") && !header().contains("etwork") && !header().equals("null"), SpiderE2E::header);
         log("header: " + header());
-        await("seen, so nothing is unread", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, () -> SpiderRelay.unreadCount(PEER, 0));
+        await("seen, so nothing is unread", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, () -> SpiderRelay.unreadCount(0, PEER, 0));
         await("and the badge says one", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         SpiderRelayCodec.Item readItem = peer.await(PEER, SpiderRelayCodec.TYPE_READ, "the sender is told that it was read");
         check("both messages are named in it", readItem != null && readItem.envelope.length == 2 * SpiderRelayCodec.WIRE_ID_BYTES, readItem == null ? null : readItem.envelope.length);
@@ -1021,7 +1040,7 @@ public final class SpiderE2E {
             MessageObject o = shown("Ответ из приложения без VPN");
             return m != null && !m.unread && o != null && !o.isUnread();
         }, () -> dump(PEER));
-        check("who has read it is known", SpiderRelay.readersOf(PEER, shown.getId()).containsKey(PEER), SpiderRelay.readersOf(PEER, shown.getId()));
+        check("who has read it is known", SpiderRelay.readersOf(ME, PEER, shown.getId()).containsKey(PEER), SpiderRelay.readersOf(ME, PEER, shown.getId()));
 
         // an answer with a quote
         SpiderExtras quoted = new SpiderExtras();
@@ -1113,7 +1132,7 @@ public final class SpiderE2E {
 
     private static void forwards(Peer peer) throws Exception {
         open(GROUP);
-        await("the tagged message is read", 20000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, null);
+        await("the tagged message is read", 20000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, null);
         await("and the mark of the tag is gone", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count == 0, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_mentions_count);
         await("the badge is gone", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 0, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         await("its notification is gone", 20000, () -> !notifications().contains("Отметил"), SpiderE2E::notifications);
@@ -1135,8 +1154,8 @@ public final class SpiderE2E {
         String wire = wires.isEmpty() ? null : wires.get(0);
         check("and nothing readable", wire != null && SpiderCodec.looksEncrypted(wire) && !wire.contains("секрет"), wire);
         if (wire != null) {
-            SpiderKeys.Key k = SpiderKeys.keys(GROUP).get(0);
-            Spidergram.Body f = Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(wire), k.aeadKey, SpiderCodec.CONTEXT_FORWARD, Spidergram.wireChatId(GROUP), ME));
+            SpiderKeys.Key k = SpiderKeys.keys(ME, GROUP).get(0);
+            Spidergram.Body f = Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(wire), k.aeadKey, SpiderCodec.CONTEXT_FORWARD, Spidergram.wireChatId(ME, GROUP), ME));
             check("a member of the group reads it there", f != null && f.text.contains("секрет") && f.extras.forward.fromId == PEER, f);
             TLRPC.Message got = fromTelegram(PLAIN, PLAIN, 600, wire, now());
             check("the copy of somebody else is not accepted", SpiderCodec.looksEncrypted(got.message), got.message);
@@ -1189,15 +1208,15 @@ public final class SpiderE2E {
             }
             return n == 1 && last == 500;
         }, () -> dump(PEER));
-        await("it is not unread again", 15000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(PEER, 0) == 0,
-                () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count + " on Telegram, " + SpiderRelay.unreadCount(PEER, 0) + " in the mailbox, read up to "
+        await("it is not unread again", 15000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(0, PEER, 0) == 0,
+                () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count + " on Telegram, " + SpiderRelay.unreadCount(0, PEER, 0) + " in the mailbox, read up to "
                         + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER) + ", badge " + MessagesStorage.getInstance(0).getMainUnreadCount());
-        check("its id is known both ways", id.equals(SpiderRelay.wireOf(PEER, 500)) && SpiderRelay.localIdForWire(PEER, id) == 500, SpiderRelay.wireOf(PEER, 500));
+        check("its id is known both ways", id.equals(SpiderRelay.wireOf(ME, PEER, 500)) && SpiderRelay.localIdForWire(ME, PEER, id) == 500, SpiderRelay.wireOf(ME, PEER, 500));
         // reactions from Telegram keep the one it does not know
         TLRPC.TL_messageReactions fresh = new TLRPC.TL_messageReactions();
-        SpiderChanges.mergeReactions(PEER, 500, fresh);
+        SpiderChanges.mergeReactions(0, PEER, 500, fresh);
         check("reactions from Telegram get the missing one", fresh.results.size() == 1 && fresh.results.get(0).count == 1, fresh.results.size());
-        SpiderChanges.mergeReactions(PEER, 500, fresh);
+        SpiderChanges.mergeReactions(0, PEER, 500, fresh);
         check("only once", fresh.results.size() == 1 && fresh.results.get(0).count == 1, fresh.results.get(0).count);
     }
 
@@ -1210,7 +1229,7 @@ public final class SpiderE2E {
             sb.append(words[(x >>> 16 & 0x7fff) % words.length]);
         }
         String text = sb.substring(0, 3990).trim();
-        check("a text of full length is one message", Spidergram.limitText(PEER, 4096, text) == 4096, Spidergram.limitText(PEER, 4096, text));
+        check("a text of full length is one message", Spidergram.limitText(0, PEER, 4096, text) == 4096, Spidergram.limitText(0, PEER, 4096, text));
         send(PEER, text, null, null);
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the long text is in the mailbox");
         check("whole", item != null && text.equals(peer.open(PEER, item).text), null);
@@ -1232,16 +1251,16 @@ public final class SpiderE2E {
         await("thirty unread", 90000, () -> {
             SpiderRelay.wake();
             sleep(1500);
-            return SpiderRelay.unreadCount(GROUP, 0) == 30;
-        }, () -> SpiderRelay.unreadCount(GROUP, 0));
+            return SpiderRelay.unreadCount(0, GROUP, 0) == 30;
+        }, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         shot("08-list-30");
         open(GROUP);
         sleep(1500);
-        int left = SpiderRelay.unreadCount(GROUP, 0);
+        int left = SpiderRelay.unreadCount(0, GROUP, 0);
         check("the chat opens at the first unread message", left > 5 && left < 30, left);
         shot("09-divider");
         ui(() -> chat().scrollToLastMessage(false, false));
-        await("at the end everything is read", 30000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
+        await("at the end everything is read", 30000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         back();
     }
 
@@ -1348,7 +1367,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingDocument(AccountInstance.getInstance(0), file.getAbsolutePath(), file.getAbsolutePath(), null, "Таблица из приложения", "text/csv", PEER, null, null, null, null, null, true, 0, null, null, false));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a file sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
         check("with its caption and its size", d != null && "Таблица из приложения".equals(d.caption) && d.realSize == table.length, d == null ? null : d.caption + " " + d.realSize);
         if (d != null) {
             check("compressed before it was encrypted", d.plainSize < table.length / 3 && item.objectSize == d.cipherSize, table.length + " -> " + d.plainSize + " -> " + item.objectSize);
@@ -1386,8 +1405,8 @@ public final class SpiderE2E {
         try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(packed, fileKey)) {
             object = SpiderRelay.uploadObject(enc, null);
         }
-        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
-        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
         peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
         await("a file comes", 30000, () -> shownFile("Таблица от второго") != null, () -> dump(PEER));
         MessageObject got = shownFile("Таблица от второго");
@@ -1457,7 +1476,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingPhoto(AccountInstance.getInstance(0), jpg.getAbsolutePath(), null, PEER, null, null, null, "Фото из приложения", null, null, null, 0, null, true, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a photo sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
         check("as a photo", d != null && d.kind == SpiderMedia.KIND_PHOTO && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
         if (d != null) {
             File cipher = new File(dir, "cipher");
@@ -1500,7 +1519,7 @@ public final class SpiderE2E {
     private static SpiderMedia.Descriptor forwarded(Peer peer, MessageObject what, String name, java.util.function.Predicate<byte[]> right) throws Exception {
         ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(what)), GROUP, false, false, true, 0, 0));
         SpiderRelayCodec.Item item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, name + " is in the group's mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
         check(name + " can be read there", d != null && d.hasFile(), item == null ? "no item" : "not a file");
         if (d != null) {
             File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
@@ -1554,8 +1573,8 @@ public final class SpiderE2E {
         await("one unread in each topic", 60000, () -> {
             SpiderRelay.wake();
             sleep(1000);
-            return SpiderRelay.unreadCount(FORUM, 5) == 1 && SpiderRelay.unreadCount(FORUM, 7) == 1 && SpiderRelay.unreadCount(FORUM, 1) == 0 && SpiderRelay.unreadCount(FORUM, 0) == 2;
-        }, () -> SpiderRelay.unreadCount(FORUM, 5) + " " + SpiderRelay.unreadCount(FORUM, 7) + " " + SpiderRelay.unreadCount(FORUM, 0));
+            return SpiderRelay.unreadCount(0, FORUM, 5) == 1 && SpiderRelay.unreadCount(0, FORUM, 7) == 1 && SpiderRelay.unreadCount(0, FORUM, 1) == 0 && SpiderRelay.unreadCount(0, FORUM, 0) == 2;
+        }, () -> SpiderRelay.unreadCount(0, FORUM, 5) + " " + SpiderRelay.unreadCount(0, FORUM, 7) + " " + SpiderRelay.unreadCount(0, FORUM, 0));
         int[] n = topics.getForumUnreadCount(FORUM_ID);
         check("the chat with topics shows two unread topics", n[0] == 2, java.util.Arrays.toString(n));
         await("it is in the badge", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == badge + 1, () -> badge + " -> " + MessagesStorage.getInstance(0).getMainUnreadCount());
@@ -1569,7 +1588,7 @@ public final class SpiderE2E {
         shot("18-topics");
         ui(() -> org.telegram.ui.Components.Forum.ForumUtilities.openTopic(LaunchActivity.getLastFragment(), FORUM_ID, topics.findTopic(FORUM_ID, 5), 0));
         await("the topic is open", 30000, () -> chat() != null && chat().getTopicId() == 5 && shown("@dima_test отчёт по лабе готов?") != null, () -> LaunchActivity.getLastFragment() + dump(FORUM));
-        await("its message is read, the other topic is not", 20000, () -> SpiderRelay.unreadCount(FORUM, 5) == 0 && SpiderRelay.unreadCount(FORUM, 7) == 1, () -> SpiderRelay.unreadCount(FORUM, 5) + " " + SpiderRelay.unreadCount(FORUM, 7));
+        await("its message is read, the other topic is not", 20000, () -> SpiderRelay.unreadCount(0, FORUM, 5) == 0 && SpiderRelay.unreadCount(0, FORUM, 7) == 1, () -> SpiderRelay.unreadCount(0, FORUM, 5) + " " + SpiderRelay.unreadCount(0, FORUM, 7));
         check("the message of the other topic is not here", shown("А тут просто болтаем") == null, null);
         check("the author is told", peer.await(FORUM, SpiderRelayCodec.TYPE_READ, "the read mark of the topic") != null, null);
         check("the header is as usual in a topic", !header().contains("onnect"), header());
@@ -1664,9 +1683,9 @@ public final class SpiderE2E {
         try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(sound, fileKey)) {
             object = SpiderRelay.uploadObject(enc, null);
         }
-        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
+        SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
         open(PEER);
-        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
         peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
         MessageObject[] got = new MessageObject[1];
         await("a voice message comes", 30000, () -> {
@@ -1840,7 +1859,7 @@ public final class SpiderE2E {
             back(); // the first «back» closes the search
         }
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(FORUM, 1330, 1330, now(), false, JUMPS, 0, true, 0));
-        await("the long topic is read", 10000, () -> SpiderRelay.unreadCount(FORUM, JUMPS) == 0, () -> SpiderRelay.unreadCount(FORUM, JUMPS));
+        await("the long topic is read", 10000, () -> SpiderRelay.unreadCount(0, FORUM, JUMPS) == 0, () -> SpiderRelay.unreadCount(0, FORUM, JUMPS));
     }
 
     // ---- music: personal playlists and the player -----------------------------------------------------------------------
@@ -2255,9 +2274,9 @@ public final class SpiderE2E {
         try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(sound, fileKey)) {
             object = SpiderRelay.uploadObject(enc, null);
         }
-        SpiderKeys.Key k = SpiderKeys.keys(PEER).get(0);
+        SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
         open(PEER);
-        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(PEER), PEER, x.pack(), true, true);
+        String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
         peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
         MessageObject[] got = new MessageObject[1];
         await("an encrypted song comes", 30000, () -> {
@@ -2289,7 +2308,7 @@ public final class SpiderE2E {
                 check("and is found again from there", r != null && r[0].state == SpiderPlaylistResolver.State.READY, states(r));
             }
         }
-        await("the chat is read", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, null);
+        await("the chat is read", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, null);
         back();
 
         // a protected channel that only the database knows, and an entry of the old format
@@ -2380,8 +2399,8 @@ public final class SpiderE2E {
         await("one more unread", 60000, () -> {
             SpiderRelay.wake();
             sleep(1500);
-            return SpiderRelay.unreadCount(GROUP, 0) == 1;
-        }, () -> SpiderRelay.unreadCount(GROUP, 0));
+            return SpiderRelay.unreadCount(0, GROUP, 0) == 1;
+        }, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         sleep(4000); // the state is written a little later
     }
 
@@ -2398,7 +2417,7 @@ public final class SpiderE2E {
         SpiderRelay.apply(0, list);
         java.util.concurrent.Callable<String> state = () -> {
             TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(PEER);
-            return d.unread_count + " on Telegram, " + SpiderRelay.unreadCount(PEER, 0) + " in the mailbox, last " + d.top_message + ", read up to " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
+            return d.unread_count + " on Telegram, " + SpiderRelay.unreadCount(0, PEER, 0) + " in the mailbox, last " + d.top_message + ", read up to " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         };
         await("five unread of Telegram", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 5, state::call);
         peer.say(PEER, "А последнее из ящика");
@@ -2406,7 +2425,7 @@ public final class SpiderE2E {
         await("and one of the mailbox, the last", 60000, () -> {
             SpiderRelay.wake();
             sleep(1000);
-            return SpiderRelay.unreadCount(PEER, 0) == 1 && MessagesController.getInstance(0).dialogs_dict.get(PEER).top_message < 0;
+            return SpiderRelay.unreadCount(0, PEER, 0) == 1 && MessagesController.getInstance(0).dialogs_dict.get(PEER).top_message < 0;
         }, state::call);
         counts("before reading three");
         log("  rows" + rows("SELECT mid, read_state, out FROM messages_v2 WHERE uid = " + PEER + " AND mid > 0 ORDER BY mid", 3));
@@ -2414,13 +2433,13 @@ public final class SpiderE2E {
         counts("right after it");
         sleep(1500);
         counts("a little later");
-        await("three of them are read", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 2 && SpiderRelay.unreadCount(PEER, 0) == 1, state::call);
+        await("three of them are read", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 2 && SpiderRelay.unreadCount(0, PEER, 0) == 1, state::call);
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(PEER, 704, 704, now(), false, 0, 2, true, 0));
         sleep(1500);
-        await("and the rest", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(PEER, 0) == 1, state::call);
+        await("and the rest", 10000, () -> MessagesController.getInstance(0).dialogs_dict.get(PEER).unread_count == 0 && SpiderRelay.unreadCount(0, PEER, 0) == 1, state::call);
         check("the read position is Telegram's", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), state.call());
         open(PEER);
-        await("opening the chat reads the last one", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, state::call);
+        await("opening the chat reads the last one", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, state::call);
         back();
     }
 
@@ -2482,7 +2501,7 @@ public final class SpiderE2E {
         sleep(1500);
 
         // 1. Forum (locked topic 5 «Лабы»): two consecutive Telegram messages; the 2nd must update the notification even though unread_count is already > 0.
-        SpiderKeys.setTopicPlain(FORUM, 5, false);
+        SpiderKeys.setTopicPlain(0, FORUM, 5, false);
         String wire1 = peer.seal(FORUM, "Первое тайное в лабах", null, null);
         TLRPC.Message tg1 = fromTelegramInTopic(FORUM, PEER, 810, 5, wire1, now() + 1);
         deliverChannelMessage(FORUM, tg1);
@@ -2522,24 +2541,24 @@ public final class SpiderE2E {
             check("reply to negative-id message stays in topic 5", shadeRelayReply != null && shadeRelayReply.topicId == 5 && rb != null && "Ответ на ящик из шторки".equals(rb.text),
                     shadeRelayReply == null ? "null" : "topic " + shadeRelayReply.topicId);
             await("reply from shade marks backup message in topic 5 as read", 10000,
-                    () -> SpiderRelay.unreadCount(FORUM, 5) == 0, () -> SpiderRelay.unreadCount(FORUM, 5));
+                    () -> SpiderRelay.unreadCount(0, FORUM, 5) == 0, () -> SpiderRelay.unreadCount(0, FORUM, 5));
         }
 
         // 4. Open lock in topic 7 («Болталка»): incoming encrypted message shows plaintext in notification.
         ui(() -> NotificationsController.getInstance(0).removeNotificationsForDialog(FORUM));
         sleep(1000);
-        SpiderKeys.setTopicPlain(FORUM, 7, true);
+        SpiderKeys.setTopicPlain(0, FORUM, 7, true);
         peer.topic = 7;
         peer.say(FORUM, "Открытый замок покажет этот текст");
         SpiderRelay.wake();
         await("open lock shows plaintext in notification", 40000,
                 () -> notifications().contains("Болталка") && notifications().contains("Открытый замок покажет этот текст"), SpiderE2E::notifications);
-        SpiderKeys.setTopicPlain(FORUM, 7, false);
+        SpiderKeys.setTopicPlain(0, FORUM, 7, false);
 
         // 5. Key-exchange control message (ANNOUNCE) must stay completely silent.
         ui(() -> NotificationsController.getInstance(0).removeNotificationsForDialog(GROUP));
         sleep(1000);
-        String announce = SpiderControl.announce(peer.id, Spidergram.wireChatId(GROUP), now());
+        String announce = SpiderControl.announce(peer.id, Spidergram.wireChatId(ME, GROUP), now());
         TLRPC.Message ctrl = fromTelegram(GROUP, PEER, 820, announce, now() + 3);
         deliverChannelMessage(GROUP, ctrl);
         sleep(3000);
@@ -2555,12 +2574,12 @@ public final class SpiderE2E {
         peer.topic = 0;
         peer.say(PEER, "Тихо в заглушённом чате");
         SpiderRelay.wake();
-        await("muted message arrived", 40000, () -> SpiderRelay.unreadCount(PEER, 0) == 1, () -> SpiderRelay.unreadCount(PEER, 0));
+        await("muted message arrived", 40000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 1, () -> SpiderRelay.unreadCount(0, PEER, 0));
         sleep(2500);
         check("muted encrypted chat does not ring", !notifications().contains("Тимофей"), notifications());
         ui(() -> NotificationsController.getInstance(0).setDialogNotificationsSettings(PEER, 0, NotificationsController.SETTING_MUTE_UNMUTE));
         open(PEER);
-        await("muted chat read", 20000, () -> SpiderRelay.unreadCount(PEER, 0) == 0, () -> SpiderRelay.unreadCount(PEER, 0));
+        await("muted chat read", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, () -> SpiderRelay.unreadCount(0, PEER, 0));
         back();
 
         // Restore clean unread state: GROUP=0, FORUM has 1 unread in topic 7 (matching what afterRestart expects).
@@ -2572,7 +2591,7 @@ public final class SpiderE2E {
         peer.topic = 7;
         peer.say(FORUM, "Оставим непрочитанным в теме 7");
         SpiderRelay.wake();
-        await("one unread left in topic 7", 40000, () -> SpiderRelay.unreadCount(FORUM, 7) >= 1, () -> SpiderRelay.unreadCount(FORUM, 7));
+        await("one unread left in topic 7", 40000, () -> SpiderRelay.unreadCount(0, FORUM, 7) >= 1, () -> SpiderRelay.unreadCount(0, FORUM, 7));
         peer.topic = 0;
     }
 
@@ -2876,7 +2895,7 @@ public final class SpiderE2E {
     private static void securityAndTrust() throws Exception {
         log("== securityAndTrust");
         // 1. General topic reply when General lock is open must stay plaintext (no false encryption).
-        SpiderKeys.setTopicPlain(FORUM, 1, true);
+        SpiderKeys.setTopicPlain(0, FORUM, 1, true);
         try {
             TLRPC.TL_messages_sendMessage genReply = new TLRPC.TL_messages_sendMessage();
             genReply.peer = MessagesController.getInstance(0).getInputPeer(FORUM);
@@ -2906,7 +2925,7 @@ public final class SpiderE2E {
             if (restore5 != null) restore5.run();
             check("Closed topic reply still encrypts", encryptedTopic, topicReply.message);
         } finally {
-            SpiderKeys.setTopicPlain(FORUM, 1, false);
+            SpiderKeys.setTopicPlain(0, FORUM, 1, false);
         }
 
         // 2. DM auto-trust (TOFU), optional safety-code verification, new-device alert & reject.
@@ -2916,10 +2935,10 @@ public final class SpiderE2E {
             SpiderControl.Identity dmPeer1 = SpiderControl.Identity.generate(dmTest);
             TLRPC.TL_message ann1 = new TLRPC.TL_message();
             ann1.date = now();
-            ann1.message = SpiderControl.announce(dmPeer1, Spidergram.wireChatId(dmTest), now());
-            String shown1 = SpiderAuto.onControl(ann1, dmTest, dmTest);
+            ann1.message = SpiderControl.announce(dmPeer1, Spidergram.wireChatId(ME, dmTest), now());
+            String shown1 = SpiderAuto.onControl(ME, ann1, dmTest, dmTest);
             check("DM peer auto-trusted without prompts",
-                    SpiderAuto.isTrusted(dmTest, dmTest, dmPeer1.bundle.deviceId)
+                    SpiderAuto.isTrusted(ME, dmTest, dmTest, dmPeer1.bundle.deviceId)
                             && SpiderAuto.needsDecision(0, dmTest).isEmpty()
                             && shown1 != null && !shown1.contains("⚠️"),
                     "shown=" + shown1 + " needs=" + SpiderAuto.needsDecision(0, dmTest).size());
@@ -2936,20 +2955,20 @@ public final class SpiderE2E {
             SpiderControl.Identity dmPeer2 = SpiderControl.Identity.generate(dmTest);
             TLRPC.TL_message ann2 = new TLRPC.TL_message();
             ann2.date = now();
-            ann2.message = SpiderControl.announce(dmPeer2, Spidergram.wireChatId(dmTest), now());
-            String shown2 = SpiderAuto.onControl(ann2, dmTest, dmTest);
+            ann2.message = SpiderControl.announce(dmPeer2, Spidergram.wireChatId(ME, dmTest), now());
+            String shown2 = SpiderAuto.onControl(ME, ann2, dmTest, dmTest);
             check("DM second device triggers warning text",
                     shown2 != null && shown2.contains("⚠️"), shown2);
 
             ui(() -> SpiderAuto.reject(0, dmTest, dmPeer2.bundle.key()));
             check("DM reject blocks second device immediately",
-                    !SpiderAuto.isTrusted(dmTest, dmTest, dmPeer2.bundle.deviceId)
-                            && SpiderAuto.isRejectedOrRemoved(dmTest, dmTest, dmPeer2.bundle.deviceId)
-                            && SpiderAuto.isTrusted(dmTest, dmTest, dmPeer1.bundle.deviceId),
+                    !SpiderAuto.isTrusted(ME, dmTest, dmTest, dmPeer2.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(ME, dmTest, dmTest, dmPeer2.bundle.deviceId)
+                            && SpiderAuto.isTrusted(ME, dmTest, dmTest, dmPeer1.bundle.deviceId),
                     null);
         } finally {
-            SpiderAuto.disable(dmTest);
-            SpiderKeys.removeAll(dmTest);
+            SpiderAuto.disable(ME, dmTest);
+            SpiderKeys.removeAll(ME, dmTest);
         }
 
         // 3. Group admin approval without ownerHasOtherTrusted deadlock + relay removed-member defense.
@@ -2968,22 +2987,22 @@ public final class SpiderE2E {
             SpiderControl.Identity mem1 = SpiderControl.Identity.generate(memUid);
             TLRPC.TL_message mAnn1 = new TLRPC.TL_message();
             mAnn1.date = now();
-            mAnn1.message = SpiderControl.announce(mem1, Spidergram.wireChatId(grpTest), now());
-            SpiderAuto.onControl(mAnn1, grpTest, memUid);
+            mAnn1.message = SpiderControl.announce(mem1, Spidergram.wireChatId(ME, grpTest), now());
+            SpiderAuto.onControl(ME, mAnn1, grpTest, memUid);
             check("Group new member starts pending (not auto-trusted)",
-                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
+                    !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
                             && !SpiderAuto.needsDecision(0, grpTest).isEmpty(), null);
 
             String[] appRes = new String[1];
             ui(() -> appRes[0] = SpiderAuto.approve(0, grpTest, mem1.bundle.key()));
             check("Group admin approves member first device",
-                    appRes[0] == null && SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId), appRes[0]);
+                    appRes[0] == null && SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId), appRes[0]);
 
             SpiderControl.Identity mem2 = SpiderControl.Identity.generate(memUid);
             TLRPC.TL_message mAnn2 = new TLRPC.TL_message();
             mAnn2.date = now();
-            mAnn2.message = SpiderControl.announce(mem2, Spidergram.wireChatId(grpTest), now());
-            SpiderAuto.onControl(mAnn2, grpTest, memUid);
+            mAnn2.message = SpiderControl.announce(mem2, Spidergram.wireChatId(ME, grpTest), now());
+            SpiderAuto.onControl(ME, mAnn2, grpTest, memUid);
             boolean listedInNeeds = false;
             for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, grpTest)) {
                 if (mem2.bundle.key().equals(d.key)) listedInNeeds = true;
@@ -2991,7 +3010,7 @@ public final class SpiderE2E {
             check("Group second device appears in needsDecision (no ownerHasOther deadlock)", listedInNeeds, null);
             ui(() -> appRes[0] = SpiderAuto.approve(0, grpTest, mem2.bundle.key()));
             check("Group admin approves reinstalled/second device directly",
-                    appRes[0] == null && SpiderAuto.isTrusted(grpTest, memUid, mem2.bundle.deviceId), appRes[0]);
+                    appRes[0] == null && SpiderAuto.isTrusted(ME, grpTest, memUid, mem2.bundle.deviceId), appRes[0]);
 
             // Kick member via Telegram service message -> relay ANNOUNCE must NOT un-remove them.
             TLRPC.TL_messageService kick = new TLRPC.TL_messageService();
@@ -3001,36 +3020,37 @@ public final class SpiderE2E {
             TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
             del.user_id = memUid;
             kick.action = del;
-            SpiderAuto.onService(kick);
+            SpiderAuto.onService(ME, kick);
             check("Removed member loses trust immediately",
-                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
-                            && SpiderAuto.isRejectedOrRemoved(grpTest, memUid, mem1.bundle.deviceId), null);
+                    !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(ME, grpTest, memUid, mem1.bundle.deviceId), null);
 
-            SpiderAuto.onRelayControl(grpTest, memUid, SpiderControl.announce(mem1, Spidergram.wireChatId(grpTest), now() + 10), now() + 10);
+            SpiderAuto.onRelayControl(ME, grpTest, memUid, SpiderControl.announce(mem1, Spidergram.wireChatId(ME, grpTest), now() + 10), now() + 10);
             check("Relay ANNOUNCE cannot un-remove a kicked member",
-                    !SpiderAuto.isTrusted(grpTest, memUid, mem1.bundle.deviceId)
-                            && SpiderAuto.isRejectedOrRemoved(grpTest, memUid, mem1.bundle.deviceId), null);
+                    !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(ME, grpTest, memUid, mem1.bundle.deviceId), null);
 
             // 4. Unknown-key re-announce spam prevention: old messages must not trigger announce; same keyId asked at most once.
-            SpiderAuto.onUnknownKey(grpTest, 0x11223344, now() - 10L * 86400);
-            JSONObject autoOld = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            String grpKey = SpiderKeys.chatKey(ME, grpTest);
+            SpiderAuto.onUnknownKey(ME, grpTest, 0x11223344, now() - 10L * 86400);
+            JSONObject autoOld = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean oldIgnored = autoOld != null && !autoOld.optBoolean("needAnn", false);
-            SpiderAuto.onUnknownKey(grpTest, 0x55667788, now());
-            JSONObject autoFresh = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            SpiderAuto.onUnknownKey(ME, grpTest, 0x55667788, now());
+            JSONObject autoFresh = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean freshAsked = autoFresh != null && autoFresh.optBoolean("needAnn", false)
                     && autoFresh.optJSONArray("asked") != null && autoFresh.optJSONArray("asked").length() == 1;
-            SpiderAuto.onUnknownKey(grpTest, 0x55667788, now());
-            JSONObject autoDup = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(Long.toString(grpTest));
+            SpiderAuto.onUnknownKey(ME, grpTest, 0x55667788, now());
+            JSONObject autoDup = new JSONObject(SpiderKeys.prefs().getString("auto", "{}")).optJSONObject(grpKey);
             boolean dupIgnored = autoDup != null && autoDup.optJSONArray("asked") != null && autoDup.optJSONArray("asked").length() == 1;
             check("onUnknownKey ignores old messages and deduplicates repeated keyId",
                     oldIgnored && freshAsked && dupIgnored, oldIgnored + "/" + freshAsked + "/" + dupIgnored);
         } finally {
-            SpiderAuto.disable(grpTest);
-            SpiderKeys.removeAll(grpTest);
+            SpiderAuto.disable(ME, grpTest);
+            SpiderKeys.removeAll(ME, grpTest);
         }
 
         // 5. Saved Messages forwarded encrypted message keeps lock and blocks translate.
-        SpiderMarks.mark(ME, 99123);
+        SpiderMarks.mark(ME, ME, 99123);
         try {
             TLRPC.TL_message saved = new TLRPC.TL_message();
             saved.id = 99123;
@@ -3042,7 +3062,7 @@ public final class SpiderE2E {
             check("Saved Messages forwarded encrypted message reports sealed",
                     SpiderPremium.isSealed(savedObj), null);
         } finally {
-            SpiderMarks.forget(ME);
+            SpiderMarks.forget(ME, ME);
         }
 
         // 6. Wire guards: inline bot, ephemeral, quick reply blocked; forged CONTROL encrypted; draft FLAG_5 cleared.
@@ -3134,46 +3154,46 @@ public final class SpiderE2E {
             SpiderControl.Identity newer = SpiderControl.Identity.generate(dmRev);
             TLRPC.TL_message annNew = new TLRPC.TL_message();
             annNew.date = now();
-            annNew.message = SpiderControl.announce(newer, Spidergram.wireChatId(dmRev), 1L); // spoofed created=1!
-            SpiderAuto.onControl(annNew, dmRev, dmRev);
+            annNew.message = SpiderControl.announce(newer, Spidergram.wireChatId(ME, dmRev), 1L); // spoofed created=1!
+            SpiderAuto.onControl(ME, annNew, dmRev, dmRev);
 
             TLRPC.TL_message annOld = new TLRPC.TL_message();
             annOld.date = now() - 3600;
-            annOld.message = SpiderControl.announce(older, Spidergram.wireChatId(dmRev), now() - 3600);
-            SpiderAuto.onControl(annOld, dmRev, dmRev);
+            annOld.message = SpiderControl.announce(older, Spidergram.wireChatId(ME, dmRev), now() - 3600);
+            SpiderAuto.onControl(ME, annOld, dmRev, dmRev);
 
             // Newer device (even with spoofed created=1 and loaded first) tries to reject older device -> ignored.
             TLRPC.TL_message badVouch = new TLRPC.TL_message();
             badVouch.date = now() + 1;
-            badVouch.message = SpiderControl.vouch(newer, Spidergram.wireChatId(dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
-            SpiderAuto.onControl(badVouch, dmRev, dmRev);
+            badVouch.message = SpiderControl.vouch(newer, Spidergram.wireChatId(ME, dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
+            SpiderAuto.onControl(ME, badVouch, dmRev, dmRev);
             check("DM newer device cannot reject older device despite reverse load order and spoofed created",
-                    SpiderAuto.isTrusted(dmRev, dmRev, older.bundle.deviceId)
-                            && !SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, older.bundle.deviceId), null);
+                    SpiderAuto.isTrusted(ME, dmRev, dmRev, older.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(ME, dmRev, dmRev, older.bundle.deviceId), null);
 
             // Older device rejects newer device -> applied!
             TLRPC.TL_message goodVouch = new TLRPC.TL_message();
             goodVouch.date = now() + 2;
-            goodVouch.message = SpiderControl.vouch(older, Spidergram.wireChatId(dmRev), newer.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
-            SpiderAuto.onControl(goodVouch, dmRev, dmRev);
+            goodVouch.message = SpiderControl.vouch(older, Spidergram.wireChatId(ME, dmRev), newer.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
+            SpiderAuto.onControl(ME, goodVouch, dmRev, dmRev);
             check("DM older device rejects newer device even when loaded second",
-                    !SpiderAuto.isTrusted(dmRev, dmRev, newer.bundle.deviceId)
-                            && SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, newer.bundle.deviceId), null);
+                    !SpiderAuto.isTrusted(ME, dmRev, dmRev, newer.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(ME, dmRev, dmRev, newer.bundle.deviceId), null);
 
             // (a) Relay ANNOUNCE with backdated timestamp in the past must NOT make attacker senior.
             SpiderControl.Identity relayAttacker = SpiderControl.Identity.generate(dmRev);
-            SpiderAuto.onRelayControl(dmRev, dmRev,
-                    SpiderControl.announce(relayAttacker, Spidergram.wireChatId(dmRev), 10L), 10L);
+            SpiderAuto.onRelayControl(ME, dmRev, dmRev,
+                    SpiderControl.announce(relayAttacker, Spidergram.wireChatId(ME, dmRev), 10L), 10L);
             TLRPC.TL_message relayBadVouch = new TLRPC.TL_message();
             relayBadVouch.date = now() + 3;
-            relayBadVouch.message = SpiderControl.vouch(relayAttacker, Spidergram.wireChatId(dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 3);
-            SpiderAuto.onControl(relayBadVouch, dmRev, dmRev);
+            relayBadVouch.message = SpiderControl.vouch(relayAttacker, Spidergram.wireChatId(ME, dmRev), older.bundle, SpiderControl.VERDICT_REJECT, now() + 3);
+            SpiderAuto.onControl(ME, relayBadVouch, dmRev, dmRev);
             check("Relay ANNOUNCE with backdated date cannot make attacker senior",
-                    SpiderAuto.isTrusted(dmRev, dmRev, older.bundle.deviceId)
-                            && !SpiderAuto.isRejectedOrRemoved(dmRev, dmRev, older.bundle.deviceId), null);
+                    SpiderAuto.isTrusted(ME, dmRev, dmRev, older.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(ME, dmRev, dmRev, older.bundle.deviceId), null);
         } finally {
-            SpiderAuto.disable(dmRev);
-            SpiderKeys.removeAll(dmRev);
+            SpiderAuto.disable(ME, dmRev);
+            SpiderKeys.removeAll(ME, dmRev);
         }
 
         // (b) Legacy device without firstSeen stays senior even after sending KEYS later than a new intruder.
@@ -3181,43 +3201,314 @@ public final class SpiderE2E {
         ui(() -> SpiderAuto.enable(0, dmLeg));
         try {
             SpiderControl.Identity legacyDev = SpiderControl.Identity.generate(dmLeg);
-            SpiderAuto.e2eAddLegacyMember(dmLeg, legacyDev.bundle);
+            SpiderAuto.e2eAddLegacyMember(ME, dmLeg, legacyDev.bundle);
 
             SpiderControl.Identity intruder = SpiderControl.Identity.generate(dmLeg);
             TLRPC.TL_message intrAnn = new TLRPC.TL_message();
             intrAnn.date = now() - 60; // T1
-            intrAnn.message = SpiderControl.announce(intruder, Spidergram.wireChatId(dmLeg), now() - 60);
-            SpiderAuto.onControl(intrAnn, dmLeg, dmLeg);
+            intrAnn.message = SpiderControl.announce(intruder, Spidergram.wireChatId(ME, dmLeg), now() - 60);
+            SpiderAuto.onControl(ME, intrAnn, dmLeg, dmLeg);
 
             // Legacy device sends KEYS at T2 > T1 (e.g. weekly key rotation after upgrade).
             byte[] fakeSec = SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES);
-            List<String> legacyKeys = SpiderControl.keys(legacyDev, Spidergram.wireChatId(dmLeg), now(), fakeSec, 4242, Collections.singletonList(intruder.bundle));
+            List<String> legacyKeys = SpiderControl.keys(legacyDev, Spidergram.wireChatId(ME, dmLeg), now(), fakeSec, 4242, Collections.singletonList(intruder.bundle));
             TLRPC.TL_message legKeysMsg = new TLRPC.TL_message();
             legKeysMsg.date = now(); // T2 > T1
             legKeysMsg.message = legacyKeys.get(0);
-            SpiderAuto.onControl(legKeysMsg, dmLeg, dmLeg);
+            SpiderAuto.onControl(ME, legKeysMsg, dmLeg, dmLeg);
 
             // Intruder tries to reject legacy device -> must be ignored!
             TLRPC.TL_message intrRej = new TLRPC.TL_message();
             intrRej.date = now() + 1;
-            intrRej.message = SpiderControl.vouch(intruder, Spidergram.wireChatId(dmLeg), legacyDev.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
-            SpiderAuto.onControl(intrRej, dmLeg, dmLeg);
+            intrRej.message = SpiderControl.vouch(intruder, Spidergram.wireChatId(ME, dmLeg), legacyDev.bundle, SpiderControl.VERDICT_REJECT, now() + 1);
+            SpiderAuto.onControl(ME, intrRej, dmLeg, dmLeg);
             check("Legacy device sending KEYS after intruder ANNOUNCE stays senior (cannot be rejected)",
-                    SpiderAuto.isTrusted(dmLeg, dmLeg, legacyDev.bundle.deviceId)
-                            && !SpiderAuto.isRejectedOrRemoved(dmLeg, dmLeg, legacyDev.bundle.deviceId), null);
+                    SpiderAuto.isTrusted(ME, dmLeg, dmLeg, legacyDev.bundle.deviceId)
+                            && !SpiderAuto.isRejectedOrRemoved(ME, dmLeg, dmLeg, legacyDev.bundle.deviceId), null);
 
             // Legacy device rejects intruder -> must succeed!
             TLRPC.TL_message legRej = new TLRPC.TL_message();
             legRej.date = now() + 2;
-            legRej.message = SpiderControl.vouch(legacyDev, Spidergram.wireChatId(dmLeg), intruder.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
-            SpiderAuto.onControl(legRej, dmLeg, dmLeg);
+            legRej.message = SpiderControl.vouch(legacyDev, Spidergram.wireChatId(ME, dmLeg), intruder.bundle, SpiderControl.VERDICT_REJECT, now() + 2);
+            SpiderAuto.onControl(ME, legRej, dmLeg, dmLeg);
             check("Legacy device can reject newer intruder after upgrade",
-                    !SpiderAuto.isTrusted(dmLeg, dmLeg, intruder.bundle.deviceId)
-                            && SpiderAuto.isRejectedOrRemoved(dmLeg, dmLeg, intruder.bundle.deviceId), null);
+                    !SpiderAuto.isTrusted(ME, dmLeg, dmLeg, intruder.bundle.deviceId)
+                            && SpiderAuto.isRejectedOrRemoved(ME, dmLeg, dmLeg, intruder.bundle.deviceId), null);
         } finally {
-            SpiderAuto.disable(dmLeg);
-            SpiderKeys.removeAll(dmLeg);
+            SpiderAuto.disable(ME, dmLeg);
+            SpiderKeys.removeAll(ME, dmLeg);
         }
+    }
+
+    // ---- multi-account isolation, re-serving, old-device prompts & group admin TOFU ---------------------------
+
+    private static void setupAccount1() {
+        TLRPC.TL_user me2 = user(ME2, "Роман", "Второй", "roman_second");
+        me2.self = true;
+        me2.phone = "79990000002";
+        me2.flags |= 16 | 1024;
+        ConnectionsManager.getInstance(1).setUserId(ME2);
+        UserConfig config1 = UserConfig.getInstance(1);
+        config1.clearConfig();
+        config1.syncContacts = false;
+        config1.setCurrentUser(me2);
+        config1.saveConfig(true);
+        MessagesStorage storage1 = MessagesStorage.getInstance(1);
+        storage1.cleanup(true);
+
+        TLRPC.TL_messages_dialogs d = new TLRPC.TL_messages_dialogs();
+        d.users.add(me2);
+        d.users.add(user(PEER, "Тимофей", "Второй", "timofey_test"));
+        d.chats.add(group());
+        dialog(d, PEER, 110, "Старое во втором аккаунте", 5000);
+        dialog(d, GROUP, 60, "Старое в группе второго аккаунта", 4000);
+        storage1.putUsersAndChats(d.users, d.chats, true, true);
+        MessagesController mc1 = MessagesController.getInstance(1);
+        mc1.putUsers(d.users, false);
+        mc1.putChats(d.chats, false);
+        storage1.putDialogs(d, 0);
+        config1.setDialogsLoadOffset(0, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config1.setDialogsLoadOffset(1, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, 1);
+        config1.saveConfig(false);
+        UserConfig.selectedAccount = 0;
+        UserConfig.getInstance(0).saveConfig(false);
+    }
+
+    private static void multiAccountAndTrust() throws Exception {
+        log("== multiAccountAndTrust");
+        // 1. Multi-account isolation on the same DM (PEER) and same GROUP
+        ui(SpiderE2E::setupAccount1);
+        sleep(1000);
+        check("account 1 is activated alongside account 0",
+                UserConfig.getInstance(0).getClientUserId() == ME && UserConfig.getInstance(1).getClientUserId() == ME2,
+                UserConfig.getInstance(0).getClientUserId() + " / " + UserConfig.getInstance(1).getClientUserId());
+        check("DM wireChatIds are distinct per account",
+                Spidergram.wireChatId(ME, PEER) != Spidergram.wireChatId(ME2, PEER)
+                        && Spidergram.wireChatId(ME, PEER) == Spidergram.wireChatId(PEER, ME)
+                        && Spidergram.wireChatId(ME2, PEER) == Spidergram.wireChatId(PEER, ME2),
+                Spidergram.wireChatId(ME, PEER) + " vs " + Spidergram.wireChatId(ME2, PEER));
+
+        SpiderControl.Identity peerDevAcc1 = SpiderControl.Identity.generate(PEER);
+        SpiderAuto.e2eJoin(PEER, ME2, peerDevAcc1.bundle);
+        SpiderAuto.e2eJoin(GROUP, ME2, peerDevAcc1.bundle);
+        List<SpiderKeys.Key> acc0PeerKeys = SpiderKeys.keys(ME, PEER);
+        List<SpiderKeys.Key> acc1PeerKeys = SpiderKeys.keys(ME2, PEER);
+        check("account 0 and account 1 have separate keys for shared DM",
+                !acc0PeerKeys.isEmpty() && !acc1PeerKeys.isEmpty() && acc0PeerKeys.get(0).keyId != acc1PeerKeys.get(0).keyId,
+                acc0PeerKeys.size() + " / " + acc1PeerKeys.size());
+        check("both accounts have keys for shared group",
+                SpiderKeys.hasKeys(0, GROUP) && SpiderKeys.hasKeys(1, GROUP),
+                SpiderKeys.hasKeys(0, GROUP) + " / " + SpiderKeys.hasKeys(1, GROUP));
+
+        // Lock marks are isolated per account
+        SpiderMarks.mark(ME, PEER, 91001);
+        SpiderMarks.mark(ME2, PEER, 91002);
+        check("lock marks are isolated per account",
+                SpiderMarks.isEncrypted(0, PEER, 91001) && !SpiderMarks.isEncrypted(0, PEER, 91002)
+                        && SpiderMarks.isEncrypted(1, PEER, 91002) && !SpiderMarks.isEncrypted(1, PEER, 91001),
+                null);
+
+        // Deserialization under account 0 vs account 1 decrypts only the matching account's ciphertext
+        SpiderKeys.Key k0 = acc0PeerKeys.get(0);
+        SpiderKeys.Key k1 = acc1PeerKeys.get(0);
+        ArrayList<TLRPC.MessageEntity> noEnt = new ArrayList<>();
+        String wireAcc0 = SpiderCodec.seal(k0.aeadKey, k0.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER,
+                Spidergram.Body.pack(PEER, "Секрет для аккаунта 0", noEnt, null, null), false, true);
+        String wireAcc1 = SpiderCodec.seal(k1.aeadKey, k1.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME2, PEER), PEER,
+                Spidergram.Body.pack(PEER, "Секрет для аккаунта 1", noEnt, null, null), false, true);
+        TLRPC.Message dec0on0 = fromTelegram(0, PEER, PEER, 91011, wireAcc0, now());
+        TLRPC.Message dec0on1 = fromTelegram(1, PEER, PEER, 91012, wireAcc0, now());
+        TLRPC.Message dec1on1 = fromTelegram(1, PEER, PEER, 91013, wireAcc1, now());
+        TLRPC.Message dec1on0 = fromTelegram(0, PEER, PEER, 91014, wireAcc1, now());
+        check("each account decrypts only its own DM ciphertext",
+                "Секрет для аккаунта 0".equals(dec0on0.message) && !dec0on1.message.contains("Секрет")
+                        && "Секрет для аккаунта 1".equals(dec1on1.message) && !dec1on0.message.contains("Секрет"),
+                dec0on0.message + " | " + dec1on1.message);
+
+        // Logging out a 3rd account wipes only that account, leaving account 0 & account 1 untouched
+        SpiderAuto.e2eJoin(PEER, ME3, peerDevAcc1.bundle);
+        SpiderMarks.mark(ME3, PEER, 91003);
+        check("temporary account 3 has keys and marks before forget",
+                SpiderKeys.hasKeysForUid(ME3, PEER) && SpiderAuto.isAuto(ME3, PEER) && SpiderMarks.isEncrypted(ME3, PEER, 91003), null);
+        SpiderAuto.forgetAccount(ME3);
+        check("forgetAccount wipes account 3 while keeping account 0 and 1 intact",
+                !SpiderKeys.hasKeysForUid(ME3, PEER) && !SpiderAuto.isAuto(ME3, PEER) && !SpiderMarks.isEncrypted(ME3, PEER, 91003)
+                        && SpiderKeys.hasKeysForUid(ME, PEER) && SpiderAuto.isAuto(ME, PEER) && SpiderMarks.isEncrypted(ME, PEER, 91001)
+                        && SpiderKeys.hasKeysForUid(ME2, PEER) && SpiderAuto.isAuto(ME2, PEER) && SpiderMarks.isEncrypted(ME2, PEER, 91002),
+                null);
+
+        // 2. Re-serving keys on fresh ANNOUNCE after a trusted device loses its keys (same deviceId)
+        TLRPC.TL_channel rekeyChat = group();
+        rekeyChat.id = GROUP_REKEY_ID;
+        rekeyChat.title = "Тест перевыдачи";
+        TLRPC.TL_channel joinChat = group();
+        joinChat.id = GROUP_JOIN_ID;
+        joinChat.title = "Тест входа в группу";
+        joinChat.creator = false;
+        joinChat.admin_rights = null;
+        ArrayList<TLRPC.Chat> synthChats = new ArrayList<>();
+        synthChats.add(rekeyChat);
+        synthChats.add(joinChat);
+        ui(() -> MessagesController.getInstance(0).putChats(synthChats, false));
+        sleep(300);
+
+        SpiderControl.Identity rekeyPeer = SpiderControl.Identity.generate(888001L);
+        SpiderAuto.e2eJoin(GROUP_REKEY, ME, rekeyPeer.bundle);
+        SpiderKeys.Key rekeyKey = SpiderKeys.keys(ME, GROUP_REKEY).get(0);
+        SpiderAuto.Self myRekey = SpiderAuto.self(ME, GROUP_REKEY);
+        // Pretend we already served rekeyPeer 30 seconds ago (populates st.served)
+        List<String> priorServe = SpiderControl.keys(myRekey.identity, GROUP_REKEY, rekeyKey.created, rekeyKey.secret, rekeyKey.keyId, Collections.singletonList(rekeyPeer.bundle));
+        fromTelegram(0, GROUP_REKEY, ME, 92001, priorServe.get(0), now() - 30);
+        // Now rekeyPeer loses its keys and sends a fresh ANNOUNCE with the SAME deviceId
+        wires.clear();
+        String freshAnn = SpiderControl.announce(rekeyPeer, GROUP_REKEY, now());
+        fromTelegram(0, GROUP_REKEY, 888001L, 92002, freshAnn, now());
+        await("fresh ANNOUNCE re-serves group key to same deviceId", 15000, () -> {
+            for (String w : wires) {
+                byte[] raw = SpiderCodec.unwrapBytes(w);
+                if (raw != null && raw.length >= 2 && raw[1] == SpiderControl.TYPE_KEYS) {
+                    SpiderControl.Keys parsed = SpiderControl.parseKeys(raw, rekeyPeer);
+                    if (parsed != null && parsed.chatId == GROUP_REKEY && parsed.secretForMe != null
+                            && java.util.Arrays.equals(parsed.secretForMe, rekeyKey.secret)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }, () -> "wires=" + wires.size());
+
+        // 3. Fresh keyless group join: no bogus old-device prompt, non-admin held dedupe, admin key auto-accept (TOFU)
+        final long adminUid = 888002L;
+        final long regularUid = 888003L;
+        final long memberUid = 888004L;
+        ui(() -> {
+            ArrayList<TLRPC.User> u = new ArrayList<>();
+            u.add(user(adminUid, "Админ", "Группы", "admin_test"));
+            u.add(user(regularUid, "Обычный", "Участник", "reg_test"));
+            u.add(user(memberUid, "Третий", "Участник", "mem_test"));
+            MessagesController mc = MessagesController.getInstance(0);
+            mc.putUsers(u, false);
+            androidx.collection.LongSparseArray<TLRPC.ChannelParticipant> admins = new androidx.collection.LongSparseArray<>();
+            TLRPC.TL_channelParticipantCreator creator = new TLRPC.TL_channelParticipantCreator();
+            creator.user_id = adminUid;
+            creator.peer = new TLRPC.TL_peerUser();
+            creator.peer.user_id = adminUid;
+            admins.put(adminUid, creator);
+            mc.processLoadedChannelAdmins(admins, GROUP_JOIN_ID, false);
+        });
+        sleep(300);
+
+        SpiderAuto.enable(0, GROUP_JOIN);
+        check("fresh group has no keys yet", !SpiderKeys.hasKeys(0, GROUP_JOIN), null);
+        // Feed historical ANNOUNCE from our own pre-logout device (1 hour before join)
+        SpiderControl.Identity oldSelf = SpiderControl.Identity.generate(ME);
+        String oldSelfAnn = SpiderControl.announce(oldSelf, GROUP_JOIN, now() - 3600);
+        TLRPC.Message oldSelfMsg = fromTelegram(0, GROUP_JOIN, ME, 93001, oldSelfAnn, now() - 3600);
+        check("historical self ANNOUNCE shows old-device label",
+                oldSelfMsg.message != null && oldSelfMsg.message.contains("предыдущее устройство"), oldSelfMsg.message);
+        check("keyless device does not prompt to approve historical self device",
+                SpiderAuto.needsDecision(0, GROUP_JOIN).isEmpty(), SpiderAuto.needsDecision(0, GROUP_JOIN).size());
+        boolean foundOldFlag = false;
+        for (SpiderAuto.Device dev : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (oldSelf.bundle.key().equals(dev.key)) {
+                foundOldFlag = dev.historical;
+            }
+        }
+        check("historical self device is marked historical", foundOldFlag, null);
+        check("keyless device cannot approve old self device",
+                "no_key".equals(SpiderAuto.approve(0, GROUP_JOIN, oldSelf.bundle.key())),
+                SpiderAuto.approve(0, GROUP_JOIN, oldSelf.bundle.key()));
+
+        // Non-admin sends 2 key epochs: both held, 2nd deduped, key NOT auto-accepted
+        SpiderAuto.Self myJoinSelf = SpiderAuto.self(ME, GROUP_JOIN);
+        SpiderControl.Identity regularPeer = SpiderControl.Identity.generate(regularUid);
+        byte[] fakeSecret1 = SpiderCrypto.randomBytes(32);
+        byte[] fakeSecret2 = SpiderCrypto.randomBytes(32);
+        int fakeId1 = new SpiderKeys.Key(0, GROUP_JOIN, fakeSecret1, 0).keyId;
+        int fakeId2 = new SpiderKeys.Key(0, GROUP_JOIN, fakeSecret2, 0).keyId;
+        String regKeys1 = SpiderControl.keys(regularPeer, GROUP_JOIN, now() - 10, fakeSecret1, fakeId1, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        String regKeys2 = SpiderControl.keys(regularPeer, GROUP_JOIN, now() - 1000, fakeSecret2, fakeId2, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message regMsg1 = fromTelegram(0, GROUP_JOIN, regularUid, 93002, regKeys1, now() - 5);
+        TLRPC.Message regMsg2 = fromTelegram(0, GROUP_JOIN, regularUid, 93003, regKeys2, now() - 4);
+        check("non-admin key is held and not auto-accepted",
+                !SpiderKeys.hasKeys(0, GROUP_JOIN) && regMsg1.message.contains("Обычный") && SpiderStrings.CONTROL_KEYS_HELD_EXTRA.equals(regMsg2.message),
+                regMsg1.message + " || " + regMsg2.message);
+        List<SpiderAuto.Device> pendingAfterReg = SpiderAuto.needsDecision(0, GROUP_JOIN);
+        check("non-admin who sent key appears in needsDecision",
+                pendingAfterReg.size() == 1 && regularPeer.bundle.key().equals(pendingAfterReg.get(0).key) && pendingAfterReg.get(0).sentKey,
+                pendingAfterReg.size());
+
+        // Admin sends current key + history key, plus had previously vouched for memberPeer
+        SpiderControl.Identity adminPeer = SpiderControl.Identity.generate(adminUid);
+        SpiderControl.Identity memberPeer = SpiderControl.Identity.generate(memberUid);
+        fromTelegram(0, GROUP_JOIN, memberUid, 93004, SpiderControl.announce(memberPeer, GROUP_JOIN, now() - 500), now() - 500);
+        byte[] vouchRaw = SpiderControl.vouchBytes(adminPeer, GROUP_JOIN, memberPeer.bundle, SpiderControl.VERDICT_APPROVE, now() - 400);
+        fromTelegram(0, GROUP_JOIN, adminUid, 93005, SpiderCodec.wrapBytes(vouchRaw), now() - 400);
+
+        byte[] adminSecretCur = SpiderCrypto.randomBytes(32);
+        byte[] adminSecretOld = SpiderCrypto.randomBytes(32);
+        int adminKeyIdCur = new SpiderKeys.Key(0, GROUP_JOIN, adminSecretCur, 0).keyId;
+        int adminKeyIdOld = new SpiderKeys.Key(0, GROUP_JOIN, adminSecretOld, 0).keyId;
+        String admKeysCur = SpiderControl.keys(adminPeer, GROUP_JOIN, now() - 60, adminSecretCur, adminKeyIdCur, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        String admKeysOld = SpiderControl.keys(adminPeer, GROUP_JOIN, now() - 86400, adminSecretOld, adminKeyIdOld, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message admMsgCur = fromTelegram(0, GROUP_JOIN, adminUid, 93006, admKeysCur, now() - 2);
+        TLRPC.Message admMsgOld = fromTelegram(0, GROUP_JOIN, adminUid, 93007, admKeysOld, now() - 1);
+        check("admin key auto-accepted immediately (TOFU) and history epoch labelled separately",
+                SpiderKeys.hasKeys(0, GROUP_JOIN) && SpiderKeys.keys(ME, GROUP_JOIN).size() == 2
+                        && SpiderStrings.CONTROL_KEYS_MINE.equals(admMsgCur.message)
+                        && SpiderStrings.CONTROL_KEYS_HISTORY.equals(admMsgOld.message),
+                "keys=" + SpiderKeys.keys(ME, GROUP_JOIN).size() + " cur=" + admMsgCur.message + " old=" + admMsgOld.message);
+
+        int adminState = -1, memberState = -1;
+        for (SpiderAuto.Device dev : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (adminPeer.bundle.key().equals(dev.key)) adminState = dev.state;
+            if (memberPeer.bundle.key().equals(dev.key)) memberState = dev.state;
+        }
+        check("admin and transitively vouched member are trusted after admin key bootstrap",
+                adminState == SpiderAuto.STATE_TRUSTED && memberState == SpiderAuto.STATE_TRUSTED,
+                "admin=" + adminState + " member=" + memberState);
+
+        // Self can still override/reject the auto-accepted admin and cascade to member
+        SpiderAuto.reject(0, GROUP_JOIN, adminPeer.bundle.key());
+        int adminAfter = -1, memberAfter = -1;
+        for (SpiderAuto.Device dev : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (adminPeer.bundle.key().equals(dev.key)) adminAfter = dev.state;
+            if (memberPeer.bundle.key().equals(dev.key)) memberAfter = dev.state;
+        }
+        check("rejecting auto-accepted admin revokes admin and cascades to member",
+                adminAfter == SpiderAuto.STATE_REJECTED && memberAfter != SpiderAuto.STATE_TRUSTED,
+                "admin=" + adminAfter + " member=" + memberAfter);
+
+        // Clean up temporary synthetic groups so they don't affect later relay/badge assertions
+        SpiderAuto.disable(ME, GROUP_REKEY);
+        SpiderKeys.removeAll(ME, GROUP_REKEY);
+        SpiderMarks.forget(ME, GROUP_REKEY);
+        SpiderAuto.disable(ME, GROUP_JOIN);
+        SpiderKeys.removeAll(ME, GROUP_JOIN);
+        SpiderMarks.forget(ME, GROUP_JOIN);
+        sleep(500);
+    }
+
+    private static void multiAccountBeforeLogout() {
+        check("both accounts' keys, auto state, and marks survive cold restart",
+                SpiderKeys.hasKeysForUid(ME, PEER) && SpiderKeys.hasKeysForUid(ME2, PEER)
+                        && SpiderKeys.hasKeysForUid(ME, GROUP) && SpiderKeys.hasKeysForUid(ME2, GROUP)
+                        && SpiderAuto.isAuto(ME, PEER) && SpiderAuto.isAuto(ME2, PEER)
+                        && SpiderMarks.isEncrypted(ME, PEER, 91001) && !SpiderMarks.isEncrypted(ME, PEER, 91002)
+                        && SpiderMarks.isEncrypted(ME2, PEER, 91002) && !SpiderMarks.isEncrypted(ME2, PEER, 91001),
+                null);
+    }
+
+    private static void multiAccountAfterLogout() {
+        check("real logout of account 0 wipes account 0 encryption state",
+                !SpiderKeys.hasKeysForUid(ME, PEER) && !SpiderKeys.hasKeysForUid(ME, GROUP)
+                        && !SpiderAuto.isAuto(ME, PEER) && !SpiderMarks.isEncrypted(ME, PEER, 91001),
+                null);
+        check("real logout of account 0 leaves account 1 keys, auto state, and lock marks 100% intact",
+                SpiderKeys.hasKeysForUid(ME2, PEER) && SpiderKeys.hasKeysForUid(ME2, GROUP)
+                        && SpiderAuto.isAuto(ME2, PEER) && SpiderAuto.isAuto(ME2, GROUP)
+                        && SpiderMarks.isEncrypted(ME2, PEER, 91002),
+                null);
     }
 
     private static void pinsAfterRestart() throws Exception {
@@ -3236,10 +3527,10 @@ public final class SpiderE2E {
 
     private static void afterRestart(Peer peer) throws Exception {
         counts("after the restart");
-        check("unread counts survive a restart", SpiderRelay.unreadCount(GROUP, 0) == 1 && SpiderRelay.unreadCount(PEER, 0) == 0, SpiderRelay.unreadCount(GROUP, 0) + " " + SpiderRelay.unreadCount(PEER, 0));
+        check("unread counts survive a restart", SpiderRelay.unreadCount(0, GROUP, 0) == 1 && SpiderRelay.unreadCount(0, PEER, 0) == 0, SpiderRelay.unreadCount(0, GROUP, 0) + " " + SpiderRelay.unreadCount(0, PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
-        check("and who has read it", m != null && SpiderRelay.readersOf(PEER, m.id) != null && SpiderRelay.readersOf(PEER, m.id).containsKey(PEER), null);
+        check("and who has read it", m != null && SpiderRelay.readersOf(ME, PEER, m.id) != null && SpiderRelay.readersOf(ME, PEER, m.id).containsKey(PEER), null);
         await("the last message of the group is the mailbox's", 10000, () -> {
             ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(GROUP);
             return last != null && !last.isEmpty() && "Останется непрочитанным после перезапуска".equals(last.get(0).messageOwner.message);
@@ -3256,11 +3547,13 @@ public final class SpiderE2E {
         check("the tab with files survives a restart", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
         back();
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
-        await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(GROUP, 0) == 0, () -> SpiderRelay.unreadCount(GROUP, 0));
+        await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
         pinsAfterRestart();
+        multiAccountBeforeLogout();
         musicAfterRestart();
+        multiAccountAfterLogout();
         log("END");
     }
 }
