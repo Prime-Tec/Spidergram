@@ -896,8 +896,16 @@ public final class SpiderE2E {
     }
 
     private static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date) {
+        return fromTelegram(account, dialogId, from, id, text, date, 0);
+    }
+
+    private static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date, int editDate) {
         TLRPC.TL_message raw = message(dialogId, from, id, text, date);
         raw.out = from == SpiderKeys.uidOf(account);
+        if (editDate > 0) {
+            raw.edit_date = editDate;
+            raw.flags |= TLRPC.MESSAGE_FLAG_EDITED;
+        }
         SerializedData out = new SerializedData();
         raw.serializeToStream(out);
         SerializedData in = new SerializedData(out.toByteArray());
@@ -3505,11 +3513,13 @@ public final class SpiderE2E {
         //    brand-new admin devices are held with a prompt and autoAccepted stays empty.
         final long admin2Uid = 888005L;
         final long admin3Uid = 888008L;
+        final long admin4Uid = 888014L;
         ui(() -> {
             MessagesController mc = MessagesController.getInstance(0);
             ArrayList<TLRPC.User> u = new ArrayList<>();
             u.add(user(admin2Uid, "Второй", "Админ", "admin2_test"));
             u.add(user(admin3Uid, "Новый", "Админ", "admin3_test"));
+            u.add(user(admin4Uid, "Редактор", "Админ", "admin4_test"));
             mc.putUsers(u, false);
             androidx.collection.LongSparseArray<TLRPC.ChannelParticipant> admins2 = new androidx.collection.LongSparseArray<>();
             TLRPC.TL_channelParticipantCreator c1 = new TLRPC.TL_channelParticipantCreator();
@@ -3527,6 +3537,11 @@ public final class SpiderE2E {
             c3.peer = new TLRPC.TL_peerUser();
             c3.peer.user_id = admin3Uid;
             admins2.put(admin3Uid, c3);
+            TLRPC.TL_channelParticipantAdmin c4 = new TLRPC.TL_channelParticipantAdmin();
+            c4.user_id = admin4Uid;
+            c4.peer = new TLRPC.TL_peerUser();
+            c4.peer.user_id = admin4Uid;
+            admins2.put(admin4Uid, c4);
             mc.processLoadedChannelAdmins(admins2, GROUP_JOIN_ID, false);
         });
         sleep(300);
@@ -3560,6 +3575,36 @@ public final class SpiderE2E {
         SpiderAuto.onChatOpened(0, GROUP_JOIN);
         check("backdated backup-channel ANNOUNCE cannot bypass historical check for new admin device",
                 SpiderKeys.byId(ME, newAdminKeyId) == null, null);
+        // Editing a pre-join message into ANNOUNCE of already-held newAdminPeer (edit_date = now) must NOT auto-accept held key
+        fromTelegram(0, GROUP_JOIN, admin3Uid, 93017, SpiderControl.announce(newAdminPeer, GROUP_JOIN, now()), now() - 4000, now());
+        check("edited pre-join ANNOUNCE after held KEYS cannot bypass historical check",
+                SpiderKeys.byId(ME, newAdminKeyId) == null, null);
+        // Negative test (edit_date bypass): admin had a pre-join message, edits it now into ANNOUNCE of a new device, then sends KEYS -> held, in needsDecision, autoAccepted empty
+        fromTelegram(0, GROUP_JOIN, admin4Uid, 93015, "Сообщение до подключения телефона", now() - 4000);
+        SpiderControl.Identity editAdminPeer = SpiderControl.Identity.generate(admin4Uid);
+        fromTelegram(0, GROUP_JOIN, admin4Uid, 93015, SpiderControl.announce(editAdminPeer, GROUP_JOIN, now()), now() - 4000, now());
+        byte[] editAdminSecret = SpiderCrypto.randomBytes(32);
+        int editAdminKeyId = new SpiderKeys.Key(0, GROUP_JOIN, editAdminSecret, 0).keyId;
+        String editAdmKeys = SpiderControl.keys(editAdminPeer, GROUP_JOIN, now(), editAdminSecret, editAdminKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        TLRPC.Message editAdmMsg = fromTelegram(0, GROUP_JOIN, admin4Uid, 93016, editAdmKeys, now());
+        boolean editAdminPrompted = false;
+        for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, GROUP_JOIN)) {
+            if (editAdminPeer.bundle.key().equals(d.key) && d.sentKey) {
+                editAdminPrompted = true;
+            }
+        }
+        boolean anyAutoAccAfterEdit = false;
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, GROUP_JOIN)) {
+            if (d.autoAccepted) {
+                anyAutoAccAfterEdit = true;
+            }
+        }
+        check("edited pre-join message turned into ANNOUNCE cannot auto-accept new admin device when keys already exist",
+                SpiderKeys.byId(ME, editAdminKeyId) == null
+                        && editAdmMsg.message != null && editAdmMsg.message.contains("подтвердите отправителя")
+                        && editAdminPrompted && !anyAutoAccAfterEdit,
+                "hasKey=" + (SpiderKeys.byId(ME, editAdminKeyId) != null) + " prompted=" + editAdminPrompted
+                        + " autoAcc=" + anyAutoAccAfterEdit + " msg=" + editAdmMsg.message);
 
         // 4b. Positive test: second admin device that ALREADY existed in Telegram history before this phone joined auto-accepts rotation
         SpiderControl.Identity admin2Peer = SpiderControl.Identity.generate(admin2Uid);
