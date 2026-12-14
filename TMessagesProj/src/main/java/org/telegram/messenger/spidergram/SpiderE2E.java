@@ -461,7 +461,7 @@ public final class SpiderE2E {
         d.users.add(person(ALICE_SEEN, "Технолог", "tech_seen"));
         d.chats.add(showGroup(GROUP_ID));
         d.chats.add(showGroup(RAW_ID));
-        int start = now() - 330 * 60;
+        int start = now() - 350 * 60;
         showDialog(d, GROUP, created(GROUP, ME, start));
         showDialog(d, RAW, created(RAW, ALICE_SEEN, start));
         storage.putUsersAndChats(d.users, d.chats, true, true);
@@ -562,15 +562,15 @@ public final class SpiderE2E {
         check("the group has a key", SpiderKeys.hasKeys(GROUP), null);
         SpiderKeys.Key k = SpiderKeys.keys(GROUP).get(0);
         long chatId = Spidergram.wireChatId(GROUP);
-        int t0 = now() - 300 * 60;
+        int t0 = now() - 330 * 60;
         // who, minutes after t0, reply to (index in this list, -1 = none), text
         Object[][] script = {
-                {PEER, 0, -1, "Изомеризат, проба 214: ОЧИ 86,9, бензол 0,02 % об., сера 0,3 мг/кг"},
-                {ME, 4, 0, "ОЧИ ниже обычного на 0,8. Какая температура на входе в Р-1?"},
-                {VIKA, 9, -1, "141 °C вместо 135. Давление и расход сырья в норме"},
-                {ME, 11, -1, "Снижайте по 2 °C в час до 135"},
-                {VIKA, 12, 3, "Принято"},
-                {PEER, 232, -1, "Проба 215: ОЧИ 87,7, норма"},
+                {PEER, 0, -1, "Изомеризат, проба 214: ИОЧ 92,1. Обычно 92,9"},
+                {ME, 3, 0, "Какая температура на входе в Р-1?"},
+                {VIKA, 6, -1, "160 °C вместо 152. Давление 30 кгс/см², загрузка 90 м³/ч"},
+                {ME, 8, -1, "Перегрев, идут побочные реакции. Снижайте по 2 °C в час до 152"},
+                {VIKA, 9, 3, "Принято, снижаем"},
+                {PEER, 290, -1, "Проба 215: ИОЧ 92,9, норма"},
         };
         ArrayList<TLRPC.Message> inGroup = new ArrayList<>();
         ArrayList<TLRPC.Message> inRaw = new ArrayList<>();
