@@ -401,6 +401,7 @@ public final class SpiderE2E {
     private static TLRPC.TL_channel showGroup(long id) {
         TLRPC.TL_channel c = group();
         c.id = id;
+        c.title = "Изомеризация";
         c.participants_count = 4;
         return c;
     }
@@ -418,7 +419,7 @@ public final class SpiderE2E {
         m.out = by == ME;
         m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
         TLRPC.TL_messageActionChannelCreate a = new TLRPC.TL_messageActionChannelCreate();
-        a.title = "Паучий чат";
+        a.title = "Изомеризация";
         m.action = a;
         return m;
     }
@@ -440,7 +441,7 @@ public final class SpiderE2E {
     }
 
     private static void loginShots() {
-        TLRPC.TL_user me = person(ME, "Алиса", "alice_spider");
+        TLRPC.TL_user me = person(ME, "Технолог", "tech_demo");
         me.self = true;
         me.phone = "79990000001";
         me.flags |= 16 | 1024;
@@ -455,12 +456,12 @@ public final class SpiderE2E {
 
         TLRPC.TL_messages_dialogs d = new TLRPC.TL_messages_dialogs();
         d.users.add(me);
-        d.users.add(person(PEER, "Боб", "bob_spider"));
-        d.users.add(person(VIKA, "Вика", "vika_spider"));
-        d.users.add(person(ALICE_SEEN, "Алиса", "alice_seen"));
+        d.users.add(person(PEER, "Лаборант", "lab_demo"));
+        d.users.add(person(VIKA, "Оператор", "oper_demo"));
+        d.users.add(person(ALICE_SEEN, "Технолог", "tech_seen"));
         d.chats.add(showGroup(GROUP_ID));
         d.chats.add(showGroup(RAW_ID));
-        int start = now() - 45 * 60;
+        int start = now() - 330 * 60;
         showDialog(d, GROUP, created(GROUP, ME, start));
         showDialog(d, RAW, created(RAW, ALICE_SEEN, start));
         storage.putUsersAndChats(d.users, d.chats, true, true);
@@ -561,15 +562,15 @@ public final class SpiderE2E {
         check("the group has a key", SpiderKeys.hasKeys(GROUP), null);
         SpiderKeys.Key k = SpiderKeys.keys(GROUP).get(0);
         long chatId = Spidergram.wireChatId(GROUP);
-        int t0 = now() - 38 * 60;
+        int t0 = now() - 300 * 60;
         // who, minutes after t0, reply to (index in this list, -1 = none), text
         Object[][] script = {
-                {PEER, 0, -1, "Всем привет! Проверяем шифрование 🕷"},
-                {VIKA, 1, -1, "Привет! У меня всё расшифровалось 👌"},
-                {ME, 2, -1, "А сервер Telegram сейчас видит только иероглифы 😄"},
-                {PEER, 9, -1, "Завтра встречаемся в 10:40 у лаборатории. Не забудьте халаты и тетради с расчётами"},
-                {VIKA, 11, 3, "Принято! Кто возьмёт калькулятор?"},
-                {ME, 12, 4, "Я возьму 👍"},
+                {PEER, 0, -1, "Изомеризат, проба 214: ОЧИ 86,9, бензол 0,02 % об., сера 0,3 мг/кг"},
+                {ME, 4, 0, "ОЧИ ниже обычного на 0,8. Какая температура на входе в Р-1?"},
+                {VIKA, 9, -1, "141 °C вместо 135. Давление и расход сырья в норме"},
+                {ME, 11, -1, "Снижайте по 2 °C в час до 135"},
+                {VIKA, 12, 3, "Принято"},
+                {PEER, 232, -1, "Проба 215: ОЧИ 87,7, норма"},
         };
         ArrayList<TLRPC.Message> inGroup = new ArrayList<>();
         ArrayList<TLRPC.Message> inRaw = new ArrayList<>();
