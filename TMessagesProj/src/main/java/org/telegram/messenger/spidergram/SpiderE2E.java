@@ -2648,6 +2648,9 @@ public final class SpiderE2E {
         int id = KEY_LINES_FROM;
         deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, wire, now()));
         await("an encrypted message comes", 15000, () -> shown(text) != null, () -> dump(GROUP));
+        while (peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL) != null) {
+            log("an older key message of the backup channel");
+        }
         for (int i = 0; i < 4; i++) {
             deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, SpiderControl.announce(peer.id, Spidergram.wireChatId(ME, GROUP), now()), now()));
             sleep(700);
@@ -2660,6 +2663,7 @@ public final class SpiderE2E {
         check("the others take no place", flat && keyCells(true).size() >= 3, keyCells(true).size());
         check("closed at first", !keyLines().get(0).contains("\n"), keyLines());
         shot("50-keys-closed");
+        peer.await(GROUP, SpiderRelayCodec.TYPE_CONTROL, "my answer is in the backup channel too");
         check("my key messages that have not left yet are still keys", keysOnTheirWay() > 0 && find(GROUP, SpiderStrings.CONTROL_FORGED) == null && shown(SpiderStrings.CONTROL_FORGED) == null, dump(GROUP));
         String words = null;
         for (TLRPC.Message m : all(GROUP)) {
@@ -4274,6 +4278,16 @@ public final class SpiderE2E {
             }
             return false;
         }, () -> wires.size() + " messages have gone out since the start");
+        sleep(4000);
+        HashMap<String, Integer> envelopes = new HashMap<>();
+        int posted = 0, again = 0;
+        for (int i = 0; i < 20; i++) {
+            for (SpiderRelayCodec.Item item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL); item != null; item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL)) {
+                posted++;
+                again += envelopes.put(SpiderControl.toHex(item.envelope), 1) == null ? 0 : 1;
+            }
+        }
+        check("the backup channel does not get them a second time", posted > 0 && again == 0, posted + " key messages, repeated: " + again);
         check("and the read position survives", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
