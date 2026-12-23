@@ -289,6 +289,7 @@ public final class SpiderE2E {
         if (UserConfig.getInstance(0).isClientActivated()) {
             return;
         }
+        serverGifs = new ArrayList<>(); // a question without an answer would keep the app from asking again
         try {
             login();
         } catch (Throwable e) {
@@ -783,6 +784,11 @@ public final class SpiderE2E {
                 return plain;
             }
         }
+        if (serverGifs != null && account == 0 && request instanceof TLRPC.TL_messages_getSavedGifs) {
+            TLRPC.TL_messages_savedGifs r = new TLRPC.TL_messages_savedGifs();
+            r.gifs = new ArrayList<>(serverGifs);
+            return r;
+        }
         if (request instanceof TLRPC.TL_messages_reorderPinnedDialogs) {
             TLRPC.TL_messages_reorderPinnedDialogs req = (TLRPC.TL_messages_reorderPinnedDialogs) request;
             ArrayList<Long> order = new ArrayList<>();
@@ -1016,6 +1022,8 @@ public final class SpiderE2E {
         multiAccountAndTrust();
         leaks();
         keyLine(peer);
+        boards(peer);
+        gifs(peer);
         ghost(peer);
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
@@ -1503,7 +1511,8 @@ public final class SpiderE2E {
         }
         StringBuilder sb = new StringBuilder().append(((ArrayList<?>) a[2]).size()).append((Boolean) a[5] ? " end" : " more");
         for (Object o : (ArrayList<?>) a[2]) {
-            sb.append(" «").append(((MessageObject) o).messageOwner.message).append("»");
+            String title = titleOf((MessageObject) o);
+            sb.append(" «").append(title != null ? title : ((MessageObject) o).messageOwner.message).append("»");
         }
         return sb.toString();
     }
@@ -2720,6 +2729,621 @@ public final class SpiderE2E {
         sleep(600);
     }
 
+    // ---- polls and checklists ------------------------------------------------------------------------------------------------
+
+    /** What the poll asks or what the checklist is called; null for any other message. */
+    private static String titleOf(MessageObject o) {
+        TLRPC.MessageMedia m = o == null || o.messageOwner == null ? null : MessageObject.getMedia(o);
+        return m instanceof TLRPC.TL_messageMediaPoll ? ((TLRPC.TL_messageMediaPoll) m).poll.question.text : m instanceof TLRPC.TL_messageMediaToDo ? ((TLRPC.TL_messageMediaToDo) m).todo.title.text : null;
+    }
+
+    /** The newest poll or checklist of the open chat with this title. */
+    private static MessageObject board(String title) {
+        ChatActivity c = chat();
+        for (MessageObject o : c == null ? new ArrayList<MessageObject>() : new ArrayList<>(c.messages)) {
+            if (title.equals(titleOf(o))) {
+                return o;
+            }
+        }
+        return null;
+    }
+
+    /** What it shows: the votes for each option (* mine, ! right) and how many people, or the items and who has done them. */
+    private static String state(String title) {
+        MessageObject o = board(title);
+        if (o == null) {
+            return "no such message";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (MessageObject.getMedia(o) instanceof TLRPC.TL_messageMediaPoll) {
+            TLRPC.TL_messageMediaPoll p = (TLRPC.TL_messageMediaPoll) MessageObject.getMedia(o);
+            for (TLRPC.PollAnswer a : p.poll.answers) {
+                sb.append(a.text.text).append(' ');
+                for (TLRPC.PollAnswerVoters v : p.results.results) {
+                    if (java.util.Arrays.equals(v.option, a.option)) {
+                        sb.append(v.voters).append(v.chosen ? "*" : "").append(v.correct ? "!" : "");
+                    }
+                }
+                sb.append(", ");
+            }
+            return sb.append("people ").append(p.results.total_voters).append(p.poll.closed ? ", closed" : "").toString();
+        }
+        TLRPC.TL_messageMediaToDo t = (TLRPC.TL_messageMediaToDo) MessageObject.getMedia(o);
+        for (TLRPC.TodoItem item : t.todo.list) {
+            sb.append(sb.length() == 0 ? "" : ", ").append(item.title.text);
+            for (TLRPC.TodoCompletion d : t.completions) {
+                if (d.id == item.id) {
+                    sb.append(" by ").append(d.completed_by.user_id);
+                }
+            }
+        }
+        return sb.toString();
+    }
+
+    private static boolean stateIs(String name, String title, String want) {
+        return await(name, 30000, () -> want.equals(state(title)), () -> state(title) + dump(chat().getDialogId()));
+    }
+
+    private static org.telegram.ui.Cells.ChatMessageCell cellOf(String title) {
+        org.telegram.ui.Cells.ChatMessageCell[] out = new org.telegram.ui.Cells.ChatMessageCell[1];
+        ui(() -> {
+            MessageObject o = board(title);
+            ArrayList<org.telegram.ui.Cells.ChatMessageCell> all = new ArrayList<>();
+            collect(chat().getChatListView(), org.telegram.ui.Cells.ChatMessageCell.class, all);
+            for (org.telegram.ui.Cells.ChatMessageCell c : all) {
+                if (o != null && c.getMessageObject() != null && c.getMessageObject().getId() == o.getId()) {
+                    out[0] = c;
+                }
+            }
+        });
+        return out[0];
+    }
+
+    /** A finger on this place of a view, for so long. */
+    private static void fingerAt(View in, float x, float y, long ms) {
+        final float[] xy = new float[2];
+        final View[] root = new View[1];
+        final long at = android.os.SystemClock.uptimeMillis();
+        ui(() -> {
+            int[] p = new int[2];
+            in.getLocationInWindow(p);
+            xy[0] = p[0] + x;
+            xy[1] = p[1] + y;
+            root[0] = in.getRootView();
+            root[0].dispatchTouchEvent(android.view.MotionEvent.obtain(at, at, android.view.MotionEvent.ACTION_DOWN, xy[0], xy[1], 0));
+        });
+        sleep(ms);
+        ui(() -> root[0].dispatchTouchEvent(android.view.MotionEvent.obtain(at, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, xy[0], xy[1], 0)));
+    }
+
+    /** A finger on an option of a poll or an item of a checklist; -1 = on its title. */
+    private static void touch(String title, int row, long ms) {
+        org.telegram.ui.Cells.ChatMessageCell cell = cellOf(title);
+        if (cell == null) {
+            check("on the screen: " + title, false, dump(chat().getDialogId()));
+            return;
+        }
+        float x = (cell.getPollButtonsLeft() + cell.getPollButtonsRight()) / 2f;
+        fingerAt(cell, x, row < 0 ? cell.getPollButtonTop(0) - AndroidUtilities.dp(12) : (cell.getPollButtonTop(row) + cell.getPollButtonBottom(row)) / 2f, ms);
+    }
+
+    /** The long press that opens the menu of a message, then this row of it. */
+    private static void menuOf(String title, String row, String picture) {
+        touch(title, -1, 900);
+        await("the menu of «" + title + "» has «" + row + "»", 10000, () -> written(row) != null, SpiderE2E::windowTexts);
+        if (picture != null) {
+            shot(picture);
+        }
+        finger(row, written(row), 60);
+        sleep(1200);
+    }
+
+    /** Opens this page of the attachments the way a person does. */
+    private static void attach(String page) {
+        finger("the paper clip", labelled(LocaleController.getString(R.string.AccDescrAttachButton)), 60);
+        await("the attachments open", 10000, () -> chat().chatAttachAlert != null && chat().chatAttachAlert.isShowing(), SpiderE2E::windowTexts);
+        sleep(1500);
+        for (int i = 0; i < 6; i++) {
+            View v = written(page);
+            android.graphics.Rect r = new android.graphics.Rect();
+            boolean[] whole = new boolean[1];
+            ui(() -> whole[0] = v != null && v.getGlobalVisibleRect(r) && r.width() >= v.getWidth());
+            if (whole[0]) {
+                break;
+            }
+            ui(() -> { // the row of pages is wider than the screen
+                ArrayList<org.telegram.ui.Components.glass.GlassTabView> tabs = new ArrayList<>();
+                collect(chat().chatAttachAlert.getWindow().getDecorView(), org.telegram.ui.Components.glass.GlassTabView.class, tabs);
+                for (org.telegram.ui.Components.glass.GlassTabView t : tabs) {
+                    if (t.getParent() != null && t.getParent().getParent() instanceof RecyclerListView) {
+                        ((RecyclerListView) t.getParent().getParent()).scrollBy(AndroidUtilities.dp(160), 0);
+                        break;
+                    }
+                }
+            });
+            sleep(500);
+        }
+        finger(page, written(page), 60);
+        sleep(2000);
+    }
+
+    /** The fields of a new poll or checklist, from the top. */
+    private static ArrayList<org.telegram.ui.Cells.PollEditTextCell> fields() {
+        ArrayList<org.telegram.ui.Cells.PollEditTextCell> out = new ArrayList<>();
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                collect(root, org.telegram.ui.Cells.PollEditTextCell.class, out);
+            }
+            out.removeIf(c -> !c.isShown());
+            Collections.sort(out, (a, b) -> {
+                int[] p = new int[2], q = new int[2];
+                a.getLocationInWindow(p);
+                b.getLocationInWindow(q);
+                return Integer.compare(p[1], q[1]);
+            });
+        });
+        return out;
+    }
+
+    private static void write(int field, String text) {
+        ArrayList<org.telegram.ui.Cells.PollEditTextCell> all = fields();
+        if (field >= all.size()) {
+            check("a field for «" + text + "»", false, all.size() + " fields, " + windowTexts());
+            return;
+        }
+        ui(() -> all.get(field).getTextView().setText(text));
+        sleep(400);
+    }
+
+    private static void letter(Peer peer, long dialogId, SpiderBoard.Letter l) throws Exception {
+        peer.post(dialogId, SpiderRelayCodec.TYPE_BOARD, SpiderRelayCodec.FLAG_RELAY_ONLY, null, l.pack());
+        SpiderRelay.wake();
+    }
+
+    private static SpiderBoard.Letter vote(long board, byte[]... options) {
+        SpiderBoard.Letter l = new SpiderBoard.Letter(SpiderBoard.Letter.VOTE, board);
+        Collections.addAll(l.options, options);
+        return l;
+    }
+
+    /** The next letter of this kind that my phone has sent. */
+    private static SpiderBoard.Letter letterFrom(Peer peer, long dialogId, int op, String name) {
+        SpiderBoard.Letter[] got = {new SpiderBoard.Letter(0, 0)};
+        await(name, 30000, () -> {
+            SpiderRelayCodec.Item item = peer.next(dialogId, SpiderRelayCodec.TYPE_BOARD);
+            SpiderBoard.Letter l = item == null ? null : SpiderBoard.Letter.parse(item.envelope);
+            if (l != null && l.op == op) {
+                got[0] = l;
+            }
+            return got[0].op == op;
+        }, null);
+        return got[0];
+    }
+
+    private static TLRPC.TL_textWithEntities words(String s) {
+        TLRPC.TL_textWithEntities t = new TLRPC.TL_textWithEntities();
+        t.text = s;
+        return t;
+    }
+
+    /** The other person makes a poll; returns its number. */
+    private static long pollOf(Peer peer, long dialogId, TLRPC.TL_poll poll, Integer right, String why, String... options) throws Exception {
+        for (int i = 0; i < options.length; i++) {
+            TLRPC.TL_pollAnswer a = new TLRPC.TL_pollAnswer();
+            a.text = words(options[i]);
+            a.option = new byte[]{(byte) (48 + i)};
+            poll.answers.add(a);
+        }
+        TLRPC.TL_inputMediaPoll m = new TLRPC.TL_inputMediaPoll();
+        m.poll = poll;
+        if (right != null) {
+            m.correct_answers.add(right);
+            m.solution = why;
+        }
+        SpiderExtras x = new SpiderExtras();
+        SpiderBoards.pack(x, m, "", null, 0);
+        peer.say(dialogId, SpiderBoards.readable(x, true), null, x, SpiderRelayCodec.FLAG_RELAY_ONLY);
+        SpiderRelay.wake();
+        return SpiderBoard.idOf(Spidergram.wireChatId(ME, dialogId), peer.uid, SpiderBoard.POLL, x.poll.pack());
+    }
+
+    private static void boards(Peer peer) throws Exception {
+        log("== polls and checklists");
+        final String q = "Куда идём в субботу?", asks = "Столица Австралии?", more = "Что взять к чаю?", list = "Сборы в поход";
+        peer.topic = 0;
+        spotted.clear();
+        canary = "суббот";
+        open(PEER);
+        attach(LocaleController.getString(R.string.Poll));
+        await("a poll can be made in a chat with one person", 10000, () -> fields().size() >= 3, () -> fields().size() + " fields, " + windowTexts());
+        shot("80-poll-new");
+        boolean pictures = false;
+        for (org.telegram.ui.Cells.PollEditTextCell c : fields()) {
+            pictures |= c.attachView != null;
+        }
+        check("no pictures can be put into it", !pictures, null);
+        write(0, q);
+        write(2, "В горы");
+        finger("one more option", written(LocaleController.getString(R.string.AddAnOption)), 60);
+        sleep(900);
+        write(3, "В кино");
+        finger("one more option", written(LocaleController.getString(R.string.AddAnOption)), 60);
+        sleep(900);
+        write(4, "Останусь дома");
+        shot("81-poll-written");
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(chat().chatAttachAlert.getCurrentAttachLayout(), RecyclerListView.class, lists);
+            lists.get(0).scrollToPosition(lists.get(0).getAdapter().getItemCount() - 1);
+        });
+        sleep(700);
+        check("it says that the phones know who voted for what", windowTexts().contains(SpiderBoards.NAMES_NOTE), windowTexts());
+        shot("82-poll-settings");
+        finger("«Create»", labelled(LocaleController.getString(R.string.Create)), 60);
+        await("the poll is sent", 20000, () -> board(q) != null && board(q).isSent(), () -> dump(PEER) + windowTexts());
+        stateIs("nobody has voted", q, "В горы 0, В кино 0, Останусь дома 0, people 0");
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the poll is in the mailbox");
+        Spidergram.Body b = item == null ? null : peer.open(PEER, item);
+        SpiderBoard.Poll p = b == null || b.extras == null ? null : b.extras.poll;
+        check("the other phone can read it", p != null && q.equals(p.question.text) && p.options.size() == 3 && "В кино".equals(p.options.get(1).text.text), b == null ? null : b.text);
+        check("a build that knows no polls shows the words", b != null && b.text.contains(q) && b.text.contains("Останусь дома") && b.text.contains(SpiderStrings.POLL_NEEDS_UPDATE), b == null ? null : b.text);
+        sleep(1500);
+        check("no request to Telegram carries a word of it", spotted.isEmpty(), spotted);
+        if (p == null) {
+            back();
+            return;
+        }
+        final long id = SpiderBoard.idOf(Spidergram.wireChatId(ME, PEER), ME, SpiderBoard.POLL, p.pack());
+        check("both phones have the same number for it", ((TLRPC.TL_messageMediaPoll) MessageObject.getMedia(board(q))).poll.id == id, id);
+        letter(peer, PEER, vote(id, p.options.get(1).option));
+        stateIs("the vote of the other person arrives", q, "В горы 0, В кино 1, Останусь дома 0, people 1");
+        shot("83-poll-one-vote");
+        touch(q, 0, 60);
+        stateIs("a tap votes", q, "В горы 1*, В кино 1, Останусь дома 0, people 2");
+        SpiderBoard.Letter l = letterFrom(peer, PEER, SpiderBoard.Letter.VOTE, "my vote reaches the other phone");
+        check("with what I chose", l.op == SpiderBoard.Letter.VOTE && l.board == id && l.options.size() == 1 && java.util.Arrays.equals(l.options.get(0), p.options.get(0).option), l.op);
+        letter(peer, PEER, vote(id, p.options.get(2).option));
+        stateIs("the other person thinks again", q, "В горы 1*, В кино 0, Останусь дома 1, people 2");
+        sleep(1200);
+        shot("84-poll-votes");
+        ui(() -> org.telegram.ui.Components.PollVotesAlert.showForPoll(chat(), board(q)));
+        await("the list of who voted for what", 10000, () -> {
+            ArrayList<String> t = windowTexts();
+            return t.contains("Тимофей Второй") && t.contains("Дима Тестов");
+        }, SpiderE2E::windowTexts);
+        shot("85-poll-people");
+        ui(() -> LaunchActivity.getLastFragment().getVisibleDialog().dismiss());
+        sleep(1200);
+        menuOf(q, LocaleController.getString(R.string.StopPoll), "86-poll-menu");
+        press(LocaleController.getString(R.string.Stop));
+        stateIs("the poll can be stopped", q, "В горы 1*, В кино 0, Останусь дома 1, people 2, closed");
+        l = letterFrom(peer, PEER, SpiderBoard.Letter.CLOSE, "the end of the poll reaches the other phone");
+        check("as the end", l.op == SpiderBoard.Letter.CLOSE && l.board == id, l.op);
+        letter(peer, PEER, vote(id, p.options.get(0).option));
+        peer.say(PEER, "После конца опроса");
+        SpiderRelay.wake();
+        await("a message after a vote that came too late", 30000, () -> shown("После конца опроса") != null, () -> dump(PEER));
+        stateIs("which does not count", q, "В горы 1*, В кино 0, Останусь дома 1, people 2, closed");
+        check("nothing of all this has gone to Telegram readable", spotted.isEmpty(), spotted);
+        String polls = tab(PEER, MediaDataController.MEDIA_POLL);
+        check("the tab with polls has it", polls.equals("1 end «" + q + "»"), polls);
+        TLRPC.messages_Messages found = ask(searchIn(PEER, "останусь", 0));
+        check("a search finds it by an option", found != null && found.messages.size() == 1 && found.messages.get(0).id == board(q).getId(), texts(found));
+
+        // into the group: a finished poll keeps its numbers
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(board(q))), GROUP, false, false, true, 0, 0));
+        item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "the poll sent on is in the group's mailbox");
+        b = item == null ? null : peer.open(GROUP, item);
+        p = b == null || b.extras == null ? null : b.extras.poll;
+        check("finished, with its numbers", p != null && p.has(SpiderBoard.Poll.CLOSED) && p.total == 2 && java.util.Arrays.equals(p.counts, new int[]{1, 0, 1}), p == null ? null : p.total + " " + java.util.Arrays.toString(p.counts));
+
+        // a contact and a poll that come the way Telegram sends most messages of a chat with one person
+        SpiderMedia.Descriptor d = new SpiderMedia.Descriptor();
+        d.kind = SpiderMedia.KIND_CONTACT;
+        d.phone = "+79990001122";
+        d.firstName = "Пётр";
+        d.lastName = "Контактов";
+        SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
+        shortUpdate(760, SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, d.pack(), true, true));
+        await("a contact in a short update is a contact", 15000, () -> {
+            for (TLRPC.Message m : all(PEER)) {
+                if (m.id == 760) {
+                    return m.media instanceof TLRPC.TL_messageMediaContact && "Пётр".equals(m.media.first_name) && "+79990001122".equals(m.media.phone_number);
+                }
+            }
+            return false;
+        }, () -> dump(PEER));
+        TLRPC.TL_poll quick = new TLRPC.TL_poll();
+        quick.question = words("Короткий опрос?");
+        for (int i = 0; i < 2; i++) {
+            TLRPC.TL_pollAnswer a = new TLRPC.TL_pollAnswer();
+            a.text = words(i == 0 ? "Да" : "Нет");
+            a.option = new byte[]{(byte) (48 + i)};
+            quick.answers.add(a);
+        }
+        TLRPC.TL_inputMediaPoll in = new TLRPC.TL_inputMediaPoll();
+        in.poll = quick;
+        SpiderExtras x = new SpiderExtras();
+        SpiderBoards.pack(x, in, "", null, 0);
+        shortUpdate(761, peer.seal(PEER, SpiderBoards.readable(x, true), null, x));
+        stateIs("and a poll is a poll", "Короткий опрос?", "Да 0, Нет 0, people 0");
+        shot("87-short-updates");
+        back();
+
+        // a quiz, a poll with room for more options, a checklist
+        open(GROUP);
+        TLRPC.TL_poll quiz = new TLRPC.TL_poll();
+        quiz.quiz = true;
+        quiz.public_voters = true;
+        quiz.question = words(asks);
+        pollOf(peer, GROUP, quiz, 1, "Не Сидней, хотя он больше", "Сидней", "Канберра", "Мельбурн");
+        stateIs("a quiz arrives, the right answer is a secret", asks, "Сидней 0, Канберра 0, Мельбурн 0, people 0");
+        sleep(1000);
+        touch(asks, 0, 60);
+        stateIs("until one has answered", asks, "Сидней 1*, Канберра 0!, Мельбурн 0, people 1");
+        letterFrom(peer, GROUP, SpiderBoard.Letter.VOTE, "my answer reaches the others");
+        sleep(1500);
+        shot("88-quiz");
+        TLRPC.TL_poll open = new TLRPC.TL_poll();
+        open.public_voters = true;
+        open.open_answers = true;
+        open.question = words(more);
+        final long moreId = pollOf(peer, GROUP, open, null, null, "Печенье", "Лимон");
+        stateIs("a poll with room for more options arrives", more, "Печенье 0, Лимон 0, people 0");
+        sleep(1000);
+        org.telegram.ui.Cells.ChatMessageCell cell = cellOf(more);
+        android.graphics.Rect add = new android.graphics.Rect();
+        check("it has a place for one more", cell != null && cell.getPollAddButtonBounds(add), cell);
+        if (cell != null) {
+            fingerAt(cell, add.exactCenterX(), add.exactCenterY(), 60);
+        }
+        ArrayList<org.telegram.ui.Components.poll.PollAddOptionFieldLayout> field = new ArrayList<>();
+        await("and a field for it", 10000, () -> {
+            field.clear();
+            ui(() -> collect(chat().getFragmentView(), org.telegram.ui.Components.poll.PollAddOptionFieldLayout.class, field));
+            return !field.isEmpty();
+        }, SpiderE2E::windowTexts);
+        if (!field.isEmpty()) {
+            ArrayList<org.telegram.ui.Components.poll.PollAttachButton> clips = new ArrayList<>();
+            ui(() -> {
+                collect(field.get(0), org.telegram.ui.Components.poll.PollAttachButton.class, clips);
+                clips.removeIf(v -> !v.isShown());
+                field.get(0).textView.setText("Мёд");
+            });
+            check("without pictures too", clips.isEmpty(), clips.size());
+            shot("89-poll-more");
+            ui(() -> field.get(0).textView.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE));
+        }
+        await("my option is there", 20000, () -> state(more).startsWith("Печенье 0, Лимон 0, Мёд "), () -> state(more));
+        l = letterFrom(peer, GROUP, SpiderBoard.Letter.ADD_OPTION, "my option reaches the others");
+        check("with its words", l.op == SpiderBoard.Letter.ADD_OPTION && l.board == moreId && "Мёд".equals(l.text.text), l.op);
+        sleep(1200);
+        prefs().edit().putLong("poll", moreId).commit();
+
+        attach(LocaleController.getString(R.string.Todo));
+        await("a checklist needs no Premium", 10000, () -> fields().size() >= 2, () -> fields().size() + " fields, " + windowTexts());
+        write(0, list);
+        write(1, "Палатка");
+        finger("one more item", written(LocaleController.getString(R.string.TodoNewTask)), 60);
+        sleep(900);
+        write(2, "Спальник");
+        shot("90-list-new");
+        finger("«Create»", labelled(LocaleController.getString(R.string.Create)), 60);
+        await("the checklist is sent", 20000, () -> board(list) != null && board(list).isSent(), () -> dump(GROUP) + windowTexts());
+        item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "the checklist is in the mailbox");
+        b = item == null ? null : peer.open(GROUP, item);
+        SpiderBoard.Tasks t = b == null || b.extras == null ? null : b.extras.todo;
+        check("the others can read it", t != null && list.equals(t.title.text) && t.items.size() == 2 && t.has(SpiderBoard.Tasks.APPEND) && t.has(SpiderBoard.Tasks.COMPLETE), b == null ? null : b.text);
+        if (t != null) {
+            final long listId = SpiderBoard.idOf(Spidergram.wireChatId(ME, GROUP), ME, SpiderBoard.LIST, t.pack());
+            l = new SpiderBoard.Letter(SpiderBoard.Letter.MARKS, listId);
+            l.done.add(t.items.get(0).id);
+            letter(peer, GROUP, l);
+            stateIs("somebody has done the first", list, "Палатка by " + PEER + ", Спальник");
+            sleep(1000);
+            touch(list, 1, 60);
+            stateIs("a tap marks the second", list, "Палатка by " + PEER + ", Спальник by " + ME);
+            l = letterFrom(peer, GROUP, SpiderBoard.Letter.MARKS, "my mark reaches the others");
+            check("on that item", l.op == SpiderBoard.Letter.MARKS && l.board == listId && l.done.equals(Collections.singletonList(t.items.get(1).id)), l.op + " " + l.done);
+            l = new SpiderBoard.Letter(SpiderBoard.Letter.APPEND, listId);
+            l.items.add(SpiderBoard.item(5001, words("Котелок")));
+            letter(peer, GROUP, l);
+            stateIs("somebody adds an item", list, "Палатка by " + PEER + ", Спальник by " + ME + ", Котелок");
+            sleep(1200);
+            menuOf(list, LocaleController.getString(R.string.EditToDo), "91-list-menu");
+            await("the author can edit it", 10000, () -> LaunchActivity.getLastFragment() instanceof org.telegram.ui.PollCreateActivity && fields().size() >= 4, () -> LaunchActivity.getLastFragment() + " " + fields().size() + " " + windowTexts());
+            write(2, "Спальник тёплый");
+            shot("92-list-edit");
+            finger("«Save»", written(LocaleController.getString(R.string.TodoEditTasksButton)), 60);
+            await("the change is there", 20000, () -> chat() != null && ("Палатка by " + PEER + ", Спальник тёплый by " + ME + ", Котелок").equals(state(list)), () -> state(list) + windowTexts());
+            l = letterFrom(peer, GROUP, SpiderBoard.Letter.EDITION, "and reaches the others");
+            check("as the new list", l.op == SpiderBoard.Letter.EDITION && l.board == listId && l.tasks.items.size() == 3 && l.removed.isEmpty(), l.op);
+            sleep(1200);
+            shot("93-list");
+        }
+        String files = tab(PEER, MediaDataController.MEDIA_FILE);
+        check("the tab with files has not changed", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
+        canary = null;
+        back();
+    }
+
+    /** A message of the other person the way Telegram sends most of them in a chat with one person. */
+    private static void shortUpdate(int id, String wire) {
+        TLRPC.TL_updateShortMessage u = new TLRPC.TL_updateShortMessage();
+        u.id = id;
+        u.user_id = PEER;
+        u.message = wire;
+        u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        u.pts_count = 1;
+        u.date = now();
+        SerializedData out = new SerializedData();
+        u.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        int before = Spidergram.pushAccount(0);
+        TLRPC.Updates got;
+        try {
+            got = TLRPC.Updates.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(before);
+        }
+        org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(got, false));
+        sleep(500);
+    }
+
+    private static void boardsAfterRestart(Peer peer) throws Exception {
+        open(GROUP);
+        stateIs("a checklist survives a restart", "Сборы в поход", "Палатка by " + PEER + ", Спальник тёплый by " + ME + ", Котелок");
+        final String before = state("Что взять к чаю?");
+        check("and the poll", before.startsWith("Печенье 0, Лимон 0, Мёд "), before);
+        letter(peer, GROUP, vote(prefs().getLong("poll", 0), new byte[]{49}));
+        await("which still counts votes", 30000, () -> state("Что взять к чаю?").startsWith("Печенье 0, Лимон 1, Мёд "), () -> state("Что взять к чаю?"));
+        check("the finished one is still finished", state("Куда идём в субботу?").endsWith("people 2, closed"), state("Куда идём в субботу?"));
+        shot("94-boards-restarted");
+        back();
+    }
+
+    // ---- saved GIFs -----------------------------------------------------------------------------------------------------------
+
+    /** While not null: what Telegram has saved for this account, the newest first. */
+    private static volatile ArrayList<TLRPC.Document> serverGifs;
+    /** What Telegram was asked to save or to forget. */
+    private static final CopyOnWriteArrayList<Long> gifsTold = new CopyOnWriteArrayList<>();
+    private static final long GIF = 5_000_000L;
+
+    private static TLRPC.Document gif(int n) {
+        TLRPC.TL_document d = new TLRPC.TL_document();
+        d.id = GIF + n;
+        d.access_hash = 77 + n;
+        d.file_reference = new byte[]{1, 2, 3};
+        d.date = now() - 100000 + n;
+        d.mime_type = "video/mp4";
+        d.size = 40000 + n;
+        d.dc_id = 2;
+        TLRPC.TL_documentAttributeVideo v = new TLRPC.TL_documentAttributeVideo();
+        v.w = 320;
+        v.h = 240;
+        v.duration = 2;
+        d.attributes.add(v);
+        d.attributes.add(new TLRPC.TL_documentAttributeAnimated());
+        TLRPC.TL_documentAttributeFilename name = new TLRPC.TL_documentAttributeFilename();
+        name.file_name = "gif" + n + ".mp4";
+        d.attributes.add(name);
+        return d;
+    }
+
+    private static byte[] gifBytes(int n) {
+        byte[] b = new byte[40000 + n];
+        new java.util.Random(n).nextBytes(b);
+        return b;
+    }
+
+    /** Asks Telegram for the saved GIFs again; the numbers of the whole list then: first, last and how many. */
+    private static String syncGifs() {
+        ui(() -> MediaDataController.getInstance(0).loadRecents(MediaDataController.TYPE_IMAGE, true, false, true));
+        sleep(2500);
+        return gifList();
+    }
+
+    private static String gifList() {
+        ArrayList<TLRPC.Document> all = new ArrayList<>();
+        ui(() -> all.addAll(MediaDataController.getInstance(0).getRecentGifs()));
+        StringBuilder sb = new StringBuilder().append(all.size()).append(":");
+        for (int i = 0; i < all.size(); i++) {
+            if (i < 2 || i >= all.size() - 4) {
+                sb.append(' ').append(all.get(i).id - GIF);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static void gifs(Peer peer) throws Exception {
+        log("== saved GIFs");
+        ArrayList<TLRPC.Document> list = new ArrayList<>();
+        for (int i = 200; i > 0; i--) {
+            list.add(gif(i));
+        }
+        serverGifs = new ArrayList<>(list);
+        String s = syncGifs();
+        check("Telegram's 200 GIFs are here", s.equals("200: 200 199 4 3 2 1"), s);
+        for (int i = 1; i <= 3; i++) {
+            write(org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(gif(i), null, false, false), gifBytes(i));
+        }
+        for (int i = 201; i <= 203; i++) { // three new ones push the three oldest out
+            list.add(0, gif(i));
+            list.remove(list.size() - 1);
+        }
+        serverGifs = new ArrayList<>(list);
+        s = syncGifs();
+        check("what Telegram has pushed out stays, at the end", s.equals("203: 203 202 4 3 2 1") || s.equals("203: 203 202 4 1 2 3"), s);
+        check("and is known as kept", SpiderGifs.isKept(0, GIF + 1) && SpiderGifs.isKept(0, GIF + 3) && !SpiderGifs.isKept(0, GIF + 4), null);
+        File dir = new File(new File(ApplicationLoader.getFilesDirFixed(), "spider_gifs"), Long.toString(ME));
+        check("with its file", java.util.Arrays.equals(read(new File(dir, GIF + 1 + ".mp4")), gifBytes(1)), java.util.Arrays.toString(dir.list()));
+        list.remove(100); // deleted on another device
+        serverGifs = new ArrayList<>(list);
+        s = syncGifs();
+        check("one that was deleted on another device goes", s.startsWith("202: 203 202 4 "), s);
+
+        // sent from the kept ones; the cache has been cleaned by then
+        org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(gif(2), null, false, false).delete();
+        TLRPC.Document[] two = new TLRPC.Document[1];
+        ui(() -> {
+            for (TLRPC.Document d : MediaDataController.getInstance(0).getRecentGifs()) {
+                if (d.id == GIF + 2) {
+                    two[0] = d;
+                }
+            }
+        });
+        check("the kept one is in the list", two[0] != null, null);
+        open(PEER);
+        ui(() -> chat().getChatActivityEnterView().getEmojiButton().performClick());
+        sleep(1500);
+        finger("the tab with GIFs", labelled(LocaleController.getString(R.string.AccDescrGIFs)), 60);
+        sleep(1500);
+        shot("95-gif-panel");
+        ui(() -> chat().getChatActivityEnterView().hidePopup(false));
+        ui(() -> SendMessagesHelper.getInstance(0).sendSticker(two[0], null, PEER, null, null, null, null, null, true, 0, 0, false, "gif", null, 0, 0, null));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a kept GIF sent into an encrypted chat is in the mailbox");
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        check("as a GIF", d != null && d.kind == SpiderMedia.KIND_DOCUMENT && d.attributes.stream().anyMatch(a -> a instanceof TLRPC.TL_documentAttributeAnimated), d == null ? null : d.kind + " " + d.mime);
+        if (d != null) {
+            File ext = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+            File cipher = new File(ext, "cipher3"), plain = new File(ext, "plain3");
+            SpiderRelay.downloadObject(SpiderControl.toHex(item.objectId), item.objectSize, cipher, null);
+            SpiderMedia.decrypt(cipher, plain, new SpiderMedia.FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
+            check("with the right file", java.util.Arrays.equals(read(plain), gifBytes(2)), plain.length());
+        }
+        back();
+        ui(() -> SendMessagesHelper.getInstance(0).sendSticker(two[0], null, PLAIN, null, null, null, null, null, true, 0, 0, false, "gif", null, 0, 0, null));
+        TLRPC.Message[] plain = new TLRPC.Message[1];
+        await("into an ordinary chat it goes as a new file", 15000, () -> {
+            for (TLRPC.Message m : all(PLAIN)) {
+                if (m.out && m.media != null && m.media.document != null && m.attachPath != null && m.attachPath.contains(String.valueOf(GIF + 2))) {
+                    plain[0] = m;
+                }
+            }
+            return plain[0] != null && plain[0].media.document.id == 0;
+        }, () -> dump(PLAIN));
+        if (plain[0] != null) {
+            ui(() -> SendMessagesHelper.getInstance(0).cancelSendingMessage(new MessageObject(0, plain[0], false, false)));
+        }
+
+        // deleted by hand
+        gifsTold.clear();
+        ui(() -> MediaDataController.getInstance(0).removeRecentGif(gif(3)));
+        sleep(1500);
+        s = gifList();
+        check("a kept one can be deleted", s.startsWith("201: 203 202 5 4 ") && !SpiderGifs.isKept(0, GIF + 3) && !new File(dir, GIF + 3 + ".mp4").exists(), s);
+        check("without a word to Telegram", gifsTold.isEmpty(), gifsTold);
+        ui(() -> MediaDataController.getInstance(0).removeRecentGif(gif(4)));
+        sleep(500);
+        check("an ordinary one as always", gifsTold.equals(Collections.singletonList(GIF + 4)), gifsTold);
+    }
+
+    private static void gifsAfterRestart() {
+        ui(() -> MediaDataController.getInstance(0).loadRecents(MediaDataController.TYPE_IMAGE, true, true, false));
+        await("the kept GIFs survive a restart", 15000, () -> SpiderGifs.isKept(0, GIF + 1) && SpiderGifs.isKept(0, GIF + 2) && gifList().startsWith("200: 203 202 6 5 "), SpiderE2E::gifList);
+    }
+
     // ---- the ghost ----------------------------------------------------------------------------------------------------------
 
     /** What has left for Telegram that tells others something about this person. */
@@ -2750,6 +3374,8 @@ public final class SpiderE2E {
             s = "typing " + peerIdOf(((TLRPC.TL_messages_setTyping) request).peer);
         } else if (request instanceof TLRPC.TL_messages_reportReadMetrics) {
             s = "metrics";
+        } else if (request instanceof TLRPC.TL_messages_saveGif) {
+            gifsTold.add(((TLRPC.TL_messages_saveGif) request).id.id);
         } else if (request instanceof TL_account.updateStatus) {
             s = ((TL_account.updateStatus) request).offline ? "offline" : "online";
         } else if (request instanceof TLRPC.TL_messages_sendMessage && peerIdOf(((TLRPC.TL_messages_sendMessage) request).peer) == PLAIN) {
@@ -4816,6 +5442,7 @@ public final class SpiderE2E {
     private static void afterRestart(Peer peer) throws Exception {
         counts("after the restart");
         ghostAfterRestart();
+        gifsAfterRestart();
         check("unread counts survive a restart", SpiderRelay.unreadCount(0, GROUP, 0) == 1 && SpiderRelay.unreadCount(0, PEER, 0) == 0, SpiderRelay.unreadCount(0, GROUP, 0) + " " + SpiderRelay.unreadCount(0, PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
@@ -4846,7 +5473,7 @@ public final class SpiderE2E {
             }
         }
         check("the backup channel does not get them a second time", posted > 0 && again == 0, posted + " key messages, repeated: " + again);
-        check("and the read position survives", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
+        check("and the read position survives", Integer.valueOf(761).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
         await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
@@ -4858,6 +5485,7 @@ public final class SpiderE2E {
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
+        boardsAfterRestart(peer);
         pinsAfterRestart();
         multiAccountBeforeLogout();
         musicAfterRestart();
