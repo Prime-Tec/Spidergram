@@ -304,6 +304,9 @@ public final class Spidergram {
             }
             return;
         }
+        if (isOwnKeyOnItsWay(message)) {
+            return; // onSent reads it once Telegram has it
+        }
         long dialogId = dialogOf(ownerUid, message);
         if (dialogId == 0) {
             // Saved Messages, a bot...: only copies forwarded out of an encrypted chat can be opened here.
@@ -353,6 +356,14 @@ public final class Spidergram {
             return; // nobody is called a second time
         }
         SpiderMentions.onMessage(ownerUid, message, dialogId, from);
+    }
+
+    /**
+     * My own key message that has not left yet, read back from the database: it has to go out exactly as it is,
+     * also after a restart of the app. With a readable text in its place nobody would get the key.
+     */
+    static boolean isOwnKeyOnItsWay(TLRPC.Message message) {
+        return message.id < 0 && message.out && SpiderCodec.kind(message.message) == SpiderCodec.CONTROL;
     }
 
     /**
@@ -2073,7 +2084,9 @@ public final class Spidergram {
     /** Who wrote a message: in a private chat always determined by out/dialogId; in a group by from_id. */
     private static long senderOf(long ownerUid, TLRPC.Message message, long dialogId) {
         if (dialogId < 0) {
-            return DialogIdOf.peer(message.from_id);
+            long from = DialogIdOf.peer(message.from_id);
+            // In supergroups Telegram does not store the author of a message that is still being sent.
+            return from == 0 && message.out ? ownerUid : from;
         }
         // In private chats Telegram often omits from_id and TLRPC.Message.TLdeserialize fills it with peer_id;
         // always trust message.out over message.from_id so outgoing DM messages use ownerUid, not dialogId.

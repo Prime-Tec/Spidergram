@@ -13,6 +13,7 @@ import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.R;
+import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.Components.ColoredImageSpan;
 
 import java.util.Date;
@@ -114,10 +115,11 @@ public final class SpiderKeyLine {
         return false;
     }
 
+    /** Only digits in groups: a code has no-break spaces between them ({@link SpiderControl.Bundle#code}), some languages write their own digits. */
     private static boolean digits(String text, int from, int to) {
         for (int i = from; i < to; i++) {
             char c = text.charAt(i);
-            if (c != ' ' && (c < '0' || c > '9')) {
+            if (!Character.isDigit(c) && !Character.isSpaceChar(c)) {
                 return false;
             }
         }
@@ -232,6 +234,14 @@ public final class SpiderKeyLine {
             sb.append('\n').append(String.format(SpiderStrings.KEY_LINE_MORE, from - newest));
         }
         return sb;
+    }
+
+    /**
+     * MessageObject: my own key message is kept as it has to go out until it has left. It is shown like this
+     * meanwhile, in the list of chats too; other messages keep their text.
+     */
+    public static CharSequence onItsWay(TLRPC.Message message, CharSequence text) {
+        return message != null && Spidergram.isOwnKeyOnItsWay(message) ? KEY + SpiderStrings.KEY_LINE_RAW : text;
     }
 
     /** The message without what every line would repeat. */
