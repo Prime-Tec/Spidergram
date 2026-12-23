@@ -20,6 +20,7 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.location.Location;
 import android.os.Build;
+import android.os.SystemClock;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -951,7 +952,139 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
         return new ArrayList<>(seen.values());
     }
 
+    // ---- Spidergram: names after @ in an encrypted group -----------------------------------------
+
+    private static final int SPIDER_MEMBERS_PAGE = 200;
+    private static final int SPIDER_MEMBERS_MAX = 1000;
+    private static final long SPIDER_MEMBERS_FRESH = 5 * 60_000;
+
+    private int spiderSearch;
+    private boolean spiderBotsExplained;
+    private long spiderMembersChat;
+    private long spiderMembersTime;
+    private boolean spiderMembersLoading;
+    private ArrayList<TLObject> spiderMembers = new ArrayList<>();
+    private Runnable spiderMembersWaiting;
+
+    /** Said once, and only for something that looks like a bot. */
+    private void explainSpiderBots(String username) {
+        if (spiderBotsExplained) {
+            return;
+        }
+        String name = username.toLowerCase();
+        boolean known = name.endsWith("bot") || Arrays.asList("gif", "pic", "vid", "bing", "wiki", "imdb", "bold", "music", "youtube", "sticker", "foursquare").contains(name);
+        for (TLRPC.TL_topPeer peer : MediaDataController.getInstance(currentAccount).inlineBots) {
+            known |= name.equalsIgnoreCase(UserObject.getPublicUsername(MessagesController.getInstance(currentAccount).getUser(peer.peer.user_id)));
+        }
+        if (known) {
+            spiderBotsExplained = true;
+            org.telegram.messenger.spidergram.SpiderGuard.explain("inline_search");
+        }
+    }
+
+    /**
+     * What is typed after @ says whom the message is about. The members of an encrypted group are
+     * loaded without it (once in a few minutes) and looked through on the phone.
+     */
+    private void searchSpiderMembers(TLRPC.Chat chat, String query, ArrayList<TLObject> newResult, LongSparseArray<TLObject> newMap) {
+        final int search = spiderSearch;
+        final Runnable show = () -> {
+            if (search != spiderSearch) {
+                return; // something else is typed by now
+            }
+            showUsersResult(newResult, newMap, false);
+            final boolean hasSpace = query.indexOf(' ') >= 0;
+            for (TLObject member : spiderMembers) {
+                String first, last = null, username;
+                long id;
+                if (member instanceof TLRPC.User) {
+                    TLRPC.User user = (TLRPC.User) member;
+                    if (user.deleted || !isSearchingMentions && UserObject.isUserSelf(user)) {
+                        continue;
+                    }
+                    id = user.id;
+                    first = user.first_name;
+                    last = user.last_name;
+                    username = UserObject.getPublicUsername(user);
+                } else {
+                    TLRPC.Chat c = (TLRPC.Chat) member;
+                    id = -c.id;
+                    first = c.title;
+                    username = ChatObject.getPublicUsername(c);
+                }
+                if (searchResultUsernamesMap.indexOfKey(id) >= 0) {
+                    continue;
+                }
+                if (!TextUtils.isEmpty(username) && username.toLowerCase().startsWith(query)
+                        || !TextUtils.isEmpty(first) && first.toLowerCase().startsWith(query)
+                        || !TextUtils.isEmpty(last) && last.toLowerCase().startsWith(query)
+                        || hasSpace && ContactsController.formatName(first, last).toLowerCase().startsWith(query)) {
+                    searchResultUsernames.add(member);
+                    searchResultUsernamesMap.put(id, member);
+                }
+            }
+            notifyDataSetChanged();
+            delegate.needChangePanelVisibility(!searchResultUsernames.isEmpty());
+        };
+        if (spiderMembersChat != chat.id) {
+            spiderMembersChat = chat.id;
+            spiderMembersTime = 0;
+            spiderMembers = new ArrayList<>();
+        }
+        if (spiderMembersTime != 0 && SystemClock.elapsedRealtime() - spiderMembersTime < SPIDER_MEMBERS_FRESH) {
+            show.run();
+            return;
+        }
+        spiderMembersWaiting = show;
+        if (!spiderMembersLoading) {
+            spiderMembersLoading = true;
+            loadSpiderMembers(chat.id, 0, new ArrayList<>());
+        }
+    }
+
+    private void loadSpiderMembers(final long chatId, final int offset, final ArrayList<TLObject> loaded) {
+        TLRPC.TL_channels_getParticipants req = new TLRPC.TL_channels_getParticipants();
+        req.channel = MessagesController.getInstance(currentAccount).getInputChannel(chatId);
+        req.filter = new TLRPC.TL_channelParticipantsRecent();
+        req.offset = offset;
+        req.limit = SPIDER_MEMBERS_PAGE;
+        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            boolean more = false;
+            if (response instanceof TLRPC.TL_channels_channelParticipants) {
+                TLRPC.TL_channels_channelParticipants res = (TLRPC.TL_channels_channelParticipants) response;
+                MessagesController messagesController = MessagesController.getInstance(currentAccount);
+                messagesController.putUsers(res.users, false);
+                messagesController.putChats(res.chats, false);
+                for (TLRPC.ChannelParticipant participant : res.participants) {
+                    long peerId = MessageObject.getPeerId(participant.peer);
+                    TLObject member = peerId > 0 ? messagesController.getUser(peerId) : peerId < 0 ? messagesController.getChat(-peerId) : null;
+                    if (member != null) {
+                        loaded.add(member);
+                    }
+                }
+                int next = offset + res.participants.size();
+                more = !res.participants.isEmpty() && next < res.count && next < SPIDER_MEMBERS_MAX;
+                if (spiderMembersChat == chatId) {
+                    spiderMembers = loaded;
+                    spiderMembersTime = SystemClock.elapsedRealtime();
+                }
+                if (more) {
+                    loadSpiderMembers(chatId, next, loaded);
+                }
+            }
+            if (!more) {
+                spiderMembersLoading = false;
+            }
+            Runnable show = spiderMembersWaiting;
+            if (show != null) {
+                show.run();
+            }
+        }));
+    }
+
     public void searchUsernameOrHashtag(CharSequence charSequence, int position, ArrayList<MessageObject> messageObjects, boolean usernameOnly, boolean forSearch) {
+        spiderSearch++;
+        spiderMembersWaiting = null;
         final String text = charSequence == null ? "" : charSequence.toString();
         TLRPC.Chat currentChat = chat;
         TLRPC.User currentUser = user;
@@ -1035,7 +1168,9 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                 ConnectionsManager.getInstance(currentAccount).cancelRequest(lastReqId, true);
                 lastReqId = 0;
             }
-            boolean serverStickersOnly = MessagesController.getInstance(currentAccount).suggestStickersApiOnly;
+            // Spidergram: in an encrypted chat the server is not asked, it would learn what was typed
+            final boolean spiderGuarded = org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
+            boolean serverStickersOnly = MessagesController.getInstance(currentAccount).suggestStickersApiOnly && !spiderGuarded;
 
             delayLocalResults = false;
             if (!serverStickersOnly) {
@@ -1108,12 +1243,12 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                     });
                 }
             }
-            if (SharedConfig.suggestStickers == 0 || serverStickersOnly) {
+            if (SharedConfig.suggestStickers == 0 && !spiderGuarded || serverStickersOnly) {
                 searchServerStickers(lastSticker, originalEmoji);
             }
 
             if (stickers != null && !stickers.isEmpty()) {
-                if (SharedConfig.suggestStickers == 0 && stickers.size() < 5) {
+                if (SharedConfig.suggestStickers == 0 && stickers.size() < 5 && !spiderGuarded) {
                     delayLocalResults = true;
                     delegate.needChangePanelVisibility(false);
                     visibleByStickersSearch = false;
@@ -1154,7 +1289,13 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                 username = "";
             }
 //            searchForStickers(null, false);
-            searchForContextBot(username, query);
+            if (!TextUtils.isEmpty(username) && query != null && org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+                // Spidergram: the bot and the server would get every letter, and its answers cannot be sent encrypted anyway
+                searchForContextBot(null, null);
+                explainSpiderBots(username);
+            } else {
+                searchForContextBot(username, query);
+            }
         } else if (allowStickers && parentFragment != null && parentFragment.getCurrentEncryptedChat() == null && (currentChat == null || ChatObject.canSendStickers(currentChat)) && text.trim().length() >= 2 && text.trim().indexOf(' ') < 0) {
 //            searchForStickers(text.trim(), false);
             searchForContextBot(null, null);
@@ -1474,6 +1615,10 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                     @Override
                     public void run() {
                         if (searchGlobalRunnable != this) {
+                            return;
+                        }
+                        if (chat != null && org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+                            searchSpiderMembers(chat, usernameString, newResult, newMap);
                             return;
                         }
                         TLRPC.TL_channels_getParticipants req = new TLRPC.TL_channels_getParticipants();

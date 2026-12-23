@@ -355,7 +355,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 : SpiderAuto.name(account, d.userId) + (d.historical ? SpiderStrings.SCREEN_OLD_DEVICE : SpiderStrings.SCREEN_NEW_DEVICE);
         row.addView(avatar(context, user), LayoutHelper.createFrame(42, 42, Gravity.LEFT | Gravity.TOP, 16, 12, 0, 0));
         row.addView(text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, true), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 12, 16, 0));
-        row.addView(text(context, String.format(SpiderStrings.SCREEN_CODE, d.code), 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 36, 16, 0));
+        row.addView(text(context, String.format(SpiderStrings.SCREEN_CODE, d.fullCode), 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 36, 16, 0));
 
         LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.HORIZONTAL);

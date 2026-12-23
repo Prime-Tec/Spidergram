@@ -62,6 +62,10 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
     private final ArrayList<CharSequence> foundUrls = new ArrayList<>();
     private final HashMap<String, TLRPC.WebPage> linkPreviewCache = new HashMap<>();
 
+    // Spidergram: the request for a preview shows the link to the server. On a phone with encrypted chats it waits until
+    // the recipients are chosen, and is not made at all while one of those chats is among them.
+    private String heldPreview;
+
     private TLRPC.WebPage loadedWebPage;
     private int linkRequestId;
     private int linkRequestSerial;
@@ -202,6 +206,7 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
         this.linkSearchEnabled = true;
         this.previewEnabled = true;
         this.dismissedMessage = null;
+        this.heldPreview = null;
         this.loadedWebPage = null;
         cancelLinkRequest();
         foundUrls.clear();
@@ -236,6 +241,7 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
         }
         foundUrls.clear();
         if (urls != null) foundUrls.addAll(urls);
+        heldPreview = null;
 
         if (urls == null || urls.isEmpty()) {
             cancelLinkRequest();
@@ -255,6 +261,10 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
             }
             previewEnabled = true;
             dismissedMessage = null;
+        }
+        if (org.telegram.messenger.spidergram.SpiderGuard.onAny(currentAccount, recipients)) {
+            holdPreview(message);
+            return;
         }
         final int prev = currentMode;
         final boolean modeChanged = currentMode != MODE_LINK && currentMode != MODE_NONE;
@@ -289,6 +299,27 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
         final Layout layout = current();
         if (currentMode == MODE_MEDIA) {
             layout.obj.setText(buildRecipientText(layout));
+        }
+        if (linkSearchEnabled && org.telegram.messenger.spidergram.SpiderGuard.needed()) {
+            if (org.telegram.messenger.spidergram.SpiderGuard.onAny(currentAccount, recipients)) {
+                if (currentMode == MODE_LINK) {
+                    holdPreview(TextUtils.join(" ", foundUrls).toString());
+                }
+            } else if (heldPreview != null && !recipients.isEmpty()) {
+                doLinkSearch(heldPreview, true);
+            }
+        }
+    }
+
+    /** The link goes out as it is, without a preview (and the bar that shows one). */
+    private void holdPreview(String message) {
+        heldPreview = message;
+        cancelLinkRequest();
+        loadedWebPage = null;
+        final int prev = currentMode;
+        if (currentMode != MODE_NONE) {
+            currentMode = MODE_NONE;
+            if (modeChangeListener != null) modeChangeListener.onModeChanged(prev, MODE_NONE);
         }
     }
 
@@ -379,6 +410,10 @@ public class ShareTopView extends FrameLayout implements NotificationCenter.Noti
     private void requestLinkPreview(String message) {
         cancelLinkRequest();
         if (message == null || message.isEmpty()) return;
+        if (recipients.isEmpty() && org.telegram.messenger.spidergram.SpiderGuard.needed()) {
+            heldPreview = message; // asked for in setRecipients
+            return;
+        }
         final TL_account.getWebPagePreview req = new TL_account.getWebPagePreview();
         req.message = message;
         final int serial = ++linkRequestSerial;

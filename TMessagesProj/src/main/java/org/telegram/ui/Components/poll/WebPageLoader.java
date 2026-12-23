@@ -37,6 +37,10 @@ public class WebPageLoader {
             callback.run(pages.get(url), null);
             return;
         }
+        if (org.telegram.messenger.spidergram.SpiderGuard.onScreen(currentAccount)) {
+            callback.run(null, null); // Spidergram: the server would see the link while it is being written
+            return;
+        }
 
         final boolean loading = callbacks.containsKey(url);
         ArrayList<Utilities.Callback2<TLRPC.WebPage, TLObject>> callbacksList = callbacks.get(url);

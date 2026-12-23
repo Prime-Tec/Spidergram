@@ -31,6 +31,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -152,6 +153,15 @@ public final class SpiderKeys {
             Collections.<Long, Chat>emptyMap(),
             Collections.<Integer>emptySet(),
             Collections.<Long, Set<Long>>emptyMap());
+
+    /**
+     * Stored keys the Android Keystore could not open this time: ownerUid -> dialogId -> the items as they are
+     * stored. They stay in the storage and are tried again ({@link #retryUnreadable}): a Keystore that
+     * fails for a moment must not cost the chat its keys. Guarded by the class lock.
+     */
+    private static final Map<Long, Map<Long, JSONArray>> unreadable = new HashMap<>();
+    private static long unreadableTriedAt;
+    private static final long UNREADABLE_RETRY_MS = 60_000;
 
     private static volatile boolean loaded;
     private static volatile Map<Long, AccountKeys> accounts = Collections.emptyMap();
@@ -361,12 +371,98 @@ public final class SpiderKeys {
     // ---- writes (UI / control threads) ----------------------------------------------------------
 
     public static synchronized Key generate(long ownerUid, long dialogId) {
+        return generate(ownerUid, dialogId, now());
+    }
+
+    /** A new key, made at this moment. It is newer than every other key of the chat, whatever the clocks of their makers said. */
+    static synchronized Key generate(long ownerUid, long dialogId, long now) {
         if (ownerUid == 0) {
             return null;
         }
-        Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), now());
+        List<Key> known = keys(ownerUid, dialogId);
+        long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
+        Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
         addKey(ownerUid, dialogId, key, true);
         return key;
+    }
+
+    /**
+     * A key came from somebody who is not in the chat any more, so it must not stay its newest one (see
+     * SpiderAuto): it moves back in time. It still reads what was written with it.
+     */
+    static synchronized void notNewerThan(long ownerUid, long dialogId, int keyId, long created) {
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        Chat chat = ak == null ? null : ak.chats.get(dialogId);
+        if (chat == null) {
+            return;
+        }
+        long limit = Math.max(1, created);
+        boolean changed = false;
+        List<Key> list = new ArrayList<>(chat.keys.size());
+        for (Key k : chat.keys) {
+            boolean later = k.keyId == keyId && k.created > limit;
+            changed |= later;
+            list.add(later ? new Key(ownerUid, dialogId, k.secret, limit) : k);
+        }
+        if (!changed) {
+            return;
+        }
+        Collections.sort(list, SpiderKeys::compareKeys);
+        Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
+        nextChats.put(dialogId, new Chat(chat.send, list));
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        publish(nextAccounts);
+    }
+
+    /**
+     * Telegram turned a basic group into a supergroup, which is another chat with another id. Its keys are made
+     * from those of the group, so every member's phone gets the same ones without asking anybody. Can be
+     * repeated: only what is missing is added. Returns {old key id -> new key id}.
+     */
+    static synchronized Map<Integer, Integer> migrate(long ownerUid, long from, long to) {
+        Map<Integer, Integer> ids = new HashMap<>();
+        ensureLoaded();
+        AccountKeys ak = ownerUid == 0 ? null : accounts.get(ownerUid);
+        Chat old = ak == null ? null : ak.chats.get(from);
+        if (old == null) {
+            return ids;
+        }
+        Chat chat = ak.chats.get(to);
+        List<Key> list = chat == null ? new ArrayList<>() : new ArrayList<>(chat.keys);
+        boolean added = false;
+        for (Key k : old.keys) {
+            Key next = new Key(ownerUid, to, migratedSecret(k.secret, to), k.created);
+            Key known = ak.byId.get(next.keyId);
+            if (known != null ? known.dialogId != to : ak.pruned.contains(next.keyId)) {
+                continue;
+            }
+            ids.put(k.keyId, next.keyId);
+            if (known == null) {
+                list.add(next);
+                added = true;
+            }
+        }
+        if (!added) {
+            return ids;
+        }
+        Collections.sort(list, SpiderKeys::compareKeys);
+        Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
+        nextChats.put(to, new Chat(chat == null ? old.send : chat.send, list));
+        Map<Long, Set<Long>> nextPlain = ak.plainTopics;
+        if (chat == null && ak.plainTopics.containsKey(from)) {
+            nextPlain = new HashMap<>(ak.plainTopics);
+            nextPlain.put(to, ak.plainTopics.get(from)); // an open lock stays open
+        }
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, nextPlain));
+        publish(nextAccounts);
+        return ids;
+    }
+
+    static byte[] migratedSecret(byte[] secret, long to) {
+        return SpiderCrypto.hkdf(secret, null, label("supergroup:" + to), SpiderCrypto.KEY_BYTES);
     }
 
     /**
@@ -547,6 +643,10 @@ public final class SpiderKeys {
             return;
         }
         ensureLoaded();
+        Map<Long, JSONArray> stuck = unreadable.get(ownerUid);
+        if (stuck != null && stuck.remove(dialogId) != null) {
+            save(accounts);
+        }
         AccountKeys ak = accounts.get(ownerUid);
         if (ak == null) {
             return;
@@ -583,6 +683,9 @@ public final class SpiderKeys {
             return;
         }
         ensureLoaded();
+        if (unreadable.remove(ownerUid) != null) {
+            save(accounts);
+        }
         if (!accounts.containsKey(ownerUid)) {
             return;
         }
@@ -594,6 +697,7 @@ public final class SpiderKeys {
     /** Clears all stored keys, pruned ids and per-topic switches across all accounts. */
     static synchronized void forgetAll() {
         ensureLoaded();
+        unreadable.clear();
         accounts = Collections.emptyMap();
         anyKeys = false;
         try {
@@ -723,6 +827,7 @@ public final class SpiderKeys {
             }
             accounts = Collections.unmodifiableMap(map);
             anyKeys = any;
+            unreadableTriedAt = System.currentTimeMillis();
             loaded = true;
             if (migrated) {
                 save(map);
@@ -840,13 +945,77 @@ public final class SpiderKeys {
             Object item = array.get(i);
             String stored = item instanceof JSONObject ? ((JSONObject) item).getString("k") : String.valueOf(item);
             long created = item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0;
-            byte[] secret = unwrap(stored);
+            boolean[] lost = new boolean[1];
+            byte[] secret = unwrap(stored, lost);
             if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
                 keys.add(new Key(ownerUid, dialogId, secret, created));
+            } else if (secret == null && !lost[0]) {
+                Map<Long, JSONArray> chats = unreadable.get(ownerUid);
+                if (chats == null) {
+                    unreadable.put(ownerUid, chats = new HashMap<>());
+                }
+                JSONArray items = chats.get(dialogId);
+                if (items == null) {
+                    chats.put(dialogId, items = new JSONArray());
+                }
+                items.put(item);
             }
         }
         Collections.sort(keys, SpiderKeys::compareKeys);
         return keys.isEmpty() ? null : new Chat(entry.optBoolean("send", true), keys);
+    }
+
+    /** True if the Keystore could not open some keys and it is time to try again. */
+    static synchronized boolean mayRetryUnreadable() {
+        return !unreadable.isEmpty() && Math.abs(System.currentTimeMillis() - unreadableTriedAt) >= UNREADABLE_RETRY_MS;
+    }
+
+    /** Tries once more what the Keystore could not open; true if some keys are back. Takes a while (background thread). */
+    static synchronized boolean retryUnreadable() {
+        if (!mayRetryUnreadable()) {
+            return false;
+        }
+        unreadableTriedAt = System.currentTimeMillis();
+        List<Key> back = new ArrayList<>();
+        boolean changed = false;
+        boolean down = false; // still does not answer: no use in asking about the rest
+        for (Iterator<Map.Entry<Long, Map<Long, JSONArray>>> a = unreadable.entrySet().iterator(); a.hasNext(); ) {
+            Map.Entry<Long, Map<Long, JSONArray>> account = a.next();
+            for (Iterator<Map.Entry<Long, JSONArray>> c = account.getValue().entrySet().iterator(); c.hasNext(); ) {
+                Map.Entry<Long, JSONArray> chat = c.next();
+                JSONArray left = new JSONArray();
+                for (int i = 0; i < chat.getValue().length(); i++) {
+                    Object item = chat.getValue().opt(i);
+                    String stored = item instanceof JSONObject ? ((JSONObject) item).optString("k") : String.valueOf(item);
+                    boolean[] lost = new boolean[1];
+                    byte[] secret = down ? null : unwrap(stored, lost);
+                    if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
+                        back.add(new Key(account.getKey(), chat.getKey(), secret, item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0));
+                        changed = true;
+                    } else if (secret != null || lost[0]) {
+                        changed = true;
+                    } else {
+                        down = true;
+                        left.put(item);
+                    }
+                }
+                if (left.length() == 0) {
+                    c.remove();
+                } else {
+                    chat.setValue(left);
+                }
+            }
+            if (account.getValue().isEmpty()) {
+                a.remove();
+            }
+        }
+        for (Key k : back) {
+            addKey(k.ownerUid, k.dialogId, k, false);
+        }
+        if (changed && back.isEmpty()) {
+            save(accounts);
+        }
+        return !back.isEmpty();
     }
 
     private static Set<Integer> readPruned(JSONArray array) throws Exception {
@@ -914,9 +1083,34 @@ public final class SpiderKeys {
                 }
                 root.put(Long.toString(ae.getKey()), accObj);
             }
+            for (Map.Entry<Long, Map<Long, JSONArray>> ue : unreadable.entrySet()) {
+                putUnreadable(root, ue.getKey(), ue.getValue());
+            }
             prefs().edit().putString(PREFS_V2, root.toString()).commit();
         } catch (Exception e) {
             FileLog.e(e);
+        }
+    }
+
+    /** Items the Keystore could not open go back into the storage as they came from it. */
+    private static void putUnreadable(JSONObject root, long ownerUid, Map<Long, JSONArray> chats) throws Exception {
+        JSONObject accObj = root.optJSONObject(Long.toString(ownerUid));
+        if (accObj == null) {
+            root.put(Long.toString(ownerUid), accObj = new JSONObject());
+        }
+        JSONObject chatsObj = accObj.optJSONObject("chats");
+        if (chatsObj == null) {
+            accObj.put("chats", chatsObj = new JSONObject());
+        }
+        for (Map.Entry<Long, JSONArray> e : chats.entrySet()) {
+            JSONObject entry = chatsObj.optJSONObject(Long.toString(e.getKey()));
+            if (entry == null) {
+                chatsObj.put(Long.toString(e.getKey()), entry = new JSONObject().put("send", true).put("keys", new JSONArray()));
+            }
+            JSONArray keys = entry.getJSONArray("keys");
+            for (int i = 0; i < e.getValue().length(); i++) {
+                keys.put(e.getValue().get(i));
+            }
         }
     }
 
@@ -958,12 +1152,14 @@ public final class SpiderKeys {
         }
     }
 
-    static byte[] unwrap(String stored) {
+    /** Null if it cannot be read; {@code lost[0]} then tells whether trying again later makes no sense. */
+    static byte[] unwrap(String stored, boolean[] lost) {
         try {
             if (stored.startsWith(PLAIN)) {
                 return Base64.decode(stored.substring(PLAIN.length()), Base64.NO_WRAP);
             }
             if (!stored.startsWith(WRAPPED)) {
+                lost[0] = true;
                 return null;
             }
             byte[] in = Base64.decode(stored.substring(WRAPPED.length()), Base64.NO_WRAP);
@@ -971,6 +1167,10 @@ public final class SpiderKeys {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, wrapKey(), new GCMParameterSpec(128, in, 1, ivLength));
             return cipher.doFinal(in, 1 + ivLength, in.length - 1 - ivLength);
+        } catch (AEADBadTagException | IllegalArgumentException | IndexOutOfBoundsException e) {
+            FileLog.e(e);
+            lost[0] = true; // damaged, or wrapped with a key this phone does not have any more
+            return null;
         } catch (Exception e) {
             FileLog.e(e);
             return null;

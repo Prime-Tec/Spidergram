@@ -361,6 +361,7 @@ public class MessageObject {
     private boolean generatedWithCompactMode;
     private float generatedWithFontSize;
     public boolean wasJustSent;
+    public org.telegram.messenger.spidergram.SpiderKeyLine.State spiderKeys; // Spidergram: null unless this is a key-exchange message
     public boolean isBotPendingDraft;
 
     public static Pattern urlPattern;
@@ -778,6 +779,7 @@ public class MessageObject {
         messageOwner.premiumEffectWasPlayed = old.messageOwner.premiumEffectWasPlayed;
         forcePlayEffect = old.forcePlayEffect;
         wasJustSent = old.wasJustSent;
+        spiderKeys = org.telegram.messenger.spidergram.SpiderKeyLine.carry(old.spiderKeys); // Spidergram
         if (messageOwner.reactions != null && messageOwner.reactions.results != null && !messageOwner.reactions.results.isEmpty() && old.messageOwner.reactions != null && old.messageOwner.reactions.results != null) {
             for (int i = 0; i < messageOwner.reactions.results.size(); i++) {
                 TLRPC.ReactionCount reactionCount = messageOwner.reactions.results.get(i);
@@ -11776,12 +11778,18 @@ public class MessageObject {
     }
 
     public String getArtworkUrl(boolean small) {
+        if (org.telegram.messenger.spidergram.SpiderPremium.isSealed(this)) {
+            return null; // Spidergram: see below
+        }
         return getArtworkUrl(getDocument(), small);
     }
 
     public static String getArtworkUrl(TLRPC.Document document, boolean small) {
         if (document == null) {
             return null;
+        }
+        if (org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(document)) {
+            return null; // Spidergram: iTunes would be told the artist and the title of an encrypted file
         }
 
         if ("audio/ogg".equals(document.mime_type)) {

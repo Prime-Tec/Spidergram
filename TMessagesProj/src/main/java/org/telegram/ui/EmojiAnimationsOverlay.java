@@ -445,7 +445,7 @@ public class EmojiAnimationsOverlay implements NotificationCenter.NotificationCe
         }
         Integer printingType = MessagesController.getInstance(currentAccount).getPrintingStringType(dialogId, threadMsgId);
         boolean canShowHint = true;
-        if (printingType != null && printingType == 5) {
+        if (printingType != null && printingType == 5 || org.telegram.messenger.spidergram.SpiderPremium.isSealed(view.getMessageObject())) {
             canShowHint = false;
         }
         if (canShowHint && hintRunnable == null && show && (Bulletin.getVisibleBulletin() == null || !Bulletin.getVisibleBulletin().isShowing()) && SharedConfig.emojiInteractionsHintCount > 0 && UserConfig.getInstance(currentAccount).getClientUserId() != chatActivity.currentUser.id) {
@@ -787,7 +787,9 @@ public class EmojiAnimationsOverlay implements NotificationCenter.NotificationCe
                 drawingObject.imageReceiver.setParentView(contentLayout);
                 contentLayout.invalidate();
 
-                if (sendTap && !isPremiumSticker && UserConfig.getInstance(currentAccount).clientUserId != dialogId) {
+                // Spidergram: "tapped" goes with the emoji itself, that is with the whole text of an encrypted message: it plays on this phone only
+                final boolean spiderSealed = org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject);
+                if (sendTap && !isPremiumSticker && !spiderSealed && UserConfig.getInstance(currentAccount).clientUserId != dialogId) {
                     if (lastTappedMsgId != 0 && lastTappedMsgId != viewId) {
                         if (sentInteractionsRunnable != null) {
                             AndroidUtilities.cancelRunOnUIThread(sentInteractionsRunnable);
@@ -816,7 +818,7 @@ public class EmojiAnimationsOverlay implements NotificationCenter.NotificationCe
                     }, 500);
                 }
 
-                if (sendSeen) {
+                if (sendSeen && !spiderSealed) {
                     MessagesController.getInstance(currentAccount).sendTyping(dialogId, threadMsgId, 11, emoji, 0);
                 }
                 return true;

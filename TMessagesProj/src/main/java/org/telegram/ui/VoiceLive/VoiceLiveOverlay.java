@@ -242,6 +242,12 @@ public class VoiceLiveOverlay extends View {
     private final RectF textRect = new RectF(), island = new RectF(), editRect = new RectF(), sendRect = new RectF();
     private final RectF editMainRect = new RectF(), menuRect = new RectF(); // [VOICE-LIVE-AI] Edit | ⌄
     private float islandDy, islandScale = 1f;
+    private boolean aiMenu = true; // Spidergram: "Edit" without its ⌄ where the AI must not read the text
+
+    public void setAiMenu(boolean on) {
+        aiMenu = on;
+        invalidate();
+    }
 
     // touch
     private int pressed = -1;
@@ -1097,7 +1103,7 @@ public class VoiceLiveOverlay extends View {
         // user 11-13: two separate glass pills, left under the text — [Edit | ⌄] (⌄ = AI styles) and [Send as text]
         final float editW = labelPaint.measureText(pillLabel()), sendW = labelPaint.measureText(sendLabel);
         // user 11-13: the Enhance pill's metrics — label, 12, divider 1 × 18, 8, ⌃ 14, 10
-        final float left = columnLeft(w) - dp(2), menuW = dp(1) + dp(8) + dp(14) + dp(10) + (styleIcon != null ? dp(4) : 0); // user 11-13: a couple of px left; a style's icon gets a bit more room on its right
+        final float left = columnLeft(w) - dp(2), menuW = !aiMenu ? 0 : dp(1) + dp(8) + dp(14) + dp(10) + (styleIcon != null ? dp(4) : 0); // user 11-13: a couple of px left; a style's icon gets a bit more room on its right
         // user 11-13: the pill's width glides ("Edit" → "Viking ⟳" → "Viking"): the ⌃ and the divider used to jump = a blink
         final float editMainW = dp(14) + editW + dp(12);
         editMainWAnim = editMainWAnim <= 0 ? editMainW : ease(editMainWAnim, dt, editMainW, 110);
@@ -1391,6 +1397,7 @@ public class VoiceLiveOverlay extends View {
             AndroidUtilities.rectTmp.set(sx - sr, sy - sr, sx + sr, sy + sr);
             canvas.drawArc(AndroidUtilities.rectTmp, ang, 270, false, spinnerPaint);
         }
+        if (!aiMenu) return;
         final float cy = r.centerY(), divX = r.right - (dp(1) + dp(8) + dp(14) + dp(10));
         pillPaint.setColor(fg);
         pillPaint.setAlpha((int) (255 * .14f * a));
@@ -1625,7 +1632,7 @@ public class VoiceLiveOverlay extends View {
         // pills in screen space (scaled about the left edge of the row)
         final RectF[] rs = { editMainRect, sendRect, menuRect, revertRect };
         for (int i = 0; i < 4; i++) {
-            if (i == 3 && revertK < .7f) continue;
+            if (i == 3 && revertK < .7f || i == 2 && !aiMenu) continue;
             final RectF r = rs[i];
             final float l = island.left + (r.left - island.left) * islandScale, rr = island.left + (r.right - island.left) * islandScale;
             final float t = island.centerY() + (r.top - island.centerY()) * islandScale, b = island.centerY() + (r.bottom - island.centerY()) * islandScale;

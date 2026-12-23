@@ -15,8 +15,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * What the other devices of a chat can read. New formats (denser texts, compressed files, mailbox
- * items that hide who wrote them) are used in a chat only when every approved device there has said
+ * What the other devices of a chat can read. New formats (denser texts, compressed files)
+ * are used in a chat only when every approved device there has said
  * that its build knows them; until then everything goes out in the old form, so nobody sees
  * ciphertext because they have not updated yet.
  *
@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class SpiderCaps {
 
-    /** Level 2 (spider.25): SpiderPack texts, compressed files, sealed mailbox items for messages. */
+    /** Level 2 (spider.25): SpiderPack texts, compressed files, sealed mailbox items. */
     static final int LEVEL = 2;
     private static final long PATIENCE = 10L * 24 * 3600;
     private static final long CACHE_MS = 30_000;

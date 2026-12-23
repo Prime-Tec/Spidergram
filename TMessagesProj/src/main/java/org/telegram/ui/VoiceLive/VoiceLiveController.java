@@ -43,6 +43,8 @@ public class VoiceLiveController implements DictationRecognizer.Listener, VoiceL
         boolean isRecordingVoice();
         boolean isRecordLocked();
         int getAccentColor();
+        /** Spidergram: false where the text gets encrypted — the styles are made on Telegram's servers. */
+        default boolean aiAllowed() { return true; }
         int getCurrentAccount();
         long getDialogId();
         Theme.ResourcesProvider getResourcesProvider();
@@ -545,6 +547,7 @@ public class VoiceLiveController implements DictationRecognizer.Listener, VoiceL
             else root.addView(fieldOverlay, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
         }
         fieldOverlay.updateColors();
+        fieldOverlay.setPillHidden(!host.aiAllowed());
         fieldOverlay.setPaused(false);
         fieldOverlay.setListening(true);
         pushWords();
@@ -846,7 +849,7 @@ public class VoiceLiveController implements DictationRecognizer.Listener, VoiceL
     private boolean styling;
 
     private void fieldRestyle(Object style) {
-        if (style == null || styling || fieldOverlay == null) return;
+        if (style == null || styling || fieldOverlay == null || !host.aiAllowed()) return;
         if (editView != null) {
             endEditing(false); // the edit becomes the frozen text below
         }
@@ -1374,6 +1377,7 @@ public class VoiceLiveController implements DictationRecognizer.Listener, VoiceL
             }
         }
         overlay.setAccent(host.getAccentColor());
+        overlay.setAiMenu(host.aiAllowed());
         overlay.show();
         Log.d(TAG, "overlay shown at index " + root.indexOfChild(overlay) + "/" + root.getChildCount());
     }
@@ -1396,7 +1400,7 @@ public class VoiceLiveController implements DictationRecognizer.Listener, VoiceL
 
     @Override
     public void onEditMenuClick(android.graphics.RectF anchor) {
-        if (text.trim().isEmpty() || overlay == null) return;
+        if (text.trim().isEmpty() || overlay == null || !host.aiAllowed()) return;
         // user 11-13: the chat's ⋮ menu code — it grows out of the Edit pill's own glass, folds back on an outside tap
         host.showAiStylesMenu(overlay, style -> {
             if (text.trim().isEmpty()) return;

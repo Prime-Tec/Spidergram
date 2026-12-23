@@ -318,7 +318,7 @@ public final class Spidergram {
         // Encrypted on the wire: whatever it turns into below, it must not ring.
         SpiderPush.noteEncrypted(ownerUid, dialogId, message.id);
         // The Telegram copy is here: a copy shown from the backup channel can go.
-        SpiderRelay.onTelegramCopy(ownerUid, message.message, dialogId, message.id);
+        boolean repeated = SpiderRelay.onTelegramCopy(ownerUid, message.message, dialogId, message.id, message.fwd_from == null && isSomebodyElse(ownerUid, from));
         int kind = SpiderCodec.kind(message.message);
         noteChatTraffic(ownerUid, dialogId, from, kind, message.message, message.fwd_from, message.date);
         if (ownerUid == 0 || !SpiderKeys.hasAny(ownerUid) && !SpiderAuto.hasAny()) {
@@ -348,7 +348,31 @@ public final class Spidergram {
         }
         applyDecrypted(message, decrypted, dialogId);
         SpiderChanges.merge(ownerUid, message, dialogId);
+        if (repeated) {
+            noteRepeated(message);
+            return; // nobody is called a second time
+        }
         SpiderMentions.onMessage(ownerUid, message, dialogId, from);
+    }
+
+    /**
+     * Only the author sees a message under two ids of one chat (first in the list of scheduled ones), and
+     * the copies of an anonymous admin may be of that kind too.
+     */
+    private static boolean isSomebodyElse(long ownerUid, long sender) {
+        return sender > 0 && sender != ownerUid;
+    }
+
+    /** The same ciphertext once more, under a new number: only the server can do that, or the author on purpose. */
+    private static void noteRepeated(TLRPC.Message message) {
+        String note = SpiderStrings.REPEATED;
+        String text = message.message == null ? "" : message.message;
+        message.message = text.isEmpty() ? note : note + "\n\n" + text;
+        if (message.entities != null && !text.isEmpty()) {
+            for (TLRPC.MessageEntity e : message.entities) {
+                e.offset += note.length() + 2;
+            }
+        }
     }
 
     /** Puts what was inside the ciphertext into the message: text, formatting, attachment, quote, forward header. */
@@ -412,14 +436,15 @@ public final class Spidergram {
         }
         long ownerUid = SpiderKeys.uidOf(deserializingAccount());
         long dialogId = -update.chat_id;
+        boolean repeated = SpiderRelay.onTelegramCopy(ownerUid, update.message, dialogId, update.id, update.fwd_from == null && isSomebodyElse(ownerUid, update.from_id));
         if (onShortControl(ownerUid, update, dialogId, update.from_id)) {
             return;
         }
-        openShort(ownerUid, update, dialogId, update.from_id == -dialogId ? 0 : update.from_id, update.from_id);
+        openShort(ownerUid, update, dialogId, update.from_id == -dialogId ? 0 : update.from_id, update.from_id, repeated);
     }
 
     /** Decrypts a short update in place (there is no room for an attachment in it; the full message shows one). */
-    private static void openShort(long ownerUid, TLRPC.Updates update, long dialogId, long sender, long person) {
+    private static void openShort(long ownerUid, TLRPC.Updates update, long dialogId, long sender, long person, boolean repeated) {
         if (ownerUid == 0) {
             return;
         }
@@ -455,7 +480,11 @@ public final class Spidergram {
         m.mentioned = update.mentioned;
         m.media_unread = update.media_unread;
         applyDecrypted(m, d, dialogId);
-        SpiderMentions.onMessage(ownerUid, m, dialogId, person);
+        if (repeated && !forwarded) {
+            noteRepeated(m);
+        } else {
+            SpiderMentions.onMessage(ownerUid, m, dialogId, person);
+        }
         update.message = m.message;
         update.entities = m.entities;
         update.reply_to = m.reply_to;
@@ -474,7 +503,6 @@ public final class Spidergram {
         int kind = SpiderCodec.kind(update.message);
         noteChatTraffic(ownerUid, dialogId, sender, kind, update.message, update.fwd_from, update.date);
         SpiderPush.noteEncrypted(ownerUid, dialogId, update.id);
-        SpiderRelay.onTelegramCopy(ownerUid, update.message, dialogId, update.id);
         if (kind != SpiderCodec.CONTROL) {
             return ownerUid == 0 || !SpiderKeys.hasAny(ownerUid);
         }
@@ -505,14 +533,15 @@ public final class Spidergram {
         if (!isSupportedDialog(ownerUid, dialogId)) {
             if (ownerUid != 0 && SpiderKeys.hasAny(ownerUid) && SpiderCodec.kind(update.message) == SpiderCodec.VERSION) {
                 SpiderPush.noteEncrypted(ownerUid, dialogId, update.id);
-                openShort(ownerUid, update, dialogId, sender, sender);
+                openShort(ownerUid, update, dialogId, sender, sender, false);
             }
             return;
         }
+        boolean repeated = SpiderRelay.onTelegramCopy(ownerUid, update.message, dialogId, update.id, update.fwd_from == null && isSomebodyElse(ownerUid, sender));
         if (onShortControl(ownerUid, update, dialogId, sender)) {
             return;
         }
-        openShort(ownerUid, update, dialogId, sender, sender);
+        openShort(ownerUid, update, dialogId, sender, sender, repeated);
     }
 
     public static void onDraft(TLRPC.DraftMessage draft) {
@@ -817,7 +846,7 @@ public final class Spidergram {
                     object.forceUpdate = true;
                     object.applyNewText();
                 }
-                SpiderRelay.onTelegramCopy(ownerUid, wire, dialogId, message.id);
+                SpiderRelay.onTelegramCopy(ownerUid, wire, dialogId, message.id, false);
             }
             if (SpiderCodec.kind(message.message) == SpiderCodec.CONTROL) {
                 int prev = pushAccount(account);
@@ -863,6 +892,7 @@ public final class Spidergram {
                 if (keyFor(account, dialogId, r.reply_to, r.random_id) != null) {
                     throw new Blocked("inline");
                 }
+                stopWithoutKey(account, dialogId, r.reply_to, r.random_id);
                 return wirePlain(account, dialogId, r.reply_to);
             } else if (request instanceof org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) {
                 org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage r = (org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) request;
@@ -870,12 +900,13 @@ public final class Spidergram {
                 if (keyFor(account, dialogId, r.reply_to, r.random_id) != null) {
                     throw new Blocked("ephemeral");
                 }
+                stopWithoutKey(account, dialogId, r.reply_to, r.random_id);
                 return wirePlain(account, dialogId, r.reply_to);
             } else if (request instanceof TLRPC.TL_messages_addPollAnswer) {
                 TLRPC.TL_messages_addPollAnswer r = (TLRPC.TL_messages_addPollAnswer) request;
                 long dialogId = DialogIdOf.input(r.peer);
                 long uid = SpiderKeys.uidOf(account);
-                if (keyFor(uid, dialogId) != null && !SpiderKeys.hasPlainTopics(uid, dialogId)) {
+                if (keyFor(uid, dialogId) != null && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
                     throw new Blocked("poll");
                 }
             } else if (request instanceof TLRPC.TL_messages_sendQuickReplyMessages) {
@@ -883,6 +914,18 @@ public final class Spidergram {
                 long dialogId = DialogIdOf.input(r.peer);
                 if (keyFor(account, dialogId, null, 0) != null) {
                     throw new Blocked("quick_reply");
+                }
+            } else if (request instanceof TLRPC.TL_messages_appendTodoList) {
+                TLRPC.TL_messages_appendTodoList r = (TLRPC.TL_messages_appendTodoList) request;
+                long dialogId = DialogIdOf.input(r.peer);
+                long uid = SpiderKeys.uidOf(account);
+                if (keyFor(uid, dialogId) != null && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
+                    throw new Blocked("todo");
+                }
+            } else if (request instanceof TLRPC.TL_messages_composeMessageWithAI || request instanceof TLRPC.TL_messages_composeRichMessageWithAI) {
+                // These do not say for which chat the text is. The screens do not offer the AI in an encrypted one; this is the second lock.
+                if (SpiderGuard.onScreen(account)) {
+                    throw new Blocked("ai");
                 }
             }
         } catch (Blocked e) {
@@ -967,6 +1010,22 @@ public final class Spidergram {
         return e;
     }
 
+    /**
+     * Encryption is on in this chat, but its key has not come and nobody agreed to write without it. The
+     * chat's screen asks before it sends ({@link SpiderGuard#ask}); what comes past it (an answer from
+     * a notification, a message left from an earlier run) is stopped here and can be sent again from the chat.
+     */
+    private static boolean waits(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
+        long uid = SpiderKeys.uidOf(account);
+        return SpiderAuto.waitsForKey(uid, dialogId) && isSupportedDialog(uid, dialogId) && !goesPlain(account, dialogId, replyTo, randomId);
+    }
+
+    private static void stopWithoutKey(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) throws Blocked {
+        if (waits(account, dialogId, replyTo, randomId)) {
+            throw new Blocked("no_key");
+        }
+    }
+
     /** An ordinary message that quotes an encrypted one: the quoted words stay on this phone. */
     private static Runnable wirePlain(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
         if (!SpiderForward.quotesSealed(account, dialogId, replyTo)) {
@@ -999,6 +1058,7 @@ public final class Spidergram {
         final long dialogId = DialogIdOf.input(r.peer);
         final Sealing sealing = sealingFor(account, dialogId, r.reply_to, r.random_id);
         if (sealing == null) {
+            stopWithoutKey(account, dialogId, r.reply_to, r.random_id);
             noteWire(r.random_id, null);
             return wirePlain(account, dialogId, r.reply_to);
         }
@@ -1038,6 +1098,7 @@ public final class Spidergram {
         final long dialogId = DialogIdOf.input(r.peer);
         final Sealing sealing = sealingFor(account, dialogId, r.reply_to, r.random_id);
         if (sealing == null) {
+            stopWithoutKey(account, dialogId, r.reply_to, r.random_id);
             noteWire(r.random_id, null);
             checkNotForeign(r.media);
             return wirePlain(account, dialogId, r.reply_to);
@@ -1103,6 +1164,7 @@ public final class Spidergram {
             sealed |= sealingFor(account, dialogId, r.reply_to, single.random_id) != null;
         }
         if (!sealed) {
+            stopWithoutKey(account, dialogId, r.reply_to, r.multi_media.isEmpty() ? 0 : r.multi_media.get(0).random_id);
             for (TLRPC.TL_inputSingleMedia single : r.multi_media) {
                 checkNotForeign(single.media);
             }
@@ -1158,6 +1220,9 @@ public final class Spidergram {
         boolean forwarded = sent != null && sent.forward; // an encrypted album forwarded into a chat without encryption
         if (key == null && !forwarded || r.media != null && r.media.file != null && sent == null && SpiderKeys.hasPlainTopics(uid, dialogId)) {
             // No key, or an album file that went up plain because its topic sends plain (the lock is open there).
+            if (key == null) {
+                stopWithoutKey(account, dialogId, null, 0);
+            }
             checkNotForeign(r.media);
             return null;
         }
@@ -1177,6 +1242,9 @@ public final class Spidergram {
         final long uid = SpiderKeys.uidOf(account);
         final Sealing sealing = editSealing(account, dialogId, r.id);
         if (sealing == null) {
+            if ((r.flags & 2048) != 0 && !TextUtils.isEmpty(r.message) || r.rich_message != null || r.media != null && r.media.file != null) {
+                stopWithoutKey(account, dialogId, null, 0); // a new text or a new file; closing a poll and the like goes on
+            }
             checkNotForeign(r.media);
             return null;
         }
@@ -1273,7 +1341,7 @@ public final class Spidergram {
     private static Runnable wireSaveDraft(final TLRPC.TL_messages_saveDraft r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final SpiderKeys.Key key = keyFor(account, dialogId, r.reply_to, 0);
-        if (key == null) {
+        if (key == null && !waits(account, dialogId, r.reply_to, 0)) {
             if (SpiderForward.quotesSealed(account, dialogId, r.reply_to)) {
                 Restore restore = new Restore();
                 stripQuote(r.reply_to, restore);
@@ -1287,7 +1355,9 @@ public final class Spidergram {
         final TLRPC.InputMedia media = r.media;
         final org.telegram.tgnet.tl.TL_iv.TL_inputRichMessage rich = r.rich_message;
         final int flags = r.flags;
-        if (!TextUtils.isEmpty(r.message)) {
+        if (key == null) {
+            r.message = ""; // no key yet: until it comes the draft is kept on this phone only
+        } else if (!TextUtils.isEmpty(r.message)) {
             Sealing draft = new Sealing();
             draft.key = key;
             draft.context = SpiderCodec.CONTEXT_DRAFT;
@@ -1318,21 +1388,26 @@ public final class Spidergram {
      * topic sends plain.
      */
     private static SpiderKeys.Key keyFor(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
+        SpiderKeys.Key key = keyFor(SpiderKeys.uidOf(account), dialogId);
+        return key == null || goesPlain(account, dialogId, replyTo, randomId) ? null : key;
+    }
+
+    /** True if the lock is open where this message goes (in every topic it may go to, if that is not certain). */
+    private static boolean goesPlain(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
         long uid = SpiderKeys.uidOf(account);
-        SpiderKeys.Key key = keyFor(uid, dialogId);
-        if (key == null || !SpiderKeys.hasPlainTopics(uid, dialogId)) {
-            return key;
+        if (!SpiderKeys.hasPlainTopics(uid, dialogId)) {
+            return false;
         }
         Long known = randomId == 0 ? null : sentTopics.get(randomId);
         if (known != null) {
-            return SpiderKeys.isTopicPlain(uid, dialogId, known) ? null : key;
+            return SpiderKeys.isTopicPlain(uid, dialogId, known);
         }
         for (long topic : topicCandidates(account, dialogId, replyTo)) {
             if (!SpiderKeys.isTopicPlain(uid, dialogId, topic)) {
-                return key;
+                return false;
             }
         }
-        return null;
+        return true;
     }
 
     /** Topics a request may go to: one if known, two if a reply could be either in a topic or in General. */
@@ -2124,11 +2199,14 @@ public final class Spidergram {
         /** Marks the optional part after the formatting (builds before spider.15 do not read that far). */
         private static final int REF_WIRE = 0x53505231;
         private static final int REF_TIME = 0x53505232;
+        /** When it was written, by the sender's clock (messages of voice chats). Always the last part. */
+        static final int PART_SENT = 0x53505233;
 
         final String text;
         final ArrayList<TLRPC.MessageEntity> entities;
         Ref ref;
         SpiderExtras extras = new SpiderExtras();
+        int sent;
 
         private Body(String text, ArrayList<TLRPC.MessageEntity> entities) {
             this.text = text;
@@ -2207,6 +2285,9 @@ public final class Spidergram {
                         body.ref = Ref.time(sender, data.readInt32(true));
                     } else if (type == SpiderExtras.MAGIC) {
                         body.extras = SpiderExtras.unpack(data.readByteArray(true));
+                    } else if (type == PART_SENT) {
+                        body.sent = data.readInt32(true);
+                        break;
                     } else {
                         break; // the padding, or something a newer build has added
                     }

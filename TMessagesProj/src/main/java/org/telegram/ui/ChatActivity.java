@@ -1808,6 +1808,9 @@ public class ChatActivity extends BaseFragment implements
                 ChatActionCell actionCell = (ChatActionCell) view;
                 MessageObject messageObject = actionCell.getMessageObject();
                 if (messageObject == null) return false;
+                if (actionCell.isSpiderLine()) {
+                    return onSpiderKeysLongPress(actionCell, x, y);
+                }
                 showMenu = messageObject.messageOwner.action instanceof TLRPC.TL_messageActionSetMessagesTTL || actionCell.getMessageObject().type == MessageObject.TYPE_SUGGEST_PHOTO || actionCell.getMessageObject().isWallpaperAction() || actionCell.getMessageObject().type == MessageObject.TYPE_GIFT_STARS;
             }
             if (!actionBar.isActionModeShowed() && (!isReport() || showMenu)) {
@@ -1826,6 +1829,79 @@ public class ChatActivity extends BaseFragment implements
             return result;
         }
     };
+
+    // Spidergram: key-exchange messages that follow one another share one service line, see SpiderKeyLine.
+    private boolean spiderKeyLines() {
+        return chatMode == MODE_DEFAULT && currentEncryptedChat == null && !reversed;
+    }
+
+    private boolean isSpiderKey(MessageObject message) {
+        return spiderKeyLines() && org.telegram.messenger.spidergram.SpiderKeyLine.isQuiet(message);
+    }
+
+    private boolean canPressSpiderKeys(ChatActionCell cell, float x, float y) {
+        return chatAdapter != null && !chatAdapter.isFrozen && !chatAdapter.isFiltered && !actionBar.isActionModeShowed() && !isReport()
+                && (x == 0 && y == 0 || x >= cell.getBoundsLeft() - dp(8) && x <= cell.getBoundsRight() + dp(8));
+    }
+
+    private void toggleSpiderKeys(ChatActionCell cell, float x, float y) {
+        if (!canPressSpiderKeys(cell, x, y)) {
+            return;
+        }
+        final int index = org.telegram.messenger.spidergram.SpiderKeyLine.toggle(messages, messages.indexOf(cell.getMessageObject()));
+        if (index < 0) {
+            return;
+        }
+        final MessageObject line = messages.get(index);
+        removeSelectedMessageHighlight(); // or it would open again
+        chatAdapter.notifyItemChanged(chatAdapter.messagesStartRow + index);
+        if (!org.telegram.messenger.spidergram.SpiderKeyLine.isOpen(line)) {
+            return;
+        }
+        // The list grows from the bottom up: what went above the screen comes back.
+        chatListView.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+                chatListView.getViewTreeObserver().removeOnPreDrawListener(this);
+                for (int i = 0; i < chatListView.getChildCount(); i++) {
+                    final View child = chatListView.getChildAt(i);
+                    if (child instanceof ChatActionCell && ((ChatActionCell) child).getMessageObject() == line) {
+                        final int above = child.getTop() - (int) chatListViewPaddingTop - dp(8);
+                        if (above < 0) {
+                            chatListView.smoothScrollBy(0, above);
+                        }
+                        break;
+                    }
+                }
+                return true;
+            }
+        });
+    }
+
+    private boolean onSpiderKeysLongPress(ChatActionCell cell, float x, float y) {
+        if (!canPressSpiderKeys(cell, x, y)) {
+            return false;
+        }
+        if (org.telegram.messenger.spidergram.SpiderKeyLine.isOpen(cell.getMessageObject())) {
+            if (AndroidUtilities.addToClipboard(cell.getSpiderLine())) {
+                BulletinFactory.of(this).createCopyBulletin(LocaleController.getString(R.string.TextCopied)).show();
+            }
+        } else {
+            toggleSpiderKeys(cell, x, y);
+        }
+        return true;
+    }
+
+    /** Somebody goes to a key-exchange message: a reply to it, a search result. */
+    private void openSpiderKeys(int index) {
+        if (chatAdapter == null || chatAdapter.isFrozen || chatAdapter.isFiltered || !spiderKeyLines()) {
+            return;
+        }
+        final int line = org.telegram.messenger.spidergram.SpiderKeyLine.open(messages, index);
+        if (line >= 0) {
+            chatAdapter.notifyItemChanged(chatAdapter.messagesStartRow + line);
+        }
+    }
 
     public ChatActionCell findWalletSendLanding(TL_wallet.walletTransaction transaction) {
         if (chatListView == null || chatAdapter == null) return null;
@@ -1884,7 +1960,7 @@ public class ChatActivity extends BaseFragment implements
                     if (!selected && selectedMessagesIds[0].indexOfKey(messageObject.getId()) < 0 && selectedMessagesIds[1].indexOfKey(messageObject.getId()) < 0) {
                         return;
                     }
-                    if (messageObject.contentType == 0) {
+                    if (messageObject.contentType == 0 && !isSpiderKey(messageObject)) {
                         if (selected && selectedMessagesIds[0].size() + selectedMessagesIds[1].size() >= 100) {
                             limitReached = true;
                         } else {
@@ -1907,7 +1983,7 @@ public class ChatActivity extends BaseFragment implements
                 int i = position - chatAdapter.messagesStartRow;
                 if (i >= 0 && i < messages.size()) {
                     MessageObject messageObject = messages.get(i);
-                    if (messageObject.contentType == 0) {
+                    if (messageObject.contentType == 0 && !isSpiderKey(messageObject)) {
                         if (!unselect && alreadySelectedMessagesIds.get(messageObject.getId(), null) == null) {
                             return true;
                         }
@@ -1960,6 +2036,10 @@ public class ChatActivity extends BaseFragment implements
                 return;
             }
             wasManualScroll = true;
+            if (view instanceof ChatActionCell && ((ChatActionCell) view).isSpiderLine()) {
+                toggleSpiderKeys((ChatActionCell) view, x, y);
+                return;
+            }
             if (view instanceof ChatActionCell) {
                 MessageObject message = ((ChatActionCell) view).getMessageObject();
                 if (message != null && message.messageOwner.action instanceof TLRPC.TL_messageActionWalletTonConnectRequest) {
@@ -2030,6 +2110,7 @@ public class ChatActivity extends BaseFragment implements
             if (isQuickRepliesOrWelcomeMessagesMode()) return false;
             // A double tap over a widget is the widget's (dblclick, docs/sdk-v1.md §5.5): the reaction is outside it.
             if (view instanceof ChatMessageCell && ((ChatMessageCell) view).isWidgetPress()) return false;
+            if (view instanceof ChatActionCell && ((ChatActionCell) view).isSpiderLine()) return false; // opens at once
             String reactionStringSetting = getMediaDataController().getDoubleTapReaction();
             TLRPC.TL_availableReaction reaction = getMediaDataController().getReactionsMap().get(reactionStringSetting);
             if (reaction == null && (reactionStringSetting == null || !reactionStringSetting.startsWith("animated_"))) {
@@ -14804,7 +14885,7 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat != null && getMessagesController().secretWebpagePreview == 0 || editingMessageObject != null && (!editingMessageObject.isWebpage() || editingMessageObject.messageOwner.media.webpage instanceof TLRPC.TL_webPagePending)) {
             return;
         }
-        if (currentChat != null && !ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, getTopicId())) {
+        if (currentChat != null && !ChatObject.canSendEmbed(currentChat) || org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
             // Spidergram: a link preview request would send the typed text to the server in the clear.
             if (foundWebPage != null) {
                 foundWebPage = null;
@@ -17805,6 +17886,7 @@ public class ChatActivity extends BaseFragment implements
                     highlightMessageId = id;
                     highlightTaskId = taskId;
                     highlightPollOptionId = pollOptionId;
+                    openSpiderKeys(index);
                 }
 
                 chatAdapter.updateRowsSafe();
@@ -23559,6 +23641,9 @@ public class ChatActivity extends BaseFragment implements
             if (obj != null) {
                 obj.messageOwner.send_state = MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
                 updateVisibleRows();
+                if (chatAdapter != null) {
+                    chatAdapter.updateSpiderKeys();
+                }
             }
         } else if (id == NotificationCenter.groupCallUpdated) {
             Long chatId = (Long) args[0];
@@ -26692,7 +26777,7 @@ public class ChatActivity extends BaseFragment implements
                 if (a == 0 && obj.shouldAnimateSending() && chatMode != MODE_SCHEDULED) {
                     needAnimateToMessage = obj;
                 }
-                if (obj.isOut() && obj.wasJustSent) {
+                if (obj.isOut() && obj.wasJustSent && !isSpiderKey(obj)) {
                     scrollToLastMessage(true, false);
                     return;
                 }
@@ -26728,7 +26813,7 @@ public class ChatActivity extends BaseFragment implements
                         newMentionsCount++;
                     }
                 }
-                if (!isAd) {
+                if (!isAd && !(obj.isOut() && isSpiderKey(obj))) {
                     newUnreadMessageCount++;
                 }
                 if (obj.type == 10 || obj.type == MessageObject.TYPE_ACTION_PHOTO) {
@@ -26962,7 +27047,7 @@ public class ChatActivity extends BaseFragment implements
                     minDate[0] = obj.messageOwner.date;
                 }
 
-                if (obj.isOut() && !(obj.messageOwner.action instanceof TLRPC.TL_messageActionTodoCompletions || obj.messageOwner.action instanceof TLRPC.TL_messageActionTodoAppendTasks) && !obj.messageOwner.from_scheduled) {
+                if (obj.isOut() && !(obj.messageOwner.action instanceof TLRPC.TL_messageActionTodoCompletions || obj.messageOwner.action instanceof TLRPC.TL_messageActionTodoAppendTasks) && !obj.messageOwner.from_scheduled && !isSpiderKey(obj)) {
                     removeUnreadPlane(true);
                     hideInfoView();
                     hasFromMe = true;
@@ -27104,7 +27189,7 @@ public class ChatActivity extends BaseFragment implements
                         newMentionsCount++;
                     }
                 }
-                if (!isAd) {
+                if (!isAd && !(obj.isOut() && isSpiderKey(obj))) {
                     newUnreadMessageCount++;
                 }
                 if (obj.type == 10 || obj.type == MessageObject.TYPE_ACTION_PHOTO) {
@@ -34305,6 +34390,10 @@ public class ChatActivity extends BaseFragment implements
         }
 
         if (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.rich_message != null) {
+            if (org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
+                org.telegram.messenger.spidergram.SpiderGuard.explain("rich"); // Spidergram: its files would be uploaded readable, and the edit could not be sent
+                return;
+            }
             presentFragment(
                 new RichEditor(messageObject.messageOwner.rich_message)
                     .setChatActivity(this)
@@ -35330,7 +35419,9 @@ public class ChatActivity extends BaseFragment implements
             }
             case OPTION_EDIT_TODO:
             case OPTION_ADD_TO_TODO: {
-                if (!getUserConfig().isPremium()) {
+                if (org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
+                    org.telegram.messenger.spidergram.SpiderGuard.explain("todo"); // Spidergram: the new items would be readable
+                } else if (!getUserConfig().isPremium()) {
                     showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_TODO, false));
                 } else {
                     final MessageObject object = selectedObject;
@@ -38191,11 +38282,46 @@ public class ChatActivity extends BaseFragment implements
             }
         }
 
+        // Spidergram: a row shows what its neighbours are too (the number of keys in a line), so after the
+        // list has changed the lines are looked through once and those that say something else now are filled in again.
+        private boolean spiderKeysSeen;
+        private final Runnable spiderKeysRunnable = this::checkSpiderKeys;
+
+        private int spiderKeysAt(ArrayList<MessageObject> messages, int index) {
+            if (isFiltered || !spiderKeyLines()) {
+                return org.telegram.messenger.spidergram.SpiderKeyLine.BUBBLE;
+            }
+            return org.telegram.messenger.spidergram.SpiderKeyLine.at(messages, index);
+        }
+
+        public void updateSpiderKeys() {
+            if (spiderKeysSeen) {
+                AndroidUtilities.cancelRunOnUIThread(spiderKeysRunnable);
+                AndroidUtilities.runOnUIThread(spiderKeysRunnable);
+            }
+        }
+
+        private void checkSpiderKeys() {
+            if (chatListView == null || isFrozen || isFiltered || !spiderKeyLines() || messagesEndRow - messagesStartRow != messages.size()) {
+                return; // each of these ends with the rows counted again
+            }
+            if (chatListView.isComputingLayout()) {
+                updateSpiderKeys();
+                return;
+            }
+            for (int i = 0; i < messages.size(); i++) {
+                if (org.telegram.messenger.spidergram.SpiderKeyLine.outdated(messages, i)) {
+                    super.notifyItemChanged(messagesStartRow + i);
+                }
+            }
+        }
+
         private boolean needBotForumInfoRow() {
             return UserObject.isBotForumWithEditableTopics(currentUser) && getTopicId() == 0 && !hasSendingMessagesInBotForum && chatMode == 0;
         }
 
         private void updateRowsInternal() {
+            updateSpiderKeys();
             rowCount = 0;
             final ArrayList<MessageObject> messages;
             if (isFrozen) {
@@ -38808,6 +38934,7 @@ public class ChatActivity extends BaseFragment implements
                 View view = holder.itemView;
 
                 if (view instanceof ChatMessageCell) {
+                    org.telegram.messenger.spidergram.SpiderKeyLine.shown(message, org.telegram.messenger.spidergram.SpiderKeyLine.BUBBLE);
                     final ChatMessageCell messageCell = (ChatMessageCell) view;
                     MessageObject.GroupedMessages groupedMessages = getValidGroupedMessage(message);
                     messageCell.isChat = currentChat != null || UserObject.isUserSelf(currentUser) || UserObject.isReplyUser(currentUser) || (chatMode == MODE_SEARCH);
@@ -39325,6 +39452,15 @@ public class ChatActivity extends BaseFragment implements
                     actionCell.isBotForum = UserObject.isBotForum(currentUser);
                     final boolean force = actionCell.firstInChat != firstInChat;
                     actionCell.firstInChat = firstInChat;
+                    final int spiderIndex = position - messagesStartRow;
+                    int spiderKeys = spiderKeysAt(messages, spiderIndex);
+                    if (spiderKeys > org.telegram.messenger.spidergram.SpiderKeyLine.FOLDED && highlightMessageId != Integer.MAX_VALUE
+                            && org.telegram.messenger.spidergram.SpiderKeyLine.openFor(messages, spiderIndex, highlightMessageId)) {
+                        spiderKeys = spiderKeysAt(messages, spiderIndex);
+                    }
+                    spiderKeysSeen |= spiderKeys != org.telegram.messenger.spidergram.SpiderKeyLine.BUBBLE;
+                    actionCell.setSpiderLine(spiderKeys > org.telegram.messenger.spidergram.SpiderKeyLine.FOLDED ? org.telegram.messenger.spidergram.SpiderKeyLine.text(currentAccount, messages, spiderIndex) : null, spiderKeys == org.telegram.messenger.spidergram.SpiderKeyLine.FOLDED);
+                    org.telegram.messenger.spidergram.SpiderKeyLine.shown(message, spiderKeys);
                     actionCell.setMessageObject(message, force);
                     actionCell.setAlpha(1.0f);
                     actionCell.setShowTopic(true);
@@ -39359,7 +39495,11 @@ public class ChatActivity extends BaseFragment implements
                 } else {
                     messages = ChatActivity.this.messages;
                 }
-                return messages.get(position - messagesStartRow).contentType;
+                final MessageObject message = messages.get(position - messagesStartRow);
+                if (message.contentType == 0 && !isFiltered && isSpiderKey(message)) {
+                    return 1;
+                }
+                return message.contentType;
             } else if (position == botInfoRow) {
                 return 3;
             } else if (position == userInfoRow) {
@@ -45803,6 +45943,9 @@ public class ChatActivity extends BaseFragment implements
         final GramWallet wallet = GramWallet.getInstance(currentAccount);
         final boolean valid = WalletEngine2.isValidAddress(address);
         final TLRPC.User[] user = new TLRPC.User[1];
+        // Spidergram: an address out of an encrypted message is looked up on the server only if asked for in the menu
+        final boolean[] spiderLookUp = new boolean[]{ valid && cell != null && org.telegram.messenger.spidergram.SpiderPremium.isSealed(cell.getMessageObject()) };
+        final Runnable[] lookUp = new Runnable[1];
         final Runnable show = () -> {
             final ItemOptions options = ItemOptions.makeOptions(ChatActivity.this, cell, true);
             final ScrimOptions dialog = new ScrimOptions(getContext(), themeDelegate);
@@ -45832,6 +45975,12 @@ public class ChatActivity extends BaseFragment implements
                     options.addDialog(currentAccount, user[0].id, () -> {
                         presentFragment(ProfileActivity.of(user[0].id));
                     });
+                } else if (spiderLookUp[0]) {
+                    options.add(R.drawable.msg_openprofile, org.telegram.messenger.spidergram.SpidergramUi.lookUpTitle(), () -> {
+                        spiderLookUp[0] = false;
+                        dialog.dismiss();
+                        lookUp[0].run();
+                    });
                 } else {
                     options.addText(LocaleController.getString(R.string.WalletAddressNoLinkedAccount), 13);
                 }
@@ -45840,7 +45989,7 @@ public class ChatActivity extends BaseFragment implements
             dialog.setScrim(cell, link, null);
             showDialog(dialog);
         };
-        if (valid) {
+        lookUp[0] = () -> {
             final Browser.Progress progress = makeProgressForLink(cell, link);
             final boolean[] cancelled = {false};
             if (progress != null) {
@@ -45857,6 +46006,9 @@ public class ChatActivity extends BaseFragment implements
                 user[0] = w != null && w.user_id != 0 ? getMessagesController().getUser(w.user_id) : null;
                 show.run();
             });
+        };
+        if (valid && !spiderLookUp[0]) {
+            lookUp[0].run();
         } else {
             show.run();
         }
@@ -45864,9 +46016,7 @@ public class ChatActivity extends BaseFragment implements
 
     public void didLongPressCard(ChatMessageCell cell, CharacterStyle link, String card) {
         final Browser.Progress progress = makeProgressForLink(cell, link);
-        TLRPC.TL_payments_getBankCardData req = new TLRPC.TL_payments_getBankCardData();
-        req.number = card;
-        int reqId = getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
+        final org.telegram.tgnet.RequestDelegate show = (res, err) -> AndroidUtilities.runOnUIThread(() -> {
             progress.end();
 
             final ItemOptions options = ItemOptions.makeOptions(ChatActivity.this, cell, true);
@@ -45893,7 +46043,14 @@ public class ChatActivity extends BaseFragment implements
             dialog.setItemOptions(options);
             dialog.setScrim(cell, link, null);
             showDialog(dialog);
-        }), null, null, 0, getMessagesController().webFileDatacenterId, ConnectionsManager.ConnectionTypeGeneric, true);
+        });
+        if (cell != null && org.telegram.messenger.spidergram.SpiderPremium.isSealed(cell.getMessageObject())) {
+            show.run(null, null); // Spidergram: a card number out of an encrypted message is not sent to the server
+            return;
+        }
+        TLRPC.TL_payments_getBankCardData req = new TLRPC.TL_payments_getBankCardData();
+        req.number = card;
+        int reqId = getConnectionsManager().sendRequest(req, show, null, null, 0, getMessagesController().webFileDatacenterId, ConnectionsManager.ConnectionTypeGeneric, true);
         progress.onCancel(() -> getConnectionsManager().cancelRequest(reqId, true));
         progress.init();
     }
@@ -46025,6 +46182,9 @@ public class ChatActivity extends BaseFragment implements
     public void didPressPhoneNumber(ChatMessageCell cell, CharacterStyle link, String phone) {
         final Browser.Progress progress = makeProgressForLink(cell, link);
         final TLRPC.TL_contact contact = getContactsController().contactsByPhone.get(PhoneFormat.stripExceptNumbers(phone));
+        // Spidergram: a number out of an encrypted message is looked up on the server only if asked for in the menu
+        final boolean[] spiderLookUp = new boolean[]{ contact == null && cell != null && org.telegram.messenger.spidergram.SpiderPremium.isSealed(cell.getMessageObject()) };
+        final Runnable[] lookUp = new Runnable[1];
         Utilities.Callback<TLRPC.User> open = user -> {
             TLRPC.UserFull userInfo = user != null ? getMessagesController().getUserFull(user.id) : null;
 
@@ -46118,7 +46278,7 @@ public class ChatActivity extends BaseFragment implements
                 options.addGap();
             }
             if (user == null) {
-                options.add(R.drawable.menu_invit_telegram, getString(R.string.InviteToTelegramShort), () -> {
+                options.addIf(!spiderLookUp[0], R.drawable.menu_invit_telegram, getString(R.string.InviteToTelegramShort), () -> {
                     if (getParentActivity() == null) return;
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.fromParts("sms", phone, null));
@@ -46136,7 +46296,15 @@ public class ChatActivity extends BaseFragment implements
                     BulletinFactory.of(this).createCopyBulletin(LocaleController.getString(R.string.PhoneCopied)).show();
                 });
                 options.addGap();
-                options.addText(getString(R.string.NumberNotOnTelegram), 13);
+                if (spiderLookUp[0]) {
+                    options.add(R.drawable.msg_search, org.telegram.messenger.spidergram.SpidergramUi.lookUpTitle(), () -> {
+                        spiderLookUp[0] = false;
+                        dialog.dismiss();
+                        lookUp[0].run();
+                    });
+                } else {
+                    options.addText(getString(R.string.NumberNotOnTelegram), 13);
+                }
             } else {
                 options.add(R.drawable.msg_discussion, getString(R.string.SendMessage), () -> presentFragment(ChatActivity.of(user.id)));
                 if (!UserObject.isUserSelf(user)) {
@@ -46191,6 +46359,7 @@ public class ChatActivity extends BaseFragment implements
                 });
             }
         } else {
+            lookUp[0] = () -> {
             TLRPC.TL_contacts_resolvePhone req = new TLRPC.TL_contacts_resolvePhone();
             req.phone = PhoneFormat.stripExceptNumbers(phone);
             int reqId = getConnectionsManager().sendRequest(req, (res, err) -> AndroidUtilities.runOnUIThread(() -> {
@@ -46211,6 +46380,12 @@ public class ChatActivity extends BaseFragment implements
             }));
             progress.onCancel(() -> getConnectionsManager().cancelRequest(reqId, true));
             progress.init();
+            };
+            if (spiderLookUp[0]) {
+                open.run(null);
+            } else {
+                lookUp[0].run();
+            }
         }
     }
 

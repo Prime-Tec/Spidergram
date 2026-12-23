@@ -638,6 +638,32 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
         setMessageObject(messageObject, false);
     }
 
+    // Spidergram: a row of key-exchange messages takes one service line, see SpiderKeyLine.
+    private CharSequence spiderLine; // null in ordinary service messages
+    private boolean spiderFolded;    // another message shows the line of this one
+
+    public void setSpiderLine(CharSequence line, boolean folded) {
+        if (spiderFolded == folded && (line == null ? spiderLine == null : spiderLine != null && TextUtils.equals(line, spiderLine))) {
+            return;
+        }
+        spiderLine = line;
+        spiderFolded = folded;
+        accessibilityText = null;
+        previousWidth = 0;
+        // a folded row must stay visible to the list (which row is the last one on the screen), but not to a screen reader
+        setImportantForAccessibility(folded ? IMPORTANT_FOR_ACCESSIBILITY_NO : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        requestLayout();
+        invalidate();
+    }
+
+    public boolean isSpiderLine() {
+        return spiderLine != null || spiderFolded;
+    }
+
+    public CharSequence getSpiderLine() {
+        return spiderLine;
+    }
+
     private boolean offerExpired;
     private int walletSendState = -1;
 
@@ -658,7 +684,7 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
         final boolean walletStateChanged = messageObject.messageOwner != null
                 && messageObject.messageOwner.action instanceof TLRPC.TL_messageActionGramTransfer
                 && walletSendState != messageObject.messageOwner.send_state;
-        if (!walletStateChanged && currentMessageObject == messageObject && (textLayout == null || TextUtils.equals(textLayout.getText(), messageObject.messageText)) && (hasReplyMessage || messageObject.replyMessageObject == null) && !force && messageObject.type != MessageObject.TYPE_SUGGEST_PHOTO && !messageObject.forceUpdate) {
+        if (!walletStateChanged && currentMessageObject == messageObject && (textLayout == null || spiderFolded || TextUtils.equals(textLayout.getText(), spiderLine != null ? spiderLine : messageObject.messageText)) && (hasReplyMessage || messageObject.replyMessageObject == null) && !force && messageObject.type != MessageObject.TYPE_SUGGEST_PHOTO && !messageObject.forceUpdate) {
             return;
         }
         if (BuildVars.DEBUG_PRIVATE_VERSION && Thread.currentThread() != ApplicationLoader.applicationHandler.getLooper().getThread()) {
@@ -1977,6 +2003,10 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
             final int spec = MeasureSpec.makeMeasureSpec(dp(42), MeasureSpec.EXACTLY);
             diamond.measure(spec, spec);
         }
+        if (spiderFolded) {
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), 1);
+            return;
+        }
         MessageObject messageObject = currentMessageObject;
         if (messageObject == null && customText == null) {
             setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), topicSeparatorTopPadding + textHeight + dp(14));
@@ -2284,7 +2314,9 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
         CharSequence text = null;
         MessageObject messageObject = currentMessageObject;
         if (messageObject != null) {
-            if (hasWalletActionLayout()) {
+            if (spiderLine != null) {
+                text = spiderLine;
+            } else if (hasWalletActionLayout()) {
                 final TLRPC.TL_messageActionGramTransfer action = (TLRPC.TL_messageActionGramTransfer) messageObject.messageOwner.action;
                 final CharSequence worth = GramWallet.getInstance(currentAccount).formatCurrency(action.amount);
                 if (!TextUtils.isEmpty(worth)) {
@@ -3129,6 +3161,9 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
 
     @Override
     protected void onDraw(Canvas canvas) {
+        if (spiderFolded) {
+            return;
+        }
         canvas.save();
         canvas.translate(sideMenuWidth / 2f, getPaddingTop());
 
@@ -3852,6 +3887,9 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
     }
 
     public void drawBackground(Canvas canvas, boolean fromParent) {
+        if (spiderFolded) {
+            return;
+        }
         if (canDrawInParent) {
             if (hasGradientService() && !fromParent) {
                 return;
@@ -4386,7 +4424,7 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
             return;
         }
         if (accessibilityText == null) {
-            CharSequence text = !TextUtils.isEmpty(customText) ? customText : messageObject.messageText;
+            CharSequence text = !TextUtils.isEmpty(customText) ? customText : spiderLine != null ? spiderLine : messageObject.messageText;
             SpannableStringBuilder sb = new SpannableStringBuilder(text);
             CharacterStyle[] links = sb.getSpans(0, sb.length(), ClickableSpan.class);
             for (CharacterStyle link : links) {
@@ -4432,6 +4470,9 @@ public class ChatActionCell extends BaseCell implements DownloadController.FileD
     }
 
     public void drawOutboundsContent(Canvas canvas) {
+        if (spiderFolded) {
+            return;
+        }
         canvas.save();
         canvas.translate(sideMenuWidth / 2f, getPaddingTop());
 

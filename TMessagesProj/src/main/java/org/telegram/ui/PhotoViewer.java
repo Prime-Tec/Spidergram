@@ -1908,6 +1908,12 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
     private float[][] animationValues = new float[2][13];
 
     private ChatActivity parentChatActivity;
+
+    /** Spidergram: the AI editor reads the caption on Telegram's servers: not where it is going to be encrypted. */
+    private boolean captionAiAllowed() {
+        return parentChatActivity != null ? !org.telegram.messenger.spidergram.SpiderGuard.on(parentChatActivity) : placeProvider == null || placeProvider.aiAllowed();
+    }
+
     private BaseFragment parentFragment;
 //    private MentionsAdapter mentionsAdapter;
 //    private RecyclerListView mentionListView;
@@ -2990,6 +2996,8 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
         }
         default void onReleasePlayerBeforeClose(int currentIndex) {};
         default long getDialogId() { return 0; }
+        /** Spidergram: false if the caption goes to an encrypted chat. */
+        default boolean aiAllowed() { return true; }
         default boolean canSchedule() { return false; }
         default boolean canSetTimer() { return false; }
         default boolean canSendAsFile() { return true; }
@@ -6787,6 +6795,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
             private final Path path = new Path();
 
             @Override
+            protected boolean aiAllowed() {
+                return captionAiAllowed();
+            }
+
+            @Override
             protected boolean customBlur() {
                 return true;
             }
@@ -6950,6 +6963,11 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
 
         topCaptionEdit = new CaptionPhotoViewer(activityContext, windowView, containerView, containerView, resourcesProvider, blurManager, this::applyCaption) {
             private final Path path = new Path();
+
+            @Override
+            protected boolean aiAllowed() {
+                return captionAiAllowed();
+            }
 
             @Override
             protected boolean customBlur() {

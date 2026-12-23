@@ -369,8 +369,11 @@ public final class SpiderRelay {
         final byte[] relayKey;
         final byte[] raw;
         final long due;
+        /** It came sealed with the secret of the chat key (not only addressed to its mailbox). */
+        final boolean sealed;
 
-        Deferred(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, long due) {
+        Deferred(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, long due, boolean sealed) {
+            this.sealed = sealed;
             this.ownerUid = ownerUid;
             this.dialogId = dialogId;
             this.relayKey = relayKey;
@@ -939,15 +942,12 @@ public final class SpiderRelay {
         item.objectId = objectId;
         item.objectSize = objectSize;
         item.envelope = envelope;
-        // Who wrote, when and where is hidden from the server too, as soon as every phone here can read that form.
-        boolean hide = type > SpiderRelayCodec.TYPE_ACK || SpiderCaps.ready(ownerUid, dialogId);
+        // Who wrote, when and where is hidden from the server too: every build since spider.25 reads that form.
         final ArrayList<Pending> posts = new ArrayList<>();
         for (SpiderKeys.Key key : keys) {
             byte[] relayKey = SpiderRelayCodec.relayKey(key.secret);
             byte[] raw = SpiderRelayCodec.seal(item, relayKey, self.identity.ed25519Private);
-            if (hide) {
-                raw = SpiderRelayCodec.hide(raw, relayKey, SpiderRelayCodec.itemKey(key.secret));
-            }
+            raw = SpiderRelayCodec.hide(raw, relayKey, SpiderRelayCodec.itemKey(key.secret));
             boolean wakes = type == SpiderRelayCodec.TYPE_MESSAGE && item.relayOnly(); // Telegram has no push for it
             posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null, days));
         }
@@ -1225,13 +1225,14 @@ public final class SpiderRelay {
             long seq = it.optLong("s");
             try {
                 byte[] raw = Base64.decode(it.optString("d"), Base64.NO_WRAP);
-                if (SpiderRelayCodec.isHidden(raw)) {
+                boolean sealed = SpiderRelayCodec.isHidden(raw);
+                if (sealed) {
                     raw = SpiderRelayCodec.unhide(raw, relayKey, SpiderRelayCodec.itemKey(key.secret));
                 }
-                if (raw != null && !onItem(ownerUid, dialogId, relayKey, raw, firstRead)) {
+                if (raw != null && !onItem(ownerUid, dialogId, relayKey, raw, firstRead, sealed)) {
                     // The box is read once, in order: what cannot be read yet is kept here.
                     synchronized (lock) {
-                        waiting.add(new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + WAITING_TTL));
+                        waiting.add(new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + WAITING_TTL, sealed));
                         while (waiting.size() > MAX_WAITING) {
                             waiting.remove(0);
                         }
@@ -1259,7 +1260,7 @@ public final class SpiderRelay {
         ArrayList<Deferred> done = new ArrayList<>();
         for (Deferred d : todo) {
             try {
-                if (d.due <= now || onItemNow(d.ownerUid, d.dialogId, d.relayKey, d.raw, false)) {
+                if (d.due <= now || onItemNow(d.ownerUid, d.dialogId, d.relayKey, d.raw, false, d.sealed)) {
                     done.add(d);
                 }
             } catch (Throwable e) {
@@ -1297,9 +1298,9 @@ public final class SpiderRelay {
         }
         for (Deferred d : due) {
             try {
-                if (!onItemNow(d.ownerUid, d.dialogId, d.relayKey, d.raw, false)) {
+                if (!onItemNow(d.ownerUid, d.dialogId, d.relayKey, d.raw, false, d.sealed)) {
                     synchronized (lock) {
-                        waiting.add(new Deferred(d.ownerUid, d.dialogId, d.relayKey, d.raw, SpiderKeys.now() + WAITING_TTL));
+                        waiting.add(new Deferred(d.ownerUid, d.dialogId, d.relayKey, d.raw, SpiderKeys.now() + WAITING_TTL, d.sealed));
                     }
                     scheduleSave();
                 }
@@ -1310,25 +1311,68 @@ public final class SpiderRelay {
     }
 
     /** False if the item cannot be read yet and has to be tried again later. */
-    private static boolean onItem(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean firstRead) {
+    private static boolean onItem(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean firstRead, boolean sealed) {
         SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
         if (item == null || item.type != SpiderRelayCodec.TYPE_MESSAGE || item.relayOnly() || telegramGone()) {
-            return onItemNow(ownerUid, dialogId, relayKey, raw, firstRead);
+            return onItemNow(ownerUid, dialogId, relayKey, raw, firstRead, sealed);
         }
         long now = SpiderKeys.now();
         boolean connecting = telegramDown();
         if (connecting || item.date > now - TELEGRAM_GRACE && !firstRead) {
             // Telegram works (or is connecting) and has this one too: give its copy a moment, so nothing flickers.
             synchronized (lock) {
-                deferred.add(new Deferred(ownerUid, dialogId, relayKey, raw, Math.max(item.date + TELEGRAM_GRACE, connecting ? now + SETTLE_MS / 1000 + 1 : 0)));
+                deferred.add(new Deferred(ownerUid, dialogId, relayKey, raw, Math.max(item.date + TELEGRAM_GRACE, connecting ? now + SETTLE_MS / 1000 + 1 : 0), sealed));
             }
             scheduleSave();
             return true;
         }
-        return onItemNow(ownerUid, dialogId, relayKey, raw, firstRead);
+        return onItemNow(ownerUid, dialogId, relayKey, raw, firstRead, sealed);
     }
 
-    private static boolean onItemNow(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean firstRead) {
+    /**
+     * An admin's device that this phone does not know yet has sent a key. Every device says hello in the mailbox of
+     * each new key, mostly right after it was made: the beginning of the mailbox is read once more to see
+     * whether this one did ({@link SpiderAuto#onProof}).
+     */
+    static void lookForProofs(final long ownerUid, final long dialogId) {
+        queue.postRunnable(() -> {
+            try {
+                List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
+                for (int i = 0; i < keys.size() && i < KEYS_PER_CHAT; i++) {
+                    byte[] relayKey = SpiderRelayCodec.relayKey(keys.get(i).secret);
+                    byte[] itemKey = SpiderRelayCodec.itemKey(keys.get(i).secret);
+                    JSONObject answer = call(new JSONObject().put("op", "poll")
+                            .put("boxes", new JSONArray().put(new JSONObject().put("k", b64(relayKey)).put("after", 0))));
+                    JSONArray boxes = answer == null ? null : answer.optJSONArray("boxes");
+                    JSONObject box = boxes == null ? null : boxes.optJSONObject(0);
+                    JSONArray items = box == null ? null : box.optJSONArray("items");
+                    for (int j = 0; items != null && j < items.length(); j++) {
+                        JSONObject it = items.optJSONObject(j);
+                        byte[] raw = it == null ? null : Base64.decode(it.optString("d"), Base64.NO_WRAP);
+                        raw = SpiderRelayCodec.isHidden(raw) ? SpiderRelayCodec.unhide(raw, relayKey, itemKey) : null;
+                        SpiderRelayCodec.Item item = raw == null ? null : SpiderRelayCodec.parse(raw);
+                        if (item != null && item.type == SpiderRelayCodec.TYPE_HELLO) {
+                            onItemNow(ownerUid, dialogId, relayKey, raw, false, true);
+                        }
+                    }
+                }
+            } catch (Throwable e) {
+                FileLog.e(e); // no mailbox: the person is asked
+            }
+        });
+    }
+
+    /** The chat key this mailbox belongs to (0 if it is gone). */
+    private static int keyIdOfBox(long ownerUid, long dialogId, byte[] relayKey) {
+        for (SpiderKeys.Key key : SpiderKeys.keys(ownerUid, dialogId)) {
+            if (java.util.Arrays.equals(SpiderRelayCodec.relayKey(key.secret), relayKey)) {
+                return key.keyId;
+            }
+        }
+        return 0;
+    }
+
+    private static boolean onItemNow(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean firstRead, boolean sealed) {
         SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
         SpiderAuto.Self self = SpiderAuto.self(ownerUid, dialogId);
         if (item == null || self == null) {
@@ -1347,6 +1391,13 @@ public final class SpiderRelay {
         }
         if (!SpiderRelayCodec.verify(raw, relayKey, sender.ed25519)) {
             return true;
+        }
+        if (sealed && item.type == SpiderRelayCodec.TYPE_HELLO) {
+            // Signed by the device and sealed with the chat's secret: it holds this key.
+            int keyId = keyIdOfBox(ownerUid, dialogId, relayKey);
+            if (keyId != 0) {
+                SpiderAuto.onProof(ownerUid, dialogId, keyId, item.userId, item.deviceId);
+            }
         }
         if (item.type != SpiderRelayCodec.TYPE_CONTROL && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId)) {
             return !item.relayOnly(); // untrusted device: wait until approved before showing messages or applying changes
@@ -1662,11 +1713,6 @@ public final class SpiderRelay {
                 byte[] wires = wireIds(ids.subList(from, Math.min(ids.size(), from + MAX_IDS)));
                 post(ownerUid, key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_READ, SpiderRelayCodec.FLAG_RELAY_ONLY,
                         0, 0, null, wires, 0, SpiderKeys.now(), null, 0, READ_DAYS);
-                if (!SpiderCaps.ready(ownerUid, key.dialogId)) {
-                    // Older builds know one mark only and draw the second tick from it: say it when it is true.
-                    post(ownerUid, key.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_ACK, SpiderRelayCodec.FLAG_RELAY_ONLY,
-                            0, 0, null, wires, 0, SpiderKeys.now(), null, 0, READ_DAYS);
-                }
             }
         }
     }
@@ -2739,19 +2785,22 @@ public final class SpiderRelay {
      * Spidergram.onMessage: an encrypted message came from Telegram (network or local database).
      * A copy of it shown from the mailbox gives way to it; a late copy of something that went
      * through the mailbox only is removed again.
+     * With {@code once} (what somebody else has written here, not forwarded) true means that Telegram
+     * has brought this very ciphertext before, under an older number.
      */
-    static void onTelegramCopy(long ownerUid, String wire, long dialogId, int msgId) {
+    static boolean onTelegramCopy(long ownerUid, String wire, long dialogId, int msgId, boolean once) {
         if (ownerUid == 0 || wire == null) {
-            return;
+            return false;
         }
         try {
-            onTelegramCopyInternal(ownerUid, wire, dialogId, msgId);
+            return onTelegramCopyInternal(ownerUid, wire, dialogId, msgId, once);
         } catch (Throwable e) {
             FileLog.e(e); // called while a message is being read: never let it fail
+            return false;
         }
     }
 
-    private static void onTelegramCopyInternal(long ownerUid, String wire, long dialogId, int msgId) {
+    private static boolean onTelegramCopyInternal(long ownerUid, String wire, long dialogId, int msgId, boolean once) {
         ensureLoaded();
         String id = SpiderRelayCodec.wireId(wire);
         boolean changed = false;
@@ -2769,6 +2818,9 @@ public final class SpiderRelay {
                 }
                 String sid = scoped(ownerUid, id);
                 Seen before = seen.get(sid);
+                if (once && before != null && before.msgId > 0 && before.msgId < msgId && before.dialogId == dialogId) {
+                    return true; // the first one keeps its place
+                }
                 if (before == null || before.msgId != msgId || before.dialogId != dialogId) {
                     seen.put(sid, new Seen(ownerUid, dialogId, msgId));
                     seenWire.put(k, id);
@@ -2809,6 +2861,7 @@ public final class SpiderRelay {
         if (changed) {
             scheduleSave();
         }
+        return false;
     }
 
     /** Caller holds the lock: the Telegram twin of a copy from the mailbox is here, so the copy goes. */
@@ -3707,7 +3760,7 @@ public final class SpiderRelay {
                         ou = SpiderKeys.legacyOwnerOf(dl);
                     }
                     if (ou != 0) {
-                        deferred.add(new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t")));
+                        deferred.add(new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t"), w.optBoolean("s")));
                     }
                 }
                 a = o.optJSONArray("waiting");
@@ -3719,7 +3772,7 @@ public final class SpiderRelay {
                         ou = SpiderKeys.legacyOwnerOf(dl);
                     }
                     if (ou != 0) {
-                        waiting.add(new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t")));
+                        waiting.add(new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t"), w.optBoolean("s")));
                     }
                 }
                 a = o.optJSONArray("redirects");
@@ -3856,12 +3909,12 @@ public final class SpiderRelay {
                 o.put("handled", a);
                 a = new JSONArray();
                 for (Deferred d : waiting) {
-                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due));
+                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due).put("s", d.sealed));
                 }
                 o.put("waiting", a);
                 a = new JSONArray();
                 for (Deferred d : deferred) {
-                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due));
+                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due).put("s", d.sealed));
                 }
                 o.put("deferred", a);
                 JSONObject seenLater = new JSONObject();
