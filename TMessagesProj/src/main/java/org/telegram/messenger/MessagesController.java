@@ -16330,6 +16330,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     message.reply_to = updates.reply_to;
                     message.ttl_period = updates.ttl_period;
                     message.media = new TLRPC.TL_messageMediaEmpty();
+                    org.telegram.messenger.spidergram.Spidergram.onShortBuilt(currentAccount, message); // a place, a contact, a poll: they have no room in the short update
 
                     ConcurrentHashMap<Long, Integer> read_max = message.out ? dialogs_read_outbox_max : dialogs_read_inbox_max;
                     Integer value = read_max.get(message.dialog_id);

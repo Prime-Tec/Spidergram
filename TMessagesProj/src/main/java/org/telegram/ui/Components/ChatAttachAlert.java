@@ -4566,7 +4566,8 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             currentAttachLayout.scrollToTop();
             return;
         }
-        if (layout == todoLayout && !UserConfig.getInstance(currentAccount).isPremium()) {
+        if (layout == todoLayout && !UserConfig.getInstance(currentAccount).isPremium()
+                && !org.telegram.messenger.spidergram.SpiderGuard.ownBoards(baseFragment)) { // Spidergram: encrypted ones are for everybody
             new PremiumFeatureBottomSheet(baseFragment, PremiumPreviewFragment.PREMIUM_FEATURE_TODO, false).show();
             return;
         }
@@ -7846,7 +7847,8 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                 plainTextEnabled = ChatObject.canSendPlain(chat);
                 documentsEnabled = ChatObject.canSendDocument(chat);
             } else {
-                pollsEnabled = UserObject.isBot(user) || UserObject.isUserSelf(user);
+                pollsEnabled = UserObject.isBot(user) || UserObject.isUserSelf(user)
+                        || org.telegram.messenger.spidergram.SpiderGuard.ownBoards(baseFragment); // Spidergram: Telegram has no part in an encrypted poll
                 todoEnabled = !(baseFragment instanceof ChatActivity) || ((ChatActivity) baseFragment).getCurrentEncryptedChat() == null;
             }
         }
@@ -8481,7 +8483,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                     } else if (position == todoButton) {
                         attachButton.setTextAndIcon(12, getString(R.string.Todo), GlassTabView.TabAnimation.CHECKLIST);
                         attachButton.setTag(12);
-                        needPremium = true;
+                        needPremium = !org.telegram.messenger.spidergram.SpiderGuard.ownBoards(baseFragment); // Spidergram: encrypted ones are for everybody
                     } else if (position == stickerButton) {
                         attachButton.setTextAndIcon(LAYOUT_TYPE_STICKERS, getString(R.string.ChatSticker), GlassTabView.TabAnimation.STICKER);
                         attachButton.setTag(LAYOUT_TYPE_STICKERS);

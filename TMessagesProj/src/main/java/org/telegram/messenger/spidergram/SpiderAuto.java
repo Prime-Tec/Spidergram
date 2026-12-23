@@ -753,6 +753,7 @@ public final class SpiderAuto {
         SpiderCaps.forgetAccount(userId);
         SpiderGhost.forgetAccount(userId);
         SpiderGifs.forgetAccount(userId);
+        SpiderBoards.forgetAccount(userId);
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */
@@ -2909,7 +2910,7 @@ public final class SpiderAuto {
         return "id" + uid;
     }
 
-    private static int accountFor(long uid) {
+    static int accountFor(long uid) {
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             UserConfig config = UserConfig.getInstance(a);
             if (config.isClientActivated() && config.getClientUserId() == uid) {

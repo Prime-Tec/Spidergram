@@ -19,7 +19,7 @@ import java.util.ArrayList;
 
 /**
  * What an encrypted message carries besides its text: the quoted piece of the message it answers,
- * where it was forwarded from, the album it belongs to. Telegram keeps these next to the text in the
+ * where it was forwarded from, the album it belongs to, a poll or a checklist. Telegram keeps these next to the text in the
  * clear (and checks a quote against the text it stores, which here is ciphertext), so they travel
  * inside the encrypted body instead and are put back into the message when it is read.
  *
@@ -38,6 +38,9 @@ final class SpiderExtras {
     private static final int TAG_FORWARD = 2;
     private static final int TAG_GROUP = 3;
     private static final int TAG_REPLY_FROM = 4;
+    private static final int TAG_POLL = 5;
+    private static final int TAG_LIST = 6;
+    private static final int TAG_REPLY_ITEM = 7;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -47,6 +50,12 @@ final class SpiderExtras {
     ReplyFrom replyFrom;
     /** The album (grouped_id) of a message that goes through the backup channel, 0 if none. */
     long groupId;
+    /** The message is a poll or a checklist ({@link SpiderBoards}); its text is for builds that do not know them. */
+    SpiderBoard.Poll poll;
+    SpiderBoard.Tasks todo;
+    /** It answers one option of a poll, or one item of a checklist (0 = none). */
+    byte[] replyOption;
+    int replyTask;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -84,7 +93,15 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0;
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && !hasBoard() && !hasReplyItem();
+    }
+
+    boolean hasBoard() {
+        return poll != null || todo != null;
+    }
+
+    private boolean hasReplyItem() {
+        return replyOption != null || replyTask != 0;
     }
 
     static SpiderExtras orNull(SpiderExtras e) {
@@ -138,6 +155,20 @@ final class SpiderExtras {
                 v.writeInt32(replyFrom.messageId);
                 put(out, TAG_REPLY_FROM, v);
             }
+            if (hasReplyItem()) {
+                SerializedData v = new SerializedData();
+                v.writeInt32(replyTask);
+                v.writeByteArray(replyOption == null ? new byte[0] : replyOption);
+                put(out, TAG_REPLY_ITEM, v);
+            }
+            if (poll != null) {
+                out.writeInt32(TAG_POLL);
+                out.writeByteArray(poll.pack());
+            }
+            if (todo != null) {
+                out.writeInt32(TAG_LIST);
+                out.writeByteArray(todo.pack());
+            }
             return out.toByteArray();
         } finally {
             out.cleanup();
@@ -173,6 +204,13 @@ final class SpiderExtras {
     }
 
     private void read(int tag, byte[] value) {
+        if (tag == TAG_POLL) {
+            poll = SpiderBoard.Poll.unpack(value);
+            return;
+        } else if (tag == TAG_LIST) {
+            todo = SpiderBoard.Tasks.unpack(value);
+            return;
+        }
         SerializedData v = new SerializedData(value);
         try {
             if (tag == TAG_QUOTE) {
@@ -206,6 +244,10 @@ final class SpiderExtras {
                 r.chatId = v.readInt64(true);
                 r.messageId = Math.max(0, v.readInt32(true));
                 replyFrom = r;
+            } else if (tag == TAG_REPLY_ITEM) {
+                replyTask = Math.max(0, v.readInt32(true));
+                byte[] option = v.readByteArray(true);
+                replyOption = option.length == 0 || option.length > 100 ? null : option;
             }
         } finally {
             v.cleanup();
@@ -282,6 +324,37 @@ final class SpiderExtras {
         } else {
             header.quote_entities = q.entities;
             header.flags |= 128;
+        }
+    }
+
+    // ---- answers to one option of a poll, or to one item of a checklist ---------------------------
+
+    void noteReplyItem(TLRPC.InputReplyTo replyTo) {
+        if (replyTo instanceof TLRPC.TL_inputReplyToMessage) {
+            replyOption = replyTo.poll_option;
+            replyTask = (replyTo.flags & 64) != 0 ? replyTo.todo_item_id : 0;
+        }
+    }
+
+    /** The same from a message that is in the chat already (edits send it again). */
+    void noteReplyItem(TLRPC.MessageReplyHeader header) {
+        if (header != null) {
+            replyOption = header.poll_option;
+            replyTask = (header.flags & 2048) != 0 ? header.todo_item_id : 0;
+        }
+    }
+
+    void applyReplyItem(TLRPC.MessageReplyHeader header) {
+        if (header == null || !hasReplyItem()) {
+            return;
+        }
+        if (replyTask != 0) {
+            header.todo_item_id = replyTask;
+            header.flags |= 2048;
+        }
+        if (replyOption != null) {
+            header.poll_option = replyOption;
+            header.flags |= 4096;
         }
     }
 
