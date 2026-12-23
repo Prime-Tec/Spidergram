@@ -663,6 +663,7 @@ public class TL_update {
             if (hasFlag(flags, FLAG_0)) {
                 broadcast_post = stream.readInt32(exception);
             }
+            org.telegram.messenger.spidergram.SpiderGhost.correct(this);
         }
 
         public void serializeToStream(OutputSerializedData stream) {
@@ -1247,6 +1248,7 @@ public class TL_update {
             max_id = stream.readInt32(exception);
             still_unread_count = stream.readInt32(exception);
             pts = stream.readInt32(exception);
+            org.telegram.messenger.spidergram.SpiderGhost.correct(this);
         }
 
         public void serializeToStream(OutputSerializedData stream) {
@@ -2134,6 +2136,7 @@ public class TL_update {
             still_unread_count = stream.readInt32(exception);
             pts = stream.readInt32(exception);
             pts_count = stream.readInt32(exception);
+            org.telegram.messenger.spidergram.SpiderGhost.correct(this);
         }
 
         public void serializeToStream(OutputSerializedData stream) {

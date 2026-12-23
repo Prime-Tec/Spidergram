@@ -6157,7 +6157,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 }
             }
         } else if (message.messageOwner.message != null) {
-            CharSequence mess = message.messageOwner.message;
+            CharSequence mess = org.telegram.messenger.spidergram.SpiderKeyLine.onItsWay(message.messageOwner, message.messageOwner.message); // Spidergram: not the ciphertext
             if (message.hasHighlightedWords()) {
                 if (message.messageTrimmedToHighlight != null) {
                     mess = message.messageTrimmedToHighlight;

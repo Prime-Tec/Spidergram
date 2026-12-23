@@ -112,6 +112,9 @@ final class SpiderQuiet {
 
     /** True if the people of this chat are not to learn from this phone that its owner is online. */
     static boolean quiet(int account, long dialogId) {
+        if (SpiderGhost.hidesOnline()) {
+            return true;
+        }
         try {
             ArrayList<TLRPC.PrivacyRule> fresh = ContactsController.getInstance(account).getPrivacyRules(ContactsController.PRIVACY_RULES_TYPE_LASTSEEN);
             if (fresh != null && fresh != known[account]) {

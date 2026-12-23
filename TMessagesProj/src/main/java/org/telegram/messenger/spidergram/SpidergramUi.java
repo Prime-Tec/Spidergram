@@ -6,8 +6,12 @@
 package org.telegram.messenger.spidergram;
 
 import android.content.Context;
+import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
+import android.util.TypedValue;
+import android.view.View;
+import android.widget.TextView;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -23,9 +27,11 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ChatActivity;
+import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ChatActivityEnterView;
 
@@ -167,6 +173,146 @@ public final class SpidergramUi {
         fragment.showDialog(builder.create());
     }
 
+    // ---- ghost mode ------------------------------------------------------------------------------
+
+    private static WeakReference<View> ghostButton = new WeakReference<>(null);
+    private static long putOffShown;
+
+    /** The ghost in the bar above the chat list: a tap switches the mode, a long one opens its settings. */
+    public static void setUpGhost(BaseFragment fragment, View button) {
+        ghostButton = new WeakReference<>(button);
+        describeGhost();
+        button.setOnClickListener(v -> onGhostClick(fragment));
+        button.setOnLongClickListener(v -> {
+            fragment.presentFragment(new SpiderGhostActivity());
+            return true;
+        });
+    }
+
+    /** What a screen reader says about it. */
+    static void describeGhost() {
+        View button = ghostButton.get();
+        if (button != null) {
+            button.setContentDescription(SpiderGhost.isOn() ? SpiderStrings.GHOST_DESC_ON : SpiderStrings.GHOST_DESC_OFF);
+        }
+    }
+
+    static void onGhostClick(BaseFragment fragment) {
+        boolean on = !SpiderGhost.isOn();
+        SpiderGhost.setOn(on);
+        describeGhost();
+        try {
+            BulletinFactory factory = BulletinFactory.of(fragment);
+            Bulletin b;
+            if (on) {
+                b = factory.createSimpleBulletin(new SpiderGhostDrawable(), ghostText(SpiderGhost.parts()), SpiderStrings.GHOST_SET_UP, () -> fragment.presentFragment(new SpiderGhostActivity()));
+            } else {
+                b = factory.createSimpleBulletin(new SpiderGhostDrawable(), SpiderStrings.GHOST_OFF);
+            }
+            if (b.getLayout() instanceof Bulletin.LottieLayout) {
+                TextView text = ((Bulletin.LottieLayout) b.getLayout()).textView;
+                text.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+                text.setMaxLines(4);
+            }
+            b.show();
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** What nobody sees now, in words. */
+    static String ghostText(int parts) {
+        ArrayList<String> what = new ArrayList<>();
+        if ((parts & SpiderGhost.ONLINE) != 0) {
+            what.add(SpiderStrings.GHOST_YOU_ONLINE);
+        }
+        if ((parts & SpiderGhost.READ) != 0) {
+            what.add(SpiderStrings.GHOST_YOU_READ);
+        }
+        if ((parts & SpiderGhost.TYPING) != 0) {
+            what.add(SpiderStrings.GHOST_YOU_TYPE);
+        }
+        if ((parts & SpiderGhost.STORIES) != 0 && what.size() < 3) {
+            what.add(SpiderStrings.GHOST_YOU_STORIES); // with everything on, the main three say enough
+        }
+        if (what.isEmpty()) {
+            return SpiderStrings.GHOST_ON_NOTHING;
+        }
+        String last = what.remove(what.size() - 1);
+        return String.format(SpiderStrings.GHOST_ON, what.isEmpty() ? last : android.text.TextUtils.join(", ", what) + " и " + last);
+    }
+
+    /** The row in Telegram's privacy settings. */
+    public static String ghostTitle() {
+        return SpiderStrings.GHOST;
+    }
+
+    public static String ghostValue() {
+        return SpiderGhost.isOn() ? SpiderStrings.GHOST_VALUE_ON : SpiderStrings.GHOST_VALUE_OFF;
+    }
+
+    /** A chat's menu: «Показать, что прочитано». Whether it is shown is decided each time the menu opens. */
+    public static ActionBarMenuItem.Item addGhostTell(ActionBarMenuItem menu, int id) {
+        ActionBarMenuItem.Item item = menu.lazilyAddSubItem(id, R.drawable.msg_markread, SpiderStrings.GHOST_TELL);
+        item.setVisibility(View.GONE);
+        return item;
+    }
+
+    /** A chat's menu: «Не скрываться здесь». */
+    public static ActionBarMenuItem.Item addGhostOpen(ActionBarMenuItem menu, int id) {
+        ActionBarMenuItem.Item item = menu.lazilyAddSubItem(id, R.drawable.msg_view_file, SpiderStrings.GHOST_SHOW_HERE);
+        item.setVisibility(View.GONE);
+        return item;
+    }
+
+    /** The chat's menu is about to be shown. */
+    public static void updateGhostRows(ChatActivity chat, ActionBarMenuItem.Item tell, ActionBarMenuItem.Item open) {
+        final int account = chat.getCurrentAccount();
+        final long dialogId = chat.getDialogId();
+        if (tell != null) {
+            tell.setVisibility(SpiderGhost.hidesReading(account, dialogId) && SpiderGhost.hasSecrets(account, dialogId, chat.getTopicId()) ? View.VISIBLE : View.GONE);
+        }
+        if (open != null) {
+            boolean can = SpiderGhost.canHideIn(account, dialogId);
+            open.setVisibility(can ? View.VISIBLE : View.GONE);
+            if (can) {
+                boolean shown = SpiderGhost.isOpen(account, dialogId);
+                open.setText(shown ? SpiderStrings.GHOST_HIDE_HERE : SpiderStrings.GHOST_SHOW_HERE);
+                open.setIcon(shown ? R.drawable.msg_stories_stealth2 : R.drawable.msg_view_file);
+            }
+        }
+    }
+
+    public static void onGhostTell(ChatActivity chat) {
+        SpiderGhost.tell(chat.getCurrentAccount(), chat.getDialogId(), chat.getTopicId());
+        bulletin(chat, SpiderStrings.GHOST_TOLD);
+    }
+
+    public static void onGhostOpen(ChatActivity chat) {
+        final int account = chat.getCurrentAccount();
+        final long dialogId = chat.getDialogId();
+        final boolean open = !SpiderGhost.isOpen(account, dialogId);
+        SpiderGhost.setOpen(account, dialogId, open);
+        if (open) {
+            SpiderGhost.onChatOpened(account, dialogId, chat.getTopicId()); // it is on the screen: what was read is told
+        }
+        bulletin(chat, open ? SpiderStrings.GHOST_SHOWN_HERE : SpiderStrings.GHOST_HIDDEN_HERE);
+    }
+
+    /** SpiderGhost: a message is sent a little later, unnoticed. Until then the chat does not show it, so it is said. */
+    static void onPutOff(int account, long dialogId) {
+        AndroidUtilities.runOnUIThread(() -> {
+            ChatActivity chat = chatOnScreen();
+            long now = SystemClock.elapsedRealtime();
+            if (chat == null || chat.isPaused() || chat.getCurrentAccount() != account || chat.getDialogId() != dialogId
+                    || putOffShown != 0 && now - putOffShown < SpiderGhost.LATER_SECONDS * 1000L) {
+                return;
+            }
+            putOffShown = now;
+            bulletin(chat, SpiderStrings.GHOST_PUT_OFF);
+        });
+    }
+
     // ---- lock next to the time of a message ------------------------------------------------------
 
     /**
@@ -286,6 +432,7 @@ public final class SpidergramUi {
         current = new WeakReference<>(fragment);
         SpiderRelay.wake();
         SpiderKeys.prune();
+        SpiderGhost.onChatOpened(account, dialogId, fragment.getTopicId());
         if (SpiderKeys.mayRetryUnreadable()) {
             Utilities.globalQueue.postRunnable(() -> {
                 if (SpiderKeys.retryUnreadable()) {

@@ -241,6 +241,49 @@ final class SpiderStrings {
     static final String APPROVE_ERR_REJECTED = "Это устройство уже отклонено";
     static final String APPROVE_ERR_GONE = "Не удалось подтвердить устройство";
 
+    // ---- ghost mode
+
+    static final String GHOST = "Режим призрака";
+    static final String GHOST_ON = "Режим призрака включён: никто не видит, что вы %s";
+    static final String GHOST_ON_NOTHING = "Режим призрака включён, но в его настройках ничего не выбрано";
+    static final String GHOST_OFF = "Режим призрака выключен: вы снова видны как обычно";
+    static final String GHOST_DESC_ON = "Режим призрака включён";
+    static final String GHOST_DESC_OFF = "Режим призрака выключен";
+    static final String GHOST_SET_UP = "Настроить";
+    static final String GHOST_YOU_ONLINE = "в сети";
+    static final String GHOST_YOU_READ = "читаете";
+    static final String GHOST_YOU_TYPE = "печатаете";
+    static final String GHOST_YOU_STORIES = "смотрите истории";
+    static final String GHOST_VALUE_ON = "Вкл.";
+    static final String GHOST_VALUE_OFF = "Выкл.";
+
+    static final String GHOST_INFO = "Призрак вверху списка чатов включает и выключает режим одним касанием, а долгое нажатие открывает эти настройки. Режим один на все аккаунты в этом телефоне.";
+    static final String GHOST_HIDE = "Скрывать";
+    static final String GHOST_HIDE_READ = "Отметки о прочтении";
+    static final String GHOST_HIDE_ONLINE = "Статус «в сети»";
+    static final String GHOST_HIDE_TYPING = "Статус «печатает»";
+    static final String GHOST_HIDE_STORIES = "Просмотр историй";
+    static final String GHOST_HIDE_INFO = "Вместе с прочтением скрывается, что вы прослушали голосовое или посмотрели кружок. Исчезающие фото, видео и голосовые всё равно сообщают, что их открыли.\n\n"
+            + "Когда вы что-то отправляете, Telegram может на секунду показать вас в сети. Приложение сразу это убирает.";
+    static final String GHOST_ANSWER = "Прочитано, когда отвечаю";
+    static final String GHOST_ANSWER_INFO = "Из ответа и так понятно, что вы всё прочитали, поэтому после вашего сообщения, реакции или голоса в опросе чат отмечается прочитанным. Если выключить, у собеседника останется одна галочка.";
+    static final String GHOST_LATER = "Отправлять незаметно";
+    static final String GHOST_LATER_INFO = "Сообщения уходят через 12 секунд, как отложенные: тогда Telegram не показывает вас в сети даже на секунду. До отправки они лежат в отложенных сообщениях чата, и чат от них прочитанным не отмечается.";
+    static final String GHOST_OPEN = "Исключения";
+    static final String GHOST_OPEN_ADD = "Добавить чаты";
+    static final String GHOST_OPEN_REMOVE = "Убрать из исключений";
+    static final String GHOST_OPEN_INFO = "В этих чатах ничего не скрывается. Только статус «в сети» у Telegram один на всех, на него исключения не действуют.\n\n"
+            + "О том, что вы прочитали тайком, знает только этот телефон: на других ваших устройствах такие чаты остаются непрочитанными. Показать прочтение можно в меню чата.\n\n"
+            + "Каналы, боты и большие группы отмечаются прочитанными как обычно, там этого никто не видит.";
+
+    static final String GHOST_TELL = "Показать, что прочитано";
+    static final String GHOST_TOLD = "Готово, теперь видно, что вы всё прочитали";
+    static final String GHOST_SHOW_HERE = "Не скрываться здесь";
+    static final String GHOST_HIDE_HERE = "Скрываться здесь";
+    static final String GHOST_SHOWN_HERE = "Призрак здесь не действует: видно, что вы читаете и печатаете";
+    static final String GHOST_HIDDEN_HERE = "Призрак снова действует и в этом чате";
+    static final String GHOST_PUT_OFF = "Уйдёт через 12 секунд, незаметно";
+
     // ---- notifications
 
     static final String NOTIFY_TEXT = "🔒 Шифрованное сообщение";

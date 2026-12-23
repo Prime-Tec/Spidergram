@@ -831,6 +831,7 @@ public final class SpiderRelay {
                 post(ownerUid, t.dialogId, Collections.singletonList(key), SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY,
                         t.topicId, t.replyTo, t.replyWire == null ? null : fromHex(t.replyWire), t.wire, randomId, t.time,
                         t.object == null ? null : fromHex(t.object), t.objectSize);
+                SpiderGhost.onAnsweredIn(account, t.dialogId, t.topicId, 0);
             }
         }
         scheduleSave();
@@ -1496,7 +1497,15 @@ public final class SpiderRelay {
     private static final HashMap<String, Integer> unreadAccounts = new HashMap<>();
     /** Messages seen on the screen whose senders have not been told yet, by "ownerUid:keyId". */
     private static final HashMap<String, ArrayList<String>> seenIds = new HashMap<>();
+    /** The same for those seen in ghost mode: their senders are told when {@link SpiderGhost} says so. */
+    private static final LinkedHashMap<String, ArrayList<String>> seenSecretly = new LinkedHashMap<String, ArrayList<String>>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, ArrayList<String>> eldest) {
+            return size() > 300;
+        }
+    };
     private static final int MAX_IDS = 200;
+    private static final int MAX_SECRET_IDS = 1000;
     private static final int READ_DAYS = 30;
     private static final Runnable flushSeenSoon = () -> {
         try {
@@ -1664,6 +1673,7 @@ public final class SpiderRelay {
             final ArrayList<Integer> ids = new ArrayList<>();
             int account = acc;
             List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
+            final HashMap<String, ArrayList<String>> notes = SpiderGhost.hidesReading(acc, dialogId) ? seenSecretly : seenIds;
             synchronized (lock) {
                 for (Map.Entry<String, Local> e : locals.entrySet()) {
                     Local l = e.getValue();
@@ -1677,12 +1687,15 @@ public final class SpiderRelay {
                     int keyId = l.keyId != 0 ? l.keyId : keys.isEmpty() ? 0 : keys.get(0).keyId;
                     if (keyId != 0 && (l.relayOnly || telegramDown(l.account))) {
                         String sk = ownerUid + ":" + keyId;
-                        ArrayList<String> seen = seenIds.get(sk);
+                        ArrayList<String> seen = notes.get(sk);
                         if (seen == null) {
-                            seenIds.put(sk, seen = new ArrayList<>());
+                            notes.put(sk, seen = new ArrayList<>());
                         }
                         int colon = e.getKey().indexOf(':');
                         seen.add(colon > 0 ? e.getKey().substring(colon + 1) : e.getKey());
+                        if (notes == seenSecretly && seen.size() > MAX_SECRET_IDS) {
+                            seen.remove(0);
+                        }
                     }
                 }
                 if (ids.isEmpty()) {
@@ -1699,6 +1712,56 @@ public final class SpiderRelay {
         } catch (Throwable e) {
             FileLog.e(e);
         }
+    }
+
+    /** Whether messages of this chat were seen here in ghost mode and their senders do not know. */
+    static boolean hasSecretSeen(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || !SpiderKeys.hasAny()) {
+            return false;
+        }
+        return !secretSeen(ownerUid, dialogId).isEmpty();
+    }
+
+    /** The entries of {@link #seenSecretly} that belong to this chat. */
+    private static ArrayList<String> secretSeen(long ownerUid, long dialogId) {
+        ensureLoaded();
+        ArrayList<String> out;
+        synchronized (lock) {
+            out = new ArrayList<>(seenSecretly.keySet());
+        }
+        String prefix = ownerUid + ":";
+        for (Iterator<String> it = out.iterator(); it.hasNext(); ) {
+            String k = it.next();
+            SpiderKeys.Key key = k.startsWith(prefix) ? SpiderKeys.byId(ownerUid, Integer.parseInt(k.substring(prefix.length()))) : null;
+            if (key == null || key.dialogId != dialogId) {
+                it.remove();
+            }
+        }
+        return out;
+    }
+
+    /** SpiderGhost: the senders are told after all. */
+    static void tellSeen(long ownerUid, long dialogId) {
+        if (!hasSecretSeen(ownerUid, dialogId)) {
+            return;
+        }
+        ArrayList<String> mine = secretSeen(ownerUid, dialogId);
+        synchronized (lock) {
+            for (String k : mine) {
+                ArrayList<String> now = seenSecretly.remove(k), seen = seenIds.get(k);
+                if (now == null) {
+                    continue;
+                }
+                if (seen == null) {
+                    seenIds.put(k, now);
+                } else {
+                    seen.addAll(now);
+                }
+            }
+        }
+        scheduleSave();
+        queue.cancelRunnable(flushSeenSoon);
+        queue.postRunnable(flushSeenSoon, 100);
     }
 
     private static void flushSeen() {
@@ -1895,11 +1958,10 @@ public final class SpiderRelay {
     }
 
     /** MessagesController.markMessageContentAsRead: a voice message of the mailbox was played here. */
-    public static void onListened(MessageObject message) {
+    public static void onListened(int account, long dialogId, int msgId) {
         try {
-            long ownerUid = SpiderKeys.uidOf(message.currentAccount);
-            long dialogId = message.getDialogId();
-            String id = wireOf(ownerUid, dialogId, message.getId());
+            long ownerUid = SpiderKeys.uidOf(account);
+            String id = wireOf(ownerUid, dialogId, msgId);
             List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
             if (id == null || keys.isEmpty()) {
                 return;
@@ -3580,6 +3642,7 @@ public final class SpiderRelay {
             handled.keySet().removeIf(k -> k.startsWith(prefix));
             unwanted.keySet().removeIf(k -> k.startsWith(prefix));
             seenIds.keySet().removeIf(k -> k.startsWith(prefix));
+            seenSecretly.keySet().removeIf(k -> k.startsWith(prefix));
             hellos.keySet().removeIf(k -> k.startsWith(prefix));
             waiting.removeIf(d -> d.ownerUid == ownerUid);
             deferred.removeIf(d -> d.ownerUid == ownerUid);
@@ -3761,6 +3824,16 @@ public final class SpiderRelay {
                         seenIds.put(sk, list);
                     }
                 }
+                seenLater = o.optJSONObject("seenSecretly");
+                for (Iterator<String> it = seenLater == null ? null : seenLater.keys(); it != null && it.hasNext(); ) {
+                    String k = it.next();
+                    JSONArray ids = seenLater.getJSONArray(k);
+                    ArrayList<String> list = new ArrayList<>();
+                    for (int i = 0; i < ids.length(); i++) {
+                        list.add(ids.getString(i));
+                    }
+                    seenSecretly.put(k, list);
+                }
                 registered = o.optString("reg");
                 registeredAt = o.optLong("regAt");
                 a = o.optJSONArray("hellos");
@@ -3938,6 +4011,13 @@ public final class SpiderRelay {
                     seenLater.put(e.getKey(), new JSONArray(e.getValue()));
                 }
                 o.put("seenIds", seenLater);
+                if (!seenSecretly.isEmpty()) {
+                    seenLater = new JSONObject();
+                    for (Map.Entry<String, ArrayList<String>> e : seenSecretly.entrySet()) {
+                        seenLater.put(e.getKey(), new JSONArray(e.getValue()));
+                    }
+                    o.put("seenSecretly", seenLater);
+                }
                 o.put("reg", registered).put("regAt", registeredAt);
                 o.put("hellos", new JSONArray(hellos.keySet()));
                 a = new JSONArray();
