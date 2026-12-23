@@ -6358,6 +6358,7 @@ public class MessageObject {
         if (messageText == null) {
             messageText = "";
         }
+        messageText = org.telegram.messenger.spidergram.SpiderKeyLine.onItsWay(messageOwner, messageText); // Spidergram: not the ciphertext
 
         isEmbedVideoCached = null;
         cachedStartsTimestamp = null;
