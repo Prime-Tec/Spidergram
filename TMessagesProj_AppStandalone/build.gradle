@@ -24,21 +24,19 @@ dependencies {
 }
 
 android {
-    compileSdkVersion 36
+    compileSdk 36
     buildToolsVersion '36.0.0'
 
     defaultConfig.applicationId = APP_PACKAGE
 
 
-    lintOptions {
-        disable 'MissingTranslation'
-        disable 'ExtraTranslation'
-        disable 'BlockedPrivateApi'
+    lint {
+        disable += ['MissingTranslation', 'ExtraTranslation', 'BlockedPrivateApi']
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
 
         coreLibraryDesugaringEnabled true
     }
@@ -64,7 +62,7 @@ android {
         }
     }
 
-    packagingOptions {
+    packaging {
         jniLibs {
             useLegacyPackaging = true
         }
@@ -100,16 +98,13 @@ android {
         manifest.srcFile '../TMessagesProj/config/release/AndroidManifest_standalone.xml'
     }
 
-    flavorDimensions "minApi"
+    flavorDimensions = ["minApi"]
 
     productFlavors {
         afat {
             ndk {
                 // Spidergram: 64-bit ARM only, every phone since ~2017; four ABIs would quadruple the native build.
                 abiFilters "arm64-v8a"
-            }
-            ext {
-                abiVersionCode = 9
             }
             sourceSets.standalone {
                 manifest.srcFile '../TMessagesProj/config/release/AndroidManifest_standalone.xml'
@@ -119,25 +114,9 @@ android {
 
     defaultConfig.versionCode = Integer.parseInt(APP_VERSION_CODE)
 
-    applicationVariants.all { variant ->
-        variant.outputs.all { output ->
-            outputFileName = "app.apk"
-            // Spidergram: every CI build gets a higher version code, so each APK installs over the previous one.
-            // x100000 (was x1000 up to spider.4): no wrap-around for 100000 builds, still far below the int limit.
-            output.versionCodeOverride = defaultConfig.versionCode * 100000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 100000
-        }
-    }
-
-    variantFilter { variant ->
-        def names = variant.flavors*.name
-        if (variant.buildType.name != "release" && !names.contains("afat")) {
-            setIgnore(true)
-        }
-    }
-
     defaultConfig {
-        minSdkVersion 23
-        targetSdkVersion 36
+        minSdk 23
+        targetSdk 36
         versionName APP_VERSION_NAME
         ndkVersion "27.2.12479018"
 
@@ -159,9 +138,17 @@ android {
     }
     namespace 'org.telegram.messenger.web'
 
-    lintOptions {
-        checkReleaseBuilds false
+    lint {
+        checkReleaseBuilds = false
     }
+}
+
+// Version code digit by flavor and the variant filter are in TelegramBuildAppPlugin.
+telegramApp {
+    apkName = "app.apk"
+    // Spidergram: every CI build gets a higher version code, so each APK installs over the previous one.
+    // x100000 (was x1000 up to spider.4): no wrap-around for 100000 builds, still far below the int limit.
+    fullVersionCode = Integer.parseInt(APP_VERSION_CODE) * 100000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 100000
 }
 
 apply plugin: 'com.google.gms.google-services'

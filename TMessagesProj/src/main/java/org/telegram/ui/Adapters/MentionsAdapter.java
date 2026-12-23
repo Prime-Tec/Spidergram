@@ -1170,7 +1170,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
             }
             // Spidergram: in an encrypted chat the server is not asked, it would learn what was typed
             final boolean spiderGuarded = org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
-            boolean serverStickersOnly = MessagesController.getInstance(currentAccount).suggestStickersApiOnly && !spiderGuarded;
+            boolean serverStickersOnly = MessagesController.getInstance(currentAccount).config.suggestStickersApiOnly.get() && !spiderGuarded;
 
             delayLocalResults = false;
             if (!serverStickersOnly) {
