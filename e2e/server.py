@@ -60,6 +60,8 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True})
             if op == "poll":
                 out = []
+                if len(r["boxes"]) > 24:
+                    return self.reply(400, {"error": "boxes"})
                 for b in r["boxes"]:
                     h = box(b["k"])
                     v = ITEMS.get(h, [])
