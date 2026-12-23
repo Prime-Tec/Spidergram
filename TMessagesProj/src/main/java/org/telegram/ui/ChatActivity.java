@@ -1793,6 +1793,10 @@ public class ChatActivity extends BaseFragment implements
     private final static int spider_encryption = 90;
     private final static int spider_theme = 91;
     private final static int spider_music_catalog = 92;
+    private final static int spider_ghost_tell = 93;
+    private final static int spider_ghost_open = 94;
+    private ActionBarMenuItem.Item spiderGhostTellItem;
+    private ActionBarMenuItem.Item spiderGhostOpenItem;
 
     private final static int id_chat_compose_panel = 1000;
 
@@ -4238,6 +4242,10 @@ public class ChatActivity extends BaseFragment implements
                     openSearchWithText(isSupportedTags() ? "" : null);
                 } else if (id == spider_music_catalog) {
                     org.telegram.ui.Components.SpiderMusicCatalogUi.show(ChatActivity.this, currentAccount, dialog_id);
+                } else if (id == spider_ghost_tell) {
+                    org.telegram.messenger.spidergram.SpidergramUi.onGhostTell(ChatActivity.this);
+                } else if (id == spider_ghost_open) {
+                    org.telegram.messenger.spidergram.SpidergramUi.onGhostOpen(ChatActivity.this);
                 } else if (id == spider_theme) {
                     presentFragment(new org.telegram.messenger.spidergram.theme.SpiderThemesActivity(dialog_id));
                 } else if (id == spider_encryption) {
@@ -4535,6 +4543,7 @@ public class ChatActivity extends BaseFragment implements
             headerItem.setSubMenuDelegate(new ActionBarMenuItem.ActionBarSubMenuItemDelegate() {
                 @Override
                 public void onShowSubMenu() {
+                    org.telegram.messenger.spidergram.SpidergramUi.updateGhostRows(ChatActivity.this, spiderGhostTellItem, spiderGhostOpenItem);
                     updateScrimSourceBitmap();
                 }
 
@@ -4651,6 +4660,10 @@ public class ChatActivity extends BaseFragment implements
 
             if (searchItem != null) {
                 headerItem.lazilyAddSubItem(search, R.drawable.msg_search, LocaleController.getString(R.string.Search));
+            }
+            if (currentUser == null || !currentUser.self) {
+                spiderGhostTellItem = org.telegram.messenger.spidergram.SpidergramUi.addGhostTell(headerItem, spider_ghost_tell);
+                spiderGhostOpenItem = org.telegram.messenger.spidergram.SpidergramUi.addGhostOpen(headerItem, spider_ghost_open);
             }
             if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
                 // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
@@ -23571,7 +23584,7 @@ public class ChatActivity extends BaseFragment implements
                 int mode = (Integer) args[3];
                 if (mode != chatMode && chatMode != MODE_SAVED && chatMode != MODE_SUGGESTIONS) {
                     if (chatMode != MODE_SCHEDULED && mode == MODE_SCHEDULED && !isPaused && LaunchActivity.getSafeLastFragment() == this && messagePreviewParams == null) {
-                        if (!arr.isEmpty() && arr.get(0).getId() < 0) {
+                        if (!arr.isEmpty() && arr.get(0).getId() < 0 && !org.telegram.messenger.spidergram.SpiderGhost.isPutOff(arr.get(0))) {
                             openScheduledMessages(arr.get(0).getId(), arr.get(0).messageOwner != null && arr.get(0).messageOwner.video_processing_pending);
                         }
                     }
@@ -31543,7 +31556,7 @@ public class ChatActivity extends BaseFragment implements
                         } else {
                             sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);
                         }
-                        getMessagesController().markMentionMessageAsRead(message.getId(), ChatObject.isChannel(currentChat) ? currentChat.id : 0, dialog_id);
+                        getMessagesController().markMentionMessageAsRead(message.getId(), ChatObject.isChannel(currentChat) ? currentChat.id : 0, dialog_id, getTopicId());
                         message.setContentIsRead();
                     }
                     if (view instanceof ChatMessageCell) {
@@ -40258,7 +40271,7 @@ public class ChatActivity extends BaseFragment implements
                             } else {
                                 sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_MENTION, newMentionsCount, true);
                             }
-                            getMessagesController().markMentionMessageAsRead(message.getId(), ChatObject.isChannel(currentChat) ? currentChat.id : 0, dialog_id);
+                            getMessagesController().markMentionMessageAsRead(message.getId(), ChatObject.isChannel(currentChat) ? currentChat.id : 0, dialog_id, getTopicId());
                             message.setContentIsRead();
                         }
                     }

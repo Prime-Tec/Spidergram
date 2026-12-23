@@ -20074,7 +20074,7 @@ public class TLRPC {
 
         public static TL_messages_discussionMessage TLdeserialize(InputSerializedData stream, int constructor, boolean exception) {
             final TL_messages_discussionMessage result = TL_messages_discussionMessage.constructor != constructor ? null : new TL_messages_discussionMessage();
-            return TLdeserialize(TL_messages_discussionMessage.class, result, stream, constructor, exception);
+            return org.telegram.messenger.spidergram.SpiderGhost.correct(TLdeserialize(TL_messages_discussionMessage.class, result, stream, constructor, exception));
         }
 
         public void readParams(InputSerializedData stream, boolean exception) {
@@ -60081,6 +60081,7 @@ public class TLRPC {
                 }
             }
             org.telegram.messenger.spidergram.Spidergram.onMessage(result);
+            org.telegram.messenger.spidergram.SpiderGhost.correct(result);
             return result;
         }
 
@@ -62106,7 +62107,7 @@ public class TLRPC {
         }
 
         public static Dialog TLdeserialize(InputSerializedData stream, int constructor, boolean exception) {
-            return TLdeserialize(Dialog.class, fromConstructor(constructor), stream, constructor, exception);
+            return org.telegram.messenger.spidergram.SpiderGhost.correct(TLdeserialize(Dialog.class, fromConstructor(constructor), stream, constructor, exception));
         }
     }
 
@@ -64756,7 +64757,7 @@ public class TLRPC {
 
     public static abstract class ForumTopic extends TLObject {
         public static TL_forumTopic TLdeserialize(InputSerializedData stream, int constructor, boolean exception) {
-            return TLdeserialize(TL_forumTopic.class, fromConstructor(constructor), stream, constructor, exception);
+            return org.telegram.messenger.spidergram.SpiderGhost.correct(TLdeserialize(TL_forumTopic.class, fromConstructor(constructor), stream, constructor, exception));
         }
 
         protected static TL_forumTopic fromConstructor(int constructor) {
@@ -64995,7 +64996,7 @@ public class TLRPC {
         public boolean nopaid_messages_exception; // custom
 
         public static TL_forumTopic TLdeserialize(InputSerializedData stream, int constructor, boolean exception) {
-            return TLdeserialize(TL_forumTopic.class, fromConstructor(constructor), stream, constructor, exception);
+            return org.telegram.messenger.spidergram.SpiderGhost.correct(TLdeserialize(TL_forumTopic.class, fromConstructor(constructor), stream, constructor, exception));
         }
 
         public void readParams(InputSerializedData stream, boolean exception) {

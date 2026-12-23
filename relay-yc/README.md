@@ -36,8 +36,10 @@ To update: zip `index.py` + `requirements.txt` and upload it as a new version in
   room at once and tries again; only if that does not help the app is told that the storage is full (507).
 - **Messages** (YDB, 1 GB): hundreds of bytes each. From 700 MB on they are kept 45 days instead of 90, from
   850 MB on 14 days (`_tidy`; one message in 300 looks); YDB deletes expired ones in the background.
-- **Operations** are the real limit: 1M request units a month are free, 1M more cost about 13 roubles. A quiet
-  poll costs one unit per box, so the app looks often only into the chat on the screen (`SpiderRelay.tick`).
+- **Operations** are the real limit: 1M request units a month are free, 1M more cost about 13 roubles. A query
+  costs its processor time, about 10 units, nearly all of it for compiling it; a key-value read costs one unit
+  per row. So polls and "live" records use the key-value calls, a quiet poll costs one unit per box, and the app
+  looks often only into the chat on the screen (`SpiderRelay.tick`). `"cost":true` in a request shows its price.
   Above the free tier a billing account without money is suspended, and the channel stops with it.
 
 ## Waking closed apps
@@ -52,7 +54,8 @@ server also knows which push addresses share a box, and when they were woken; ne
 ```
 POST {"op":"ping"}                                   -> {"ok":true}
 POST {"op":"send","k":b64,"d":b64[,"ttl":days]}       -> {"seq":n}
-POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}  -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}],"live":[[age,b64],...]}],"more":bool}
+POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}  -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}],"live":[[age,b64],...],"upto":n}],"more":bool}
+                                                        (up to 24 boxes; "upto": what was asked for has expired up to here)
 POST {"op":"live","k":b64,"dev":hex,"d":b64}          -> {"ok":true}     (typing, "I have the chat open")
 POST {"op":"reg","boxes":[k,...],"devs":[hex,...],"token":t}  -> {"ok":true}
 POST {"op":"wake","k":b64,"dev":hex}                  -> {"woken":n}

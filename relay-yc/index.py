@@ -7,7 +7,7 @@
 # inside the ciphertext envelope; this server cannot forge or read anything, only drop or delay it.
 #
 #   POST {"op":"send","k":b64,"d":b64[,"ttl":days]}         -> {"seq":n}
-#   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}],"live":[[age,b64],...]}],"more":bool}
+#   POST {"op":"poll","boxes":[{"k":b64,"after":n},...]}     -> {"boxes":[{"last":n,"items":[{"s":n,"d":b64}],"live":[[age,b64],...],"upto":n}],"more":bool}
 #   POST {"op":"live","k":b64,"dev":hex,"d":b64}             -> {"ok":true}
 #   POST {"op":"ping"}                                       -> {"ok":true}
 #
@@ -15,8 +15,13 @@
 # record of 60 bytes per device, handed out with its age for a minute and a half and then forgotten.
 # The records sit in the row of the box, which every poll reads anyway, so watching them costs nothing.
 #
-# Every database operation counts: the free tier is 1M request units a month. A poll of n quiet boxes
-# reads n rows and nothing else.
+# "upto" is only there when some of what was asked for has expired: there is nothing left up to that number.
+#
+# Every database operation counts: the free tier is 1M request units a month. A query costs its processor time,
+# and most of that is compiling it (about 10 units, since our queries are too rare to stay in the database's
+# cache). So whatever happens all the time goes through the key-value calls, which cost one unit per row read
+# and half a unit per kilobyte written: a poll of n quiet boxes costs n units. "cost":true in a request adds
+# what it cost to the answer.
 #
 # Waking phones whose app is closed: a device registers its push address (a Firebase token of
 # Spidergram's own project) with the boxes it reads, and whoever has just posted a message that only
@@ -58,7 +63,7 @@ import ydb
 import ydb.iam
 
 MAX_ITEM = 16 * 1024      # bytes of one item (a text message is at most ~7 KB)
-MAX_BOXES = 8             # boxes per poll
+MAX_BOXES = 24            # boxes per poll
 MAX_ITEMS = 100           # items per poll answer
 KEY_BYTES = 32
 ITEM_DAYS = 90            # = SpiderKeys.KEEP_SECONDS: older messages cannot be decrypted anyway
@@ -86,11 +91,13 @@ _DEV = re.compile(r"^[0-9a-f]{16}$")
 _TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{20,512}$")
 
 _pool = None
+_tables = None            # the key-value calls
 _schema_ready = False
+_cost = None              # what this request has cost so far, if it asks: [[what, units], ...]
 
 
 def _get_pool():
-    global _pool
+    global _pool, _tables
     if _pool is None:
         driver = ydb.Driver(
             endpoint=os.environ["YDB_ENDPOINT"],
@@ -98,8 +105,66 @@ def _get_pool():
             credentials=ydb.iam.MetadataUrlCredentials(),
         )
         driver.wait(fail_fast=True, timeout=5)
+        _tables = driver.table_client
         _pool = ydb.QuerySessionPool(driver, size=4)
     return _pool
+
+
+KV_RETRIES = ydb.RetrySettings(max_retries=4, idempotent=True)
+STRUCT = ydb.StructType
+BOX_KEY = STRUCT().add_member("box", ydb.PrimitiveType.String)
+ITEM_KEY = STRUCT().add_member("box", ydb.PrimitiveType.String).add_member("seq", ydb.PrimitiveType.Uint64)
+LIVE_ROW = (
+    ydb.BulkUpsertColumns()
+    .add_column("box", ydb.PrimitiveType.String)
+    .add_column("live", ydb.OptionalType(ydb.PrimitiveType.String))
+)
+
+
+def _table(name):
+    return os.environ["YDB_DATABASE"].rstrip("/") + "/" + name
+
+
+def _read(name, key_type, keys, columns):
+    """These rows, as far as they exist, in any order. Not a transaction: see _poll."""
+    rows = ydb.retry_operation_sync(
+        lambda: _tables.read_rows(_table(name), keys, key_type, columns=columns), KV_RETRIES
+    ).rows
+    if _cost is not None:
+        size = sum(len(v) if isinstance(v, bytes) else 8 for row in rows for v in row.values() if v is not None)
+        _cost.append(["read " + name, max(1, len(rows), -(-size // 4096))])
+    return rows
+
+
+def _query(pool, text, params):
+    """A query. Asked for its cost, it says so by the rule of the price list: processor time or rows, whichever is more."""
+    if _cost is None:
+        return pool.execute_with_retries(text, params)
+
+    def callee(session):
+        with session.execute(text, params, stats_mode=ydb.QueryStatsMode.BASIC) as parts:
+            sets = [part for part in parts]
+        _cost.append(["query"] + _query_cost(session.last_query_stats))
+        return sets
+
+    return pool.retry_operation_sync(callee)
+
+
+def _query_cost(stats):
+    if stats is None:
+        return [None]
+    cpu = stats.process_cpu_time_us + stats.compilation.cpu_time_us
+    read = [0, 0]
+    written = [0, 0]
+    for phase in stats.query_phases:
+        cpu += phase.cpu_time_us
+        for t in phase.table_access:
+            read[0] += t.reads.rows
+            read[1] += t.reads.bytes
+            written[0] += t.updates.rows + t.deletes.rows
+            written[1] += t.updates.bytes
+    io = max(read[0], -(-read[1] // 4096)) + 2 * max(written[0], -(-written[1] // 1024))
+    return [max(1, cpu // 1500, io), {"cpu_us": cpu, "compile_us": stats.compilation.cpu_time_us, "io": io}]
 
 
 def _ensure_schema(pool):
@@ -132,7 +197,7 @@ def _run(pool, fn, req):
     try:
         return fn(pool, req)
     except ydb.issues.Error as e:
-        if not _MISSING.search(str(e)):
+        if not isinstance(e, ydb.issues.SchemeError) and not _MISSING.search(str(e)):
             raise
         _ensure_schema(pool)
         return fn(pool, req)
@@ -180,18 +245,6 @@ UPSERT INTO items (box, seq, ts, d) VALUES ($box, $seq, CurrentUtcTimestamp() - 
 SELECT $seq AS seq;
 """
 
-LAST = """
-DECLARE $boxes AS List<String>;
-SELECT box, last, live FROM boxes WHERE box IN $boxes;
-"""
-
-LIVE = """
-DECLARE $box AS String;
-DECLARE $rec AS String;
-$old = (SELECT live FROM boxes WHERE box = $box);
-UPSERT INTO boxes (box, live) VALUES ($box, $rec || COALESCE(SUBSTRING($old, 0u, %du), ""));
-""" % ((LIVE_RECORDS - 1) * LIVE_RECORD)
-
 POLL = """
 DECLARE $req AS List<Struct<box: String, after: Uint64>>;
 SELECT i.box AS box, i.seq AS seq, i.d AS d
@@ -222,12 +275,15 @@ def _send(pool, req):
     def callee(tx):
         # One serializable transaction: two senders to the same box never get the same number
         # (the loser is aborted and retried by the pool).
-        with tx.execute(SEND, params) as results:
+        stats = {} if _cost is None else {"stats_mode": ydb.QueryStatsMode.BASIC}
+        with tx.execute(SEND, params, **stats) as results:
             seq = None
             for rs in results:
                 for row in rs.rows:
                     seq = int(row.seq)
-            return seq
+        if stats:
+            _cost.append(["query"] + _query_cost(tx.last_query_stats))
+        return seq
 
     try:
         seq = pool.retry_tx_sync(callee)
@@ -247,8 +303,20 @@ def _live(pool, req):
     d = base64.b64decode(req["d"], validate=True)
     if not _DEV.match(dev) or len(d) != LIVE_BYTES:
         return 400, {"error": "live"}
-    rec = bytes.fromhex(dev) + int(time.time()).to_bytes(4, "big") + d
-    pool.execute_with_retries(LIVE, {"$box": (box, ydb.PrimitiveType.String), "$rec": (rec, ydb.PrimitiveType.String)})
+    dev = bytes.fromhex(dev)
+    now = int(time.time())
+    # Read, put in front, write back: two phones in the same instant may lose one record, and say it again soon.
+    rows = _read("boxes", BOX_KEY, [{"box": box}], ["live"])
+    old = (rows[0].live if rows else None) or b""
+    records = [dev + now.to_bytes(4, "big") + d]
+    for at in range(0, len(old) - LIVE_RECORD + 1, LIVE_RECORD):
+        rec = old[at:at + LIVE_RECORD]
+        if now - int.from_bytes(rec[8:12], "big") <= LIVE_SECONDS and rec[:8] != dev and len(records) < LIVE_RECORDS:
+            records.append(rec)
+    row = {"box": box, "live": b"".join(records)}
+    ydb.retry_operation_sync(lambda: _tables.bulk_upsert(_table("boxes"), [row], LIVE_ROW), KV_RETRIES)
+    if _cost is not None:
+        _cost.append(["write boxes", max(1, -(-(len(box) + len(row["live"])) // 1024) / 2)])
     return 200, {"ok": True}
 
 
@@ -279,12 +347,14 @@ def _poll(pool, req):
     out = [{"last": 0, "items": []} for _ in boxes]
     if not boxes:
         return 200, {"boxes": out, "more": False}
-    index = {box: i for i, box in enumerate(boxes)}
-    rs = pool.execute_with_retries(LAST, {"$boxes": (boxes, ydb.ListType(ydb.PrimitiveType.String))})
-    lasts = {row.box: int(row.last or 0) for row in rs[0].rows}
+    # Two accounts of one phone may ask for the same box, each from its own place.
+    rows = _read("boxes", BOX_KEY, [{"box": box} for box in dict.fromkeys(boxes)], ["box", "last", "live"])
+    lasts = {row.box: int(row.last or 0) for row in rows}
     now = int(time.time())
-    lives = {row.box: _live_records(row.live, now) for row in rs[0].rows}
-    req_rows = []
+    lives = {row.box: _live_records(row.live, now) for row in rows}
+    news = []   # [place in the answer, after]: the boxes with something new
+    keys = {}   # (box, number) -> letter: what this answer has room for
+    room = MAX_ITEMS
     for i, box in enumerate(boxes):
         last = lasts.get(box, 0)
         out[i]["last"] = last
@@ -293,17 +363,40 @@ def _poll(pool, req):
         # A cursor past the end means the box was reset: the client starts over (it skips duplicates).
         after = afters[i] if afters[i] <= last else 0
         if last > after:
-            req_rows.append({"box": box, "after": after})
-    more = False
-    if req_rows:
-        rs = pool.execute_with_retries(POLL, {"$req": (req_rows, REQ_TYPE)})
-        rows = rs[0].rows
-        if len(rows) > MAX_ITEMS:
-            rows = rows[:MAX_ITEMS]
-            more = True
-        for row in rows:
-            out[index[row.box]]["items"].append({"s": int(row.seq), "d": base64.b64encode(row.d).decode("ascii")})
+            news.append([i, after])
+            upto = min(last, after + room)
+            room -= upto - after
+            keys.update({(box, seq): None for seq in range(after + 1, upto + 1)})
+    if not news:
+        return 200, {"boxes": out, "more": False}
+    # The numbers in a box have no gaps, so what is new can be asked for by name.
+    for row in _read("items", ITEM_KEY, [{"box": box, "seq": seq} for box, seq in keys], ["box", "seq", "d"]):
+        keys[(row.box, int(row.seq))] = row.d
+    if None not in keys.values():
+        more = False
+        room = MAX_ITEMS
+        for i, after in news:
+            last = lasts[boxes[i]]
+            upto = min(last, after + room)
+            room -= upto - after
+            more |= upto < last
+            out[i]["items"] = [_item(seq, keys[(boxes[i], seq)]) for seq in range(after + 1, upto + 1)]
+        return 200, {"boxes": out, "more": more}
+    # Something is missing: it has expired, or its row was not to be seen yet. A query reads everything at one moment
+    # and knows (the last numbers were read before it, so all that belongs to them is there).
+    wanted = [{"box": box, "after": after} for box, after in dict.fromkeys((boxes[i], after) for i, after in news)]
+    rows = _query(pool, POLL, {"$req": (wanted, REQ_TYPE)})[0].rows
+    more = len(rows) > MAX_ITEMS
+    for i, after in news:
+        got = {int(row.seq): row.d for row in rows[:MAX_ITEMS] if row.box == boxes[i] and int(row.seq) > after}
+        out[i]["items"] = [_item(seq, got[seq]) for seq in sorted(got)]
+        if not more:
+            out[i]["upto"] = lasts[boxes[i]]
     return 200, {"boxes": out, "more": more}
+
+
+def _item(seq, d):
+    return {"s": seq, "d": base64.b64encode(d).decode("ascii")}
 
 
 REG = """
@@ -352,7 +445,7 @@ def _reg(pool, req):
         if not _DEV.match(dev):
             return 400, {"error": "dev"}
         rows.append({"box": _box(k), "dev": dev.encode("ascii"), "token": token.encode("ascii")})
-    pool.execute_with_retries(REG, {"$rows": (rows, ydb.ListType(REG_TYPE))})
+    _query(pool, REG, {"$rows": (rows, ydb.ListType(REG_TYPE))})
     return 200, {"ok": True}
 
 
@@ -378,7 +471,7 @@ def _wake(pool, req):
     dev = req.get("dev") or ""
     if not _DEV.match(dev):
         return 400, {"error": "dev"}
-    rs = pool.execute_with_retries(SUBS, {
+    rs = _query(pool, SUBS, {
         "$box": (box, ydb.PrimitiveType.String),
         "$dev": (dev.encode("ascii"), ydb.PrimitiveType.String),
         "$gap": (datetime.timedelta(seconds=WAKE_GAP), ydb.PrimitiveType.Interval),
@@ -391,9 +484,9 @@ def _wake(pool, req):
     woken = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok]
     gone = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok is False]
     if woken:
-        pool.execute_with_retries(WOKE, {"$rows": (woken, ydb.ListType(SUB_TYPE))})
+        _query(pool, WOKE, {"$rows": (woken, ydb.ListType(SUB_TYPE))})
     if gone:
-        pool.execute_with_retries(GONE, {"$rows": (gone, ydb.ListType(SUB_TYPE))})
+        _query(pool, GONE, {"$rows": (gone, ydb.ListType(SUB_TYPE))})
     return 200, {"woken": len(woken)}
 
 
@@ -528,6 +621,7 @@ def _media(op, event, context, q):
 
 
 def handler(event, context):
+    global _cost
     try:
         q = event.get("queryStringParameters") or {}
         if q.get("op") in ("put", "get"):
@@ -544,7 +638,10 @@ def handler(event, context):
         ops = {"send": _send, "poll": _poll, "live": _live, "reg": _reg, "wake": _wake}
         if op not in ops:
             return _reply(400, {"error": "op"})
+        _cost = [] if req.get("cost") is True else None
         code, obj = _run(_get_pool(), ops[op], req)
+        if _cost is not None:
+            obj["cost"] = _cost
         return _reply(code, obj)
     except (ValueError, KeyError, TypeError) as e:
         return _reply(400, {"error": "bad request"})

@@ -552,6 +552,7 @@ public class ConnectionsManager extends BaseController {
                     }
                     final TLObject finalResponse = resp;
                     final TLRPC.TL_error finalError = error;
+                    org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, finalResponse, finalError);
                     Utilities.stageQueue.postRunnable(() -> {
                         if (onComplete != null) {
                             onComplete.run(finalResponse, finalError);

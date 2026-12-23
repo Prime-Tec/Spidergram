@@ -146,6 +146,7 @@ public class TopicsController extends BaseController {
             LongSparseArray<TLRPC.Message> messagesMap = new LongSparseArray<>();
             if (response instanceof TLRPC.TL_messages_savedDialogs) {
                 TLRPC.TL_messages_savedDialogs topics = (TLRPC.TL_messages_savedDialogs) response;
+                org.telegram.messenger.spidergram.SpiderGhost.correct(currentAccount, -chatId, topics.dialogs);
                 for (int i = 0; i < topics.messages.size(); i++) {
                     messagesMap.put(topics.messages.get(i).id, topics.messages.get(i));
                 }
@@ -172,6 +173,7 @@ public class TopicsController extends BaseController {
                 });
             } else if (response instanceof TLRPC.TL_messages_savedDialogsSlice) {
                 TLRPC.TL_messages_savedDialogsSlice topics = (TLRPC.TL_messages_savedDialogsSlice) response;
+                org.telegram.messenger.spidergram.SpiderGhost.correct(currentAccount, -chatId, topics.dialogs);
                 for (int i = 0; i < topics.messages.size(); i++) {
                     messagesMap.put(topics.messages.get(i).id, topics.messages.get(i));
                 }

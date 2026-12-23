@@ -155,7 +155,7 @@ public class TL_stories {
                     result = new TL_peerStories_layer162();
                     break;
             }
-            return TLdeserialize(PeerStories.class, result, stream, constructor, exception);
+            return org.telegram.messenger.spidergram.SpiderGhost.correct(TLdeserialize(PeerStories.class, result, stream, constructor, exception));
         }
     }
 

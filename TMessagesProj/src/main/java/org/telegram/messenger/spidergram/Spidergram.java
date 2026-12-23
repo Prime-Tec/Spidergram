@@ -91,6 +91,12 @@ public final class Spidergram {
         }
     }
 
+    /** The account whose answer or update is being read from the network on this thread, or -1. */
+    static int networkAccount() {
+        Integer a = deserializingAccountLocal.get();
+        return a == null ? -1 : a;
+    }
+
     static int deserializingAccount() {
         Integer a = deserializingAccountLocal.get();
         if (a != null && a >= 0) {
@@ -1509,7 +1515,7 @@ public final class Spidergram {
     }
 
     /** The topic a message shown from the backup channel goes to (General when unsure). */
-    private static long relayTopic(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
+    static long relayTopic(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
         Long known = randomId == 0 ? null : sentTopics.get(randomId);
         if (known != null) {
             return known;
@@ -1623,13 +1629,20 @@ public final class Spidergram {
      * ConnectionsManager: a request that is answered on the phone instead of by Telegram, or null.
      * Albums first turn every file into a document with messages.uploadMedia; a file that went to the
      * backup channel's storage gets its document here. The rest is about messages that Telegram does
-     * not have, see {@link SpiderServer}.
+     * not have, see {@link SpiderServer}; before that, what the ghost mode keeps to itself.
      */
     public static TLObject localAnswer(TLObject request, int account) {
-        if (request == null || !SpiderKeys.hasAny()) {
+        if (request == null) {
             return null;
         }
         try {
+            TLObject ghost = SpiderGhost.answer(account, request);
+            if (ghost != null) {
+                return ghost;
+            }
+            if (!SpiderKeys.hasAny()) {
+                return null;
+            }
             if (request instanceof TLRPC.TL_messages_uploadMedia) {
                 return SpiderRelay.localUploadMedia((TLRPC.TL_messages_uploadMedia) request);
             }

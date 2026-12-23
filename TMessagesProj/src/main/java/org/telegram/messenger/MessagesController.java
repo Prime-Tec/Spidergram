@@ -8669,7 +8669,8 @@ public class MessagesController extends BaseController implements NotificationCe
         SimBindController.getInstance(currentAccount).onTimerTick();
 
         if (getUserConfig().isClientActivated()) {
-            if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {
+            final boolean spiderHidden = org.telegram.messenger.spidergram.SpiderGhost.hidesOnline();
+            if (!spiderHidden && !ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {
                 if (ApplicationLoader.mainInterfacePausedStageQueueTime != 0 && Math.abs(ApplicationLoader.mainInterfacePausedStageQueueTime - System.currentTimeMillis()) > 1000) {
                     if (statusSettingState != 1 && (lastStatusUpdateTime == 0 || Math.abs(System.currentTimeMillis() - lastStatusUpdateTime) >= 55000 || offlineSent)) {
                         statusSettingState = 1;
@@ -8694,7 +8695,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         });
                     }
                 }
-            } else if (statusSettingState != 2 && !offlineSent && Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000) {
+            } else if (statusSettingState != 2 && !offlineSent && (spiderHidden ? lastStatusUpdateTime != 0 : Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000)) {
                 statusSettingState = 2;
                 if (statusRequest != 0) {
                     getConnectionsManager().cancelRequest(statusRequest, true);
@@ -9545,6 +9546,9 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         final long selfId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();
         if (dialogId == selfId) {
+            return false;
+        }
+        if (org.telegram.messenger.spidergram.SpiderGhost.hidesTyping(currentAccount, dialogId)) {
             return false;
         }
         if (org.telegram.messenger.spidergram.SpiderRelay.onTyping(currentAccount, dialogId, threadMsgId, action)) {
@@ -12627,8 +12631,12 @@ public class MessagesController extends BaseController implements NotificationCe
         long dialogId = messageObject.getDialogId();
         getMessagesStorage().markMessagesContentAsRead(dialogId, arrayList, 0, 0);
         getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, dialogId, arrayList);
-        if (org.telegram.messenger.spidergram.SpiderRelay.viaRelay(messageObject)) {
-            org.telegram.messenger.spidergram.SpiderRelay.onListened(messageObject);
+        final boolean spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.viaRelay(messageObject);
+        if ((spiderRelay || messageObject.getId() > 0) && org.telegram.messenger.spidergram.SpiderGhost.holdContent(currentAccount, dialogId, messageObject.getTopicId(), messageObject.getId(), messageObject.messageOwner.mentioned)) {
+            return; // Spidergram: nobody is to know
+        }
+        if (spiderRelay) {
+            org.telegram.messenger.spidergram.SpiderRelay.onListened(currentAccount, dialogId, messageObject.getId());
         } else if (messageObject.getId() < 0) {
             markMessageAsRead(messageObject.getDialogId(), messageObject.messageOwner.random_id, Integer.MIN_VALUE);
         } else {
@@ -12639,13 +12647,13 @@ public class MessagesController extends BaseController implements NotificationCe
                     return;
                 }
                 req.id.add(messageObject.getId());
-                getConnectionsManager().sendRequest(req, (response, error) -> {
+                getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
 
                 });
             } else {
                 TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
                 req.id.add(messageObject.getId());
-                getConnectionsManager().sendRequest(req, (response, error) -> {
+                getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
                     if (error == null) {
                         TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;
                         processNewDifferenceParams(-1, res.pts, -1, res.pts_count);
@@ -12655,8 +12663,11 @@ public class MessagesController extends BaseController implements NotificationCe
         }
     }
 
-    public void markMentionMessageAsRead(int mid, long channelId, long did) {
+    public void markMentionMessageAsRead(int mid, long channelId, long did, long topicId) {
         getMessagesStorage().markMentionMessageAsRead(-channelId, mid, did);
+        if (org.telegram.messenger.spidergram.SpiderGhost.holdContent(currentAccount, did, topicId, mid, true)) {
+            return; // Spidergram: nobody is to know
+        }
         if (channelId != 0) {
             TLRPC.TL_channels_readMessageContents req = new TLRPC.TL_channels_readMessageContents();
             req.channel = getInputChannel(channelId);
@@ -12664,13 +12675,13 @@ public class MessagesController extends BaseController implements NotificationCe
                 return;
             }
             req.id.add(mid);
-            getConnectionsManager().sendRequest(req, (response, error) -> {
+            getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
 
             });
         } else {
             TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
             req.id.add(mid);
-            getConnectionsManager().sendRequest(req, (response, error) -> {
+            getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
                 if (error == null) {
                     TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;
                     processNewDifferenceParams(-1, res.pts, -1, res.pts_count);
@@ -12740,7 +12751,8 @@ public class MessagesController extends BaseController implements NotificationCe
             TLRPC.TL_channels_readMessageContents req = new TLRPC.TL_channels_readMessageContents();
             req.channel = inputChannel;
             req.id.add(mid);
-            getConnectionsManager().sendRequest(req, (response, error) -> {
+            // Spidergram: what may be looked at once disappears on the other side too, so it is always reported.
+            getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
                 if (newTaskId != 0) {
                     getMessagesStorage().removePendingTask(newTaskId);
                 }
@@ -12748,7 +12760,7 @@ public class MessagesController extends BaseController implements NotificationCe
         } else {
             TLRPC.TL_messages_readMessageContents req = new TLRPC.TL_messages_readMessageContents();
             req.id.add(mid);
-            getConnectionsManager().sendRequest(req, (response, error) -> {
+            getConnectionsManager().sendRequest(org.telegram.messenger.spidergram.SpiderGhost.let(req), (response, error) -> {
                 if (error == null) {
                     TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;
                     processNewDifferenceParams(-1, res.pts, -1, res.pts_count);
@@ -12766,6 +12778,9 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         if (!DialogObject.isEncryptedDialog(dialogId)) {
             return;
+        }
+        if (ttl == Integer.MIN_VALUE && org.telegram.messenger.spidergram.SpiderGhost.holdSecretContent(currentAccount, dialogId, randomId)) {
+            return; // Spidergram: a voice message was played, nobody is to know
         }
         TLRPC.EncryptedChat chat = getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));
         if (chat == null) {
@@ -12934,6 +12949,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         if (wasUnread = dialog.unread_mark) {
                             dialog.unread_mark = false;
                             getMessagesStorage().setDialogUnread(dialog.id, false);
+                            org.telegram.messenger.spidergram.SpiderGhost.onUnreadMarkCleared(currentAccount, dialogId);
                         }
                         if ((prevCount != 0 || wasUnread) && dialog.unread_count == 0) {
                             if (!isDialogMuted(dialogId, 0)) {
@@ -13017,6 +13033,7 @@ public class MessagesController extends BaseController implements NotificationCe
         }
 
         if (createReadTask) {
+            final boolean spiderNow = readNow || org.telegram.messenger.spidergram.SpiderGhost.holdsReads(currentAccount, dialogId);
             Utilities.stageQueue.postRunnable(() -> {
                 ReadTask currentReadTask;
                 if (threadId != 0) {
@@ -13030,7 +13047,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     currentReadTask.replyId = threadId;
                     currentReadTask.monoForumPeerId = monoForumPeerId;
                     currentReadTask.sendRequestTime = SystemClock.elapsedRealtime() + 5000;
-                    if (!readNow) {
+                    if (!spiderNow) {
                         if (threadId != 0) {
                             threadsReadTasksMap.put(dialogId + "_" + threadId, currentReadTask);
                             repliesReadTasks.add(currentReadTask);
@@ -13042,7 +13059,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
                 currentReadTask.maxDate = maxDate;
                 currentReadTask.maxId = maxPositiveId;
-                if (readNow) {
+                if (spiderNow) {
                     completeReadTask(currentReadTask);
                 }
             });

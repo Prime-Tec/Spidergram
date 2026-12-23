@@ -960,6 +960,9 @@ public class LocationController extends BaseController implements NotificationCe
             }
             request = req;
         }
+        if (!org.telegram.messenger.spidergram.SpiderGhost.mayTell(currentAccount, dialogId, request)) {
+            return;
+        }
         getConnectionsManager().sendRequest(request, (response, error) -> {
             if (response instanceof TLRPC.TL_messages_affectedMessages) {
                 TLRPC.TL_messages_affectedMessages res = (TLRPC.TL_messages_affectedMessages) response;

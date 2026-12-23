@@ -2236,7 +2236,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         boolean forwardFromMyName,
         boolean hideCaption,
         boolean notify,
-        int scheduleDate,
+        int givenScheduleDate,
         int scheduleRepeatPeriod,
         MessageObject replyToTopMsg,
         int video_timestamp,
@@ -2247,6 +2247,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messages == null || messages.isEmpty()) {
             return 0;
         }
+        // Spidergram: with the ghost mode's switch for it, messages are put off a little and go unnoticed.
+        final int scheduleDate = givenScheduleDate != 0 || payStars != 0 || monoForumPeerId != 0 || suggestionParams != null ? givenScheduleDate
+                : org.telegram.messenger.spidergram.SpiderGhost.laterDate(currentAccount, peer, 0);
         // Spidergram: an encrypted message is not copied by the server, it is sent on from here and stays encrypted.
         final Integer spiderResult = org.telegram.messenger.spidergram.SpiderForward.intercept(currentAccount, messages, peer, forwardFromMyName, hideCaption, notify,
                 scheduleDate, scheduleRepeatPeriod, replyToTopMsg, video_timestamp, payStars, monoForumPeerId, suggestionParams);
@@ -4447,6 +4450,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
     }
 
     public void sendMessage(SendMessageParams sendMessageParams) {
+        org.telegram.messenger.spidergram.SpiderGhost.putOff(currentAccount, sendMessageParams);
         if (org.telegram.messenger.spidergram.SpiderMedia.beforeSend(currentAccount, sendMessageParams)) {
             return; // Spidergram: refused, or sent again once the file is ready to be encrypted
         }
