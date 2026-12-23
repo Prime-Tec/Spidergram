@@ -105,7 +105,8 @@ public final class SpiderRelay {
     /** Failed calls in a row after which the channel counts as unreachable. */
     private static final int MAX_FAILURES = 3;
     private static final int KEYS_PER_CHAT = 2;
-    private static final int MAX_BOXES = 8;
+    /** Mailboxes in one call (a call costs the server one unit per box, and the phone one trip). */
+    private static final int MAX_BOXES = 24;
     private static final int MAX_SEEN = 4000;
     private static final int MAX_HANDLED = 4000;
     private static final int MAX_VERSIONS = 1000;
@@ -1258,6 +1259,7 @@ public final class SpiderRelay {
             }
             cursor = Math.max(cursor, seq);
         }
+        cursor = Math.max(cursor, box.optLong("upto")); // some of it has expired on the server: nothing is left up to here
         setCursor(ownerUid, relayKey, cursor);
     }
 
