@@ -1,11 +1,12 @@
-# The native libraries of the last release: their sources have not changed, and building them takes long.
-import io, json, os, urllib.request, zipfile
-u = json.load(urllib.request.urlopen("https://github.com/Prime-Tec/Spidergram/releases/latest/download/update.json"))
-print("libraries from", u["file_url"])
-z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(u["file_url"]).read()))
-d = "TMessagesProj/e2e_libs/arm64-v8a"
+# The native libraries for the emulator, x86_64: Telegram's own build of the same version (telegram.org/android,
+# 13.4.6, version code 74219, sha256 of the APK aea96bd8cbd9149009215cace1f98665e52b7d46967ca2e1a29e57967a241520).
+# Spidergram changes nothing in the native code, and building it takes long. A new base needs new files here.
+import glob, lzma, os
+props = dict(l.strip().split("=", 1) for l in open("gradle.properties", encoding="utf-8") if "=" in l and not l.startswith("#"))
+assert props["APP_VERSION_CODE"] == "7421", "e2e/libs are of 7421, the sources are of " + props["APP_VERSION_CODE"]
+d = "TMessagesProj/e2e_libs/x86_64"
 os.makedirs(d, exist_ok=True)
-for n in z.namelist():
-    if n in ("lib/arm64-v8a/libtmessages.49.so", "lib/arm64-v8a/libtwidget.so"):  # the others come with the dependencies
-        open(os.path.join(d, os.path.basename(n)), "wb").write(z.read(n))
-        print("  ", os.path.basename(n), z.getinfo(n).file_size)
+for f in sorted(glob.glob("e2e/libs/x86_64/*.so.xz")):
+    data = lzma.open(f).read()
+    open(os.path.join(d, os.path.basename(f)[:-3]), "wb").write(data)
+    print("  ", os.path.basename(f)[:-3], len(data))

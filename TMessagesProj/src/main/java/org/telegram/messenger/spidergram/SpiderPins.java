@@ -84,10 +84,10 @@ public final class SpiderPins {
         MessagesController mc = MessagesController.getInstance(account);
         boolean premium = UserConfig.getInstance(account).isPremium();
         if (folderId == 0) {
-            int def = mc.dialogFiltersPinnedLimitDefault > 0 ? mc.dialogFiltersPinnedLimitDefault
-                    : (mc.maxPinnedDialogsCountDefault > 0 ? mc.maxPinnedDialogsCountDefault : 5);
-            int prem = mc.dialogFiltersPinnedLimitPremium > 0 ? mc.dialogFiltersPinnedLimitPremium
-                    : (mc.maxPinnedDialogsCountPremium > 0 ? mc.maxPinnedDialogsCountPremium : 10);
+            int def = mc.config.dialogFiltersPinnedLimitDefault.get() > 0 ? mc.config.dialogFiltersPinnedLimitDefault.get()
+                    : (mc.config.maxPinnedDialogsCountDefault.get() > 0 ? mc.config.maxPinnedDialogsCountDefault.get() : 5);
+            int prem = mc.config.dialogFiltersPinnedLimitPremium.get() > 0 ? mc.config.dialogFiltersPinnedLimitPremium.get()
+                    : (mc.config.maxPinnedDialogsCountPremium.get() > 0 ? mc.config.maxPinnedDialogsCountPremium.get() : 10);
             return premium ? prem : def;
         }
         int def = mc.maxFolderPinnedDialogsCountDefault > 0 ? mc.maxFolderPinnedDialogsCountDefault : 100;
@@ -98,8 +98,8 @@ public final class SpiderPins {
     private static int defaultLimit(int account, int folderId) {
         MessagesController mc = MessagesController.getInstance(account);
         if (folderId == 0) {
-            return mc.dialogFiltersPinnedLimitDefault > 0 ? mc.dialogFiltersPinnedLimitDefault
-                    : (mc.maxPinnedDialogsCountDefault > 0 ? mc.maxPinnedDialogsCountDefault : 5);
+            return mc.config.dialogFiltersPinnedLimitDefault.get() > 0 ? mc.config.dialogFiltersPinnedLimitDefault.get()
+                    : (mc.config.maxPinnedDialogsCountDefault.get() > 0 ? mc.config.maxPinnedDialogsCountDefault.get() : 5);
         }
         return mc.maxFolderPinnedDialogsCountDefault > 0 ? mc.maxFolderPinnedDialogsCountDefault : 100;
     }
