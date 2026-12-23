@@ -442,6 +442,7 @@ public class ConnectionsManager extends BaseController {
                 final TLObject e2eAnswer = org.telegram.messenger.spidergram.SpiderE2E.localAnswer(object, currentAccount);
                 if (e2eAnswer != null) {
                     final TLRPC.TL_error e2eError = e2eAnswer instanceof TLRPC.TL_error ? (TLRPC.TL_error) e2eAnswer : null;
+                    org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, e2eError == null ? e2eAnswer : null, e2eError);
                     Utilities.stageQueue.postRunnable(() -> {
                         if (onComplete != null) {
                             onComplete.run(e2eError == null ? e2eAnswer : null, e2eError);

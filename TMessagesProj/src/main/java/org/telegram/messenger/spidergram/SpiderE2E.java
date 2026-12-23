@@ -40,6 +40,7 @@ import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_update;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.SimpleTextView;
@@ -776,6 +777,12 @@ public final class SpiderE2E {
         if (!on) {
             return null;
         }
+        if (telegramAnswers && account == 0) {
+            TLObject plain = answerPlain(request);
+            if (plain != null) {
+                return plain;
+            }
+        }
         if (request instanceof TLRPC.TL_messages_reorderPinnedDialogs) {
             TLRPC.TL_messages_reorderPinnedDialogs req = (TLRPC.TL_messages_reorderPinnedDialogs) request;
             ArrayList<Long> order = new ArrayList<>();
@@ -904,6 +911,9 @@ public final class SpiderE2E {
 
     public static void onWire(TLObject request) {
         spot(request);
+        if (on) {
+            note(request);
+        }
         if (request instanceof TLRPC.TL_messages_sendMessage) {
             wires.add(((TLRPC.TL_messages_sendMessage) request).message);
         } else if (on && request instanceof TLRPC.TL_messages_reportMusicListen) {
@@ -1006,6 +1016,7 @@ public final class SpiderE2E {
         multiAccountAndTrust();
         leaks();
         keyLine(peer);
+        ghost(peer);
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -1700,7 +1711,8 @@ public final class SpiderE2E {
         }
     }
 
-    private static void voice(Peer peer) throws Exception {
+    /** Somebody else's voice message in the private chat; returns what is on the wire. */
+    private static String postVoice(Peer peer) throws Exception {
         File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
         File sound = new File(dir, "voice.ogg");
         write(sound, SpiderCrypto.randomBytes(20000)); // nobody plays it here
@@ -1722,9 +1734,14 @@ public final class SpiderE2E {
             object = SpiderRelay.uploadObject(enc, null);
         }
         SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
-        open(PEER);
         String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
         peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
+        return wire;
+    }
+
+    private static void voice(Peer peer) throws Exception {
+        open(PEER);
+        String wire = postVoice(peer);
         MessageObject[] got = new MessageObject[1];
         await("a voice message comes", 30000, () -> {
             for (MessageObject o : new ArrayList<>(chat().messages)) {
@@ -2701,6 +2718,542 @@ public final class SpiderE2E {
                 () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_count + " unread, read up to " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(GROUP));
         back();
         sleep(600);
+    }
+
+    // ---- the ghost ----------------------------------------------------------------------------------------------------------
+
+    /** What has left for Telegram that tells others something about this person. */
+    private static final CopyOnWriteArrayList<String> told = new CopyOnWriteArrayList<>();
+    /** While this is on, Telegram answers messages and read marks of {@link #PLAIN}. */
+    private static volatile boolean telegramAnswers;
+    /** {@link SpiderRelay#telegramDown} (test branch): as if Telegram could be reached. */
+    static volatile boolean telegramUp;
+    private static int plainId = 950, laterId;
+    static final long GHOST_GROUP_ID = 1999000011L;
+    static final long GHOST_GROUP = -GHOST_GROUP_ID;
+    static final long GHOST_FORUM_ID = 1999000012L;
+    static final long GHOST_FORUM = -GHOST_FORUM_ID;
+
+    private static void note(TLObject request) {
+        String s = null;
+        if (request instanceof TLRPC.TL_messages_readHistory) {
+            s = "read " + peerIdOf(((TLRPC.TL_messages_readHistory) request).peer) + " " + ((TLRPC.TL_messages_readHistory) request).max_id;
+        } else if (request instanceof TLRPC.TL_channels_readHistory) {
+            s = "read " + -((TLRPC.TL_channels_readHistory) request).channel.channel_id + " " + ((TLRPC.TL_channels_readHistory) request).max_id;
+        } else if (request instanceof TLRPC.TL_messages_readDiscussion) {
+            s = "read topic " + ((TLRPC.TL_messages_readDiscussion) request).msg_id + " " + ((TLRPC.TL_messages_readDiscussion) request).read_max_id;
+        } else if (request instanceof TLRPC.TL_messages_readMessageContents || request instanceof TLRPC.TL_channels_readMessageContents) {
+            s = "listened";
+        } else if (request instanceof TLRPC.TL_messages_readMentions) {
+            s = "mentions " + peerIdOf(((TLRPC.TL_messages_readMentions) request).peer);
+        } else if (request instanceof TLRPC.TL_messages_setTyping) {
+            s = "typing " + peerIdOf(((TLRPC.TL_messages_setTyping) request).peer);
+        } else if (request instanceof TLRPC.TL_messages_reportReadMetrics) {
+            s = "metrics";
+        } else if (request instanceof TL_account.updateStatus) {
+            s = ((TL_account.updateStatus) request).offline ? "offline" : "online";
+        } else if (request instanceof TLRPC.TL_messages_sendMessage && peerIdOf(((TLRPC.TL_messages_sendMessage) request).peer) == PLAIN) {
+            int date = ((TLRPC.TL_messages_sendMessage) request).schedule_date;
+            s = date == 0 ? "message" : "message in " + (date - now());
+        }
+        if (s != null) {
+            told.add(s);
+        }
+    }
+
+    /** Everything that was told, without the word that nobody is here. */
+    private static ArrayList<String> secretsOut() {
+        ArrayList<String> out = new ArrayList<>(told);
+        out.removeIf(s -> s.equals("offline"));
+        return out;
+    }
+
+    private static TLObject answerPlain(TLObject request) {
+        if (request instanceof TLRPC.TL_messages_readHistory && peerIdOf(((TLRPC.TL_messages_readHistory) request).peer) == PLAIN) {
+            onWire(request);
+            TLRPC.TL_messages_affectedMessages a = new TLRPC.TL_messages_affectedMessages();
+            a.pts = MessagesStorage.getInstance(0).getLastPtsValue();
+            return a;
+        }
+        if (!(request instanceof TLRPC.TL_messages_sendMessage) || peerIdOf(((TLRPC.TL_messages_sendMessage) request).peer) != PLAIN) {
+            return null;
+        }
+        onWire(request);
+        TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = now();
+        TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
+        id.random_id = r.random_id;
+        u.updates.add(id);
+        if (r.schedule_date != 0) {
+            id.id = ++laterId;
+            TL_update.TL_updateNewScheduledMessage n = new TL_update.TL_updateNewScheduledMessage();
+            n.message = message(PLAIN, ME, id.id, r.message, r.schedule_date);
+            u.updates.add(n);
+        } else {
+            id.id = ++plainId;
+            TL_update.TL_updateNewMessage n = new TL_update.TL_updateNewMessage();
+            n.message = message(PLAIN, ME, id.id, r.message, now());
+            n.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+            n.pts_count = 1;
+            u.updates.add(n);
+        }
+        return u;
+    }
+
+    private static int unread(long dialogId) {
+        TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(dialogId);
+        return d == null ? -1 : d.unread_count;
+    }
+
+    /** The other person writes over Telegram; returns the number of the message. */
+    private static int plainMessage(String text) {
+        int id = ++plainId;
+        TL_update.TL_updateNewMessage u = new TL_update.TL_updateNewMessage();
+        u.message = fromTelegram(PLAIN, PLAIN, id, text, now());
+        u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        u.pts_count = 1;
+        SpiderRelay.apply(0, new ArrayList<>(Collections.singletonList(u)));
+        await("«" + text + "» comes", 15000, () -> find(PLAIN, text) != null, () -> dump(PLAIN));
+        return id;
+    }
+
+    /** Something on the screen with this description for the blind. */
+    private static View labelled(String description) {
+        View[] out = new View[1];
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<View> all = new ArrayList<>();
+                collect(root, View.class, all);
+                for (View v : all) {
+                    if (v.getContentDescription() != null && description.contentEquals(v.getContentDescription()) && v.isShown() && v.getWidth() > 0) {
+                        out[0] = v;
+                    }
+                }
+            }
+        });
+        return out[0];
+    }
+
+    /** These words on the screen. */
+    private static View written(String text) {
+        View[] out = new View[1];
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<View> all = new ArrayList<>();
+                collect(root, View.class, all);
+                for (View v : all) {
+                    CharSequence s = v instanceof TextView ? ((TextView) v).getText() : v instanceof SimpleTextView ? ((SimpleTextView) v).getText() : null;
+                    if (s != null && text.contentEquals(s) && v.isShown() && v.getWidth() > 0) {
+                        out[0] = v;
+                    }
+                }
+            }
+        });
+        return out[0];
+    }
+
+    /** A finger on the middle of it, for so long. */
+    private static void finger(String what, View v, long ms) {
+        if (v == null) {
+            check("on the screen: " + what, false, windowTexts());
+            return;
+        }
+        final float[] xy = new float[2];
+        final View[] root = new View[1];
+        final long at = android.os.SystemClock.uptimeMillis();
+        ui(() -> {
+            int[] p = new int[2];
+            v.getLocationInWindow(p);
+            xy[0] = p[0] + v.getWidth() / 2f;
+            xy[1] = p[1] + v.getHeight() / 2f;
+            root[0] = v.getRootView();
+            root[0].dispatchTouchEvent(android.view.MotionEvent.obtain(at, at, android.view.MotionEvent.ACTION_DOWN, xy[0], xy[1], 0));
+        });
+        sleep(ms);
+        ui(() -> root[0].dispatchTouchEvent(android.view.MotionEvent.obtain(at, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, xy[0], xy[1], 0)));
+    }
+
+    private static void closeScreen() {
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(1200);
+    }
+
+    private static void scrollToEnd() {
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+            if (!lists.isEmpty() && lists.get(0).getAdapter() != null) {
+                lists.get(0).scrollToPosition(lists.get(0).getAdapter().getItemCount() - 1);
+            }
+        });
+        sleep(500);
+    }
+
+    /** How often this was asked of the mailbox server. */
+    private static int asked(String op) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(SpiderRelay.URL).openConnection();
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        try (InputStream in = c.getInputStream()) {
+            byte[] b = new byte[8192];
+            int n;
+            while ((n = in.read(b)) > 0) {
+                buf.write(b, 0, n);
+            }
+        }
+        return new JSONObject(new String(buf.toByteArray(), StandardCharsets.UTF_8)).getJSONObject("ops").optInt(op);
+    }
+
+    private static void ghost(Peer peer) throws Exception {
+        log("== the ghost");
+        telegramAnswers = true;
+        // My own key that waits for a connection is the last message of the group: no ciphertext in the list.
+        ui(() -> SpiderAuto.rotate(0, GROUP));
+        await("my key is the last message of the group", 15000, () -> {
+            ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(GROUP);
+            return last != null && !last.isEmpty() && last.get(0).getId() < 0 && SpiderControl.isValidControl(last.get(0).messageOwner.message);
+        }, () -> dump(GROUP));
+        ui(() -> {
+            TLRPC.User u = MessagesController.getInstance(0).getUser(PLAIN);
+            u.status = new TLRPC.TL_userStatusOnline(); // typing is only told to people who are there
+            u.status.expires = now() + 3600;
+        });
+        check("the ghost is off at first", !SpiderGhost.isOn() && labelled(SpiderStrings.GHOST_DESC_OFF) != null, null);
+        shot("60-ghost-off");
+
+        // without it everything is told, so the watch works
+        told.clear();
+        final int one = plainMessage("Без призрака");
+        open(PLAIN);
+        await("without the ghost reading is told", 15000, () -> told.contains("read " + PLAIN + " " + one), () -> told);
+        ui(() -> MessagesController.getInstance(0).sendTyping(PLAIN, 0, 0, 0));
+        await("and typing", 5000, () -> told.contains("typing " + PLAIN), () -> told);
+        back();
+
+        told.clear();
+        finger("the ghost", labelled(SpiderStrings.GHOST_DESC_OFF), 60);
+        await("one tap switches it on", 5000, () -> SpiderGhost.isOn() && labelled(SpiderStrings.GHOST_DESC_ON) != null, SpiderE2E::windowTexts);
+        await("a hint says what is hidden", 5000, () -> windowTexts().contains(SpidergramUi.ghostText(SpiderGhost.ALL)) && windowTexts().contains(SpiderStrings.GHOST_SET_UP), SpiderE2E::windowTexts);
+        shot("61-ghost-on");
+        await("Telegram hears that nobody is here", 10000, () -> told.contains("offline"), () -> told);
+
+        told.clear();
+        plainMessage("Призрак это читает");
+        final int three = plainMessage("И это тоже");
+        await("two unread", 10000, () -> unread(PLAIN) == 2, () -> unread(PLAIN));
+        open(PLAIN);
+        await("they are read here", 15000, () -> unread(PLAIN) == 0, () -> unread(PLAIN));
+        ui(() -> MessagesController.getInstance(0).sendTyping(PLAIN, 0, 0, 0));
+        sleep(7000); // a read mark goes out after five seconds
+        check("and nobody is told", secretsOut().isEmpty() && SpiderGhost.hasSecrets(0, PLAIN, 0), told);
+
+        ui(() -> chat().getHeaderItem().toggleSubMenu());
+        sleep(1200);
+        ArrayList<String> menu = windowTexts();
+        check("the menu offers to tell it and to leave the chat out", menu.contains(SpiderStrings.GHOST_TELL) && menu.contains(SpiderStrings.GHOST_SHOW_HERE), menu);
+        shot("62-ghost-menu");
+        finger(SpiderStrings.GHOST_TELL, written(SpiderStrings.GHOST_TELL), 60);
+        await("then the read mark goes out", 10000, () -> told.contains("read " + PLAIN + " " + three), () -> told);
+        check("and a hint says so", windowTexts().contains(SpiderStrings.GHOST_TOLD), windowTexts());
+        shot("63-ghost-told");
+        await("nothing is held back any more", 5000, () -> !SpiderGhost.hasSecrets(0, PLAIN, 0), null);
+        await("reading shows a person online for a moment, so Telegram hears again that nobody is here", 5000, () -> told.lastIndexOf("offline") > told.indexOf("read " + PLAIN + " " + three), () -> told);
+
+        told.clear();
+        final int four = plainMessage("Вопрос призраку");
+        await("read here at once, the chat is open", 15000, () -> unread(PLAIN) == 0 && SpiderGhost.hasSecrets(0, PLAIN, 0), () -> unread(PLAIN));
+        sleep(6000);
+        check("nobody knows", secretsOut().isEmpty(), told);
+        type("Ответ призрака", true);
+        await("an answer is sent", 15000, () -> shown("Ответ призрака") != null && shown("Ответ призрака").isSent(), () -> dump(PLAIN));
+        await("it tells that everything before it was read", 10000, () -> told.contains("read " + PLAIN + " " + four), () -> told);
+        await("and Telegram hears that nobody is here", 5000, () -> told.lastIndexOf("offline") > told.indexOf("message"), () -> told);
+        back();
+
+        ghostInMailbox(peer);
+        ghostSettings();
+        ghostLater();
+        ghostCounts();
+
+        // the last thing before the restart: something is held back
+        told.clear();
+        plainMessage("Прочитано тайно перед перезапуском");
+        open(PLAIN);
+        await("read before the restart", 15000, () -> unread(PLAIN) == 0, () -> unread(PLAIN));
+        sleep(6000);
+        check("nobody knows it either", secretsOut().isEmpty(), told);
+        back();
+        prefs().edit().putInt("ghost", plainId).commit();
+        telegramAnswers = false;
+    }
+
+    /** The same over the backup channel. */
+    private static void ghostInMailbox(Peer peer) throws Exception {
+        while (peer.next(PEER, SpiderRelayCodec.TYPE_READ) != null) {
+            log("an older read mark of the backup channel");
+        }
+        peer.say(PEER, "Призрак читает и ящик");
+        SpiderRelay.wake();
+        await("a message in the mailbox", 60000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 1, () -> SpiderRelay.unreadCount(0, PEER, 0));
+        final int lives = asked("live");
+        open(PEER);
+        await("it is read here", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, () -> SpiderRelay.unreadCount(0, PEER, 0));
+        final String voice = SpiderRelayCodec.wireId(postVoice(peer));
+        SpiderRelay.wake();
+        MessageObject[] got = new MessageObject[1];
+        await("and a voice message", 30000, () -> {
+            for (MessageObject o : new ArrayList<>(chat().messages)) {
+                if (o != null && o.isVoice() && o.isContentUnread()) {
+                    got[0] = o;
+                }
+            }
+            return got[0] != null;
+        }, () -> dump(PEER));
+        ui(() -> MessagesController.getInstance(0).markMessageContentAsRead(got[0]));
+        ui(() -> MessagesController.getInstance(0).sendTyping(PEER, 0, 0, 0));
+        sleep(6000);
+        check("it is listened to here", got[0] != null && !got[0].isContentUnread(), null);
+        SpiderRelayCodec.Item early = peer.next(PEER, SpiderRelayCodec.TYPE_READ);
+        check("the sender is told nothing of it", early == null, early == null ? null : early.flags);
+        check("nor that somebody types or has the chat open", asked("live") == lives, asked("live") + " instead of " + lives);
+        send(PEER, "Ответ призрака в ящик", null, null);
+        boolean[] what = new boolean[2];
+        await("an answer tells both: read and listened to", 30000, () -> {
+            for (SpiderRelayCodec.Item item = peer.next(PEER, SpiderRelayCodec.TYPE_READ); item != null; item = peer.next(PEER, SpiderRelayCodec.TYPE_READ)) {
+                if ((item.flags & SpiderRelayCodec.FLAG_CONTENT) == 0) {
+                    what[0] = true;
+                } else {
+                    what[1] |= SpiderControl.toHex(item.envelope).contains(voice);
+                }
+            }
+            return what[0] && what[1];
+        }, () -> what[0] + " " + what[1]);
+        back();
+    }
+
+    /** The settings, by finger. */
+    private static void ghostSettings() throws Exception {
+        finger("the ghost", labelled(SpiderStrings.GHOST_DESC_ON), 900);
+        await("a long tap opens the settings", 10000, () -> LaunchActivity.getLastFragment() instanceof SpiderGhostActivity, LaunchActivity::getLastFragment);
+        check("and does not switch the ghost", SpiderGhost.isOn(), null);
+        sleep(1000);
+        ArrayList<String> rows = windowTexts();
+        check("all switches are there", rows.contains(SpiderStrings.GHOST_HIDE_READ) && rows.contains(SpiderStrings.GHOST_HIDE_ONLINE) && rows.contains(SpiderStrings.GHOST_HIDE_TYPING) && rows.contains(SpiderStrings.GHOST_HIDE_STORIES)
+                && rows.contains(SpiderStrings.GHOST_ANSWER), rows);
+        shot("64-ghost-settings");
+        finger(SpiderStrings.GHOST_HIDE_TYPING, written(SpiderStrings.GHOST_HIDE_TYPING), 60);
+        await("a tap on a switch works", 5000, () -> SpiderGhost.parts() == (SpiderGhost.ALL & ~SpiderGhost.TYPING), SpiderGhost::parts);
+        finger(SpiderStrings.GHOST_HIDE_TYPING, written(SpiderStrings.GHOST_HIDE_TYPING), 60);
+        await("and back", 5000, () -> SpiderGhost.parts() == SpiderGhost.ALL, SpiderGhost::parts);
+        scrollToEnd();
+        shot("65-ghost-settings-end");
+        finger(SpiderStrings.GHOST_OPEN_ADD, written(SpiderStrings.GHOST_OPEN_ADD), 60);
+        await("chats to choose from", 10000, () -> LaunchActivity.getLastFragment() instanceof org.telegram.ui.UsersSelectActivity, LaunchActivity::getLastFragment);
+        sleep(1200);
+        shot("66-ghost-pick");
+        finger("the other person", written("Обычный Собеседник"), 60);
+        sleep(800);
+        finger("the button that ends it", labelled(LocaleController.getString(R.string.Next)), 60);
+        await("the chosen chat is left out", 10000, () -> SpiderGhost.isOpen(0, PLAIN) && LaunchActivity.getLastFragment() instanceof SpiderGhostActivity, () -> SpiderGhost.openChats(0));
+        sleep(800);
+        scrollToEnd();
+        check("and is in the list", written("Обычный Собеседник") != null, windowTexts());
+        shot("67-ghost-exception");
+        closeScreen();
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.PrivacySettingsActivity()));
+        sleep(2500);
+        check("Telegram's privacy settings have the row", written(SpiderStrings.GHOST) != null, windowTexts());
+        shot("68-ghost-privacy");
+        finger(SpiderStrings.GHOST, written(SpiderStrings.GHOST), 60);
+        await("it opens the same settings", 10000, () -> LaunchActivity.getLastFragment() instanceof SpiderGhostActivity, LaunchActivity::getLastFragment);
+        sleep(800);
+        closeScreen();
+        closeScreen();
+
+        told.clear();
+        final int five = plainMessage("Здесь призрак не действует");
+        open(PLAIN);
+        await("in a chat that is left out reading is told", 15000, () -> told.contains("read " + PLAIN + " " + five), () -> told);
+        ui(() -> {
+            MessagesController.getInstance(0).cancelTyping(0, PLAIN, 0);
+            MessagesController.getInstance(0).sendTyping(PLAIN, 0, 0, 0);
+        });
+        await("typing too", 5000, () -> told.contains("typing " + PLAIN), () -> told);
+        check("but not that somebody is online", !told.contains("online"), told);
+        ui(() -> chat().getHeaderItem().toggleSubMenu());
+        sleep(1200);
+        shot("69-ghost-menu-open");
+        finger(SpiderStrings.GHOST_HIDE_HERE, written(SpiderStrings.GHOST_HIDE_HERE), 60);
+        await("the menu takes it back", 5000, () -> !SpiderGhost.isOpen(0, PLAIN), () -> SpiderGhost.openChats(0));
+        await("and says so", 5000, () -> windowTexts().contains(SpiderStrings.GHOST_HIDDEN_HERE), SpiderE2E::windowTexts);
+        back();
+    }
+
+    /** A message is sent as one for later, so that nobody sees its author online. */
+    private static void ghostLater() throws Exception {
+        SpiderGhost.setUnnoticed(true);
+        told.clear();
+        plainMessage("Ответь мне незаметно");
+        open(PLAIN);
+        await("the question is read", 15000, () -> unread(PLAIN) == 0, () -> unread(PLAIN));
+        telegramUp = true;
+        final String text = "Незаметный ответ";
+        type(text, true);
+        await("the message goes to Telegram for twelve seconds later", 15000, () -> told.contains("message in 12") || told.contains("message in 11"), () -> told);
+        await("a hint says so", 5000, () -> windowTexts().contains(SpiderStrings.GHOST_PUT_OFF), SpiderE2E::windowTexts);
+        telegramUp = false;
+        check("the chat stays open, not the list of scheduled messages", chat() != null && !chat().isInScheduleMode(), LaunchActivity.getLastFragment());
+        shot("70-ghost-later");
+        CharSequence left = chat().getChatActivityEnterView().getFieldText();
+        check("the field is free", left == null || left.length() == 0, left);
+        sleep(2000);
+        check("read marks are not told by it", told.stream().noneMatch(s -> s.startsWith("read")), told);
+
+        // then Telegram sends it
+        TL_update.TL_updateDeleteScheduledMessages gone = new TL_update.TL_updateDeleteScheduledMessages();
+        gone.flags |= 1;
+        gone.peer = new TLRPC.TL_peerUser();
+        gone.peer.user_id = PLAIN;
+        gone.messages.add(laterId);
+        gone.sent_messages.add(++plainId);
+        TL_update.TL_updateNewMessage u = new TL_update.TL_updateNewMessage();
+        u.message = fromTelegram(PLAIN, ME, plainId, text, now());
+        u.message.from_scheduled = true;
+        u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        u.pts_count = 1;
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        list.add(gone);
+        list.add(u);
+        SpiderRelay.apply(0, list);
+        await("then it is in the chat", 15000, () -> shown(text) != null && shown(text).getId() == plainId && shown(text).isSent(), () -> dump(PLAIN));
+        shot("71-ghost-later-sent");
+        SpiderGhost.setUnnoticed(false);
+        back();
+    }
+
+    private static TLRPC.TL_dialog dialogOfServer(long dialogId, int readUpTo, int top, int unread) {
+        TLRPC.TL_dialog raw = new TLRPC.TL_dialog();
+        raw.flags |= 1;
+        raw.peer = new TLRPC.TL_peerChannel();
+        raw.peer.channel_id = -dialogId;
+        raw.top_message = top;
+        raw.read_inbox_max_id = readUpTo;
+        raw.read_outbox_max_id = readUpTo;
+        raw.unread_count = unread;
+        raw.pts = 50;
+        raw.notify_settings = new TLRPC.TL_peerNotifySettings();
+        SerializedData out = new SerializedData();
+        raw.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        int before = Spidergram.pushAccount(0);
+        try {
+            return (TLRPC.TL_dialog) TLRPC.Dialog.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(before);
+        }
+    }
+
+    /** Telegram's totals after a long absence count what was read secretly; the app takes it off. */
+    private static void ghostCounts() throws Exception {
+        final MessagesStorage storage = MessagesStorage.getInstance(0);
+        final MessagesController controller = MessagesController.getInstance(0);
+        TLRPC.TL_channel c = group(), f = forum();
+        c.id = GHOST_GROUP_ID;
+        c.title = "Группа с призраком";
+        f.id = GHOST_FORUM_ID;
+        f.title = "Темы с призраком";
+        ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+        chats.add(c);
+        chats.add(f);
+        storage.putUsersAndChats(null, chats, true, true);
+        ui(() -> controller.putChats(chats, false));
+        for (int i = 1; i <= 5; i++) {
+            deliverChannelMessage(GHOST_GROUP, fromTelegram(GHOST_GROUP, PEER, 100 + i, "Сообщение группы " + i, now() - 60 + i));
+        }
+        await("five unread in another group", 15000, () -> unread(GHOST_GROUP) == 5, () -> unread(GHOST_GROUP));
+        open(GHOST_GROUP);
+        await("read there", 15000, () -> unread(GHOST_GROUP) == 0, () -> unread(GHOST_GROUP));
+        back();
+        sleep(5000);
+        check("secretly", SpiderGhost.hasSecrets(0, GHOST_GROUP, 0), told);
+        // The phone was away, the group went on: eight more, three of them deleted since.
+        TLRPC.TL_updates_channelDifferenceTooLong d = new TLRPC.TL_updates_channelDifferenceTooLong();
+        d.dialog = dialogOfServer(GHOST_GROUP, 100, 113, 10);
+        check("a guess at first", d.dialog.unread_count == 6 && d.dialog.read_inbox_max_id == 105, d.dialog.unread_count + " " + d.dialog.read_inbox_max_id);
+        d.messages.add(fromTelegram(GHOST_GROUP, PEER, 113, "Последнее в группе", now()));
+        d.chats.add(c);
+        d.users.add(controller.getUser(PEER));
+        storage.overwriteChannel(GHOST_GROUP_ID, d, 0, null);
+        final String row = "SELECT unread_count, inbox_max, last_mid FROM dialogs WHERE did = " + GHOST_GROUP;
+        await("the exact number follows", 15000, () -> " [5 105 113]".equals(rows(row, 3)), () -> rows(row, 3));
+        await("also in the list", 5000, () -> unread(GHOST_GROUP) == 5, () -> unread(GHOST_GROUP));
+
+        // the same in a topic
+        TLRPC.TL_forumTopic t = topic(5, "Тема с призраком");
+        t.peer.channel_id = GHOST_FORUM_ID;
+        t.topicStartMessage.dialog_id = GHOST_FORUM;
+        t.top_message = 200;
+        t.read_inbox_max_id = 200;
+        t.read_outbox_max_id = 200;
+        storage.saveTopics(GHOST_FORUM, new ArrayList<>(Collections.singletonList(t)), false, true, now());
+        org.telegram.messenger.TopicsController topics = controller.getTopicsController();
+        ui(() -> topics.loadTopics(GHOST_FORUM_ID, true, org.telegram.messenger.TopicsController.LOAD_TYPE_PRELOAD));
+        await("a chat with a topic", 15000, () -> topics.findTopic(GHOST_FORUM_ID, 5) != null, null);
+        for (int i = 1; i <= 5; i++) {
+            deliverChannelMessage(GHOST_FORUM, fromTelegramInTopic(GHOST_FORUM, PEER, 200 + i, 5, "Сообщение темы " + i, now() - 60 + i));
+        }
+        await("five unread in it", 15000, () -> topics.findTopic(GHOST_FORUM_ID, 5).unread_count == 5, () -> topics.findTopic(GHOST_FORUM_ID, 5).unread_count);
+        ui(() -> org.telegram.ui.Components.Forum.ForumUtilities.openTopic(LaunchActivity.getLastFragment(), GHOST_FORUM_ID, topics.findTopic(GHOST_FORUM_ID, 5), 0));
+        await("read in the topic", 30000, () -> chat() != null && chat().getTopicId() == 5 && topics.findTopic(GHOST_FORUM_ID, 5).unread_count == 0, () -> LaunchActivity.getLastFragment() + " " + topics.findTopic(GHOST_FORUM_ID, 5).unread_count);
+        sleep(5000);
+        back();
+        check("secretly too", SpiderGhost.hasSecrets(0, GHOST_FORUM, 5) && secretsOut().stream().noneMatch(s -> s.startsWith("read topic")), told);
+        TLRPC.TL_forumTopic raw = topic(5, "Тема с призраком");
+        raw.peer.channel_id = GHOST_FORUM_ID;
+        raw.top_message = 213;
+        raw.read_inbox_max_id = 200;
+        raw.read_outbox_max_id = 200;
+        raw.unread_count = 10;
+        SerializedData out = new SerializedData();
+        raw.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        int before = Spidergram.pushAccount(0);
+        TLRPC.TL_forumTopic said;
+        try {
+            said = TLRPC.TL_forumTopic.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(before);
+        }
+        check("a guess in the topic", said.unread_count == 6 && said.read_inbox_max_id == 205, said.unread_count + " " + said.read_inbox_max_id);
+        said.topicStartMessage = t.topicStartMessage;
+        storage.saveTopics(GHOST_FORUM, new ArrayList<>(Collections.singletonList(said)), false, true, now());
+        final String topicRow = "SELECT unread_count, max_read_id, top_message FROM topics WHERE did = " + GHOST_FORUM + " AND topic_id = 5";
+        await("the exact number of the topic", 15000, () -> " [5 205 213]".equals(rows(topicRow, 3)), () -> rows(topicRow, 3));
+        await("and in the list of topics", 5000, () -> topics.findTopic(GHOST_FORUM_ID, 5).unread_count == 5, () -> topics.findTopic(GHOST_FORUM_ID, 5).unread_count);
+        shot("72-ghost-counts");
+        // all read, the badge of the later stages counts other things
+        ui(() -> {
+            controller.markDialogAsRead(GHOST_GROUP, 113, 113, now(), false, 0, 5, true, 0);
+            controller.markDialogAsRead(GHOST_FORUM, 213, 213, now(), false, 5, 5, true, 0);
+            storage.updateRepliesMaxReadId(GHOST_FORUM_ID, 5, 213, 0, true);
+        });
+        await("read again", 10000, () -> unread(GHOST_GROUP) == 0 && topics.findTopic(GHOST_FORUM_ID, 5).unread_count == 0, () -> unread(GHOST_GROUP) + " " + topics.findTopic(GHOST_FORUM_ID, 5).unread_count);
+        sleep(1000);
+    }
+
+    private static void ghostAfterRestart() {
+        final int last = prefs().getInt("ghost", 0);
+        check("the ghost is still on after a restart", SpiderGhost.isOn() && labelled(SpiderStrings.GHOST_DESC_ON) != null, null);
+        check("what was held back is not forgotten", SpiderGhost.hasSecrets(0, PLAIN, 0), null);
+        check("and stays read here", unread(PLAIN) == 0, unread(PLAIN));
+        check("nothing was told at the start", secretsOut().isEmpty(), told);
+        finger("the ghost", labelled(SpiderStrings.GHOST_DESC_ON), 60);
+        await("a tap switches it off", 5000, () -> !SpiderGhost.isOn() && windowTexts().contains(SpiderStrings.GHOST_OFF), SpiderE2E::windowTexts);
+        shot("73-ghost-off-again");
+        check("this alone tells nothing", secretsOut().stream().noneMatch(s -> s.startsWith("read")), told);
+        open(PLAIN);
+        await("opening the chat without the ghost does", 15000, () -> told.contains("read " + PLAIN + " " + last), () -> last + ": " + told);
+        back();
     }
 
     private static void lastOne(Peer peer) throws Exception {
@@ -4258,6 +4811,7 @@ public final class SpiderE2E {
 
     private static void afterRestart(Peer peer) throws Exception {
         counts("after the restart");
+        ghostAfterRestart();
         check("unread counts survive a restart", SpiderRelay.unreadCount(0, GROUP, 0) == 1 && SpiderRelay.unreadCount(0, PEER, 0) == 0, SpiderRelay.unreadCount(0, GROUP, 0) + " " + SpiderRelay.unreadCount(0, PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));

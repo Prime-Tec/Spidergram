@@ -574,6 +574,9 @@ public final class SpiderRelay {
     }
 
     public static boolean telegramDown(int account) {
+        if (SpiderE2E.telegramUp) {
+            return false;
+        }
         int state = ConnectionsManager.getInstance(account).getConnectionState();
         return state != ConnectionsManager.ConnectionStateConnected && state != ConnectionsManager.ConnectionStateUpdating;
     }
