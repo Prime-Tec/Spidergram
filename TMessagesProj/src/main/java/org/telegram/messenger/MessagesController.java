@@ -8695,7 +8695,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         });
                     }
                 }
-            } else if (statusSettingState != 2 && !offlineSent && (spiderHidden ? lastStatusUpdateTime != 0 : Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000)) {
+            } else if (statusSettingState != 2 && !offlineSent && (spiderHidden ? lastStatusUpdateTime != 0 || statusSettingState == 1 : Math.abs(System.currentTimeMillis() - getConnectionsManager().getPauseTime()) >= 2000)) {
                 statusSettingState = 2;
                 if (statusRequest != 0) {
                     getConnectionsManager().cancelRequest(statusRequest, true);
