@@ -4454,6 +4454,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (org.telegram.messenger.spidergram.SpiderMedia.beforeSend(currentAccount, sendMessageParams)) {
             return; // Spidergram: refused, or sent again once the file is ready to be encrypted
         }
+        org.telegram.messenger.spidergram.SpiderGifs.beforeSend(currentAccount, sendMessageParams);
         final SendMessageChatArguments sendMessageChatArguments = sendMessageParams.sendMessageChatArguments != null ?
                 sendMessageParams.sendMessageChatArguments : SendMessageChatArguments.EMPTY;
         String message = sendMessageParams.message;
@@ -9169,6 +9170,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         save = true;
                     }
                     if (save) {
+                        org.telegram.messenger.spidergram.SpiderGifs.onSent(currentAccount, newMsg.attachPath, sentMedia.document);
                         getMediaDataController().addRecentGif(sentMedia.document, sentMessage.date, true);
                     }
                 } else if (MessageObject.isStickerDocument(sentMedia.document) || MessageObject.isAnimatedStickerDocument(sentMedia.document, true)) {

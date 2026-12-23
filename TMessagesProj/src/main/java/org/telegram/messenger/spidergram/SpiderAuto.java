@@ -752,6 +752,7 @@ public final class SpiderAuto {
         SpiderRelay.forgetAccount(userId);
         SpiderCaps.forgetAccount(userId);
         SpiderGhost.forgetAccount(userId);
+        SpiderGifs.forgetAccount(userId);
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */
