@@ -1041,7 +1041,7 @@ public final class SpiderGhost {
             if (held > 0) {
                 int before = d.read_inbox_max_id;
                 d.read_inbox_max_id = held;
-                d.unread_count = correctedCount(account, dialogId, before, held, d.top_message, d.unread_count);
+                d.unread_count = correctedCount(account, dialogId, 0, before, held, d.top_message, d.unread_count);
             }
             d.unread_mentions_count = correctedMentions(account, dialogId, 0, d.top_message, d.unread_mentions_count);
         } catch (Throwable e) {
@@ -1064,8 +1064,9 @@ public final class SpiderGhost {
             long dialogId = DialogObject.getPeerDialogId(t.peer);
             int held = heldUpTo(account, dialogId, t.id, t.read_inbox_max_id);
             if (held > 0) {
+                int before = t.read_inbox_max_id;
                 t.read_inbox_max_id = held;
-                t.unread_count = topicCount(account, dialogId, t.id, held, t.top_message, t.unread_count);
+                t.unread_count = correctedCount(account, dialogId, t.id, before, held, t.top_message, t.unread_count);
             }
             t.unread_mentions_count = correctedMentions(account, dialogId, t.id, t.top_message, t.unread_mentions_count);
         } catch (Throwable e) {
@@ -1084,25 +1085,11 @@ public final class SpiderGhost {
             long topicId = DialogObject.getPeerDialogId(d.peer);
             int held = heldUpTo(account, dialogId, topicId, d.read_inbox_max_id);
             if (held > 0) {
+                int before = d.read_inbox_max_id;
                 d.read_inbox_max_id = held;
-                d.unread_count = topicCount(account, dialogId, topicId, held, d.top_message, d.unread_count);
+                d.unread_count = correctedCount(account, dialogId, topicId, before, held, d.top_message, d.unread_count);
             }
         }
-    }
-
-    private static int topicCount(int account, long dialogId, long topicId, int held, int top, int count) {
-        if (held >= top || count <= 0) {
-            return 0;
-        }
-        try {
-            TLRPC.TL_forumTopic known = MessagesController.getInstance(account).getTopicsController().findTopic(-dialogId, topicId);
-            if (known != null) {
-                return Math.min(count, known.top_message == top ? known.unread_count : Math.max(1, known.unread_count + 1));
-            }
-        } catch (Throwable e) {
-            FileLog.e(e); // it belongs to the UI thread
-        }
-        return count;
     }
 
     /** The comments under a post. */
@@ -1227,49 +1214,111 @@ public final class SpiderGhost {
         }
     }
 
-    /** How many are really unread. If something newer than the mark has come, the exact number is counted a little later. */
-    private static int correctedCount(final int account, final long dialogId, final int before, final int held, int top, final int count) {
+    /**
+     * How many are really unread. If something newer than the mark has come, this is a guess at first; the exact
+     * number follows a moment later. topicId 0: the chat itself.
+     */
+    private static int correctedCount(int account, long dialogId, long topicId, int before, int held, int top, int count) {
         if (held >= top || count <= 0) {
             return 0;
         }
-        int local = -1;
+        int guess = 1;
         try {
-            TLRPC.Dialog known = MessagesController.getInstance(account).dialogs_dict.get(dialogId);
-            if (known != null) {
-                if (known.top_message == top) {
-                    return Math.min(count, known.unread_count); // nothing new in it
+            MessagesController c = MessagesController.getInstance(account);
+            TLRPC.Dialog chat = topicId == 0 ? c.dialogs_dict.get(dialogId) : null;
+            TLRPC.TL_forumTopic topic = topicId == 0 ? null : c.getTopicsController().findTopic(-dialogId, topicId);
+            if (chat != null || topic != null) {
+                int unread = chat != null ? chat.unread_count : topic.unread_count;
+                if (top == (chat != null ? chat.top_message : topic.top_message)) {
+                    return Math.min(count, unread); // nothing new in it
                 }
-                local = known.unread_count;
+                guess = Math.max(1, unread + 1);
             }
         } catch (Throwable e) {
             FileLog.e(e); // it belongs to the UI thread
         }
-        final int meanwhile = Math.min(count, Math.max(1, local + 1));
+        if (top > before && ChatObject.isChannel(-dialogId, account)) {
+            guess = Math.max(guess, (int) ((long) count * (top - held) / (top - before))); // numbered one after another there
+        }
+        guess = Math.min(count, guess);
         final MessagesStorage storage = MessagesStorage.getInstance(account);
-        Utilities.globalQueue.postRunnable(() -> storage.getStorageQueue().postRunnable(() -> recount(storage, dialogId, before, held, count, meanwhile)), 700);
-        return meanwhile;
+        final Recount r = new Recount(storage, dialogId, topicId, before, held, top, count, guess);
+        storage.getStorageQueue().postRunnable(r::lookBefore);
+        r.soon();
+        return guess;
     }
 
-    /** Telegram's number without those that were read here since. */
-    private static void recount(MessagesStorage storage, long dialogId, int before, int held, int count, int meanwhile) {
-        try {
-            if (number(storage, "SELECT inbox_max FROM dialogs WHERE did = " + dialogId) > held) {
-                return; // read on in the meantime
+    /** Telegram's number of unread messages without those that were read here since. Works in the storage queue. */
+    private static final class Recount {
+        private static final int WAIT_MS = 700;
+        private static final int TRIES = 4;
+
+        private final MessagesStorage storage;
+        private final long dialogId, topicId;
+        private final int before, held, top, count, guess;
+        private int read = -1;
+        private int tries;
+
+        Recount(MessagesStorage storage, long dialogId, long topicId, int before, int held, int top, int count, int guess) {
+            this.storage = storage;
+            this.dialogId = dialogId;
+            this.topicId = topicId;
+            this.before = before;
+            this.held = held;
+            this.top = top;
+            this.count = count;
+            this.guess = guess;
+        }
+
+        private String rows(String condition) {
+            return String.format(Locale.US, topicId == 0 ? "SELECT COUNT(mid) FROM messages_v2 WHERE uid = %d AND out = 0 AND %s"
+                    : "SELECT COUNT(mid) FROM messages_topics WHERE uid = %d AND topic_id = " + topicId + " AND out = 0 AND %s", dialogId, condition);
+        }
+
+        /** Before Telegram's answer is stored: it may drop the messages that are here. */
+        void lookBefore() {
+            try {
+                String holes = String.format(Locale.US, topicId == 0 ? "SELECT COUNT(*) FROM messages_holes WHERE uid = %d AND start < %d AND end > %d"
+                        : "SELECT COUNT(*) FROM messages_holes_topics WHERE uid = %d AND topic_id = " + topicId + " AND start < %d AND end > %d", dialogId, held, before + 1);
+                if (number(storage, holes) == 0) {
+                    read = number(storage, rows("mid > " + before + " AND mid <= " + held)); // nothing in between was skipped unloaded
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
             }
-            int unread = number(storage, String.format(Locale.US, "SELECT COUNT(mid) FROM messages_v2 WHERE uid = %d AND mid > %d AND read_state IN(0,2) AND out = 0", dialogId, held));
-            int now = number(storage, "SELECT unread_count FROM dialogs WHERE did = " + dialogId);
-            int exact = now;
-            if (number(storage, String.format(Locale.US, "SELECT COUNT(*) FROM messages_holes WHERE uid = %d AND start < %d AND end > %d", dialogId, held, before + 1)) == 0) {
-                // Nothing in between was skipped unloaded, so what was read here can be counted.
-                int read = number(storage, String.format(Locale.US, "SELECT COUNT(mid) FROM messages_v2 WHERE uid = %d AND mid > %d AND mid <= %d AND out = 0", dialogId, before, held));
-                exact = count - read + Math.max(0, now - meanwhile);
+        }
+
+        void soon() {
+            Utilities.globalQueue.postRunnable(() -> storage.getStorageQueue().postRunnable(this::run), (long) WAIT_MS << tries);
+        }
+
+        private void run() {
+            try {
+                String of = topicId == 0 ? " FROM dialogs WHERE did = " + dialogId : " FROM topics WHERE did = " + dialogId + " AND topic_id = " + topicId;
+                int last = number(storage, (topicId == 0 ? "SELECT last_mid" : "SELECT top_message") + of);
+                if (last < top && (last >= 0 || tries == 0)) { // below 0: the last message is one of the backup channel
+                    if (++tries < TRIES) {
+                        soon(); // the answer is not stored yet
+                    }
+                    return;
+                }
+                if (number(storage, (topicId == 0 ? "SELECT inbox_max" : "SELECT max_read_id") + of) > held) {
+                    return; // read on in the meantime
+                }
+                final String unread = " AND read_state IN(0,2)";
+                int exact = (read < 0 ? guess : count - read) + number(storage, rows("mid > " + top + unread));
+                exact = Math.max(exact, number(storage, rows("mid > " + held + unread)));
+                if (topicId == 0) {
+                    LongSparseIntArray inbox = new LongSparseIntArray(), still = new LongSparseIntArray();
+                    inbox.put(dialogId, held);
+                    still.put(dialogId, exact);
+                    storage.updateDialogsWithReadMessages(inbox, null, null, still, false);
+                } else {
+                    storage.updateRepliesMaxReadId(-dialogId, topicId, held, exact, false);
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
             }
-            LongSparseIntArray inbox = new LongSparseIntArray(), still = new LongSparseIntArray();
-            inbox.put(dialogId, held);
-            still.put(dialogId, Math.max(unread, exact));
-            storage.updateDialogsWithReadMessages(inbox, null, null, still, false);
-        } catch (Throwable e) {
-            FileLog.e(e);
         }
     }
 
