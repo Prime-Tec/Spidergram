@@ -285,7 +285,7 @@ public final class SpiderAuto {
                 devices.put(b.key(), b);
                 st.members.add(b.key());
             }
-            any = true;
+            recomputeAnyLocked();
             for (SpiderControl.Bundle b : others) {
                 SpiderControl.Vouch v = SpiderControl.parseVouch(SpiderControl.vouchBytes(me, Spidergram.wireChatId(uid, dialogId), b, SpiderControl.VERDICT_APPROVE, SpiderKeys.now()));
                 st.vouches.put(v.id(), v);
@@ -317,6 +317,7 @@ public final class SpiderAuto {
         synchronized (lock) {
             // Force a real reload through ensureLoaded() so migration of missing "seen" entries is exercised end-to-end.
             identities.clear();
+            unreadableIdentities.clear();
             devices.clear();
             chats.clear();
             optedOut.clear();

@@ -882,7 +882,28 @@ public final class SpiderE2E {
     /** ConnectionsManager: the text that really goes to Telegram. */
     private static final CopyOnWriteArrayList<String> wires = new CopyOnWriteArrayList<>();
 
+    private static volatile String canary;
+    private static final CopyOnWriteArrayList<String> spotted = new CopyOnWriteArrayList<>();
+
+    /** While {@link #canary} is set: notes every request that would carry this word readable. */
+    private static void spot(TLObject request) {
+        String word = canary;
+        if (word == null) {
+            return;
+        }
+        try {
+            SerializedData out = new SerializedData();
+            request.serializeToStream(out);
+            if (new String(out.toByteArray(), StandardCharsets.ISO_8859_1).contains(new String(word.getBytes(StandardCharsets.UTF_8), StandardCharsets.ISO_8859_1))) {
+                spotted.add(request.getClass().getSimpleName());
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "spot", e);
+        }
+    }
+
     public static void onWire(TLObject request) {
+        spot(request);
         if (on && request instanceof TLRPC.TL_messages_sendMessage) {
             wires.add(((TLRPC.TL_messages_sendMessage) request).message);
         } else if (on && request instanceof TLRPC.TL_messages_reportMusicListen) {
@@ -983,6 +1004,8 @@ public final class SpiderE2E {
         pins();
         securityAndTrust();
         multiAccountAndTrust();
+        leaks();
+        keyLine(peer);
         lastOne(peer);
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
@@ -2407,6 +2430,249 @@ public final class SpiderE2E {
         shot("39-logged-out");
     }
 
+    /** A visible part of the message field with this description (null if there is none). */
+    private static View described(String description) {
+        View[] out = new View[1];
+        ui(() -> {
+            ArrayList<View> all = new ArrayList<>();
+            collect(chat().getChatActivityEnterView(), View.class, all);
+            for (View v : all) {
+                if (v.getContentDescription() != null && description.contentEquals(v.getContentDescription()) && v.isShown() && v.getAlpha() > 0.5f) {
+                    out[0] = v;
+                }
+            }
+        });
+        return out[0];
+    }
+
+    /** Presses the button (or whatever can be pressed around the words) with this text in any window. */
+    private static void press(String text) {
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<TextView> all = new ArrayList<>();
+                collect(root, TextView.class, all);
+                for (TextView v : all) {
+                    if (v.isShown() && text.contentEquals(v.getText())) {
+                        View at = v;
+                        while (at != null && !at.hasOnClickListeners()) {
+                            at = at.getParent() instanceof View ? (View) at.getParent() : null;
+                        }
+                        if (at != null) {
+                            at.performClick();
+                            return;
+                        }
+                    }
+                }
+            }
+            check("there is something to press: " + text, false, null);
+        });
+    }
+
+    private static void type(String text, boolean send) {
+        ui(() -> {
+            chat().getChatActivityEnterView().setFieldText(text);
+            if (send) {
+                chat().getChatActivityEnterView().getSendButton().performClick();
+            }
+        });
+    }
+
+    /** What must not leave the phone readable, and the one question while a chat waits for its key. */
+    private static void leaks() throws Exception {
+        log("== leaks");
+        final String ai = LocaleController.getString(R.string.AIEditor);
+        final String lines = "Первая строка\nВторая строка\nТретья строка\nЧетвёртая строка";
+        open(PLAIN);
+        type(lines, false);
+        await("the AI button is there in a chat without encryption", 10000, () -> described(ai) != null, null);
+        shot("40-plain-ai");
+        type("", false);
+        back();
+        open(PEER);
+        type(lines, false);
+        sleep(2500);
+        check("it is not there in an encrypted chat", described(ai) == null, null);
+        shot("41-sealed-no-ai");
+        ui(() -> SpidergramUi.onLockClick(chat()));
+        await("with the lock open it comes back", 10000, () -> described(ai) != null, null);
+        check("and the lock can be closed right there", windowTexts().contains(SpiderStrings.UNDO), windowTexts());
+        shot("42-lock-open");
+        press(SpiderStrings.UNDO);
+        await("closed again, the button goes", 10000, () -> Spidergram.isEncrypted(0, PEER, 0) && described(ai) == null, null);
+        type("", false);
+
+        // A word that is nowhere else, on its whole way: typed with a link and a tag, kept as a draft, sent, edited, looked for.
+        spotted.clear();
+        canary = "канарейка";
+        final String bird = "Тут канарейка https://example.com/канарейка и тег #канарейка", bird2 = "Исправленная канарейка, снова https://example.com/канарейка";
+        type(bird, false);
+        sleep(4000); // a link preview, suggestions and the like come after a moment
+        back();
+        sleep(1000); // the draft goes out when the chat is left
+        open(PEER);
+        type(bird, true);
+        await("the message with the canary is sent", 20000, () -> shown(bird) != null && shown(bird).isSent(), () -> dump(PEER));
+        ui(() -> {
+            MessageObject own = shown(bird);
+            own.editingMessage = bird2;
+            own.editingMessageEntities = new ArrayList<>();
+            SendMessagesHelper.getInstance(0).editMessage(own, null, null, null, null, null, null, false, false, null);
+        });
+        await("and edited", 20000, () -> shown(bird2) != null, () -> dump(PEER));
+        TLRPC.messages_Messages birds = ask(searchIn(PEER, "канарейка", 0));
+        check("and found by a search in the chat", birds != null && !birds.messages.isEmpty(), texts(birds));
+        sleep(2000);
+        check("no request of any kind has carried the word", spotted.isEmpty(), spotted);
+        type("", false);
+        back();
+        open(PLAIN);
+        type("Обычная канарейка", true);
+        await("the watch itself works: in a chat without encryption the word is seen", 15000, () -> !spotted.isEmpty(), null);
+        canary = null;
+        back();
+
+        // The key of a chat has not come yet.
+        ui(() -> SpiderAuto.enable(0, PLAIN));
+        SpiderKeys.removeAll(ME, PLAIN);
+        check("the chat waits for its key", SpiderAuto.waitsForKey(ME, PLAIN), null);
+        wires.clear();
+        final String past = "Ответ из уведомления", first = "Первое сообщение без ключа", next = "Второе сообщение без ключа", sealed = "Третье, уже с ключом";
+        send(PLAIN, past, null, null);
+        await("what comes past the screen is stopped", 15000, () -> {
+            TLRPC.Message m = find(PLAIN, past);
+            return m != null && m.send_state == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR;
+        }, () -> dump(PLAIN));
+        check("and has not left the phone", !wires.contains(past), wires);
+        open(PLAIN);
+        shot("43-waiting");
+        type(first, true);
+        await("the first message asks", 10000, () -> windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), SpiderE2E::windowTexts);
+        shot("44-question");
+        press(SpiderStrings.CANCEL);
+        sleep(1500);
+        CharSequence left = chat().getChatActivityEnterView().getFieldText();
+        check("on a no the text stays in the field", left != null && first.contentEquals(left), left);
+        check("and nothing has left the phone", !wires.contains(first), wires);
+        type(first, true);
+        await("it asks again", 10000, () -> windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), SpiderE2E::windowTexts);
+        press(SpiderStrings.ASK_PLAIN_SEND);
+        await("on a yes it goes out", 15000, () -> wires.contains(first), () -> wires);
+        type(next, true);
+        await("the next one does not ask", 15000, () -> wires.contains(next) && !windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), () -> wires);
+        ui(() -> SpiderAuto.rotate(0, PLAIN)); // the key is here
+        sleep(1500);
+        type(sealed, true);
+        await("with the key messages are encrypted again", 15000, () -> shown(sealed) != null && SpidergramUi.wasEncrypted(shown(sealed)), () -> dump(PLAIN));
+        check("nothing of that one is readable outside", !wires.contains(sealed), wires);
+        shot("45-with-key");
+        ui(() -> {
+            for (MessageObject o : new ArrayList<>(chat().messages)) {
+                if (o != null && o.isOut() && (o.isSending() || o.isSendError())) {
+                    SendMessagesHelper.getInstance(0).cancelSendingMessage(o);
+                }
+            }
+        });
+        back();
+        SpiderAuto.disable(ME, PLAIN);
+        SpiderKeys.removeAll(ME, PLAIN);
+        SpiderMarks.forget(ME, PLAIN);
+        sleep(600);
+    }
+
+    /** The first message of the scenario below; there are older key messages in the chat. */
+    private static final int KEY_LINES_FROM = 990100;
+
+    /** The service lines of the open chat that stand for key messages (or the rows that are folded into them). */
+    private static ArrayList<org.telegram.ui.Cells.ChatActionCell> keyCells(boolean folded) {
+        ArrayList<org.telegram.ui.Cells.ChatActionCell> out = new ArrayList<>();
+        ui(() -> {
+            ArrayList<org.telegram.ui.Cells.ChatActionCell> all = new ArrayList<>();
+            collect(chat().getChatListView(), org.telegram.ui.Cells.ChatActionCell.class, all);
+            for (org.telegram.ui.Cells.ChatActionCell c : all) {
+                int id = c.getMessageObject() == null ? 0 : c.getMessageObject().getId();
+                if (c.isSpiderLine() && (c.getSpiderLine() == null) == folded && (id < 0 || id >= KEY_LINES_FROM)) {
+                    out.add(c);
+                }
+            }
+        });
+        return out;
+    }
+
+    private static ArrayList<String> keyLines() {
+        ArrayList<String> out = new ArrayList<>();
+        for (org.telegram.ui.Cells.ChatActionCell c : keyCells(false)) {
+            out.add(String.valueOf(c.getSpiderLine()));
+        }
+        return out;
+    }
+
+    /** A finger on the middle of this row of the chat. */
+    private static void tap(View row) {
+        final float[] xy = new float[2];
+        final long at = android.os.SystemClock.uptimeMillis();
+        ui(() -> {
+            xy[0] = row.getLeft() + row.getWidth() / 2f;
+            xy[1] = row.getTop() + row.getHeight() / 2f;
+            chat().getChatListView().dispatchTouchEvent(android.view.MotionEvent.obtain(at, at, android.view.MotionEvent.ACTION_DOWN, xy[0], xy[1], 0));
+        });
+        sleep(60);
+        ui(() -> chat().getChatListView().dispatchTouchEvent(android.view.MotionEvent.obtain(at, android.os.SystemClock.uptimeMillis(), android.view.MotionEvent.ACTION_UP, xy[0], xy[1], 0)));
+    }
+
+    /** Key messages of a chat are one line; a message delivered twice; what is typed after @. */
+    private static void keyLine(Peer peer) throws Exception {
+        log("== one line for the keys");
+        final SpiderKeys.Key g = SpiderKeys.keys(ME, GROUP).get(0);
+        final String text = "Сообщение до ключей", after = "Сообщение после ключей";
+        final String wire = SpiderCodec.seal(g.aeadKey, g.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, GROUP), PEER, Spidergram.Body.pack(PEER, text, new ArrayList<>(), null, null), false, true);
+        final String wire2 = SpiderCodec.seal(g.aeadKey, g.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, GROUP), PEER, Spidergram.Body.pack(PEER, after, new ArrayList<>(), null, null), false, true);
+        open(GROUP);
+        int id = KEY_LINES_FROM;
+        deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, wire, now()));
+        await("an encrypted message comes", 15000, () -> shown(text) != null, () -> dump(GROUP));
+        for (int i = 0; i < 4; i++) {
+            deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, SpiderControl.announce(peer.id, Spidergram.wireChatId(ME, GROUP), now()), now()));
+            sleep(700);
+        }
+        await("four key messages (and my answer) take one line", 20000, () -> keyLines().size() == 1 && keyLines().get(0).matches("(?s)" + SpiderStrings.KEY_LINE + " · [4-9].*"), SpiderE2E::keyLines);
+        boolean flat = true;
+        for (View v : keyCells(true)) {
+            flat &= v.getHeight() <= 1;
+        }
+        check("the others take no place", flat && keyCells(true).size() >= 3, keyCells(true).size());
+        check("closed at first", !keyLines().get(0).contains("\n"), keyLines());
+        shot("50-keys-closed");
+        tap(keyCells(false).get(0));
+        await("a tap opens the list", 10000, () -> keyLines().size() == 1 && keyLines().get(0).split("\n").length >= 5, SpiderE2E::keyLines);
+        shot("51-keys-open");
+        tap(keyCells(false).get(0));
+        await("another one closes it", 10000, () -> keyLines().size() == 1 && !keyLines().get(0).contains("\n"), SpiderE2E::keyLines);
+
+        deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, wire2, now()));
+        await("the chat goes on", 15000, () -> shown(after) != null, () -> dump(GROUP));
+        deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, SpiderControl.announce(peer.id, Spidergram.wireChatId(ME, GROUP), now()), now()));
+        await("the next key message starts a new line", 15000, () -> keyLines().size() == 2, SpiderE2E::keyLines);
+
+        deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, wire, now()));
+        await("the same message once more is marked", 15000, () -> shown(SpiderStrings.REPEATED + "\n\n" + text) != null, () -> dump(GROUP));
+        check("the first one is not", shown(text) != null, null);
+        shot("52-repeated");
+
+        spotted.clear();
+        canary = "канарейка";
+        type("@канарейка", false);
+        sleep(2500);
+        type("@gif канарейка", false);
+        sleep(2500);
+        check("neither the name after @ nor the words for a bot have left the phone", spotted.isEmpty(), spotted);
+        canary = null;
+        type("", false);
+        await("everything here counts as read, the key messages in the lines too", 20000, () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_count == 0,
+                () -> MessagesController.getInstance(0).dialogs_dict.get(GROUP).unread_count + " unread, read up to " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(GROUP));
+        back();
+        sleep(600);
+    }
+
     private static void lastOne(Peer peer) throws Exception {
         peer.topic = 0;
         peer.say(GROUP, "Останется непрочитанным после перезапуска");
@@ -3606,12 +3872,19 @@ public final class SpiderE2E {
                 "hasKey=" + (SpiderKeys.byId(ME, editAdminKeyId) != null) + " prompted=" + editAdminPrompted
                         + " autoAcc=" + anyAutoAccAfterEdit + " msg=" + editAdmMsg.message);
 
-        // 4b. Positive test: second admin device that ALREADY existed in Telegram history before this phone joined auto-accepts rotation
+        // 4b. Second admin device that ALREADY existed in Telegram history before this phone joined: that alone is the word of the servers...
         SpiderControl.Identity admin2Peer = SpiderControl.Identity.generate(admin2Uid);
         fromTelegram(0, GROUP_JOIN, admin2Uid, 93009, SpiderControl.announce(admin2Peer, GROUP_JOIN, now() - 3600), now() - 3600);
+        byte[] unprovenSecret = SpiderCrypto.randomBytes(32);
+        int unprovenKeyId = new SpiderKeys.Key(0, GROUP_JOIN, unprovenSecret, 0).keyId;
+        fromTelegram(0, GROUP_JOIN, admin2Uid, 93019, SpiderControl.keys(admin2Peer, GROUP_JOIN, now() - 20, unprovenSecret, unprovenKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0), now() - 20);
+        check("an admin's device from old messages is not accepted without a proof", SpiderKeys.byId(ME, unprovenKeyId) == null && !SpiderAuto.isTrusted(ME, GROUP_JOIN, admin2Uid, admin2Peer.bundle.deviceId), null);
+        // ... with a signed hello in the mailbox of a key nobody outside knows it is taken without a question
+        SpiderAuto.onProof(ME, GROUP_JOIN, SpiderKeys.generate(ME, GROUP_JOIN).keyId, admin2Uid, admin2Peer.bundle.deviceId);
+        check("with the proof the key it sent before is taken", SpiderKeys.byId(ME, unprovenKeyId) != null && SpiderAuto.isTrusted(ME, GROUP_JOIN, admin2Uid, admin2Peer.bundle.deviceId), null);
         byte[] admin2Secret = SpiderCrypto.randomBytes(32);
         int admin2KeyId = new SpiderKeys.Key(0, GROUP_JOIN, admin2Secret, 0).keyId;
-        String adm2Keys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now() - 5, admin2Secret, admin2KeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        String adm2Keys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now() + 5, admin2Secret, admin2KeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
         TLRPC.Message adm2Msg = fromTelegram(0, GROUP_JOIN, admin2Uid, 93010, adm2Keys, now() - 5);
         check("second admin (pre-existing before join) key rotation auto-accepts without prompt when device already has keys",
                 SpiderKeys.byId(ME, admin2KeyId) != null && SpiderStrings.CONTROL_KEYS_MINE.equals(adm2Msg.message),
@@ -3652,7 +3925,7 @@ public final class SpiderE2E {
         // Anonymous KEYS from already-pinned admin2Peer (same userId:deviceId + Ed25519) -> accepted!
         byte[] anonAdmSecret = SpiderCrypto.randomBytes(32);
         int anonAdmKeyId = new SpiderKeys.Key(0, GROUP_JOIN, anonAdmSecret, 0).keyId;
-        String anonAdmKeys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now(), anonAdmSecret, anonAdmKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
+        String anonAdmKeys = SpiderControl.keys(admin2Peer, GROUP_JOIN, now() + 60, anonAdmSecret, anonAdmKeyId, Collections.singletonList(myJoinSelf.identity.bundle)).get(0);
         TLRPC.Message anonAdmMsg = fromTelegram(0, GROUP_JOIN, GROUP_JOIN, 93014, anonAdmKeys, now());
         check("anonymous KEYS from already-pinned admin device is accepted",
                 SpiderKeys.byId(ME, anonAdmKeyId) != null && SpiderStrings.CONTROL_KEYS_MINE.equals(anonAdmMsg.message),
