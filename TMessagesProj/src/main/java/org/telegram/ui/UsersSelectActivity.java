@@ -1090,7 +1090,7 @@ public class UsersSelectActivity extends BaseFragment implements NotificationCen
             context = ctx;
 
             if (noChatTypes) {
-                usersStartRow = 0;
+                usersStartRow = 1; // the header; with 0 it hid the first chat
             } else if (type == TYPE_PRIVATE) {
                 usersStartRow = 5 + (doNotNewChats ? 0 : 1);
             } else if (type == TYPE_FILTER) {
@@ -1174,7 +1174,7 @@ public class UsersSelectActivity extends BaseFragment implements NotificationCen
                 return count;
             } else {
                 if (noChatTypes) {
-                    count = 0;
+                    count = 1;
                 } else if (type == TYPE_PRIVATE) {
                     count = 3 + (doNotNewChats ? 0 : 1);
                 } else if (type == TYPE_FILTER) {
