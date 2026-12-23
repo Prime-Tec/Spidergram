@@ -3043,6 +3043,7 @@ public final class SpiderE2E {
         shot("64-ghost-settings");
         finger(SpiderStrings.GHOST_HIDE_TYPING, written(SpiderStrings.GHOST_HIDE_TYPING), 60);
         await("a tap on a switch works", 5000, () -> SpiderGhost.parts() == (SpiderGhost.ALL & ~SpiderGhost.TYPING), SpiderGhost::parts);
+        sleep(900); // Telegram's lists take no tap while a row is being redrawn
         finger(SpiderStrings.GHOST_HIDE_TYPING, written(SpiderStrings.GHOST_HIDE_TYPING), 60);
         await("and back", 5000, () -> SpiderGhost.parts() == SpiderGhost.ALL, SpiderGhost::parts);
         scrollToEnd();
@@ -3051,6 +3052,9 @@ public final class SpiderE2E {
         await("chats to choose from", 10000, () -> LaunchActivity.getLastFragment() instanceof org.telegram.ui.UsersSelectActivity, LaunchActivity::getLastFragment);
         sleep(1200);
         shot("66-ghost-pick");
+        final TLRPC.Dialog top = MessagesController.getInstance(0).getAllDialogs().get(0);
+        final String first = org.telegram.messenger.DialogObject.getName(0, top.id);
+        check("the first chat is there too", written(first) != null, first + ": " + windowTexts());
         finger("the other person", written("Обычный Собеседник"), 60);
         sleep(800);
         finger("the button that ends it", labelled(LocaleController.getString(R.string.Next)), 60);
