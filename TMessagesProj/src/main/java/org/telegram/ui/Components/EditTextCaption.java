@@ -288,6 +288,10 @@ public class EditTextCaption extends EditTextBoldCursor implements FloatingToolb
     }
 
     public void translateSelected() {
+        if (org.telegram.messenger.spidergram.SpiderGuard.onScreen(org.telegram.messenger.UserConfig.selectedAccount)) {
+            org.telegram.messenger.spidergram.SpiderGuard.explain("translate"); // Spidergram: translated on Telegram's servers
+            return;
+        }
         int start, end;
         if (selectionStart >= 0 && selectionEnd >= 0) {
             start = selectionStart;

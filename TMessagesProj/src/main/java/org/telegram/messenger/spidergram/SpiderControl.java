@@ -80,9 +80,22 @@ final class SpiderControl {
         }
 
         /**
-         * Safety code people compare by voice or in person: 16 digits in groups of four (53 bits),
-         * no letters, so it is easy to dictate.
+         * The safety code people compare by voice or in person: the 16 digits of {@link #code()} and eight more, 80 bits
+         * together. Sixteen can be hit by trying for some days on a good graphics card, twenty-four cannot. Builds before
+         * spider.33 show the first sixteen only, so an old and a new one agree as far as the old one goes.
          */
+        String fullCode() {
+            byte[] h = sha256(label("code"), ed25519, x25519, mlkem);
+            String more = Long.toString((ByteBuffer.wrap(h, 8, 8).getLong() >>> 1) % 100_000_000L);
+            StringBuilder sb = new StringBuilder(code()).append(' ');
+            for (int i = more.length(); i < 8; i++) {
+                sb.append('0');
+            }
+            sb.append(more);
+            return sb.insert(sb.length() - 4, ' ').toString();
+        }
+
+        /** The beginning of the code, to name a device in a line of text: 16 digits in groups of four. */
         String code() {
             byte[] h = sha256(label("code"), ed25519, x25519, mlkem);
             long v = ByteBuffer.wrap(h, 0, 8).getLong();

@@ -14,6 +14,7 @@ final class SpiderStrings {
     static final String MENU_OFF = "Шифрование Spidergram";
     static final String TITLE = "Шифрование Spidergram";
     static final String INPUT_HINT = "Зашифрованное сообщение";
+    static final String INPUT_HINT_WAIT = "Ждём ключ шифрования";
 
     // ---- the lock next to the paperclip
 
@@ -28,9 +29,9 @@ final class SpiderStrings {
     static final String LOCK_STATE_ON = "Шифрование активно, ваши сообщения здесь шифруются.";
     static final String LOCK_STATE_OFF_TOPIC = "В этой теме шифрование выключено. Нажмите на замок, чтобы включить.";
     static final String LOCK_STATE_OFF_CHAT = "В этом чате шифрование выключено. Нажмите на замок, чтобы включить.";
-    static final String LOCK_STATE_WAIT = "Ждём ключ чата: в группе новое устройство подтверждает админ. До этого ваши сообщения уходят без шифрования.\n\n"
+    static final String LOCK_STATE_WAIT = "Ждём ключ чата: в группе новое устройство подтверждает админ. До этого сообщения могут уйти только без шифрования, и Spidergram сначала спросит вас об этом.\n\n"
             + "У вас могут спросить этот код: сверяйте его голосом или вживую, не в этом чате.";
-    static final String LOCK_STATE_WAIT_DM = "Ждём ключ шифрования: он придёт автоматически, как только собеседник откроет этот чат в Spidergram. До этого ваши сообщения уходят без шифрования.\n\n"
+    static final String LOCK_STATE_WAIT_DM = "Ждём ключ шифрования: он придёт автоматически, как только собеседник откроет этот чат в Spidergram. До этого сообщения могут уйти только без шифрования, и Spidergram сначала спросит вас об этом.\n\n"
             + "По желанию вы можете сверить этот код с собеседником голосом или вживую.";
     static final String RELAY_STATE_OK = "Запасной канал: на связи (ответ %s).";
     static final String RELAY_STATE_ERROR = "Запасной канал не отвечает: %1$s. Последний ответ: %2$s.";
@@ -39,6 +40,18 @@ final class SpiderStrings {
     static final String LOCK_SETTINGS = "Настройки";
     static final String DEVICES_SHORT = "Устройства";
     static final String AUTO_JOINED = "Spidergram подключился к шифрованию этого чата";
+
+    // ---- the first message in a chat that has no key yet
+
+    static final String ASK_PLAIN_TITLE = "Отправить без шифрования?";
+    static final String ASK_PLAIN_GROUP = "Ключ этого чата ещё не пришёл: его дадут, когда админ подтвердит ваше устройство. Сейчас сообщение уйдёт обычным, и Telegram сможет его прочитать.\n\n"
+            + "До прихода ключа этот вопрос больше не появится.";
+    static final String ASK_PLAIN_DM = "Ключ шифрования ещё не пришёл: он придёт сам, когда собеседник откроет этот чат в Spidergram. Сейчас сообщение уйдёт обычным, и Telegram сможет его прочитать.\n\n"
+            + "До прихода ключа этот вопрос больше не появится.";
+    static final String ASK_PLAIN_MANY = "Ключ шифрования ещё не пришёл в этих чатах: %s. Туда сообщение уйдёт обычным, и Telegram сможет его прочитать.\n\n"
+            + "До прихода ключа этот вопрос больше не появится.";
+    static final String ASK_PLAIN_SEND = "Отправить";
+    static final String LOOK_UP = "Найти в Telegram";
 
     // ---- admins' screen
 
@@ -66,7 +79,7 @@ final class SpiderStrings {
     static final String SCREEN_CODE = "код %s";
     static final String SCREEN_DEVICES = "Устройства в чате";
     static final String SCREEN_THIS_PHONE = "Этот телефон";
-    static final String SCREEN_MY_CODE = "мой код %s";
+    static final String SCREEN_MY_CODE = "код %s";
     static final String SCREEN_TRUSTED = "подтверждён";
     static final String SCREEN_TRUSTED_BY_ME = "подтверждён вами";
     static final String SCREEN_TRUSTED_BY = "подтвердил(а): %s";
@@ -129,11 +142,18 @@ final class SpiderStrings {
             + "Если это не вы — ваш аккаунт Telegram в чужих руках: откройте настройки шифрования, отклоните устройство и завершите чужие сеансы Telegram.";
     static final String DM_NEW_DEVICE_BULLETIN = "У %1$s новое устройство (код %2$s)";
     static final String DM_MY_NEW_DEVICE_BULLETIN = "Новое устройство в вашем аккаунте (код %s)";
+    static final String DM_OTHER_DEVICE_BULLETIN = "У %1$s ещё одно устройство в этом чате (код %2$s)";
+    static final String DM_MY_OTHER_DEVICE_BULLETIN = "В этом чате есть ещё одно устройство вашего аккаунта (код %s)";
+    static final String DM_NEW_DEVICES_BULLETIN = "Новых устройств в этом чате: %d. Проверьте их в списке";
     static final String CONTROL_ANNOUNCE_REJECTED = "⛔ Spidergram: отклонённое устройство снова просит ключ, ему не ответят. Код %s";
     static final String CONTROL_KEYS = "🔑 Spidergram: ключ чата разослан (%d устр.)";
     static final String CONTROL_KEYS_DM = "🔑 Spidergram: ключ шифрования отправлен (%d устр.)";
     static final String CONTROL_KEYS_MINE = "🔑 Spidergram: получен ключ чата";
     static final String CONTROL_KEYS_MINE_DM = "🔑 Spidergram: получен ключ шифрования";
+    static final String CONTROL_KEYS_NEW_DEVICE_DM = "⚠️ Spidergram: ключ шифрования пришёл с нового устройства собеседника (код %s). "
+            + "Если он не менял телефон и не переустанавливал приложение — уточните у него и при необходимости отклоните устройство в настройках шифрования.";
+    static final String CONTROL_KEYS_NEW_MY_DEVICE_DM = "⚠️ Spidergram: ключ шифрования пришёл с другого устройства ВАШЕГО аккаунта (код %s). "
+            + "Если это не вы — ваш аккаунт Telegram в чужих руках: откройте настройки шифрования, отклоните устройство и завершите чужие сеансы Telegram.";
     static final String CONTROL_KEYS_HISTORY = "🔑 Spidergram: получен ключ истории чата";
     static final String CONTROL_KEYS_HISTORY_DM = "🔑 Spidergram: получен ключ истории";
     static final String CONTROL_KEYS_HELD = "🔑 Spidergram: %s прислал(а) ключ чата — подтвердите отправителя, чтобы принять ключ.";
@@ -153,6 +173,18 @@ final class SpiderStrings {
     static final String CONTROL_KEY_CHANGED = "⚠️ Spidergram: у этого устройства сменились ключи, сообщение проигнорировано. "
             + "Если участник не переустанавливал Spidergram, сверьте коды устройств.";
 
+    /** Wordings of earlier versions: such messages stay in the history of the chats. */
+    static final String OLD_ANNOUNCE = "🔑 Spidergram: устройство подключилось к шифрованию. Код безопасности %s";
+    static final String OLD_KEYS = "🔑 Spidergram: ключ группы разослан (%d устр.)";
+    static final String OLD_KEYS_MINE = "🔑 Spidergram: получен ключ группы";
+
+    // ---- the line that key-exchange messages take together
+
+    static final String KEY_LINE = "🔑 Ключи шифрования";
+    static final String KEY_LINE_ME = "Вы";
+    static final String KEY_LINE_RAW = "служебное сообщение";
+    static final String KEY_LINE_MORE = "и ещё %d";
+
     // ---- devices and approvals
 
     static final String DEVICES = "Устройства и коды";
@@ -161,7 +193,7 @@ final class SpiderStrings {
     static final String DEVICE_MY_ACCOUNT = "Вы (другое устройство)";
     static final String DEVICE_MY_OLD_ACCOUNT = "Вы (прежнее устройство)";
     static final String DEVICE_LEFT = " (вышел из чата)";
-    static final String DEVICE_CODE = "Код: %s\n\n";
+    static final String DEVICE_CODE = "Код: %s\nВ старых версиях Spidergram видны только первые 16 цифр.\n\n";
     static final String DEVICE_TRUSTED = "Подтверждено.";
     static final String DEVICE_TRUSTED_BY = "Подтверждено, подтвердил(а): %s.";
     static final String DEVICE_AUTO_UNVERIFIED = "Подключено автоматически. Код безопасности ещё не сверялся.\n\nПо желанию сверьте код голосом или вживую и нажмите «Код сверен».";
@@ -223,12 +255,16 @@ final class SpiderStrings {
     static final String UPDATE_UNAVAILABLE = "В этой сборке обновления не поддерживаются";
 
     static final String CANCEL = "Отмена";
+    static final String UNDO = "Вернуть";
     static final String OK = "Готово";
     static final String CONTINUE = "Продолжить";
 
     static final String MEDIA_MISMATCH = "⚠️ Spidergram: вложение не совпадает со своим зашифрованным описанием и не показано";
     static final String RELAY_STORAGE_FULL = "Spidergram: хранилище запасного канала заполнено файлами последнего часа, этот не отправлен. Место освободится само, попробуйте позже или отправьте его с Telegram";
     static final String QUOTE_LEFT_OUT = "Spidergram: цитата из зашифрованного сообщения не отправлена, потому что этот чат не шифруется";
+    static final String REPEATED = "⚠️ Spidergram: повтор, это сообщение уже приходило раньше";
+    static final String CALL_NO_KEY = "🔒 Зашифровано, ключа к этому сообщению пока нет";
+    static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 
     static String blocked(String reason) {
@@ -256,6 +292,18 @@ final class SpiderStrings {
             return "Spidergram: варианты опроса не шифруются, действие отменено";
         } else if ("quick_reply".equals(reason)) {
             return "Spidergram: быстрые ответы не шифруются, отправьте обычным сообщением";
+        } else if ("ai".equals(reason)) {
+            return "Spidergram: ИИ Telegram читает текст на своих серверах, поэтому в зашифрованном чате он выключен";
+        } else if ("translate".equals(reason)) {
+            return "Spidergram: переводят серверы Telegram, поэтому в зашифрованном чате перевод выключен";
+        } else if ("inline_search".equals(reason)) {
+            return INLINE_OFF;
+        } else if ("call".equals(reason)) {
+            return "Spidergram: сообщение не удалось зашифровать, оно не отправлено. Напишите покороче или в сам чат";
+        } else if ("no_key".equals(reason)) {
+            return "Spidergram: ключ этого чата ещё не пришёл, поэтому сообщение не отправлено. Чтобы отправить его без шифрования, откройте чат и повторите отправку";
+        } else if ("todo".equals(reason)) {
+            return "Spidergram: пункты списка задач не шифруются, действие отменено";
         } else if ("too_long".equals(reason)) {
             return "Spidergram: в зашифрованном виде текст не помещается, сократите его или уберите часть форматирования";
         }

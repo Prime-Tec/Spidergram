@@ -1204,6 +1204,11 @@ public class WebInstantView {
                 notifyUpdate();
             });
 
+            if (org.telegram.messenger.spidergram.SpiderGuard.readsOnScreen(currentAccount)) {
+                gotRemote = true; // Spidergram: the page was opened from an encrypted chat, its address stays here; the view made on this phone remains
+                return;
+            }
+
             TLRPC.TL_messages_getWebPage req = new TLRPC.TL_messages_getWebPage();
             req.url = currentUrl;
             req.hash = 0;

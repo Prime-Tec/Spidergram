@@ -527,9 +527,14 @@ public class CaptionPhotoViewer extends CaptionContainerView {
     }
 
 
+    /** Spidergram: false where the caption gets encrypted — the AI reads it on Telegram's servers. */
+    protected boolean aiAllowed() {
+        return true;
+    }
+
     private boolean shownAiButton;
     private void showAiButton(boolean show_) {
-        final boolean show = show_;
+        final boolean show = show_ && aiAllowed();
 
         if (shownAiButton == show) return;
         if (show) {

@@ -6414,6 +6414,16 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
 
             }
         } else {
+            if (org.telegram.messenger.spidergram.SpiderGuard.needed()) {
+                final CharSequence spiderMessage = message;
+                final ArrayList<Long> spiderDialogs = new ArrayList<>();
+                for (int i = 0; i < dids.size(); i++) {
+                    spiderDialogs.add(dids.get(i).dialogId);
+                }
+                if (org.telegram.messenger.spidergram.SpiderGuard.ask(account, spiderDialogs, () -> didSelectDialogs(dialogsFragment, dids, spiderMessage, param, _notify, _scheduleDate, scheduleRepeatPeriod, topicsFragment))) {
+                    return false; // Spidergram: no encryption key yet in one of them
+                }
+            }
             boolean notify = dialogsFragment == null || dialogsFragment.notify || _notify;
             int scheduleDate = _scheduleDate != 0 ? _scheduleDate : dialogsFragment == null ? 0 : dialogsFragment.scheduleDate;
             final boolean forceDocument = dialogsFragment != null && dialogsFragment.forceDocument;

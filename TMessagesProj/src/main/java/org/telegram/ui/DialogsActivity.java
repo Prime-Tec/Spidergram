@@ -11669,6 +11669,14 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
 
             @Override
+            public boolean aiAllowed() {
+                for (long did : selectedDialogs) {
+                    if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, did, null)) return false;
+                }
+                return true;
+            }
+
+            @Override
             public boolean canSchedule() {
                 if (selectedDialogs.isEmpty()) return false;
                 for (long did : selectedDialogs) {

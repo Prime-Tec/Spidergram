@@ -200,7 +200,12 @@ class ChatsRemoteViewsFactory implements RemoteViewsService.RemoteViewsFactory {
             CharSequence messageString;
             CharSequence messageNameString;
             int textColor = mContext.getResources().getColor(R.color.widget_text);
-            if (message.messageOwner instanceof TLRPC.TL_messageService) {
+            final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(message);
+            if (spiderText != null) {
+                // Spidergram: anybody can see the home screen, so it says as much about an encrypted message as a notification
+                messageString = chat != null && fromUser != null && !message.isOutOwner() ? UserObject.getFirstName(fromUser).replace("\n", "") + ": " + spiderText : spiderText;
+                textColor = mContext.getResources().getColor(R.color.widget_action_text);
+            } else if (message.messageOwner instanceof TLRPC.TL_messageService) {
                 if (ChatObject.isChannel(chat) && (message.messageOwner.action instanceof TLRPC.TL_messageActionHistoryClear ||
                         message.messageOwner.action instanceof TLRPC.TL_messageActionChannelMigrateFrom)) {
                     messageString = "";

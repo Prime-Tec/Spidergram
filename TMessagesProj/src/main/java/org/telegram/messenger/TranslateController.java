@@ -2078,14 +2078,14 @@ public class TranslateController extends BaseController {
         if (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.originalLanguage != null) {
             detectedLanguage = messageObject.messageOwner.originalLanguage;
         }
-        return messageObject != null && messageObject.messageOwner != null && !TextUtils.isEmpty(messageObject.messageOwner.message) && (
+        return messageObject != null && messageObject.messageOwner != null && !TextUtils.isEmpty(messageObject.messageOwner.message) && !org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject) && (
             detectedLanguage == null && messageObject.messageOwner.translatedText != null && TextUtils.equals(messageObject.messageOwner.translatedToLanguage, TranslateAlert2.getToLanguage()) ||
             detectedLanguage != null && !isLanguageRestricted(messageObject.messageOwner.originalLanguage)
         ) && !messageObject.translated;
     }
 
     public void translatePhoto(MessageObject messageObject, Runnable done) {
-        if (messageObject == null || messageObject.messageOwner == null) {
+        if (messageObject == null || messageObject.messageOwner == null || org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject)) {
             return;
         }
 

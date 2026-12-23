@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -98,7 +99,7 @@ public final class SpiderSearch {
             if (SpiderGallery.answer(account, request, done)) {
                 return true;
             } else if (request.getClass() == TLRPC.TL_messages_search.class) {
-                return inChat(account, (TLRPC.TL_messages_search) request, done);
+                return inChatOnly(account, (TLRPC.TL_messages_search) request, done);
             } else if (request.getClass() == TLRPC.TL_messages_searchGlobal.class) {
                 return everywhere(account, (TLRPC.TL_messages_searchGlobal) request, done);
             }
@@ -109,6 +110,28 @@ public final class SpiderSearch {
     }
 
     // ---- in one chat ------------------------------------------------------------------------------------
+
+    /** In an encrypted chat the words go nowhere, whatever happens here: a search that cannot be done finds nothing. */
+    private static boolean inChatOnly(int account, TLRPC.TL_messages_search r, RequestDelegate done) {
+        AtomicBoolean answered = new AtomicBoolean();
+        RequestDelegate once = (response, error) -> {
+            if (answered.compareAndSet(false, true)) {
+                done.run(response, error);
+            }
+        };
+        try {
+            if (inChat(account, r, once)) {
+                return true;
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        if (TextUtils.isEmpty(r.q) || !Spidergram.isEncrypted(account, DialogObject.getPeerDialogId(r.peer), r.top_msg_id)) {
+            return false;
+        }
+        Utilities.stageQueue.postRunnable(() -> once.run(new TLRPC.TL_messages_messages(), null));
+        return true;
+    }
 
     private static boolean inChat(int account, TLRPC.TL_messages_search r, RequestDelegate done) {
         long dialogId = DialogObject.getPeerDialogId(r.peer);

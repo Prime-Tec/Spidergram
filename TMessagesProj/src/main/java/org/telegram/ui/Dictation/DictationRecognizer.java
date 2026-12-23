@@ -143,6 +143,11 @@ public class DictationRecognizer {
         return f != null ? f.position() : -1;
     }
 
+    /** Spidergram: "Fallback to Google" is not for a chat that is encrypted, its words are recognised on this phone or not at all. */
+    private boolean googleAllowed() {
+        return DictationAsr.isGoogleFallback() && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialogId, null);
+    }
+
     /**
      * Starts our own capture at once, while the recognisers are still waiting for the voice recorder to let go: the first
      * session replays from the start, so the first words aren't lost to that wait.
@@ -155,10 +160,10 @@ public class DictationRecognizer {
                 if (!finished) listener.onLevel(level);
             }));
             // tinyasr + tinylid on it, as dictation; the system recogniser (EXTRA_AUDIO_SOURCE) only as the fallback
-            route = DictationAsr.route(DictationLanguages.collect(context, currentAccount, dialogId), true);
+            route = DictationAsr.route(DictationLanguages.collect(context, currentAccount, dialogId), googleAllowed());
             return;
         }
-        route = DictationAsr.route(DictationLanguages.collect(context, currentAccount, dialogId), true);
+        route = DictationAsr.route(DictationLanguages.collect(context, currentAccount, dialogId), googleAllowed());
         if (Build.VERSION.SDK_INT >= 33 || route != null) {
             audio = new DictationAudio();
             if (!audio.start(level -> handler.post(() -> {
@@ -187,7 +192,7 @@ public class DictationRecognizer {
                 finish("microphone error"); // no capture of our own for tinyasr
                 return;
             }
-            if (!DictationAsr.isGoogleFallback()) {
+            if (!googleAllowed()) {
                 finish("speech recognition unavailable"); // no models, and the system's service isn't allowed
                 return;
             }
@@ -382,7 +387,7 @@ public class DictationRecognizer {
      * @return handed over
      */
     private boolean handOverToGoogle(String lid) {
-        if (!DictationAsr.isGoogleFallback() || !Dictation.isAvailable() || Build.VERSION.SDK_INT < 33 || audio == null) return false;
+        if (!googleAllowed() || !Dictation.isAvailable() || Build.VERSION.SDK_INT < 33 || audio == null) return false;
         // user 11-14: every candidate no model knows; Google detects among them (the one tinylid named first)
         final ArrayList<String> uncovered = new ArrayList<>();
         for (String c : candidates) {
@@ -563,6 +568,7 @@ public class DictationRecognizer {
 
     private void networkEnhance() {
         if (finished || stopRequested || !networkMode || cleaningBusy) return;
+        if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialogId, null)) return; // Spidergram: not to the AI
         final String raw = transcript.text();
         if (cleanedUpTo >= raw.length()) return;
         final int from = cleanedUpTo;

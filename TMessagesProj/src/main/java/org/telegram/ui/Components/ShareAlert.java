@@ -2408,6 +2408,15 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
                 return;
             }
         }
+        if (org.telegram.messenger.spidergram.SpiderGuard.needed()) {
+            final ArrayList<Long> spiderDialogs = new ArrayList<>();
+            for (int a = 0; a < selectedDialogs.size(); a++) {
+                spiderDialogs.add(selectedDialogs.keyAt(a));
+            }
+            if (org.telegram.messenger.spidergram.SpiderGuard.ask(currentAccount, spiderDialogs, () -> sendInternal(withSound))) {
+                return; // Spidergram: no encryption key yet in one of them
+            }
+        }
 
         CharSequence[] text = new CharSequence[] { commentTextView.getText() };
         ArrayList<TLRPC.MessageEntity> entities = MediaDataController.getInstance(currentAccount).getEntities(text, true);

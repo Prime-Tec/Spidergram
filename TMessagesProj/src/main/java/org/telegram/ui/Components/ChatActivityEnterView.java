@@ -8368,7 +8368,8 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     private boolean shownAiButton;
     private void showAiButton(boolean show_) {
-        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat() && (dictation == null || !dictation.isActive()); // [DICTATION] the styles island replaces it
+        final boolean show = (show_ || richDraftActive) && parentFragment != null && !parentFragment.isSecretChat() && (dictation == null || !dictation.isActive()) // [DICTATION] the styles island replaces it
+            && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment); // Spidergram: the AI reads the text on Telegram's servers
 
         if (shownAiButton == show) return;
         if (show) {
@@ -8438,7 +8439,8 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
     private void showRichButton(boolean show_) {
         final boolean dictating = dictation != null && dictation.isActive(); // [DICTATION] no expand button during voice-to-text
-        final boolean show = !dictating && (richDraftActive || show_) && parentFragment != null && !parentFragment.isSecretChat() && editingMessageObject == null && MessagesController.getInstance(currentAccount).richEditorAvailable();
+        final boolean show = !dictating && (richDraftActive || show_) && parentFragment != null && !parentFragment.isSecretChat() && editingMessageObject == null && MessagesController.getInstance(currentAccount).richEditorAvailable()
+            && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment); // Spidergram: articles cannot be encrypted
 
         if (shownRichButton == show) return;
         shownRichButton = show;
@@ -8673,7 +8675,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     public void updateAiAlways() {
         if (!(sendButton instanceof SendButton)) return;
-        final boolean on = AiAlways.get(currentAccount, aiDialogId()) != null;
+        final boolean on = AiAlways.get(currentAccount, aiDialogId()) != null && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
         if (aiFx == null) {
             if (!on) return;
             aiFx = new AiAlways.SendFx(sendButton);
@@ -8731,6 +8733,7 @@ public class ChatActivityEnterView extends FrameLayout implements
         if (parentFragment != null && parentFragment.isSecretChat()) return false;
         final AiAlways.Setting setting = AiAlways.get(currentAccount, aiDialogId());
         if (setting == null) return false;
+        if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) return false; // Spidergram: goes out as it was typed, encrypted
         final Editable ed = messageEditText.getText();
         final String original = ed == null ? "" : ed.toString();
         if (TextUtils.isEmpty(original.trim()) || original.trim().startsWith("/")) return false; // nothing to rewrite / bot command
@@ -9102,6 +9105,7 @@ public class ChatActivityEnterView extends FrameLayout implements
                     return a[1] - b[1]; // the composer's top (a reply panel included)
                 }
                 @Override public boolean isRecordingVoice() { return voiceLiveRecording(); }
+                @Override public boolean aiAllowed() { return !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment); }
                 @Override public boolean isRecordLocked() { return ChatActivityEnterView.this.isRecordLocked(); }
                 @Override public int getAccentColor() {
                     return getThemedColor(Theme.key_chat_messagePanelSend) | 0xFF000000;
@@ -9708,6 +9712,7 @@ public class ChatActivityEnterView extends FrameLayout implements
         if (dictation == null) {
             dictation = new org.telegram.ui.Dictation.DictationController(getContext(), new org.telegram.ui.Dictation.DictationController.Host() {
                 @Override public android.widget.EditText getEditText() { return messageEditText; }
+                @Override public boolean aiAllowed() { return !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment); }
                 @Override public View getCancelAnchor() { return emojiButton; }
                 @Override public View getRightAnchor() { return audioVideoButtonContainer; }
                 @Override public View getChatList() { return parentFragment != null ? parentFragment.getChatListView() : null; }
@@ -10490,10 +10495,20 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
 
     public final ColoredImageSpan[] spans = new ColoredImageSpan[1];
+    private boolean spiderGuarded;
     /** Spidergram: show the lock where this device takes part in encryption, with this topic's state. */
     public void updateSpiderButton() {
         if (spiderButton == null) {
             return;
+        }
+        final boolean guarded = org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
+        if (spiderGuarded != guarded) {
+            // The AI and article buttons go and come back together with the lock.
+            spiderGuarded = guarded;
+            if (aiButton != null && richButton != null) {
+                updateButtons();
+                updateAiAlways();
+            }
         }
         boolean show = parentFragment != null && editingMessageObject == null && parentFragment.getChatMode() == 0
                 && org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, dialog_id);
@@ -10569,6 +10584,8 @@ public class ChatActivityEnterView extends FrameLayout implements
             messageEditText.setHintText(replyingMessageObject.messageOwner.reply_markup.placeholder, animated);
         } else if (editingMessageObject == null && org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, parentFragment != null ? parentFragment.getTopicId() : 0)) {
             messageEditText.setHintText(org.telegram.messenger.spidergram.SpidergramUi.inputHint(), animated);
+        } else if (editingMessageObject == null && org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+            messageEditText.setHintText(org.telegram.messenger.spidergram.SpidergramUi.waitHint(), animated);
         } else if (editingMessageObject != null) {
             messageEditText.setHintText(editingCaption ? getString(R.string.Caption) : getString(R.string.TypeMessage));
         } else if (paidMessagesStarsPrice > 0) {
@@ -10999,6 +11016,10 @@ public class ChatActivityEnterView extends FrameLayout implements
         if (aiAlwaysIntercept()) {
             return true; // [AI-ALWAYS] rewritten first, sent automatically afterwards
         }
+        if (richDraftActive && org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+            sendRichDraftAsSimpleMessage(); // Spidergram: an article cannot be encrypted, its text goes as an ordinary message
+            return true;
+        }
         if (richDraftActive && !UserConfig.getInstance(currentAccount).isPremium()) {
             RichEditor.openConversionSheet(getContext(), this::openRichEditorWithoutFormatting, () -> {
                 if (parentFragment != null) {
@@ -11396,6 +11417,9 @@ public class ChatActivityEnterView extends FrameLayout implements
     public void doneEditingMessage() {
         if (editingMessageObject == null) {
             return;
+        }
+        if (org.telegram.messenger.spidergram.SpiderGuard.ask(currentAccount, dialog_id, this::doneEditingMessage)) {
+            return; // Spidergram: no key yet, first ask whether the text may go out readable
         }
 
         if (editingMessageObject.needResendWhenEdit() && !ChatObject.canManageMonoForum(currentAccount, editingMessageObject.getDialogId())) {
@@ -14560,6 +14584,10 @@ public class ChatActivityEnterView extends FrameLayout implements
     public void openRichEditor() {
         if (messageEditText == null || parentFragment == null) return;
         if (!MessagesController.getInstance(currentAccount).richEditorAvailable()) return;
+        if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+            richDraftToField(); // Spidergram: articles are not encrypted and their files are uploaded at once: edited as ordinary text here
+            return;
+        }
         final RichEditor editor;
         if (richDraftMessage != null) {
             editor = new RichEditor(richDraftMessage);
@@ -14629,7 +14657,8 @@ public class ChatActivityEnterView extends FrameLayout implements
             if (rows == null || rows.isEmpty()) return false;
 
             if (RichMessageConvert.isLossy(rows, authors)) {
-                if (!MessagesController.getInstance(currentAccount).richEditorAvailable()) {
+                if (!MessagesController.getInstance(currentAccount).richEditorAvailable()
+                        || org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) { // Spidergram: pasted as ordinary text
                     return false;
                 }
                 final int selStart = Math.max(0, messageEditText.getSelectionStart());
@@ -14735,8 +14764,15 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
 
     private void sendRichDraftAsSimpleMessage() {
+        if (richDraftToField()) {
+            sendMessage();
+        }
+    }
+
+    /** The rich draft becomes ordinary text in the field. */
+    private boolean richDraftToField() {
         final TL_iv.RichMessage rich = richDraftMessage;
-        if (rich == null || messageEditText == null) return;
+        if (rich == null || messageEditText == null) return false;
         final SpannableStringBuilder simple = new SpannableStringBuilder(RichMessageConvert.toCharSequence(rich));
         Emoji.replaceEmoji(simple, messageEditText.getPaint().getFontMetricsInt(), false, null);
         final AnimatedEmojiSpan[] emoji = simple.getSpans(0, simple.length(), AnimatedEmojiSpan.class);
@@ -14748,7 +14784,7 @@ public class ChatActivityEnterView extends FrameLayout implements
         QuoteSpan.normalizeQuotes(simple);
         clearRichDraft();
         setFieldText(simple);
-        sendMessage();
+        return true;
     }
 
     // Sends non-lossy rich editor content as a simple message through the normal composer pipeline

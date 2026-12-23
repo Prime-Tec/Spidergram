@@ -73,6 +73,10 @@ public final class SpiderPremium {
      * ciphertext, or would have to be given the text.
      */
     public static boolean isSealed(MessageObject message) {
+        if (message != null && message.scheduled) {
+            // Shown without a lock (its number is not one of the chat's), but it is kept and goes out encrypted.
+            return Spidergram.isEncrypted(message.currentAccount, message.getDialogId(), message.getTopicId());
+        }
         return SpidergramUi.wasEncrypted(message);
     }
 

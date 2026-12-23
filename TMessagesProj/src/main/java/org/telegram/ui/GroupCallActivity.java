@@ -10675,6 +10675,10 @@ public class GroupCallActivity extends BottomSheet implements NotificationCenter
     }
 
     private void sendGroupCallMessage(TLRPC.TL_textWithEntities message) {
+        // Spidergram: the group waits for its key, may this go out readable?
+        if (call != null && !isConference() && org.telegram.messenger.spidergram.SpiderGuard.ask(currentAccount, -call.chatId, () -> sendGroupCallMessage(message))) {
+            return;
+        }
         callMessageEnterView.setText("");
 
         if (call == null || call.call == null) {
@@ -10691,7 +10695,7 @@ public class GroupCallActivity extends BottomSheet implements NotificationCenter
             UserConfig.getInstance(currentAccount).clientUserId;
 
         GroupCallMessagesController.getInstance(currentAccount)
-            .sendCallMessage(senderPeerId, message, callId, inputGroupCall);
+            .sendCallMessage(senderPeerId, message, callId, inputGroupCall, -call.chatId);
     }
 
 

@@ -2879,7 +2879,7 @@ public class ChatAttachAlert extends BottomSheet implements NotificationCenter.N
                     }
                     showLayout(emojiLayout);
                 } else if (num == LAYOUT_TYPE_RICH) {
-                    if (org.telegram.messenger.spidergram.SpiderPremium.sealedChat(baseFragment)) {
+                    if (org.telegram.messenger.spidergram.SpiderGuard.on(baseFragment)) {
                         return;
                     }
                     if (richLayout == null) {
@@ -6558,7 +6558,8 @@ public class ChatAttachAlert extends BottomSheet implements NotificationCenter.N
 
     private boolean shownAiButton;
     private void showAiButton(boolean show_) {
-        final boolean show = show_ && (baseFragment instanceof ChatActivity && !((ChatActivity) baseFragment).isSecretChat());
+        final boolean show = show_ && (baseFragment instanceof ChatActivity && !((ChatActivity) baseFragment).isSecretChat())
+            && !org.telegram.messenger.spidergram.SpiderGuard.on(baseFragment); // Spidergram: the AI reads the text on Telegram's servers
 
         if (shownAiButton == show) return;
         if (show) {
@@ -6861,7 +6862,7 @@ public class ChatAttachAlert extends BottomSheet implements NotificationCenter.N
                     locationButton = buttonsCount++;
                 }
                 if (plainTextEnabled && MessagesController.getInstance(currentAccount).richEditorAvailable()
-                        && !org.telegram.messenger.spidergram.SpiderPremium.sealedChat(baseFragment)) {
+                        && !org.telegram.messenger.spidergram.SpiderGuard.on(baseFragment)) {
                     richButton = buttonsCount++;
                 }
 

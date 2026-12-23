@@ -79,6 +79,8 @@ public class DictationController implements DictationRecognizer.Listener, Dictat
         void drawBackdrop(Canvas canvas);
         int getCurrentAccount();
         long getDialogId();
+        /** Spidergram: false where the text gets encrypted — the styles are made on Telegram's servers. */
+        default boolean aiAllowed() { return true; }
         Theme.ResourcesProvider getResourcesProvider();
         /** The composer's line-count height animation uses this duration / curve (0 = the default). */
         /** The composer's height animates only inside [startUptime, endUptime] on {@code curve}; other height changes are
@@ -650,7 +652,7 @@ public class DictationController implements DictationRecognizer.Listener, Dictat
             }
             // the ■ island folds back into the button while Enhance enters in its own slot (different places → no morph)
             AndroidUtilities.runOnUIThread(() -> {
-                if (state == READY || state == BUSY) overlay.setIsland(true);
+                if ((state == READY || state == BUSY) && host.aiAllowed()) overlay.setIsland(true);
             }, 90);
         } else {
             endListening();
@@ -1206,6 +1208,10 @@ public class DictationController implements DictationRecognizer.Listener, Dictat
 
     /** [VOICE-LIVE-REVIEW] a style on a free text (the live transcript's review), result on the UI thread (null = failed) */
     public void runStyle(DictationAi.Style style, String src, org.telegram.messenger.Utilities.Callback<String> done) {
+        if (!host.aiAllowed()) {
+            done.run(null);
+            return;
+        }
         ensureViews();
         final long started = SystemClock.uptimeMillis();
         ai.apply(style, src, (text, error) -> {
@@ -1228,7 +1234,7 @@ public class DictationController implements DictationRecognizer.Listener, Dictat
         host.onActiveChanged();
         overlay.setStopMode(false);
         overlay.setLabel(DictationAi.ENHANCE.title(), false);
-        overlay.setIsland(true);
+        overlay.setIsland(host.aiAllowed());
         if (style != null) apply(style);
     }
 
@@ -1261,7 +1267,7 @@ public class DictationController implements DictationRecognizer.Listener, Dictat
     }
 
     private void apply(DictationAi.Style style) {
-        if (state != READY) return;
+        if (state != READY || !host.aiAllowed()) return;
         if (regionStart > host.getEditText().length()) regionStart = 0;
         final boolean hadOriginal = original != null;
         if (original == null) original = regionText();

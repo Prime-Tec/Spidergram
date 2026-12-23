@@ -29,9 +29,8 @@ import java.nio.charset.StandardCharsets;
  *
  * A v2 item is readable for the server except for the text: who sent it, when, in which topic. v3 is
  * the same item inside one more layer that only the chat's members can open, padded to a few sizes;
- * the server learns that something was put into the box and how big it is. Everything that came with
- * level 2 (who has read what, edits, reactions) exists only as v3; messages follow as soon as every
- * device of the chat can read it (SpiderCaps).
+ * the server learns that something was put into the box and how big it is. Everything is sent as v3; v2
+ * is still read, from builds that hid only a part.
  *
  * "live" is not kept in the log of the box: it says that somebody is typing or has the chat open right
  * now. It has no signature (a member of the chat could pretend that another member is typing).
