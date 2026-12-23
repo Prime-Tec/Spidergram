@@ -896,11 +896,25 @@ public final class SpiderRelay {
         }
     }
 
-    /** Spidergram.wireSendMessage: a key-exchange message is being handed to Telegram. */
+    /** Key-exchange messages of this run of the app that are not in the mailboxes yet. */
+    private static final ConcurrentHashMap<String, Boolean> newControls = new ConcurrentHashMap<>();
+
+    /** SpiderAuto: a key-exchange message was made and goes to Telegram now. */
+    static void onControlMade(String wire) {
+        newControls.put(wire, true);
+    }
+
+    /**
+     * Spidergram.wireSendMessage: a key-exchange message is being handed to Telegram. One that has been waiting
+     * for a connection since an earlier run of the app is handed over at every start: it was posted the first time.
+     */
     static void onControlSent(long ownerUid, long dialogId, String wire) {
         try {
+            if (wire == null || newControls.remove(wire) == null) {
+                return;
+            }
             List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
-            if (keys.isEmpty() || wire == null) {
+            if (keys.isEmpty()) {
                 return; // nothing to address it with: the first key always comes through Telegram
             }
             // Into the mailboxes of the newest keys: a device that lacks the newest one reads an older one.

@@ -2917,6 +2917,7 @@ public final class SpiderAuto {
             return false;
         }
         try {
+            SpiderRelay.onControlMade(text);
             SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(text, dialogId, null, null, null, false, null, null, null, false, 0, 0, null, false);
             SendMessagesHelper.getInstance(account).sendMessage(params);
             return true;
