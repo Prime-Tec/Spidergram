@@ -904,7 +904,7 @@ public final class SpiderE2E {
 
     public static void onWire(TLObject request) {
         spot(request);
-        if (on && request instanceof TLRPC.TL_messages_sendMessage) {
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
             wires.add(((TLRPC.TL_messages_sendMessage) request).message);
         } else if (on && request instanceof TLRPC.TL_messages_reportMusicListen) {
             listens.add(((TLRPC.TL_messages_reportMusicListen) request).id.id);
@@ -2482,6 +2482,7 @@ public final class SpiderE2E {
         log("== leaks");
         final String ai = LocaleController.getString(R.string.AIEditor);
         final String lines = "Первая строка\nВторая строка\nТретья строка\nЧетвёртая строка";
+        song(PLAIN, 903, "Запретная", 60, false); // protected, it kept Telegram from letting this chat be photographed
         open(PLAIN);
         type(lines, false);
         await("the AI button is there in a chat without encryption", 10000, () -> described(ai) != null, null);
@@ -2557,8 +2558,13 @@ public final class SpiderE2E {
         await("it asks again", 10000, () -> windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), SpiderE2E::windowTexts);
         press(SpiderStrings.ASK_PLAIN_SEND);
         await("on a yes it goes out", 15000, () -> wires.contains(first), () -> wires);
+        await("and the field is free for the next one", 10000, () -> {
+            CharSequence now = chat().getChatActivityEnterView().getFieldText();
+            return now == null || now.length() == 0;
+        }, () -> chat().getChatActivityEnterView().getFieldText());
+        sleep(500);
         type(next, true);
-        await("the next one does not ask", 15000, () -> wires.contains(next) && !windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), () -> wires);
+        await("the next one does not ask", 15000, () -> wires.contains(next) && !windowTexts().contains(SpiderStrings.ASK_PLAIN_TITLE), () -> wires + " " + windowTexts());
         ui(() -> SpiderAuto.rotate(0, PLAIN)); // the key is here
         sleep(1500);
         type(sealed, true);
@@ -2581,6 +2587,17 @@ public final class SpiderE2E {
 
     /** The first message of the scenario below; there are older key messages in the chat. */
     private static final int KEY_LINES_FROM = 990100;
+    /** And when it began: my own answers have numbers below zero. */
+    private static int keyLinesSince;
+
+    /** My key messages in the group that wait for a connection, as the database has them. */
+    private static int keysOnTheirWay() {
+        int n = 0;
+        for (TLRPC.Message m : all(GROUP)) {
+            n += m.id < 0 && m.out && SpiderControl.isValidControl(m.message) ? 1 : 0;
+        }
+        return n;
+    }
 
     /** The service lines of the open chat that stand for key messages (or the rows that are folded into them). */
     private static ArrayList<org.telegram.ui.Cells.ChatActionCell> keyCells(boolean folded) {
@@ -2590,7 +2607,7 @@ public final class SpiderE2E {
             collect(chat().getChatListView(), org.telegram.ui.Cells.ChatActionCell.class, all);
             for (org.telegram.ui.Cells.ChatActionCell c : all) {
                 int id = c.getMessageObject() == null ? 0 : c.getMessageObject().getId();
-                if (c.isSpiderLine() && (c.getSpiderLine() == null) == folded && (id < 0 || id >= KEY_LINES_FROM)) {
+                if (c.isSpiderLine() && (c.getSpiderLine() == null) == folded && (id < 0 ? c.getMessageObject().messageOwner.date >= keyLinesSince : id >= KEY_LINES_FROM)) {
                     out.add(c);
                 }
             }
@@ -2626,6 +2643,7 @@ public final class SpiderE2E {
         final String text = "Сообщение до ключей", after = "Сообщение после ключей";
         final String wire = SpiderCodec.seal(g.aeadKey, g.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, GROUP), PEER, Spidergram.Body.pack(PEER, text, new ArrayList<>(), null, null), false, true);
         final String wire2 = SpiderCodec.seal(g.aeadKey, g.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, GROUP), PEER, Spidergram.Body.pack(PEER, after, new ArrayList<>(), null, null), false, true);
+        keyLinesSince = now() - 1;
         open(GROUP);
         int id = KEY_LINES_FROM;
         deliverChannelMessage(GROUP, fromTelegram(GROUP, PEER, id++, wire, now()));
@@ -2642,6 +2660,14 @@ public final class SpiderE2E {
         check("the others take no place", flat && keyCells(true).size() >= 3, keyCells(true).size());
         check("closed at first", !keyLines().get(0).contains("\n"), keyLines());
         shot("50-keys-closed");
+        check("my key messages that have not left yet are still keys", keysOnTheirWay() > 0 && find(GROUP, SpiderStrings.CONTROL_FORGED) == null && shown(SpiderStrings.CONTROL_FORGED) == null, dump(GROUP));
+        String words = null;
+        for (TLRPC.Message m : all(GROUP)) {
+            if (m.id < 0 && m.out && SpiderControl.isValidControl(m.message)) {
+                words = String.valueOf(new MessageObject(0, m, false, false).messageText);
+            }
+        }
+        check("where they are shown outside the line there are words, no ciphertext", ("🔑 Spidergram: " + SpiderStrings.KEY_LINE_RAW).equals(words), words);
         tap(keyCells(false).get(0));
         await("a tap opens the list", 10000, () -> keyLines().size() == 1 && keyLines().get(0).split("\n").length >= 5, SpiderE2E::keyLines);
         shot("51-keys-open");
@@ -4239,6 +4265,15 @@ public final class SpiderE2E {
             ArrayList<MessageObject> last = MessagesController.getInstance(0).dialogMessage.get(GROUP);
             return last == null || last.isEmpty() ? null : last.get(0).messageOwner.message;
         });
+        check("my unsent key messages are still keys after a restart", keysOnTheirWay() > 0 && find(GROUP, SpiderStrings.CONTROL_FORGED) == null, dump(GROUP));
+        await("and as keys they go out again", 20000, () -> {
+            for (String w : wires) {
+                if (SpiderControl.isValidControl(w) && SpiderControl.chatIdOf(w) == Spidergram.wireChatId(ME, GROUP)) {
+                    return true;
+                }
+            }
+            return false;
+        }, () -> wires.size() + " messages have gone out since the start");
         check("and the read position survives", Integer.valueOf(704).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
