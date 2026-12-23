@@ -625,6 +625,7 @@ public final class SpiderRelay {
      */
     public static boolean sendInstead(int account, TLObject req, MessageObject msgObj, boolean scheduled) {
         try {
+            SpiderBoards.prepare(req, msgObj == null ? null : msgObj.messageOwner);
             if (scheduled || msgObj == null || msgObj.messageOwner == null) {
                 return false;
             }
@@ -819,6 +820,7 @@ public final class SpiderRelay {
         long ownerUid = SpiderKeys.uidOf(account);
         SpiderMarks.mark(ownerUid, t.dialogId, t.msgId);
         remember(ownerUid, t.wire, new Local(ownerUid, account, t.dialogId, t.msgId, true, t.topicId, true, false), t.keyId, ownerUid);
+        SpiderBoards.onTaken(account, randomId, t.dialogId, m);
         noteForwarded(randomId, t);
         noteActivity();
         if (t.delivered) {
@@ -1445,6 +1447,10 @@ public final class SpiderRelay {
         }
         if (item.type == SpiderRelayCodec.TYPE_EDIT || item.type == SpiderRelayCodec.TYPE_REACTION) {
             return onChangeItem(ownerUid, self.account, dialogId, item);
+        }
+        if (item.type == SpiderRelayCodec.TYPE_BOARD) {
+            SpiderBoards.onLetter(ownerUid, self.account, dialogId, item);
+            return true;
         }
         String wire = SpiderCodec.wrapBytes(item.envelope);
         String id = SpiderRelayCodec.wireId(wire);
@@ -2400,6 +2406,17 @@ public final class SpiderRelay {
         return true;
     }
 
+    /** SpiderBoards: what somebody has done with a poll or a checklist. False if there is no key for this chat. */
+    static boolean postBoard(long ownerUid, long dialogId, byte[] letter, long date) {
+        List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
+        if (keys.isEmpty() || SpiderAuto.self(ownerUid, dialogId) == null) {
+            return false;
+        }
+        noteActivity();
+        post(ownerUid, dialogId, Collections.singletonList(keys.get(0)), SpiderRelayCodec.TYPE_BOARD, SpiderRelayCodec.FLAG_RELAY_ONLY, 0, 0, null, letter, 0, date, null, 0, 0);
+        return true;
+    }
+
     /** Spidergram.wireEditMessage: an edit of an encrypted message is being handed to Telegram. */
     static void onEdited(long ownerUid, long dialogId, int msgId, String wire) {
         try {
@@ -2761,6 +2778,7 @@ public final class SpiderRelay {
             m.message = body.text;
             m.entities = body.entities;
             m.media = new TLRPC.TL_messageMediaEmpty();
+            SpiderBoards.show(ownerUid, m, dialogId, extras, dialogId, item.userId, mine, m.date);
         }
         SpiderEntities.complete(m.message, m.entities);
         if (!m.entities.isEmpty()) {
@@ -2807,6 +2825,7 @@ public final class SpiderRelay {
         if (extras.quote != null && m.reply_to != null) {
             SpiderExtras.applyQuote(m.reply_to, extras.quote);
         }
+        extras.applyReplyItem(m.reply_to);
         if (fresh && attachment != null && (MessageObject.isVoiceMessage(m) || MessageObject.isRoundVideoMessage(m))) {
             m.media_unread = true; // not played yet
         }

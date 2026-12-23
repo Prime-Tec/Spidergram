@@ -316,27 +316,44 @@ public final class SpiderChanges {
             setText(m, text, entities, date);
             m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT; // it was "being edited" on the phone that edits
             return true;
-        }, m -> {
-            MessagesController controller = MessagesController.getInstance(account);
-            MessageObject object = new MessageObject(account, m, true, true);
-            ArrayList<MessageObject> objects = new ArrayList<>();
-            objects.add(object);
-            ArrayList<MessageObject> last = controller.dialogMessage.get(dialogId);
-            boolean inList = false;
-            for (int i = 0; last != null && i < last.size(); i++) {
-                if (last.get(i) != null && last.get(i).getId() == msgId) {
-                    last.set(i, object);
-                    inList = true;
-                }
+        }, m -> replace(account, dialogId, m));
+    }
+
+    /** SpiderBoards: a checklist has changed. fill puts it as it is now into the message (storage queue). */
+    static void applyList(final int account, final long dialogId, final int msgId, final Utilities.Callback<TLRPC.Message> fill) {
+        change(account, dialogId, msgId, m -> {
+            if (!(m.media instanceof TLRPC.TL_messageMediaToDo)) {
+                return false;
             }
-            LongSparseArray<ArrayList<MessageObject>> byDialog = new LongSparseArray<>();
-            byDialog.put(dialogId, objects);
-            controller.getTopicsController().processEditedMessages(byDialog);
-            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.replaceMessagesObjects, dialogId, objects, false);
-            if (inList) {
-                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
+            fill.run(m);
+            if (m.send_state == MessageObject.MESSAGE_SEND_STATE_EDITING) {
+                m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT;
             }
-        });
+            return true;
+        }, m -> replace(account, dialogId, m));
+    }
+
+    /** The changed message takes the place of the old one on the screen and in the chat list. UI thread. */
+    private static void replace(int account, long dialogId, TLRPC.Message m) {
+        MessagesController controller = MessagesController.getInstance(account);
+        MessageObject object = new MessageObject(account, m, true, true);
+        ArrayList<MessageObject> objects = new ArrayList<>();
+        objects.add(object);
+        ArrayList<MessageObject> last = controller.dialogMessage.get(dialogId);
+        boolean inList = false;
+        for (int i = 0; last != null && i < last.size(); i++) {
+            if (last.get(i) != null && last.get(i).getId() == m.id) {
+                last.set(i, object);
+                inList = true;
+            }
+        }
+        LongSparseArray<ArrayList<MessageObject>> byDialog = new LongSparseArray<>();
+        byDialog.put(dialogId, objects);
+        controller.getTopicsController().processEditedMessages(byDialog);
+        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.replaceMessagesObjects, dialogId, objects, false);
+        if (inList) {
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.dialogsNeedReload);
+        }
     }
 
     /** From now on these are all the reactions of this person to the message. */

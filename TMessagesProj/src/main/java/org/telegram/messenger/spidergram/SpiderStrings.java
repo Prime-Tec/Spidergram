@@ -305,6 +305,10 @@ final class SpiderStrings {
     static final String MEDIA_MISMATCH = "⚠️ Spidergram: вложение не совпадает со своим зашифрованным описанием и не показано";
     static final String RELAY_STORAGE_FULL = "Spidergram: хранилище запасного канала заполнено файлами последнего часа, этот не отправлен. Место освободится само, попробуйте позже или отправьте его с Telegram";
     static final String QUOTE_LEFT_OUT = "Spidergram: цитата из зашифрованного сообщения не отправлена, потому что этот чат не шифруется";
+    /** At the end of what builds before this one show in place of a poll or a checklist. */
+    static final String POLL_NEEDS_UPDATE = "Чтобы голосовать, обновите Spidergram";
+    static final String LIST_NEEDS_UPDATE = "Чтобы отмечать пункты, обновите Spidergram";
+    static final String POLL_NAMES = "Опрос и голоса зашифрованы, результаты считают телефоны участников. Поэтому и в анонимном опросе их телефоны технически знают, кто за что проголосовал.";
     static final String REPEATED = "⚠️ Spidergram: повтор, это сообщение уже приходило раньше";
     static final String CALL_NO_KEY = "🔒 Зашифровано, ключа к этому сообщению пока нет";
     static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
@@ -312,7 +316,7 @@ final class SpiderStrings {
 
     static String blocked(String reason) {
         if ("media".equals(reason)) {
-            return "Spidergram: этот тип вложения (опрос, список задач, игра, файл по ссылке) нельзя зашифровать, сообщение не отправлено";
+            return "Spidergram: этот тип вложения (игра, файл по ссылке) нельзя зашифровать, сообщение не отправлено";
         } else if ("media_plain".equals(reason)) {
             return "Spidergram: файл не был зашифрован при загрузке, сообщение не отправлено. Отправьте его ещё раз";
         } else if ("forward_key".equals(reason)) {
@@ -332,7 +336,15 @@ final class SpiderStrings {
         } else if ("ephemeral".equals(reason)) {
             return "Spidergram: эфемерные сообщения ботам не шифруются, сообщение не отправлено";
         } else if ("poll".equals(reason)) {
-            return "Spidergram: варианты опроса не шифруются, действие отменено";
+            return "Spidergram: этот опрос создан без шифрования, новый вариант ушёл бы открытым текстом. Действие отменено";
+        } else if ("board_media".equals(reason)) {
+            return "Spidergram: в зашифрованном чате опрос отправляется без фото и файлов. Уберите вложения или пришлите их отдельно";
+        } else if ("board_quiz".equals(reason)) {
+            return "Spidergram: правильного ответа этой викторины на телефоне нет, поэтому отправить её нельзя. Создайте её заново";
+        } else if ("board_long".equals(reason)) {
+            return "Spidergram: в зашифрованном виде столько текста не помещается. Сократите пункты или разделите их на два сообщения";
+        } else if ("board_key".equals(reason)) {
+            return "Spidergram: на этом телефоне нет ключа чата, откуда этот опрос или список, поэтому изменить в нём ничего нельзя";
         } else if ("quick_reply".equals(reason)) {
             return "Spidergram: быстрые ответы не шифруются, отправьте обычным сообщением";
         } else if ("ai".equals(reason)) {
@@ -346,7 +358,7 @@ final class SpiderStrings {
         } else if ("no_key".equals(reason)) {
             return "Spidergram: ключ этого чата ещё не пришёл, поэтому сообщение не отправлено. Чтобы отправить его без шифрования, откройте чат и повторите отправку";
         } else if ("todo".equals(reason)) {
-            return "Spidergram: пункты списка задач не шифруются, действие отменено";
+            return "Spidergram: этот список создан без шифрования, изменения ушли бы открытым текстом. Действие отменено";
         } else if ("too_long".equals(reason)) {
             return "Spidergram: в зашифрованном виде текст не помещается, сократите его или уберите часть форматирования";
         }

@@ -572,6 +572,7 @@ public class ContextLinkCell extends FrameLayout implements DownloadController.F
     }
 
     public void setGif(TLRPC.Document document, Object parent, int date, boolean divider) {
+        org.telegram.messenger.spidergram.SpiderGifs.restore(currentAccount, document);
         needDivider = divider;
         needShadow = false;
         currentDate = date;

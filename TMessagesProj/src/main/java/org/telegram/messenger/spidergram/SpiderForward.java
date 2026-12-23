@@ -566,7 +566,23 @@ public final class SpiderForward {
             p = SendMessagesHelper.SendMessageParams.of(user, o.peer, o.topic, o.topic, null, params, o.notify, o.scheduleDate, o.scheduleRepeat);
         } else if (media instanceof TLRPC.TL_messageMediaGeo || media instanceof TLRPC.TL_messageMediaVenue) {
             p = SendMessagesHelper.SendMessageParams.of(media, o.peer, o.topic, o.topic, null, params, o.notify, o.scheduleDate, o.scheduleRepeat);
+        } else if ((media instanceof TLRPC.TL_messageMediaPoll || media instanceof TLRPC.TL_messageMediaToDo) && !DialogObject.isEncryptedDialog(o.peer)) {
+            p = SendMessagesHelper.SendMessageParams.of((TLRPC.TL_messageMediaPoll) null, o.peer, o.topic, o.topic, null, params, o.notify, o.scheduleDate, o.scheduleRepeat);
+            if (media instanceof TLRPC.TL_messageMediaPoll) {
+                p.pollSendParams = SpiderBoards.again(m, o.noCaption ? "" : text, o.noCaption ? new ArrayList<>() : entities);
+                p.poll = p.pollSendParams.poll;
+                p.caption = p.pollSendParams.caption;
+                p.entities = p.pollSendParams.entities;
+                p.invert_media = true;
+            } else {
+                p.todo = SpiderBoards.again((TLRPC.TL_messageMediaToDo) media);
+            }
         } else {
+            String words = SpiderBoards.words(media);
+            if (words != null) {
+                text = words; // a secret chat: no polls there
+                entities = new ArrayList<>();
+            }
             if (TextUtils.isEmpty(text)) {
                 return;
             }
@@ -662,7 +678,7 @@ public final class SpiderForward {
      * another chat. The quoted words would leave the phone in the clear, so they are left out.
      */
     static boolean quotesSealed(int account, long dialogId, TLRPC.InputReplyTo replyTo) {
-        if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage) || (replyTo.flags & (4 | 8 | 16)) == 0 && replyTo.quote_rich == null) {
+        if (!(replyTo instanceof TLRPC.TL_inputReplyToMessage) || (replyTo.flags & (4 | 8 | 16 | 64)) == 0 && replyTo.quote_rich == null && replyTo.poll_option == null) {
             return false;
         }
         long from = dialogId;

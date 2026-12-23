@@ -25,7 +25,7 @@ import java.util.Collections;
 import java.util.HashSet;
 
 /**
- * The tabs of a chat with encryption: photos and videos, files, voice messages, links, music, GIFs. For
+ * The tabs of a chat with encryption: photos and videos, files, voice messages, links, music, GIFs, polls. For
  * Telegram's servers every encrypted attachment is a nameless file, every encrypted text is gibberish, and
  * messages of the backup channel do not exist. So what the servers answer is completed here with what this
  * phone has, and a nameless file stays under «Files» only if it is one.
@@ -142,6 +142,8 @@ public final class SpiderGallery {
             return MediaDataController.MEDIA_MUSIC;
         } else if (f instanceof TLRPC.TL_inputMessagesFilterGif) {
             return MediaDataController.MEDIA_GIF;
+        } else if (f instanceof TLRPC.TL_inputMessagesFilterPoll) {
+            return MediaDataController.MEDIA_POLL;
         }
         return -1;
     }
@@ -486,7 +488,7 @@ public final class SpiderGallery {
             while (cursor.next()) {
                 int id = cursor.intValue(1);
                 int type = cursor.intValue(2);
-                if (type < 0 || type > MediaDataController.MEDIA_GIF || !alone && !isEncrypted(account, dialogId, id)) {
+                if (type < 0 || type > MediaDataController.MEDIA_GIF && type != MediaDataController.MEDIA_POLL || !alone && !isEncrypted(account, dialogId, id)) {
                     continue;
                 }
                 if (type == MediaDataController.MEDIA_FILE) {
@@ -496,7 +498,7 @@ public final class SpiderGallery {
                     continue;
                 }
                 n[type]++;
-                if (!alone && id > 0 && type != MediaDataController.MEDIA_URL) {
+                if (!alone && id > 0 && type != MediaDataController.MEDIA_URL && type != MediaDataController.MEDIA_POLL) {
                     n[MediaDataController.MEDIA_FILE]--;
                 }
                 if (type == MediaDataController.MEDIA_PHOTOVIDEO) {

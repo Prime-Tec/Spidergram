@@ -128,7 +128,7 @@ public class MessageContainsEmojiButton extends FrameLayout implements Notificat
             } else {
                 string = LocaleController.getString(R.string.MessageContainsReactionsPack);
             }
-            String[] parts = string.split("%s");
+            String[] parts = string.split("%(1\\$)?s", 2); // a translation may end with the name: then the tail is empty
             if (parts.length <= 1) {
                 mainText = string;
             } else {

@@ -1069,6 +1069,10 @@ public class MediaDataController extends BaseController {
                 break;
             }
         }
+        if (org.telegram.messenger.spidergram.SpiderGifs.onRemoved(currentAccount, document.id)) {
+            spiderForgetGif(document.id);
+            return; // Telegram has forgotten it long ago
+        }
         TLRPC.TL_messages_saveGif req = new TLRPC.TL_messages_saveGif();
         req.id = new TLRPC.TL_inputDocument();
         req.id.id = document.id;
@@ -1086,6 +1090,24 @@ public class MediaDataController extends BaseController {
         getMessagesStorage().getStorageQueue().postRunnable(() -> {
             try {
                 getMessagesStorage().getDatabase().executeFast("DELETE FROM web_recent_v3 WHERE id = '" + document.id + "' AND type = 2").stepThis().dispose();
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    /** Spidergram: takes a GIF out of the list and the table, Telegram is not told. */
+    public void spiderForgetGif(long id) {
+        AndroidUtilities.runOnUIThread(() -> {
+            for (int i = recentGifs.size() - 1; i >= 0; i--) {
+                if (recentGifs.get(i).id == id) {
+                    recentGifs.remove(i);
+                }
+            }
+        });
+        getMessagesStorage().getStorageQueue().postRunnable(() -> {
+            try {
+                getMessagesStorage().getDatabase().executeFast("DELETE FROM web_recent_v3 WHERE id = '" + id + "' AND type = 2").stepThis().dispose();
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -1121,21 +1143,8 @@ public class MediaDataController extends BaseController {
         if (!found) {
             recentGifs.add(0, document);
         }
-        if ((recentGifs.size() > getMessagesController().config.savedGifsLimitDefault.get() && !UserConfig.getInstance(currentAccount).isPremium()) || recentGifs.size() > getMessagesController().config.savedGifsLimitPremium.get()) {
-            TLRPC.Document old = recentGifs.remove(recentGifs.size() - 1);
-            getMessagesStorage().getStorageQueue().postRunnable(() -> {
-                try {
-                    getMessagesStorage().getDatabase().executeFast("DELETE FROM web_recent_v3 WHERE id = '" + old.id + "' AND type = 2").stepThis().dispose();
-                } catch (Exception e) {
-                    FileLog.e(e);
-                }
-            });
-            if (showReplaceBulletin) {
-                AndroidUtilities.runOnUIThread(() -> {
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.showBulletin, Bulletin.TYPE_STICKER, document, StickerSetBulletinLayout.TYPE_REPLACED_TO_FAVORITES_GIFS);
-                });
-            }
-        }
+        // Spidergram: no limit, SpiderGifs keeps what Telegram pushes out of its list
+        org.telegram.messenger.spidergram.SpiderGifs.onUsed(currentAccount, document.id, date);
         ArrayList<TLRPC.Document> arrayList = new ArrayList<>();
         arrayList.add(document);
         processLoadedRecentDocuments(0, arrayList, true, date, false);
@@ -1968,9 +1977,10 @@ public class MediaDataController extends BaseController {
                         }
                     }
                     cursor.dispose();
+                    final ArrayList<TLRPC.Document> allGifs = gif ? org.telegram.messenger.spidergram.SpiderGifs.withKept(currentAccount, arrayList) : null;
                     AndroidUtilities.runOnUIThread(() -> {
                         if (gif) {
-                            recentGifs = arrayList;
+                            recentGifs = allGifs;
                             loadingRecentGifs = false;
                             recentGifsLoaded = true;
                         } else {
@@ -2018,7 +2028,7 @@ public class MediaDataController extends BaseController {
             }
             if (gif) {
                 TLRPC.TL_messages_getSavedGifs req = new TLRPC.TL_messages_getSavedGifs();
-                req.hash = calcDocumentsHash(recentGifs);
+                req.hash = calcDocumentsHash(org.telegram.messenger.spidergram.SpiderGifs.known(currentAccount, recentGifs), Integer.MAX_VALUE);
                 getConnectionsManager().sendRequest(req, (response, error) -> {
                     ArrayList<TLRPC.Document> arrayList = null;
                     if (response instanceof TLRPC.TL_messages_savedGifs) {
@@ -2092,9 +2102,16 @@ public class MediaDataController extends BaseController {
             getMessagesStorage().getStorageQueue().postRunnable(() -> {
                 try {
                     SQLiteDatabase database = getMessagesStorage().getDatabase();
+                    if (gif && replace) {
+                        final ArrayList<TLRPC.Document> allGifs = org.telegram.messenger.spidergram.SpiderGifs.afterSync(currentAccount, database, documents);
+                        AndroidUtilities.runOnUIThread(() -> {
+                            recentGifs = allGifs;
+                            getNotificationCenter().postNotificationName(NotificationCenter.recentDocumentsDidLoad, true, type);
+                        });
+                    }
                     int maxCount;
                     if (gif) {
-                        maxCount = getMessagesController().maxRecentGifsCount;
+                        maxCount = Integer.MAX_VALUE;
                     } else {
                         if (type == TYPE_GREETINGS || type == TYPE_PREMIUM_STICKERS) {
                             maxCount = 200;
@@ -2189,7 +2206,7 @@ public class MediaDataController extends BaseController {
                 }
                 if (documents != null) {
                     if (gif) {
-                        recentGifs = documents;
+                        return; // Spidergram: set above, with those that Telegram has forgotten
                     } else {
                         recentStickers[type] = documents;
                     }

@@ -534,7 +534,8 @@ public final class SpiderSearch {
             if (type != -1 && !SpiderGallery.fits(m, type)) {
                 return false;
             }
-            return matches(m.message, words) || m.media != null && m.media.document != null && matches(FileLoader.getDocumentFileName(m.media.document), words);
+            return matches(m.message, words) || m.media != null && m.media.document != null && matches(FileLoader.getDocumentFileName(m.media.document), words)
+                    || matches(SpiderBoards.words(m.media), words);
         }
     }
 

@@ -58,7 +58,9 @@ final class SpiderRelayCodec {
     static final byte TYPE_REACTION = 7;
     /** The envelope is one byte: the level of this device's build (SpiderCaps). */
     static final byte TYPE_HELLO = 8;
-    private static final byte TYPE_LAST = TYPE_HELLO;
+    /** Something done with a poll or a checklist: the envelope is a letter of SpiderBoard. */
+    static final byte TYPE_BOARD = 9;
+    private static final byte TYPE_LAST = TYPE_BOARD;
 
     /** The message never goes to Telegram: this item is its only copy, keep it. */
     static final int FLAG_RELAY_ONLY = 1;

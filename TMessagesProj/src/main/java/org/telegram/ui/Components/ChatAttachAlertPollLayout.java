@@ -282,10 +282,14 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
         }
     };
 
+    /** Spidergram: this poll goes encrypted. It has no pictures then, and Telegram does not check who may vote. */
+    private final boolean spiderOwn;
+
     public ChatAttachAlertPollLayout(ChatAttachAlert alert, Context context, boolean todo, Theme.ResourcesProvider resourcesProvider, Boolean quiz) {
         super(alert, context, resourcesProvider);
 
         this.todo = todo;
+        spiderOwn = org.telegram.messenger.spidergram.SpiderGuard.ownBoards(alert.baseFragment);
         maxAnswersCount = getAnswersMaxCount();
         answers = new CharSequence[maxAnswersCount];
         answersChecks = new boolean[maxAnswersCount];
@@ -1278,7 +1282,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
             poll2vAllowRevotingRow = rowCount++;
             poll2vShuffleRow = rowCount++;
             poll2vQuizRow = rowCount++;
-            if (isChannel) {
+            if (isChannel && !spiderOwn) {
                 poll2vSubscribersOnlyRow.row = rowCount++;
                 poll2vLimitByCountryRow.row = rowCount++;
                 if (poll2vLimitByCountryRow.checked) {
@@ -2041,6 +2045,8 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                     // cell.setBackgroundDrawable(combinedDrawable);
                     if (position == solutionInfoRow) {
                         cell.setText(getString(R.string.AddAnExplanationInfo));
+                    } else if (position == settingsSectionRow && spiderOwn) {
+                        cell.setText(org.telegram.messenger.spidergram.SpiderBoards.NAMES_NOTE);
                     } else if (position == settingsSectionRow) {
                         cell.setFixedSize(12);
                         cell.setText(null);
@@ -2181,7 +2187,9 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                 textCell.setTag(1);
                 textCell.setTextAndHint(descriptionString != null ? descriptionString : "", getString(R.string.QuestionDescriptionHint), false);
                 textCell.setTag(null);
-                textCell.attachView.setAttachedMedia(attachedMedia.get(PollAttachedMediaPack.INDEX_DESCRIPTION), false);
+                if (textCell.attachView != null) {
+                    textCell.attachView.setAttachedMedia(attachedMedia.get(PollAttachedMediaPack.INDEX_DESCRIPTION), false);
+                }
                 setTextLeft(holder.itemView, holder.getAdapterPosition());
             } else if (viewType == VIEW_TYPE_ANSWER) {
                 int position = holder.getAdapterPosition();
@@ -2197,7 +2205,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                     parentAlert.showSoftInput(editText);
                     requestFieldFocusAtPosition = -1;
                 }
-                if (!todo) {
+                if (textCell.attachView != null) {
                     textCell.attachView.setAttachedMedia(attachedMedia.get(index), false);
                 }
                 setTextLeft(holder.itemView, position);
@@ -2206,7 +2214,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                 textCell.setTag(1);
                 textCell.setTextAndHint(solutionString != null ? solutionString : "", getString(R.string.AddAnExplanation), false);
                 textCell.setTag(null);
-                if (!todo) {
+                if (textCell.attachView != null) {
                     textCell.attachView.setAttachedMedia(attachedMedia.get(PollAttachedMediaPack.INDEX_EXPLANATION), false);
                 }
                 setTextLeft(holder.itemView, holder.getAdapterPosition());
@@ -2321,7 +2329,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                     };
 
                     if (viewType == VIEW_TYPE_INPUT_DESCRIPTION) {
-                        if (!todo) {
+                        if (!todo && !spiderOwn) {
                             cell.setTextRight(98);
                             cell.addAttachView().setOnClickListener(v -> {
                                 openAttachOrReplaceMenuForOptions(PollAttachedMediaPack.INDEX_DESCRIPTION);
@@ -2409,7 +2417,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                         }
                     };
                     cell.createErrorTextView();
-                    if (!todo) {
+                    if (!todo && !spiderOwn) {
                         cell.setTextRight(98);
                         cell.addAttachView().setOnClickListener(v -> {
                             openAttachOrReplaceMenuForOptions(PollAttachedMediaPack.INDEX_EXPLANATION);
@@ -2592,7 +2600,7 @@ public class ChatAttachAlertPollLayout extends ChatAttachAlert.AttachAlertLayout
                             return true;
                         }
                     };
-                    if (!todo) {
+                    if (!todo && !spiderOwn) {
                         cell.setTextRight(140);
                         cell.addAttachView().setOnClickListener(v -> {
                             RecyclerView.ViewHolder holder = listView.findContainingViewHolder(cell);

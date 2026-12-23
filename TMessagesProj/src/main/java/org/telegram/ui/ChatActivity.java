@@ -36041,9 +36041,10 @@ public class ChatActivity extends BaseFragment implements
             }
             case OPTION_EDIT_TODO:
             case OPTION_ADD_TO_TODO: {
-                if (org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
+                final boolean spiderList = org.telegram.messenger.spidergram.SpiderBoards.isOurs(selectedObject); // Spidergram: an encrypted list, Telegram has no part in it
+                if (!spiderList && org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
                     org.telegram.messenger.spidergram.SpiderGuard.explain("todo"); // Spidergram: the new items would be readable
-                } else if (!getUserConfig().isPremium()) {
+                } else if (!spiderList && !getUserConfig().isPremium()) {
                     showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_TODO, false));
                 } else {
                     final MessageObject object = selectedObject;
@@ -37557,6 +37558,10 @@ public class ChatActivity extends BaseFragment implements
 
 
     public void sendPoll(TLRPC.TL_messageMediaPoll poll, CharSequence caption, PollAttachedMediaPack media, ArrayList<Integer> correctAnswers, boolean notify, int scheduleDate, long payStars) {
+        if (media != null && media.medias.size() != 0 && org.telegram.messenger.spidergram.SpiderGuard.ownBoards(this)) {
+            org.telegram.messenger.spidergram.SpiderGuard.explain("board_media"); // Spidergram: the key came while the poll was being made
+            return;
+        }
         if (checkSlowModeAlert()) {
             final long groupId = Utilities.random.nextLong();
             String captionStr = null;
@@ -42720,7 +42725,7 @@ public class ChatActivity extends BaseFragment implements
                     .createSimpleBulletin(R.raw.passcode_lock_close, AndroidUtilities.replaceTags(formatString(R.string.TodoCompleteForbidden, DialogObject.getName(currentAccount, fromId))))
                     .show(true);
                 return false;
-            } else if (!getUserConfig().isPremium()) {
+            } else if (!getUserConfig().isPremium() && !org.telegram.messenger.spidergram.SpiderBoards.isOurs(cell.getMessageObject())) {
                 BulletinFactory.of(ChatActivity.this)
                     .createSimpleBulletin(R.raw.star_premium_2, AndroidUtilities.premiumText(getString(R.string.TodoPremiumRequired), () -> {
                         showDialog(new PremiumFeatureBottomSheet(ChatActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_TODO, false));

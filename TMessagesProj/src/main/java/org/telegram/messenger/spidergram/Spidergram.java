@@ -395,6 +395,9 @@ public final class Spidergram {
     /** Puts what was inside the ciphertext into the message: text, formatting, attachment, quote, forward header. */
     private static void applyDecrypted(TLRPC.Message message, Decrypted decrypted, long dialogId) {
         SpiderExtras extras = decrypted.extras();
+        // Before the header inside is applied: this one is Telegram's, and says when the message was sent to its own chat.
+        int date = message.fwd_from != null ? message.fwd_from.date : message.date;
+        boolean asChat = message.out && message.fwd_from == null;
         if (extras.replyFrom != null) {
             message.reply_to = withReplyFrom(message.reply_to, extras.replyFrom);
             message.flags |= TLRPC.MESSAGE_FLAG_REPLY;
@@ -402,6 +405,7 @@ public final class Spidergram {
         if (extras.quote != null && message.reply_to instanceof TLRPC.TL_messageReplyHeader) {
             SpiderExtras.applyQuote(message.reply_to, extras.quote);
         }
+        extras.applyReplyItem(message.reply_to);
         if (extras.forward != null && message.fwd_from == null) {
             SpiderExtras.applyForward(message, extras.forward);
         }
@@ -424,6 +428,10 @@ public final class Spidergram {
             message.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         } else {
             message.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        }
+        if (extras.hasBoard() && decrypted.key != null) {
+            SpiderKeys.Key key = decrypted.key;
+            SpiderBoards.show(key.ownerUid, message, dialogId, extras, key.dialogId, decrypted.sender, decrypted.sender == key.ownerUid || decrypted.sender <= 0 && asChat, date);
         }
     }
 
@@ -460,7 +468,52 @@ public final class Spidergram {
         openShort(ownerUid, update, dialogId, update.from_id == -dialogId ? 0 : update.from_id, update.from_id, repeated);
     }
 
-    /** Decrypts a short update in place (there is no room for an attachment in it; the full message shows one). */
+    /** Messages with an attachment in a short update that came a second time: "ownerUid:dialogId:id". */
+    private static final java.util.Set<String> repeatedShorts = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
+    /**
+     * MessagesController.processUpdates: a message has been made out of a short update. There was no room in that for a
+     * place, a contact, a poll or a checklist, so the text still is the ciphertext.
+     */
+    public static void onShortBuilt(int account, TLRPC.Message message) {
+        if (message == null || !SpiderCodec.looksEncrypted(message.message) || SpiderCodec.kind(message.message) != SpiderCodec.VERSION) {
+            return;
+        }
+        long ownerUid = SpiderKeys.uidOf(account);
+        if (ownerUid == 0 || !SpiderKeys.hasAny(ownerUid)) {
+            return;
+        }
+        int before = pushAccount(account);
+        try {
+            long dialogId = message.dialog_id;
+            long person = message.out || message.from_id == null ? ownerUid : message.from_id.user_id;
+            boolean repeated = repeatedShorts.remove(ownerUid + ":" + dialogId + ":" + message.id);
+            Decrypted d = decrypt(ownerUid, message.message, dialogId, person, SpiderCodec.CONTEXT_MESSAGE);
+            if (d == null) {
+                applyForwarded(ownerUid, message, dialogId, person);
+                return;
+            }
+            SpiderMarks.mark(ownerUid, dialogId, message.id);
+            TLRPC.MessageReplyHeader reply = replyFromRef(ownerUid, dialogId, d.ref(), message.reply_to);
+            if (reply != null) {
+                message.reply_to = reply;
+                message.flags |= TLRPC.MESSAGE_FLAG_REPLY;
+            }
+            applyDecrypted(message, d, dialogId);
+            SpiderChanges.merge(ownerUid, message, dialogId);
+            if (repeated) {
+                noteRepeated(message);
+            } else {
+                SpiderMentions.onMessage(ownerUid, message, dialogId, person);
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        } finally {
+            popAccount(before);
+        }
+    }
+
+    /** Decrypts a short update in place; what has no room in it waits for {@link #onShortBuilt}. */
     private static void openShort(long ownerUid, TLRPC.Updates update, long dialogId, long sender, long person, boolean repeated) {
         if (ownerUid == 0) {
             return;
@@ -470,9 +523,15 @@ public final class Spidergram {
         if (forwarded) {
             d = openForwarded(ownerUid, update.message, update.fwd_from, dialogId, person);
         }
-        if (d == null || d.body == null) {
+        if (d == null || d.body == null || d.extras().hasBoard()) {
             if (d == null && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId)) {
                 noteUnknownKey(ownerUid, dialogId, update.message, update.date);
+            }
+            if (d != null && repeated && !forwarded) {
+                if (repeatedShorts.size() > 200) {
+                    repeatedShorts.clear();
+                }
+                repeatedShorts.add(ownerUid + ":" + dialogId + ":" + update.id);
             }
             return;
         }
@@ -601,6 +660,8 @@ public final class Spidergram {
         Body body;
         SpiderMedia.Descriptor media;
         SpiderKeys.Key key;
+        /** Whose name it is sealed with, 0 = the chat's. */
+        long sender;
         boolean expired;
 
         Ref ref() {
@@ -671,6 +732,7 @@ public final class Spidergram {
             SpiderCodec.Opened opened = SpiderCodec.openAny(envelope, key.aeadKey, context, wireChatId(key.ownerUid, key.dialogId), senderId);
             Decrypted d = new Decrypted();
             d.key = key;
+            d.sender = senderId;
             if (opened.media) {
                 d.media = SpiderMedia.Descriptor.unpack(opened.body);
                 return d.media == null ? null : d;
@@ -850,6 +912,7 @@ public final class Spidergram {
             if (wire != null) {
                 long dialogId = org.telegram.messenger.MessageObject.getDialogId(message);
                 SpiderMarks.mark(ownerUid, dialogId, message.id);
+                SpiderBoards.onSent(ownerUid, dialogId, message);
                 SpiderForward.Info forward = SpiderForward.outgoing(message.random_id);
                 if (forward != null) {
                     SpiderKeys.Key key = keyOfWire(ownerUid, wire);
@@ -1014,6 +1077,7 @@ public final class Spidergram {
     private static SpiderExtras extrasFor(int account, long dialogId, Sealing s, TLRPC.InputReplyTo replyTo, long randomId) {
         SpiderExtras e = new SpiderExtras();
         e.quote = SpiderExtras.quoteOf(replyTo);
+        e.noteReplyItem(replyTo);
         e.replyFrom = replyFroms.get(randomId);
         Long group = groupIds.get(randomId);
         e.groupId = group == null ? 0 : group;
@@ -1134,13 +1198,18 @@ public final class Spidergram {
             return restore;
         }
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
-        if (isInlineMedia(r.media)) {
-            SpiderMedia.Descriptor d = inlineDescriptor(r.media);
-            d.caption = r.message == null ? "" : r.message;
-            d.entities = r.entities == null ? new ArrayList<>() : r.entities;
-            d.ref = ref;
-            d.extras = extras;
-            String wire = sealMedia(sealing, sender, d, maxMessageChars(account));
+        if (isInlineMedia(r.media) || SpiderBoards.isBoard(r.media)) {
+            String wire = relay ? SpiderRelay.reuse(r.random_id, key) : null; // the same ciphertext if it is sent again
+            if (SpiderBoards.isBoard(r.media)) {
+                wire = sealBoard(sealing, sender, r.media, r.message, r.entities, r.random_id, ref, extras, wire, maxMessageChars(account));
+            } else if (wire == null) {
+                SpiderMedia.Descriptor d = inlineDescriptor(r.media);
+                d.caption = r.message == null ? "" : r.message;
+                d.entities = r.entities == null ? new ArrayList<>() : r.entities;
+                d.ref = ref;
+                d.extras = extras;
+                wire = sealMedia(sealing, sender, d, maxMessageChars(account));
+            }
             noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
             if (relay) {
                 SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to, r.random_id), replyToId(r.reply_to), wire);
@@ -1271,6 +1340,12 @@ public final class Spidergram {
         final SpiderExtras extras = editExtras(account, dialogId, r.id, sealing);
         long sender = outgoingSender(account, dialogId, null);
         Restore restore = new Restore();
+        if (r.media instanceof TLRPC.TL_inputMediaPoll && ((TLRPC.TL_inputMediaPoll) r.media).poll.closed && !SpiderMarks.isEncrypted(uid, dialogId, r.id)) {
+            return null; // an ordinary poll from before the encryption is being stopped: there is nothing new in it
+        }
+        if (r.media instanceof TLRPC.TL_inputMediaTodo) {
+            throw new Blocked("todo");
+        }
         if (r.media != null) {
             if (r.media instanceof TLRPC.TL_inputMediaGeoLive) {
                 throw new Blocked("live_location");
@@ -1569,6 +1644,11 @@ public final class Spidergram {
         draft.key = sealing.key;
         draft.topicId = relayTopic(account, dialogId, replyTo, randomId);
         try {
+            if (SpiderBoards.isBoard(media)) {
+                draft.wire = sealBoard(sealing, sender, media, caption, entities, randomId, replyRefs.get(randomId), extrasFor(account, dialogId, sealing, replyTo, randomId),
+                        SpiderRelay.reuse(randomId, sealing.key), maxMessageChars(account));
+                return draft;
+            }
             SpiderMedia.Descriptor d;
             int maxChars = maxCaptionChars(account);
             if (isInlineMedia(media)) {
@@ -1735,10 +1815,19 @@ public final class Spidergram {
         }
     });
 
+    /** The same for answers to one option of a poll, or to one item of a checklist. */
+    private static final java.util.Map<String, TLRPC.MessageReplyHeader> editItems = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, TLRPC.MessageReplyHeader>() {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<String, TLRPC.MessageReplyHeader> eldest) {
+            return size() > 64;
+        }
+    });
+
     private static SpiderExtras editExtras(int account, long dialogId, int messageId, Sealing s) {
         long uid = SpiderKeys.uidOf(account);
         SpiderExtras e = new SpiderExtras();
         e.quote = editQuotes.get(uid + ":" + dialogId + ":" + messageId);
+        e.noteReplyItem(editItems.get(uid + ":" + dialogId + ":" + messageId));
         if (!s.here()) {
             e.forward = new SpiderExtras.Forward(); // sent on without the author's name: only says which chat it is for
             e.forward.target = dialogId <= 0 ? dialogId : wireChatId(uid, dialogId);
@@ -1778,6 +1867,11 @@ public final class Spidergram {
             editQuotes.put(key, quote);
         } else {
             editQuotes.remove(key);
+        }
+        if (messageObject.messageOwner.reply_to != null) {
+            editItems.put(key, messageObject.messageOwner.reply_to);
+        } else {
+            editItems.remove(key);
         }
         if (!isSupportedDialog(uid, dialogId)) {
             return;
@@ -1839,6 +1933,32 @@ public final class Spidergram {
         if (wire.length() > maxChars) {
             throw new Blocked("too_long");
         }
+        return wire;
+    }
+
+    /**
+     * A poll or a checklist travels as a text message: what it says as words, for builds that do not know polls in
+     * encrypted chats, and the thing itself next to them. wire = the ciphertext if it was sealed before, or null.
+     */
+    private static String sealBoard(Sealing s, long senderId, TLRPC.InputMedia media, String caption, ArrayList<TLRPC.MessageEntity> entities, long randomId,
+                                    Ref ref, SpiderExtras extras, String wire, int maxChars) throws Blocked {
+        if (wire == null) {
+            SpiderBoards.pack(extras, media, caption, entities, randomId);
+            try {
+                wire = seal(s, senderId, SpiderBoards.readable(extras, true), new ArrayList<>(), ref, extras, maxChars);
+            } catch (Blocked e) {
+                try {
+                    wire = seal(s, senderId, SpiderBoards.readable(extras, false), new ArrayList<>(), ref, extras, maxChars);
+                } catch (Blocked tooLong) {
+                    throw new Blocked("board_long");
+                }
+            }
+        } else {
+            SpiderCodec.Envelope envelope = SpiderCodec.parse(wire);
+            Decrypted d = envelope == null ? null : tryOpen(envelope, s.key, s.context, senderId);
+            extras = d == null ? null : d.extras();
+        }
+        SpiderBoards.onSealed(s.key.ownerUid, randomId, extras, s.key.dialogId, senderId);
         return wire;
     }
 
@@ -2040,16 +2160,19 @@ public final class Spidergram {
             return;
         }
         final TLRPC.InputReplyTo r = replyTo;
-        if ((r.flags & (4 | 8 | 16)) == 0 && r.quote_rich == null) {
+        if ((r.flags & (4 | 8 | 16 | 64)) == 0 && r.quote_rich == null && r.poll_option == null) {
             return;
         }
         final int flags = r.flags;
         final ArrayList<org.telegram.tgnet.tl.TL_iv.RichText> rich = r.quote_rich;
-        r.flags &= ~(4 | 8 | 16);
+        final byte[] option = r.poll_option;
+        r.flags &= ~(4 | 8 | 16 | 64);
         r.quote_rich = null;
+        r.poll_option = null;
         restore.add(() -> {
             r.flags = flags;
             r.quote_rich = rich;
+            r.poll_option = option;
         });
     }
 

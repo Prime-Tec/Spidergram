@@ -31,6 +31,10 @@ final class SpiderServer {
 
     /** The answer (a TL_error if it cannot be done), or null if the request goes to Telegram. Network thread. */
     static TLObject answer(int account, TLObject request) {
+        TLObject board = SpiderBoards.answer(account, request);
+        if (board != null) {
+            return board;
+        }
         if (request instanceof TLRPC.TL_messages_sendReaction) {
             return react(account, (TLRPC.TL_messages_sendReaction) request);
         } else if (request instanceof TLRPC.TL_messages_editMessage) {

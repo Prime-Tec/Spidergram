@@ -247,6 +247,8 @@ public class PollAddOptionFieldLayout extends FrameLayout implements ViewTreeObs
     public void setCellToWatch(ChatMessageCell cellToWatch) {
         this.cellToWatch = cellToWatch;
         this.messageIdToWatch = cellToWatch.getMessageObject().getId();
+        // Spidergram: an option of an encrypted poll is words only.
+        attachButton.setVisibility(org.telegram.messenger.spidergram.SpiderBoards.isOurs(cellToWatch.getMessageObject()) ? View.GONE : View.VISIBLE);
     }
 
     public void updateCell() {

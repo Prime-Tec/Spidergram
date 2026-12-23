@@ -61,6 +61,18 @@ public final class SpiderGuard {
         return fragment instanceof ChatActivity && on(fragment.getCurrentAccount(), ((ChatActivity) fragment).getDialogId(), fragment);
     }
 
+    /**
+     * True if a poll or checklist made in this chat goes encrypted from phone to phone. What Telegram asks for does not
+     * count there then: no polls with one person, checklists for Premium only.
+     */
+    public static boolean ownBoards(BaseFragment fragment) {
+        if (!(fragment instanceof ChatActivity) || !SpiderKeys.hasAny()) {
+            return false;
+        }
+        ChatActivity chat = (ChatActivity) fragment;
+        return chat.getCurrentEncryptedChat() == null && Spidergram.isEncrypted(chat.getCurrentAccount(), chat.getDialogId(), chat.getTopicId());
+    }
+
     /** True if the chat on screen is one of those: a text sent to the AI at this moment comes from there. */
     public static boolean onScreen(int account) {
         ChatActivity chat = SpidergramUi.chatOnScreen();
