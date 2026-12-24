@@ -424,10 +424,23 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         setForUserOrChat(object, avatarDrawable, parentObject, false, 0, false);
     }
 
+    private Runnable spiderAvatar; // Spidergram: the video of the avatar that is shown is being looked up
+
+    /** Spidergram, SpiderAvatars: it has been found. */
+    public void onSpiderAvatar() {
+        final Runnable show = spiderAvatar;
+        spiderAvatar = null;
+        if (show != null && attachedToWindow) {
+            show.run();
+        }
+    }
+
     public void setForUserOrChat(TLObject object, Drawable avatarDrawable, Object parentObject, boolean animationEnabled, int vectorType, boolean big) {
         if (parentObject == null) {
             parentObject = object;
         }
+        final Object spiderParent = parentObject;
+        boolean spiderSearches = false;
         setUseRoundForThumbDrawable(true);
         BitmapDrawable strippedBitmap = null;
         boolean hasStripped = false;
@@ -449,12 +462,16 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
                         }
                     }
                 }
-                if (vectorImageMarkup == null && animationEnabled && MessagesController.getInstance(currentAccount).isPremiumUser(user) && user.photo.has_video && LiteMode.isEnabled(LiteMode.FLAG_AUTOPLAY_VIDEOS)) {
+                // Spidergram: everybody's avatar moves, not only that of people with Premium
+                final boolean spiderMoves = animationEnabled && org.telegram.messenger.spidergram.SpiderAvatars.moves(user) && !MessagesController.getInstance(currentAccount).isPremiumUser(user) && LiteMode.isEnabled(LiteMode.FLAG_AUTOPLAY_VIDEOS);
+                isPremium |= spiderMoves;
+                if (vectorImageMarkup == null && (spiderMoves || animationEnabled && MessagesController.getInstance(currentAccount).isPremiumUser(user) && user.photo.has_video && LiteMode.isEnabled(LiteMode.FLAG_AUTOPLAY_VIDEOS))) {
                     final TLRPC.UserFull userFull = MessagesController.getInstance(currentAccount).getUserFull(user.id);
-                    if (userFull == null) {
+                    if (userFull == null && !spiderMoves) {
                         MessagesController.getInstance(currentAccount).loadFullUser(user, currentGuid, false);
                     } else {
-                        TLRPC.Photo photo = user.photo.personal ? userFull.personal_photo : userFull.profile_photo;
+                        TLRPC.Photo photo = spiderMoves ? org.telegram.messenger.spidergram.SpiderAvatars.photo(currentAccount, user, this) : user.photo.personal ? userFull.personal_photo : userFull.profile_photo;
+                        spiderSearches = photo == null;
                         if (photo != null) {
                             vectorImageMarkup = FileLoader.getVectorMarkupVideoSize(photo);
                             if (vectorImageMarkup == null) {
@@ -510,7 +527,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
                 }
             }
         }
-
+        spiderAvatar = spiderSearches ? () -> setForUserOrChat(object, avatarDrawable, spiderParent, animationEnabled, vectorType, big) : null;
     }
 
     public static File getAvatarLocalFile(int currentAccount, TLObject obj) {
@@ -570,6 +587,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public void setImage(ImageLocation mediaLocation, String mediaFilter, ImageLocation imageLocation, String imageFilter, ImageLocation thumbLocation, String thumbFilter, Drawable thumb, long size, String ext, Object parentObject, int cacheType) {
+        spiderAvatar = null;
         if (allowLoadingOnAttachedOnly && !attachedToWindow) {
             if (setImageBackup == null) {
                 setImageBackup = new SetImageBackup();
@@ -878,6 +896,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public void setImageBitmap(Drawable bitmap) {
+        spiderAvatar = null;
         ImageLoader.getInstance().cancelLoadingForImageReceiver(this, true);
 
         if (crossfadeWithOldImage) {
@@ -1094,6 +1113,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public void clearImage() {
+        spiderAvatar = null;
         for (int a = 0; a < 4; a++) {
             recycleBitmap(null, a);
         }
