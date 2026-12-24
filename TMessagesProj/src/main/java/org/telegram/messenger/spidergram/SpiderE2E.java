@@ -3632,6 +3632,7 @@ public final class SpiderE2E {
         finger("the tab with stickers", written(LocaleController.getString(R.string.AccDescrStickers)), 60);
         File big = cache(-mine.id + "_1102.tgs");
         await("the panel of an encrypted chat brings the big animation", 20000, big::exists, () -> filesAsked + " " + windowTexts());
+        filesAsked.removeIf(f -> f.startsWith("50002")); // the GIFs of the stage before, which the test's Telegram does not have
         check("with one request, as for any sticker it shows", filesAsked.equals(Collections.singletonList(mine.id + " f")), filesAsked);
         sleep(700);
         shot("96-sticker-panel");
@@ -3654,6 +3655,10 @@ public final class SpiderE2E {
         MessageObject sent = nextSticker("and in the chat", before);
         if (sent != null) {
             check("as a Premium sticker", sent.isPremiumSticker() && sent.getDocument().thumbs.get(0) instanceof TLRPC.TL_photoPathSize, about(sent));
+            await("the sender sees it, not only its outline", 5000, () -> {
+                org.telegram.ui.Cells.ChatMessageCell c = cellOf(sent);
+                return c != null && c.getPhotoImage().hasNotThumb();
+            }, () -> about(sent) + ", " + sent.messageOwner.attachPath + " " + sent.attachPathExists);
             playsBySelf("its big animation plays on the sender's phone", sent, "97-sticker-sent");
         }
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
@@ -3756,7 +3761,7 @@ public final class SpiderE2E {
         if (got != null) {
             peer.skip(GROUP);
             ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), GROUP, false, false, true, 0, 0));
-            item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that is sent on arrives in the group");
+            item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that has just come is sent on into the group");
             d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
             check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), d == null ? null : d.sticker);
         }
@@ -3783,6 +3788,8 @@ public final class SpiderE2E {
             org.telegram.ui.Cells.ChatMessageCell c = cellOf(last);
             return c != null && c.getPhotoImage().hasNotThumb();
         }, () -> about(last));
+        MessageObject own = l.stream().filter(MessageObject::isOut).findFirst().orElse(null);
+        check("my own still has its file", own != null && own.attachPathExists, own == null ? "no sticker of mine" : own.messageOwner.attachPath);
         sleep(1500);
         check("nothing plays by itself a second time", chat().emojiAnimationsOverlay.isIdle() && l.stream().allMatch(o -> o.messageOwner.premiumEffectWasPlayed), about(last));
         org.telegram.ui.Cells.ChatMessageCell c = cellOf(last);
