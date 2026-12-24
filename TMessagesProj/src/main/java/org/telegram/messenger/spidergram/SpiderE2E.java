@@ -795,6 +795,25 @@ public final class SpiderE2E {
             r.gifs = new ArrayList<>(serverGifs);
             return r;
         }
+        if (serverFiles != null && account == 0 && request instanceof TLRPC.TL_upload_getFile) {
+            TLRPC.TL_upload_getFile req = (TLRPC.TL_upload_getFile) request;
+            String what = req.location.id + " " + req.location.thumb_size;
+            filesAsked.add(what);
+            byte[] b = serverFiles.get(what);
+            if (b != null) {
+                try {
+                    int from = (int) Math.min(b.length, req.offset), n = Math.min(b.length - from, req.limit);
+                    TLRPC.TL_upload_file r = new TLRPC.TL_upload_file();
+                    r.type = new TLRPC.TL_storage_fileUnknown();
+                    r.bytes = new org.telegram.tgnet.NativeByteBuffer(n);
+                    r.bytes.writeBytes(b, from, n);
+                    r.bytes.position(0);
+                    return r;
+                } catch (Exception e) {
+                    log("file: " + e);
+                }
+            }
+        }
         if (request instanceof TLRPC.TL_messages_reorderPinnedDialogs) {
             TLRPC.TL_messages_reorderPinnedDialogs req = (TLRPC.TL_messages_reorderPinnedDialogs) request;
             ArrayList<Long> order = new ArrayList<>();
@@ -1050,6 +1069,7 @@ public final class SpiderE2E {
         stage("keys", () -> keyLine(peer));
         stage("boards", () -> boards(peer));
         stage("gifs", () -> gifs(peer));
+        stage("stickers", () -> stickers(peer));
         stage("ghost", () -> ghost(peer));
         stage("last", () -> lastOne(peer));
         prefs().edit().putBoolean("second", true).commit();
@@ -3390,6 +3410,391 @@ public final class SpiderE2E {
         await("the kept GIFs survive a restart", 15000, () -> SpiderGifs.isKept(0, GIF + 1) && SpiderGifs.isKept(0, GIF + 2) && gifList().startsWith("200: 203 202 6 5 "), SpiderE2E::gifList);
     }
 
+    // ---- Premium stickers in encrypted chats -------------------------------------------------------------
+
+    private static final long STICKER = 6_000_000;
+    /** "6000001 f" -> what Telegram has under this name; null while it is as unreachable as everything else. */
+    private static volatile java.util.concurrent.ConcurrentHashMap<String, byte[]> serverFiles;
+    private static final CopyOnWriteArrayList<String> filesAsked = new CopyOnWriteArrayList<>();
+
+    /** A ball that goes up and down (an animation the app can really play); more of them for a big animation. */
+    private static byte[] lottie(String name, String color, int size, int balls, int frames) {
+        StringBuilder b = new StringBuilder("{\"tgs\":1,\"v\":\"5.5.2\",\"fr\":60,\"ip\":0,\"op\":" + frames + ",\"w\":512,\"h\":512,\"nm\":\"" + name + "\",\"ddd\":0,\"assets\":[],\"layers\":[");
+        for (int i = 0; i < balls; i++) {
+            int x = 512 * (i + 1) / (balls + 1);
+            int y1 = i % 2 == 0 ? 430 : 90, y2 = 512 - y1;
+            b.append(i == 0 ? "" : ",").append("{\"ddd\":0,\"ind\":").append(i + 1).append(",\"ty\":4,\"nm\":\"b\",\"sr\":1,\"ks\":{\"o\":{\"a\":0,\"k\":100},\"r\":{\"a\":0,\"k\":0},\"p\":{\"a\":1,\"k\":[")
+                    .append("{\"i\":{\"x\":0.6,\"y\":1},\"o\":{\"x\":0.4,\"y\":0},\"t\":0,\"s\":[").append(x).append(',').append(y1).append(",0],\"to\":[0,0,0],\"ti\":[0,0,0]},")
+                    .append("{\"i\":{\"x\":0.6,\"y\":1},\"o\":{\"x\":0.4,\"y\":0},\"t\":").append(frames / 2).append(",\"s\":[").append(x).append(',').append(y2).append(",0],\"to\":[0,0,0],\"ti\":[0,0,0]},")
+                    .append("{\"t\":").append(frames - 1).append(",\"s\":[").append(x).append(',').append(y1).append(",0]}]},\"a\":{\"a\":0,\"k\":[0,0,0]},\"s\":{\"a\":0,\"k\":[100,100,100]}},\"ao\":0,\"shapes\":[{\"ty\":\"gr\",\"it\":[")
+                    .append("{\"d\":1,\"ty\":\"el\",\"s\":{\"a\":0,\"k\":[").append(size).append(',').append(size).append("]},\"p\":{\"a\":0,\"k\":[0,0]},\"nm\":\"e\",\"hd\":false},")
+                    .append("{\"ty\":\"fl\",\"c\":{\"a\":0,\"k\":[").append(color).append(",1]},\"o\":{\"a\":0,\"k\":100},\"r\":1,\"bm\":0,\"nm\":\"f\",\"hd\":false},")
+                    .append("{\"ty\":\"tr\",\"p\":{\"a\":0,\"k\":[0,0]},\"a\":{\"a\":0,\"k\":[0,0]},\"s\":{\"a\":0,\"k\":[100,100]},\"r\":{\"a\":0,\"k\":0},\"o\":{\"a\":0,\"k\":100},\"sk\":{\"a\":0,\"k\":0},\"sa\":{\"a\":0,\"k\":0},\"nm\":\"t\"}],\"nm\":\"g\",\"np\":2,\"cix\":2,\"bm\":0,\"ix\":1,\"hd\":false}],\"ip\":0,\"op\":").append(frames).append(",\"st\":0,\"bm\":0}");
+        }
+        return b.append("]}").toString().getBytes();
+    }
+
+    private static byte[] gzip(byte[] b) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream z = new java.util.zip.GZIPOutputStream(out)) {
+            z.write(b);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] gunzip(byte[] b) throws Exception {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPInputStream z = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(b))) {
+            byte[] buf = new byte[8192];
+            for (int n; (n = z.read(buf)) > 0; ) {
+                out.write(buf, 0, n);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    /** The outline of a sticker the way Telegram packs it (without the first M and the last z). */
+    private static byte[] outline(String path) {
+        String abc = "AACAAAAHAAALMAAAQASTAVAAAZaacaaaahaaalmaaaqastava.az0123456789-,";
+        byte[] b = new byte[path.length()];
+        for (int i = 0; i < b.length; i++) {
+            b[i] = (byte) (192 + abc.indexOf(path.charAt(i)));
+        }
+        return b;
+    }
+
+    private static final String TRIANGLE = "256,20L490,490L20,490";
+
+    /** A Premium sticker of a pack. */
+    private static TLRPC.TL_document sticker(int n) {
+        TLRPC.TL_document d = new TLRPC.TL_document();
+        d.id = STICKER + n;
+        d.access_hash = 88 + n;
+        d.file_reference = new byte[]{1, 2, 3};
+        d.date = now() - 100000;
+        d.mime_type = "application/x-tgsticker";
+        d.size = 9000;
+        d.dc_id = 2;
+        TLRPC.TL_documentAttributeImageSize size = new TLRPC.TL_documentAttributeImageSize();
+        size.w = size.h = 512;
+        d.attributes.add(size);
+        TLRPC.TL_documentAttributeSticker a = new TLRPC.TL_documentAttributeSticker();
+        a.alt = "\uD83D\uDD77";
+        TLRPC.TL_inputStickerSetID set = new TLRPC.TL_inputStickerSetID();
+        set.id = 4242;
+        set.access_hash = 1;
+        a.stickerset = set;
+        d.attributes.add(a);
+        TLRPC.TL_documentAttributeFilename name = new TLRPC.TL_documentAttributeFilename();
+        name.file_name = "AnimatedSticker.tgs";
+        d.attributes.add(name);
+        TLRPC.TL_photoPathSize path = new TLRPC.TL_photoPathSize();
+        path.type = "j";
+        path.bytes = outline(TRIANGLE);
+        d.thumbs.add(path);
+        d.flags |= 1;
+        TLRPC.TL_videoSize big = new TLRPC.TL_videoSize();
+        big.type = "f";
+        big.w = big.h = 512;
+        big.size = 5000;
+        d.video_thumbs.add(big);
+        d.flags |= 2;
+        SerializedData out = new SerializedData();
+        d.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        return (TLRPC.TL_document) TLRPC.Document.TLdeserialize(in, in.readInt32(false), false);
+    }
+
+    private static File cache(String name) {
+        return new File(org.telegram.messenger.FileLoader.getDirectory(org.telegram.messenger.FileLoader.MEDIA_DIR_CACHE), name);
+    }
+
+    private static File bigOf(TLRPC.Document d) {
+        TLRPC.VideoSize v = MessageObject.getPremiumStickerAnimation(d);
+        return v == null ? null : cache(v.location.volume_id + "_" + v.location.local_id + ".tgs");
+    }
+
+    private static byte[] unpacked(File f) throws Exception {
+        byte[] b = f == null ? null : read(f);
+        return b != null && b.length > 2 && b[0] == 0x1f && b[1] == (byte) 0x8b ? gunzip(b) : b;
+    }
+
+    /** What the other phone says about a sticker, and its encrypted file. */
+    private static SpiderMedia.Descriptor described(TLRPC.Document original, byte[] picture, byte[] big, File cipher) throws Exception {
+        File plain = cache("theirs.tgs");
+        write(plain, SpiderStickers.container(picture, gzip(big)));
+        SpiderMedia.Descriptor x = new SpiderMedia.Descriptor();
+        x.kind = SpiderMedia.KIND_DOCUMENT;
+        x.fileKey = SpiderCrypto.randomBytes(SpiderFile.KEY_BYTES);
+        x.plainSize = plain.length();
+        x.cipherSize = SpiderFile.encryptedLength(plain.length());
+        x.mime = original.mime_type;
+        x.attributes.addAll(original.attributes);
+        x.preview = SpiderStickers.previewOf(original);
+        SpiderStickers.Info i = new SpiderStickers.Info();
+        i.hash = SpiderStickers.hash(picture);
+        i.effect = SpiderStickers.hash(big);
+        i.effectSize = 4000;
+        i.dc = original.dc_id;
+        i.id = original.id;
+        x.sticker = i;
+        try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(plain, x.fileKey); java.io.FileOutputStream out = new java.io.FileOutputStream(cipher)) {
+            byte[] buf = new byte[8192];
+            for (int n; (n = enc.read(buf)) > 0; ) {
+                out.write(buf, 0, n);
+            }
+        }
+        return x;
+    }
+
+    private static String sealed(SpiderMedia.Descriptor x) throws Exception {
+        SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
+        return SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
+    }
+
+    /** The stickers of the open chat, the oldest first. */
+    private static ArrayList<MessageObject> stickersHere() {
+        ArrayList<MessageObject> out = new ArrayList<>();
+        ui(() -> {
+            ChatActivity c = chat();
+            if (c != null) {
+                for (MessageObject o : c.messages) {
+                    if (o != null && o.isAnimatedSticker()) {
+                        out.add(0, o);
+                    }
+                }
+            }
+        });
+        return out;
+    }
+
+    private static org.telegram.ui.Cells.ChatMessageCell cellOf(MessageObject o) {
+        org.telegram.ui.Cells.ChatMessageCell[] out = new org.telegram.ui.Cells.ChatMessageCell[1];
+        ui(() -> {
+            ArrayList<org.telegram.ui.Cells.ChatMessageCell> all = new ArrayList<>();
+            if (chat() != null) {
+                collect(chat().getFragmentView(), org.telegram.ui.Cells.ChatMessageCell.class, all);
+            }
+            for (org.telegram.ui.Cells.ChatMessageCell c : all) {
+                if (c.getMessageObject() != null && c.getMessageObject().getId() == o.getId()) {
+                    out[0] = c;
+                }
+            }
+        });
+        return out[0];
+    }
+
+    private static String about(MessageObject o) {
+        org.telegram.ui.Cells.ChatMessageCell c = cellOf(o);
+        StringBuilder b = new StringBuilder(o.getId() + (o.isPremiumSticker() ? " premium" : " ordinary") + (o.messageOwner.premiumEffectWasPlayed ? " played" : " not played")
+                + (c == null ? " not on the screen" : c.getPhotoImage().hasNotThumb() ? " drawn" : " only the outline"));
+        for (TLRPC.PhotoSize t : o.getDocument().thumbs) {
+            b.append(' ').append(t instanceof TLRPC.TL_photoPathSize ? "path" : t instanceof TLRPC.TL_photoSizeEmpty ? "mark" : "other");
+        }
+        return b.append(", files ").append(filesAsked).toString();
+    }
+
+    /** Waits for one more sticker in the open chat than there were. */
+    private static MessageObject nextSticker(String name, int before) {
+        MessageObject[] got = new MessageObject[1];
+        await(name, 30000, () -> {
+            ArrayList<MessageObject> l = stickersHere();
+            got[0] = l.size() > before ? l.get(l.size() - 1) : null;
+            return got[0] != null;
+        }, () -> dump(PEER));
+        return got[0];
+    }
+
+    private static void playsBySelf(String name, MessageObject o, String picture) {
+        await(name, 20000, () -> o.messageOwner.premiumEffectWasPlayed, () -> about(o));
+        sleep(700);
+        shot(picture);
+        await("and ends", 20000, () -> chat().emojiAnimationsOverlay.isIdle(), () -> about(o));
+    }
+
+    private static void stickers(Peer peer) throws Exception {
+        log("== Premium stickers");
+        peer.skip(PEER);
+        filesAsked.clear();
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        byte[] ball = lottie("ball", "1,0.45,0.1", 220, 1, 120), rain = lottie("rain", "0.85,0.1,0.25", 60, 6, 300);
+        TLRPC.TL_document mine = sticker(1);
+        File picture = org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(mine, null, false, false);
+        File picture2 = org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(mine, true);
+        write(picture, ball);
+        write(picture2, ball);
+        serverFiles.put(mine.id + " f", gzip(rain));
+        ui(() -> MediaDataController.getInstance(0).addRecentSticker(MediaDataController.TYPE_IMAGE, null, mine, now(), false));
+        open(PEER);
+        ui(() -> chat().getChatActivityEnterView().getEmojiButton().performClick());
+        sleep(1500);
+        finger("the tab with stickers", written(LocaleController.getString(R.string.AccDescrStickers)), 60);
+        File big = cache(-mine.id + "_1102.tgs");
+        await("the panel of an encrypted chat brings the big animation", 20000, big::exists, () -> filesAsked + " " + windowTexts());
+        check("with one request, as for any sticker it shows", filesAsked.equals(Collections.singletonList(mine.id + " f")), filesAsked);
+        sleep(700);
+        shot("96-sticker-panel");
+        filesAsked.clear();
+        View[] cell = new View[1];
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<org.telegram.ui.Cells.StickerEmojiCell> all = new ArrayList<>();
+                collect(root, org.telegram.ui.Cells.StickerEmojiCell.class, all);
+                for (org.telegram.ui.Cells.StickerEmojiCell c : all) {
+                    if (c.getSticker() != null && c.getSticker().id == mine.id && c.isShown()) {
+                        cell[0] = c;
+                    }
+                }
+            }
+        });
+        int before = stickersHere().size();
+        finger("the sticker in the panel", cell[0], 60);
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the sticker is in the mailbox");
+        MessageObject sent = nextSticker("and in the chat", before);
+        if (sent != null) {
+            check("as a Premium sticker", sent.isPremiumSticker() && sent.getDocument().thumbs.get(0) instanceof TLRPC.TL_photoPathSize, about(sent));
+            playsBySelf("its big animation plays on the sender's phone", sent, "97-sticker-sent");
+        }
+        ui(() -> chat().getChatActivityEnterView().hidePopup(false));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        check("the letter has its outline", d != null && java.util.Arrays.equals(d.preview, SpiderStickers.previewOf(mine)), d == null || d.preview == null ? null : d.preview.length);
+        check("and says which one it is", d != null && d.sticker != null && d.sticker.id == mine.id && d.sticker.dc == mine.dc_id && d.sticker.hasEffect(), d == null ? null : d.sticker);
+        if (d != null && item.objectId != null) {
+            File ext = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+            File cipher = new File(ext, "cipher4"), plain = new File(ext, "plain4");
+            SpiderRelay.downloadObject(SpiderControl.toHex(item.objectId), item.objectSize, cipher, null);
+            SpiderMedia.decrypt(cipher, plain, new SpiderMedia.FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
+            byte[] file = read(plain);
+            byte[] hidden = SpiderStickers.hidden(new java.io.ByteArrayInputStream(file));
+            check("every program unpacks the sticker from the file", java.util.Arrays.equals(gunzip(file), ball), file.length);
+            check("and this one finds the big animation in it", hidden != null && java.util.Arrays.equals(gunzip(hidden), rain), hidden == null ? null : hidden.length);
+        }
+        check("Telegram is not asked for anything when it is sent", filesAsked.isEmpty() && spotted.isEmpty(), filesAsked + " " + spotted);
+
+        // one this phone has never seen comes through the backup channel
+        byte[] cat = lottie("cat", "0.1,0.4,0.9", 260, 1, 90), hearts = lottie("hearts", "0.95,0.3,0.6", 80, 5, 300);
+        TLRPC.TL_document his = sticker(2);
+        File cipher = cache("theirs.enc");
+        SpiderMedia.Descriptor x = described(his, cat, hearts, cipher);
+        String object;
+        try (SpiderFile.Encryptor enc = new SpiderFile.Encryptor(cache("theirs.tgs"), x.fileKey)) {
+            object = SpiderRelay.uploadObject(enc, null);
+        }
+        before = stickersHere().size();
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(sealed(x)), now(), SpiderRelay.fromHex(object), x.cipherSize);
+        SpiderRelay.wake();
+        MessageObject got = nextSticker("a sticker comes from the mailbox", before);
+        if (got != null) {
+            check("a Premium one with an outline", got.isPremiumSticker() && got.getDocument().thumbs.get(0) instanceof TLRPC.TL_photoPathSize, about(got));
+            playsBySelf("its big animation plays by itself when the sticker is there", got, "98-sticker-got");
+            check("from the sticker's own file", java.util.Arrays.equals(unpacked(bigOf(got.getDocument())), hearts), about(got));
+        }
+
+        // the same one again; its file cannot be downloaded any more
+        byte[] nowhere = SpiderRelay.fromHex(object);
+        nowhere[3] ^= 1;
+        SpiderMedia.Descriptor again = described(his, cat, hearts, cipher);
+        before = stickersHere().size();
+        peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(sealed(again)), now(), nowhere, again.cipherSize);
+        SpiderRelay.wake();
+        MessageObject second = nextSticker("the same sticker once more", before);
+        if (second != null) {
+            await("is on the phone already and appears without a download", 10000, () -> {
+                org.telegram.ui.Cells.ChatMessageCell c = cellOf(second);
+                return c != null && c.getPhotoImage().hasNotThumb();
+            }, () -> about(second));
+            playsBySelf("and plays too", second, "99a-sticker-again");
+        }
+
+        // and one that comes the usual way, through Telegram: there the file is a document
+        byte[] sun = lottie("sun", "0.95,0.8,0.1", 300, 1, 90), stars = lottie("stars", "0.2,0.7,0.3", 70, 7, 300);
+        SpiderMedia.Descriptor y = described(sticker(3), sun, stars, cipher);
+        serverFiles.put("7000001 ", read(cipher));
+        TLRPC.TL_message m = message(PEER, PEER, 770, sealed(y), now());
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        TLRPC.TL_document file = new TLRPC.TL_document();
+        file.id = 7_000_001;
+        file.access_hash = 5;
+        file.file_reference = new byte[]{4};
+        file.date = now();
+        file.mime_type = "application/octet-stream";
+        file.size = y.cipherSize;
+        file.dc_id = 2;
+        media.document = file;
+        media.flags |= 1;
+        m.media = media;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+        filesAsked.clear();
+        before = stickersHere().size();
+        SerializedData out = new SerializedData();
+        m.serializeToStream(out);
+        SerializedData in = new SerializedData(out.toByteArray());
+        int account = Spidergram.pushAccount(0);
+        org.telegram.tgnet.tl.TL_update.TL_updateNewMessage update = new org.telegram.tgnet.tl.TL_update.TL_updateNewMessage();
+        try {
+            update.message = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(account);
+        }
+        update.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        update.pts_count = 1;
+        TLRPC.TL_updates updates = new TLRPC.TL_updates();
+        updates.updates.add(update);
+        updates.users.add(MessagesController.getInstance(0).getUser(PEER));
+        updates.date = now();
+        org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(updates, false));
+        MessageObject usual = nextSticker("a sticker that comes through Telegram", before);
+        if (usual != null) {
+            check("is a Premium one here", usual.isPremiumSticker(), about(usual));
+            playsBySelf("and plays", usual, "99b-sticker-telegram");
+            check("with its own big animation", java.util.Arrays.equals(unpacked(bigOf(usual.getDocument())), stars), about(usual));
+            check("Telegram was asked for the encrypted file only", !filesAsked.isEmpty() && filesAsked.stream().allMatch("7000001 "::equals), filesAsked);
+        }
+
+        // sent on into the group
+        if (got != null) {
+            peer.skip(GROUP);
+            ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), GROUP, false, false, true, 0, 0));
+            item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that is sent on arrives in the group");
+            d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+            check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), d == null ? null : d.sticker);
+        }
+        back();
+        prefs().edit().putInt("stickers", 4).commit();
+    }
+
+    private static void stickersAfterRestart() {
+        int want = prefs().getInt("stickers", 0);
+        if (want == 0) {
+            return;
+        }
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        filesAsked.clear();
+        open(PEER);
+        await("the stickers survive a restart", 20000, () -> stickersHere().stream().filter(MessageObject::isPremiumSticker).count() == want, () -> dump(PEER));
+        ArrayList<MessageObject> l = stickersHere();
+        if (l.isEmpty()) {
+            back();
+            return;
+        }
+        MessageObject last = l.get(l.size() - 1);
+        await("and are drawn", 10000, () -> {
+            org.telegram.ui.Cells.ChatMessageCell c = cellOf(last);
+            return c != null && c.getPhotoImage().hasNotThumb();
+        }, () -> about(last));
+        sleep(1500);
+        check("nothing plays by itself a second time", chat().emojiAnimationsOverlay.isIdle() && l.stream().allMatch(o -> o.messageOwner.premiumEffectWasPlayed), about(last));
+        org.telegram.ui.Cells.ChatMessageCell c = cellOf(last);
+        if (c != null) {
+            fingerAt(c, c.getPhotoImage().getCenterX(), c.getPhotoImage().getCenterY(), 60);
+            await("a tap plays the big animation", 5000, () -> !chat().emojiAnimationsOverlay.isIdle(), () -> about(last));
+            sleep(700);
+            shot("99c-sticker-tapped");
+        }
+        check("all of it from the phone", filesAsked.isEmpty(), filesAsked);
+        back();
+    }
+
     // ---- the ghost ----------------------------------------------------------------------------------------------------------
 
     /** What has left for Telegram that tells others something about this person. */
@@ -5489,6 +5894,7 @@ public final class SpiderE2E {
         if (!whole()) {
             stage("ghost", SpiderE2E::ghostAfterRestart);
             stage("gifs", SpiderE2E::gifsAfterRestart);
+            stage("stickers", SpiderE2E::stickersAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             log("END");
             return;
@@ -5538,6 +5944,7 @@ public final class SpiderE2E {
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
+        stickersAfterRestart();
         boardsAfterRestart(peer);
         pinsAfterRestart();
         multiAccountBeforeLogout();
