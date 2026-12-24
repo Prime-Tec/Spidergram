@@ -5768,6 +5768,10 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
         if (currentNameString == null && newNameString != null || currentNameString != null && newNameString == null || currentNameString != null && !currentNameString.equals(newNameString)) {
             return true;
         }
+        // Spidergram: a status that has come from another phone, not from Telegram
+        if (newNameString != null && currentUser != null && !currentUser.premium && currentMessageObject.customName == null && !java.util.Objects.equals(currentNameStatus, UserObject.getEmojiStatusDocumentId(currentUser))) {
+            return true;
+        }
 
         if (drawForwardedName && currentMessageObject.needDrawForwarded()) {
             newNameString = currentMessageObject.getForwardedName();

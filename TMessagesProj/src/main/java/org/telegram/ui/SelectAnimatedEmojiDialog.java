@@ -3636,7 +3636,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
 
     /** Spidergram: what is chosen here goes to those with Spidergram, so it does not need Premium. */
     protected boolean isSpiderOpen() {
-        return false;
+        return (type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_SET_REPLY_ICON || type == TYPE_SET_REPLY_ICON_BOTTOM) && org.telegram.messenger.spidergram.SpiderLook.isOpen(currentAccount);
     }
 
     private boolean isUnlocked() {
@@ -4026,7 +4026,8 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
             }
         }
         gifts.clear();
-        if (type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_EMOJI_STATUS_CHANNEL || type == TYPE_EMOJI_STATUS_CHANNEL_TOP) {
+        // Spidergram: a gift can be worn with Telegram Premium only
+        if ((type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_EMOJI_STATUS_CHANNEL || type == TYPE_EMOJI_STATUS_CHANNEL_TOP) && !isSpiderOpen()) {
             final StarsController.GiftsList profileGifts = StarsController.getInstance(currentAccount).getProfileGiftsList(getDialogId());
             profileGifts.load();
             final ArrayList<TL_stars.TL_starGiftUnique> uniqueGifts = new ArrayList<>();

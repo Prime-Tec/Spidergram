@@ -96,7 +96,7 @@ public final class SpiderCircle {
     }
 
     private static final HashMap<Long, Me> mine = new HashMap<>();
-    private static Boolean enabled;
+    private static volatile Boolean enabled;
 
     private SpiderCircle() {
     }
@@ -107,6 +107,10 @@ public final class SpiderCircle {
 
     /** The switch in the settings. */
     public static boolean enabled() {
+        final Boolean known = enabled;
+        if (known != null) {
+            return known;
+        }
         synchronized (lock) {
             if (enabled == null) {
                 if (ApplicationLoader.applicationContext == null) {
@@ -127,6 +131,15 @@ public final class SpiderCircle {
         prefs().edit().putBoolean("explained", true).apply();
     }
 
+    /** The same about a status and colours. */
+    static boolean isLookExplained() {
+        return prefs().getBoolean("explained_look", false);
+    }
+
+    static void setLookExplained() {
+        prefs().edit().putBoolean("explained_look", true).apply();
+    }
+
     /** True if this account takes part: what Telegram asks money for is then open to it, for those who have Spidergram. */
     public static boolean on(int account) {
         return on(SpiderKeys.uidOf(account));
@@ -143,6 +156,13 @@ public final class SpiderCircle {
         } catch (Throwable e) {
             FileLog.e(e);
             return false;
+        }
+    }
+
+    /** When this phone joined for this account, by the server's clock; 0 = it does not take part. */
+    static long joinedAt(long uid) {
+        synchronized (lock) {
+            return uid == 0 ? 0 : me(uid).joined;
         }
     }
 
@@ -392,6 +412,11 @@ public final class SpiderCircle {
         queue.postRunnable(tick, delayMs);
     }
 
+    /** Something that has to do with the database, or with the server: on this class's own queue. */
+    static void run(Runnable what) {
+        queue.postRunnable(what);
+    }
+
     /** Something may have been written about a message that has just come. */
     static void expect() {
         long now = System.currentTimeMillis();
@@ -418,6 +443,15 @@ public final class SpiderCircle {
     /** In how many milliseconds to come back; 0 = not by itself. */
     private static long tickInternal() throws Exception {
         if (ApplicationLoader.mainInterfacePaused) {
+            try {
+                if (enabled()) {
+                    // Chosen right before leaving the app: the others need not wait until it is opened again.
+                    SpiderNotes.post();
+                    SpiderLook.publish();
+                }
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
             return 0; // onAppResumed starts it again
         }
         leaveIfAsked();
@@ -521,6 +555,7 @@ public final class SpiderCircle {
             meetEverybody = false;
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 if (UserConfig.getInstance(a).isClientActivated()) {
+                    look.add(SpiderKeys.uidOf(a)); // other phones of the same person
                     look.addAll(MessagesController.getInstance(a).getUsers().keySet());
                 }
             }
@@ -587,6 +622,14 @@ public final class SpiderCircle {
             SpiderNotes.onCards(changed);
             SpiderLook.onCards(changed);
         }
+    }
+
+    /** What the server says about this one person right now; null if he does not take part. */
+    static Card askAbout(long uid) throws Exception {
+        JSONArray who = ask(new JSONObject().put("op", "who").put("ids", new JSONArray().put(SpiderControl.toHex(personOf(uid))))).getJSONArray("who");
+        JSONObject o = who.optJSONObject(0);
+        byte[] devs = o == null ? new byte[0] : Base64.decode(o.optString("d"), Base64.DEFAULT);
+        return devs.length < DEVICE_BYTES ? null : new Card(uid, devs, Base64.decode(o.optString("l"), Base64.DEFAULT));
     }
 
     /** What the counter said when this phone asked about this person; -1 = never asked. Caller holds the lock. */
@@ -744,6 +787,7 @@ public final class SpiderCircle {
             me.failures = 0;
             save(me);
         }
+        SpiderLook.onSwitched();
         wake(100);
         AndroidUtilities.runOnUIThread(SpidergramUi::onCircle);
     }
@@ -835,6 +879,7 @@ public final class SpiderCircle {
             prefs().edit().remove("me_" + uid).apply();
         }
         SpiderNotes.forgetAccount(uid);
+        SpiderLook.forgetAccount(uid);
         if (me != null) {
             queue.postRunnable(() -> {
                 try {

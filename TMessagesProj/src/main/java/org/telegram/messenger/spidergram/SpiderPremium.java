@@ -12,9 +12,10 @@ import java.util.ArrayList;
 
 /**
  * Features that Telegram's app keeps for Premium although nothing but the app itself checks: they
- * are open to everyone here. Whatever the server decides (file size, limits, download speed,
- * reactions, badges other people see...) still needs a real subscription, so
- * {@link UserConfig#isPremium()} keeps telling the truth and is not touched.
+ * are open to everyone here. Whatever Telegram's server decides (file size, limits, download speed...)
+ * still needs a real subscription, so {@link UserConfig#isPremium()} keeps telling the truth and is
+ * not touched. What other people see (reactions, animated emoji, effects, a status, colours) goes past
+ * Telegram to those who have Spidergram: {@link SpiderNotes}, {@link SpiderLook}.
  */
 public final class SpiderPremium {
 

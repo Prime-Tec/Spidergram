@@ -1252,7 +1252,7 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
                     buttonState.subText = null;
                 }
             } else {
-                buttonState.text = !getUserConfig().isPremium() && !isChannel ? buttonLocked : (selectedEmojiCollectible != null ? buttonCollectible : buttonUnlocked);
+                buttonState.text = needsPremium(this) ? buttonLocked : (selectedEmojiCollectible != null ? buttonCollectible : buttonUnlocked);
                 buttonState.subText = null;
             }
             if (getButtonPage() == this) {
@@ -1842,7 +1842,7 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
 
     @Override
     public boolean onBackPressed(boolean invoked) {
-        if (!isChannel && hasUnsavedChanged() && getUserConfig().isPremium()) {
+        if (!isChannel && hasUnsavedChanged() && org.telegram.messenger.spidergram.SpiderLook.canChoose(currentAccount)) {
             if (invoked) showUnsavedAlert();
             return false;
         }
@@ -1851,7 +1851,7 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
 
     @Override
     public boolean isSwipeBackEnabled(MotionEvent event) {
-        if (!isChannel && hasUnsavedChanged() && getUserConfig().isPremium()) {
+        if (!isChannel && hasUnsavedChanged() && org.telegram.messenger.spidergram.SpiderLook.canChoose(currentAccount)) {
             return false;
         }
         return super.isSwipeBackEnabled(event);
@@ -1882,9 +1882,13 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
         if (isChannel) {
             finishFragment();
         } else {
-            if (!getUserConfig().isPremium()) {
+            if (needsPremium(getButtonPage())) {
                 showDialog(new PremiumFeatureBottomSheet(PeerColorActivity.this, PremiumPreviewFragment.PREMIUM_FEATURE_NAME_COLOR, true));
                 return;
+            }
+            final Page otherPage = getButtonPage() == namePage ? profilePage : namePage;
+            if (needsPremium(otherPage)) {
+                otherPage.setupValues();
             }
         }
 
@@ -1946,10 +1950,16 @@ public class PeerColorActivity extends BaseFragment implements NotificationCente
         });
     }
 
+    /** Spidergram: colours are open to those who take part. Gifts are Telegram's own and still need its Premium. */
+    private boolean needsPremium(Page page) {
+        return !isChannel && !getUserConfig().isPremium() && (!org.telegram.messenger.spidergram.SpiderLook.canChoose(currentAccount)
+                || page.selectedEmojiCollectible != null || page.selectedPeerCollectible != null || page.selectedResaleGift != null);
+    }
+
     private boolean applyingName, applyingProfile;
     private boolean applying;
     private void apply() {
-        if (applying || !isChannel && !getUserConfig().isPremium()) {
+        if (applying || !isChannel && !org.telegram.messenger.spidergram.SpiderLook.canChoose(currentAccount)) {
             return;
         }
 

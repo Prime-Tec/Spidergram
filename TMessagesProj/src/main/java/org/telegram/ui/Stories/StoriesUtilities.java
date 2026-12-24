@@ -1557,11 +1557,7 @@ public class StoriesUtilities {
         }
 
         public void setUser(TLRPC.User user, boolean animated) {
-            int colorId = -1;
-            if (user != null && user.profile_color != null) {
-                colorId = user.profile_color.color;
-            }
-            setColorId(colorId, animated);
+            setColorId(org.telegram.messenger.UserObject.getProfileColorId(user), animated); // Spidergram: the flags say whether there is a colour
         }
 
         public void setChat(TLRPC.Chat chat, boolean animated) {

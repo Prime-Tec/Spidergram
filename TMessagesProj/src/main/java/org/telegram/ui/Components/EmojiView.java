@@ -676,7 +676,7 @@ public class EmojiView extends FrameLayout implements
 
         @Override
         public Boolean canSetAsStatus(TLRPC.Document document) {
-            if (!UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {
+            if (!org.telegram.messenger.spidergram.SpiderLook.canChoose(UserConfig.selectedAccount)) {
                 return null;
             }
             TLRPC.User user = UserConfig.getInstance(UserConfig.selectedAccount).getCurrentUser();

@@ -4831,6 +4831,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 }
             }
         }
+        org.telegram.messenger.spidergram.SpiderLook.onUser(currentAccount, user);
         updateEmojiStatusUntilUpdate(user.id, user.emoji_status);
         if (oldUser != null && oldUser.access_hash == 0 && user.fromMessageDialogId != 0 && user.fromMessageId != 0) {
             oldUser.fromMessageDialogId = user.fromMessageDialogId;
@@ -18329,6 +18330,7 @@ public class MessagesController extends BaseController implements NotificationCe
                         if (currentUser != null) {
                             currentUser.id = update.user_id;
                             currentUser.emoji_status = update.emoji_status;
+                            org.telegram.messenger.spidergram.SpiderLook.onUser(currentAccount, currentUser);
                             if (UserObject.isUserSelf(currentUser)) {
                                 getNotificationCenter().postNotificationName(NotificationCenter.userEmojiStatusUpdated, currentUser);
                             }

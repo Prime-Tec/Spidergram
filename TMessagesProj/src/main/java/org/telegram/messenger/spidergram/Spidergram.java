@@ -1822,6 +1822,10 @@ public final class Spidergram {
             if (note != null) {
                 return note;
             }
+            TLObject look = SpiderLook.answer(account, request);
+            if (look != null) {
+                return look;
+            }
             if (!SpiderKeys.hasAny()) {
                 return null;
             }
