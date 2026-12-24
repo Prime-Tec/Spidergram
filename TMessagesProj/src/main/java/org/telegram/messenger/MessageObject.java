@@ -12369,6 +12369,11 @@ public class MessageObject {
                 }
             }
         }
+        if (!mediaExists && !attachPathExists && (type == TYPE_STICKER || type == TYPE_ANIMATED_STICKER) && !TextUtils.isEmpty(messageOwner.attachPath)) {
+            // Spidergram: a sticker sent into an encrypted chat is a file of its own, it has no number until Telegram gives it one
+            TLRPC.Document document = getDocumentFast();
+            attachPathExists = document != null && document.id == 0 && FilePathDatabase.fileExists(new File(messageOwner.attachPath));
+        }
         if (!mediaExists) {
             TLRPC.Document document = getDocumentFast();
             if (document != null) {

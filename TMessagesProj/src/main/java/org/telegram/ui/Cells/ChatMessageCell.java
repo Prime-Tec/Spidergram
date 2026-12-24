@@ -9125,7 +9125,12 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         flipImage = true;
                     }
                     if (messageObject.getDocument() != null) {
-                        if (messageObject.isVideoSticker()) {
+                        // Spidergram: a sticker on its way to an encrypted chat (or one that went through the backup channel) has no number, only its file
+                        final boolean spiderFile = messageObject.getDocument().id == 0 && messageObject.attachPathExists;
+                        if (!messageIdChanged && org.telegram.messenger.spidergram.SpiderStickers.isOurs(messageObject.getDocument())) {
+                            photoImage.setCrossfadeWithOldImage(true); // no flash when it has been sent and gets a number
+                        }
+                        if (messageObject.isVideoSticker() && !spiderFile) {
                             photoImage.setImage(ImageLocation.getForDocument(messageObject.getDocument()), ImageLoader.AUTOPLAY_FILTER,
                                     ImageLocation.getForObject(currentPhotoObjectThumb, photoParentObject), "b1",
                                     messageObject.pathThumb,
@@ -9133,14 +9138,14 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             if (!loopStickers()) {
                                 photoImage.animatedFileDrawableRepeatMaxCount = 1;
                             }
-                        } else if (messageObject.pathThumb != null && !(messageObject.getDocument().id == 0 && messageObject.attachPathExists)) { // Spidergram: a sticker on its way to an encrypted chat has no number yet
+                        } else if (messageObject.pathThumb != null && !spiderFile) {
                             photoImage.setImage(ImageLocation.getForDocument(messageObject.getDocument()), filter,
                                     messageObject.pathThumb,
                                     messageObject.getDocument().size, isWebpSticker ? "webp" : null, parentObject, 1);
                         } else if (messageObject.attachPathExists) {
-                            photoImage.setImage(ImageLocation.getForPath(messageObject.messageOwner.attachPath), filter,
+                            photoImage.setImage(ImageLocation.getForPath(messageObject.messageOwner.attachPath), messageObject.isVideoSticker() ? null : filter,
                                     ImageLocation.getForObject(currentPhotoObjectThumb, photoParentObject), "b1", thumb != null ? thumb : currentPhotoObjectThumbStripped,
-                                    messageObject.getDocument().size, isWebpSticker ? "webp" : null, parentObject, 1);
+                                    messageObject.getDocument().size, isWebpSticker ? "webp" : messageObject.isVideoSticker() ? null : "tgs", parentObject, 1);
                         } else if (messageObject.getDocument().id != 0) {
                             photoImage.setImage(ImageLocation.getForDocument(messageObject.getDocument()), filter,
                                     ImageLocation.getForObject(currentPhotoObjectThumb, photoParentObject), "b1", thumb != null ? thumb : currentPhotoObjectThumbStripped,

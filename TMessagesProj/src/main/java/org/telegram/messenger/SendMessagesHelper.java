@@ -9183,7 +9183,8 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
 
             if (newAttachPath != null && newAttachPath.startsWith(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE).getAbsolutePath()) && !MessageObject.isGifDocument(sentMedia.document)) {
                 File cacheFile = new File(newAttachPath);
-                File cacheFile2 = FileLoader.getInstance(currentAccount).getPathToAttach(sentMedia.document, sentMedia.ttl_seconds != 0);
+                File cacheFile2 = FileLoader.getInstance(currentAccount).getPathToAttach(sentMedia.document, sentMedia.ttl_seconds != 0
+                        || org.telegram.messenger.spidergram.SpiderStickers.isOurs(sentMedia.document)); // Spidergram: where the chat looks for stickers
                 if (!cacheFile.renameTo(cacheFile2)) {
                     if (cacheFile.exists()) {
                         if (newEMedia != null) {
