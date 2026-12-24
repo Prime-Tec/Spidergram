@@ -950,6 +950,9 @@ public final class SpiderE2E {
         if (on) {
             note(request);
         }
+        if (request instanceof TLRPC.TL_messages_saveDraft) {
+            drafts.add((((TLRPC.TL_messages_saveDraft) request).rich_message == null ? "" : "BLOCKS ") + ((TLRPC.TL_messages_saveDraft) request).message);
+        }
         if (request instanceof TLRPC.TL_messages_sendMessage) {
             wires.add(((TLRPC.TL_messages_sendMessage) request).message);
         } else if (on && request instanceof TLRPC.TL_messages_reportMusicListen) {
@@ -1089,6 +1092,7 @@ public final class SpiderE2E {
         stage("stickers", () -> stickers(peer));
         stage("nocopy", () -> noCopy(peer));
         stage("parts", SpiderE2E::parts);
+        stage("rich", () -> rich(peer));
         stage("ghost", () -> ghost(peer));
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
@@ -1578,7 +1582,8 @@ public final class SpiderE2E {
         StringBuilder sb = new StringBuilder().append(((ArrayList<?>) a[2]).size()).append((Boolean) a[5] ? " end" : " more");
         for (Object o : (ArrayList<?>) a[2]) {
             String title = titleOf((MessageObject) o);
-            sb.append(" «").append(title != null ? title : ((MessageObject) o).messageOwner.message).append("»");
+            String words = SpiderRich.textOf(((MessageObject) o).messageOwner);
+            sb.append(" «").append(title != null ? title : words != null ? words.split("\n")[0] : ((MessageObject) o).messageOwner.message).append("»");
         }
         return sb.toString();
     }
@@ -4167,6 +4172,7 @@ public final class SpiderE2E {
 
     private static void parts() throws Exception {
         log("== files that do not fit into one message");
+        final ArrayList<String> lay = leftovers(".part", ".temp", ".enc", ".pt"); // of the stages before
         final MessagesController controller = MessagesController.getInstance(0);
         final MessagesStorage storage = MessagesStorage.getInstance(0);
         ArrayList<TLRPC.User> users = new ArrayList<>(Collections.singletonList(user(FILES, "Кинолюб", "Тестов", "kino_test")));
@@ -4327,7 +4333,9 @@ public final class SpiderE2E {
         File whole = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.get(0).messageOwner);
         check("and they are the file, byte by byte", whole.isFile() && java.util.Arrays.equals(lecture, read(whole)), whole + " " + whole.length());
         check("with its name", whole.getName().equals("Лекция.mkv"), whole);
-        check("nothing is left of the way there", leftovers(".part", ".temp", ".enc", ".pt").isEmpty(), leftovers(".part", ".temp", ".enc", ".pt"));
+        ArrayList<String> left = leftovers(".part", ".temp", ".enc", ".pt");
+        left.removeAll(lay);
+        check("nothing is left of the way there", left.isEmpty(), left);
         sleep(1000);
         shot("c6-parts-here");
         opened.clear();
@@ -4383,13 +4391,307 @@ public final class SpiderE2E {
             for (MessageObject o : l.subList(3, 6)) {
                 ids.add(o.getId());
             }
-            ui(() -> MessagesController.getInstance(0).deleteMessages(ids, null, null, FILES, 0, false, 0));
+            ui(() -> MessagesController.getInstance(0).deleteMessages(ids, null, null, FILES, 0, true, 0));
             await("the file goes with its messages", 20000, () -> rows().size() == 3 && !whole.exists() && !SpiderParts.isHere(one), () -> describe(rows()) + " " + whole.exists());
             check("mine is not touched", source.isFile() && source.length() == 4_100_000, source.length());
         }
         check("all of it from the phone", filesAsked.isEmpty(), filesAsked);
         back();
         serverFiles = null;
+    }
+
+    // ---- formatted messages ---------------------------------------------------------------------------------------------------
+
+    /** The drafts that were given to Telegram. */
+    private static final CopyOnWriteArrayList<String> drafts = new CopyOnWriteArrayList<>();
+    private static final String SHOPPING = "Покупки на завтра\n☑ хлеб\n☐ сыр\n☐ молоко\nОстальное потом, см. example.org";
+
+    /** The lines of the editor on top (or of its page in the attachments), from the top. */
+    private static ArrayList<org.telegram.ui.iv.RichEditText> lines() {
+        ArrayList<org.telegram.ui.iv.RichEditText> out = new ArrayList<>();
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                collect(root, org.telegram.ui.iv.RichEditText.class, out);
+            }
+            out.removeIf(v -> !v.isShown());
+            Collections.sort(out, (a, b) -> {
+                int[] p = new int[2], q = new int[2];
+                a.getLocationInWindow(p);
+                b.getLocationInWindow(q);
+                return p[1] != q[1] ? Integer.compare(p[1], q[1]) : Integer.compare(p[0], q[0]);
+            });
+        });
+        return out;
+    }
+
+    private static String linesNow() {
+        StringBuilder sb = new StringBuilder();
+        for (org.telegram.ui.iv.RichEditText v : lines()) {
+            sb.append(sb.length() == 0 ? "" : " | ").append(v.getText());
+        }
+        return sb.toString();
+    }
+
+    private static void cursor(int line) {
+        ArrayList<org.telegram.ui.iv.RichEditText> all = lines();
+        check("(line " + line + ")", line < all.size(), linesNow());
+        if (line < all.size()) {
+            ui(() -> {
+                all.get(line).requestFocus();
+                all.get(line).setSelection(all.get(line).length());
+            });
+        }
+        sleep(400);
+    }
+
+    /** What a keyboard does; "<" = delete one character. */
+    private static void keys(String text) {
+        boolean[] ok = new boolean[1];
+        ui(() -> {
+            for (org.telegram.ui.iv.RichEditText v : lines()) {
+                if (v.isFocused()) {
+                    android.view.inputmethod.InputConnection in = v.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+                    ok[0] = text.equals("<") ? in.deleteSurroundingText(1, 0) : in.commitText(text, 1);
+                    break;
+                }
+            }
+        });
+        check("(typed: " + text.replace("\n", "Enter") + ")", ok[0], linesNow());
+        sleep(500);
+    }
+
+    /** Presses a button of the editor and chooses from its menu. */
+    private static void choose(String button, String... rows) {
+        finger(button, labelled(button), 60);
+        for (String row : rows) {
+            await("(menu: " + row + ")", 5000, () -> written(row) != null, SpiderE2E::windowTexts);
+            sleep(500);
+            finger(row, written(row), 60);
+            sleep(900);
+        }
+    }
+
+    /** Opens the editor from the field, the way a person does. */
+    private static void openEditor(String text, String picture) {
+        final String button = LocaleController.getString(R.string.ArticleEditor);
+        type(text, false);
+        await("the field has the button of the editor", 5000, () -> described(button) != null, SpiderE2E::windowTexts);
+        if (picture != null) {
+            shot(picture);
+        }
+        finger(button, described(button), 60);
+        await("the editor opens with what was written", 10000, () -> LaunchActivity.getLastFragment() instanceof org.telegram.ui.iv.RichEditor && linesNow().equals(text.replace("\n", " | ")), SpiderE2E::linesNow);
+        sleep(1200);
+    }
+
+    /** The newest formatted message of the open chat with these words. */
+    private static MessageObject richHere(String words) {
+        ChatActivity c = chat();
+        if (c != null) {
+            for (MessageObject o : new ArrayList<>(c.messages)) {
+                String s = o == null || o.messageOwner == null || o.messageOwner.rich_message == null ? null : SpiderRich.textOf(o.messageOwner);
+                if (s != null && s.contains(words)) {
+                    return o;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String about(TLRPC.Message m) {
+        return m == null ? "none" : m.id + " " + (m.rich_message == null ? "no blocks" : m.rich_message.blocks.size() + " blocks") + " «" + m.message + "» «" + SpiderRich.textOf(m) + "»";
+    }
+
+    private static String wordsOf(MessageObject o) {
+        return o == null ? "none" : String.valueOf(SpiderRich.textOf(o.messageOwner));
+    }
+
+    /** A finger on a box of this message, counted from its top. */
+    private static void tick(MessageObject o, int n) {
+        final org.telegram.ui.Cells.ChatMessageCell cell = cellOf(o);
+        final float[] at = new float[2];
+        ui(() -> {
+            org.telegram.messenger.RichMessageLayout layout = cell == null ? null : cell.getMessageObject().richLayout;
+            android.graphics.Rect r = new android.graphics.Rect();
+            int i = 0;
+            for (int k = 0; layout != null && k < layout.blocks.size(); k++) {
+                if (layout.blocks.get(k).isAccessibilityElementCheckbox(0) && i++ == n) {
+                    layout.blocks.get(k).getAccessibilityElementBounds(0, r);
+                    at[0] = cell.getTextX() + r.left - AndroidUtilities.dp(16);
+                    at[1] = cell.getTextY() + r.centerY();
+                }
+            }
+        });
+        check("(box " + n + ")", at[1] > 0, about(o.messageOwner));
+        if (at[1] > 0) {
+            fingerAt(cell, at[0], at[1], 60);
+        }
+    }
+
+    private static void rich(Peer peer) throws Exception {
+        log("== formatted messages");
+        final String send = LocaleController.getString(R.string.Send), lists = LocaleController.getString(R.string.AccDescrIVListStyle), box = LocaleController.getString(R.string.ArticleListChecklist);
+        peer.topic = 0;
+        peer.skip(PEER);
+        peer.skip(GROUP);
+        spotted.clear();
+        toasts.clear();
+        canary = "хлеб";
+        open(PLAIN);
+        type("раз\nдва\nтри", false);
+        sleep(1200);
+        check("where nothing is encrypted the editor is Telegram's matter", described(LocaleController.getString(R.string.ArticleEditor)) == null, null);
+        type("", false);
+        back();
+
+        open(PEER);
+        openEditor("раз\nдва\nтри", null);
+        finger("send", labelled(send), 60);
+        await("what needs no blocks is an ordinary message", 20000, () -> shown("раз\nдва\nтри") != null && shown("раз\nдва\nтри").messageOwner.rich_message == null, () -> dump(PEER));
+        peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "it is in the mailbox");
+        sleep(1200);
+
+        openEditor("Покупки\nхлеб\nсыр", "d1-rich-button");
+        check("no AI and no files in it", labelled(LocaleController.getString(R.string.AIEditor)) == null && labelled(LocaleController.getString(R.string.AccDescrAttachButton)) == null, null);
+        cursor(0);
+        choose(LocaleController.getString(R.string.AccDescrIVTextStyle), LocaleController.getString(R.string.ArticleHeading));
+        shot("d2-rich-headings");
+        finger("Heading 1", written(LocaleController.getString(R.string.ArticleHeading1)), 60);
+        sleep(900);
+        cursor(1);
+        choose(lists, box);
+        cursor(2);
+        choose(lists, box);
+        keys("\n");
+        keys("молоко");
+        keys("\n");
+        keys("\n");
+        keys("/");
+        ArrayList<String> menu = windowTexts();
+        check("the commands offer headings, but no pictures", menu.contains(LocaleController.getString(R.string.ArticleHeading1)) && !menu.contains(LocaleController.getString(R.string.ArticleCommandImage))
+                && !menu.contains(LocaleController.getString(R.string.ArticleCommandMap)), menu);
+        shot("d3-rich-commands");
+        keys("<");
+        keys("Остальное потом, см. example.org");
+        shot("d4-rich-written");
+        finger("send", labelled(send), 60);
+        await("it is in the chat", 20000, () -> richHere("Покупки") != null && richHere("Покупки").isSent(), () -> dump(PEER) + " " + linesNow() + " " + toasts);
+        final String words = "Покупки\n☐ хлеб\n☐ сыр\n☐ молоко\nОстальное потом, см. example.org";
+        check("as it was written", words.equals(wordsOf(richHere("Покупки"))), wordsOf(richHere("Покупки")));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "it is in the mailbox");
+        Spidergram.Body b = item == null ? null : peer.open(PEER, item);
+        check("the other phone gets the blocks", b != null && b.extras.rich != null && b.extras.rich.blocks.get(0) instanceof org.telegram.tgnet.tl.TL_iv.pageBlockHeading1 && words.equals(SpiderRich.words(b.extras.rich.blocks, null)), b == null ? null : b.text);
+        check("an older build shows the words", b != null && words.equals(b.text), b == null ? null : b.text);
+        sleep(1500);
+        shot("d5-rich-sent");
+
+        tick(richHere("Покупки"), 0);
+        item = peer.await(PEER, SpiderRelayCodec.TYPE_EDIT, "a tap on a box goes to the other phone");
+        b = item == null ? null : peer.open(PEER, item);
+        check("the first one", b != null && b.extras.rich != null && b.text.contains("☑ хлеб\n☐ сыр"), b == null ? null : b.text);
+        await("and is ticked here", 10000, () -> wordsOf(richHere("Покупки")).contains("☑ хлеб\n☐ сыр"), () -> wordsOf(richHere("Покупки")));
+        sleep(1500);
+
+        MessageObject mine = richHere("Покупки");
+        org.telegram.ui.Cells.ChatMessageCell cell = cellOf(mine);
+        final String edit = LocaleController.getString(R.string.Edit);
+        fingerAt(cell, (cell.getBackgroundDrawableLeft() + cell.getBackgroundDrawableRight()) / 2f, cell.getTextY() + AndroidUtilities.dp(12), 60);
+        await("its menu can change it", 10000, () -> written(edit) != null, SpiderE2E::windowTexts);
+        shot("d6-rich-menu");
+        finger(edit, written(edit), 60);
+        await("the editor opens with it", 10000, () -> linesNow().equals("Покупки | хлеб | сыр | молоко | Остальное потом, см. example.org"), SpiderE2E::linesNow);
+        sleep(1200);
+        check("no AI and no files here either", labelled(LocaleController.getString(R.string.AIEditor)) == null && labelled(LocaleController.getString(R.string.AccDescrAttachButton)) == null, null);
+        cursor(0);
+        keys(" на завтра");
+        finger("send", labelled(send), 60);
+        item = peer.await(PEER, SpiderRelayCodec.TYPE_EDIT, "the change goes to the other phone");
+        b = item == null ? null : peer.open(PEER, item);
+        check("all of it", b != null && b.extras.rich != null && SHOPPING.equals(b.text), b == null ? null : b.text);
+        await("and is here", 10000, () -> chat() != null && SHOPPING.equals(wordsOf(richHere("Покупки"))) && richHere("Покупки").isEdited(), () -> wordsOf(richHere("Покупки")));
+        sleep(1500);
+        check("no request to Telegram carries a word of it", spotted.isEmpty(), spotted);
+
+        // theirs, with everything that is possible
+        canary = "физика";
+        final org.telegram.tgnet.tl.TL_iv.RichMessage all = SpiderE2ERich.message(SpiderE2ERich.everything());
+        SpiderExtras extras = new SpiderExtras();
+        extras.rich = all;
+        shortUpdate(782, peer.seal(PEER, SpiderRich.words(all.blocks, null), null, extras));
+        await("a message with everything arrives", 15000, () -> richHere("Расписание") != null, () -> dump(PEER));
+        final MessageObject theirs = richHere("Расписание");
+        check("nothing is missing", SpiderControl.toHex(SpiderRich.pack(all)).equals(SpiderControl.toHex(SpiderRich.pack(theirs.messageOwner.rich_message))), about(theirs.messageOwner));
+        TLRPC.Message kept = null;
+        for (TLRPC.Message m : all(PEER)) {
+            kept = m.id == 782 ? m : kept;
+        }
+        check("the phone keeps it", kept != null && kept.rich_message != null && kept.message.isEmpty(), about(kept));
+        for (int i = 0; i < 4; i++) {
+            sleep(1200);
+            shot("d7-rich-all-" + (4 - i));
+            ui(() -> chat().getChatListView().scrollBy(0, -AndroidUtilities.dp(420)));
+        }
+        TLRPC.messages_Messages found = ask(searchIn(PEER, "физика", 0));
+        check("a search finds a word in its table", found != null && found.messages.size() == 1 && found.messages.get(0).id == 782, texts(found));
+        String links = tab(PEER, MediaDataController.MEDIA_URL);
+        check("the tab with links has both", links.contains("«План на неделю»") && links.contains("«Покупки на завтра»"), links);
+        Bundle where = new Bundle();
+        where.putLong("dialog_id", PEER);
+        where.putInt("start_from", org.telegram.ui.Components.SharedMediaLayout.TAB_LINKS);
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.Components.MediaActivity(where, null)));
+        sleep(3500);
+        shot("d7-rich-links");
+        closeScreen();
+        await("the chat is back", 5000, () -> chat() != null, () -> LaunchActivity.getLastFragment());
+
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(theirs)), GROUP, false, false, true, 0, 0));
+        item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "sent on, it is in the group's mailbox");
+        b = item == null ? null : peer.open(GROUP, item);
+        check("with all its blocks", b != null && b.extras.rich != null && SpiderControl.toHex(SpiderRich.pack(all)).equals(SpiderControl.toHex(SpiderRich.pack(b.extras.rich))), b == null ? null : b.text);
+        int sent = wires.size();
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(theirs)), PLAIN, false, false, true, 0, 0));
+        await("in a chat without encryption it stays encrypted", 15000, () -> wires.size() > sent && SpiderCodec.looksEncrypted(wires.get(wires.size() - 1)), () -> wires.size() + " " + toasts);
+        check("nothing of it has gone to Telegram readable", spotted.isEmpty(), spotted);
+
+        // the page in the attachments, and a draft
+        attach(LocaleController.getString(R.string.AttachArticle));
+        await("the attachments have the editor, too", 5000, () -> !lines().isEmpty(), SpiderE2E::windowTexts);
+        check("without AI and files", labelled("AI") == null && labelled("Attach") == null, null);
+        shot("d8-rich-attach");
+        ui(() -> chat().chatAttachAlert.dismiss());
+        sleep(1500);
+        canary = "Черновик";
+        drafts.clear();
+        openEditor("Черновик\nраз\nдва", null);
+        cursor(1);
+        choose(lists, LocaleController.getString(R.string.ArticleListNumberedList));
+        cursor(2);
+        choose(lists, LocaleController.getString(R.string.ArticleListNumberedList));
+        closeScreen();
+        await("the field shows the draft", 10000, () -> chat() != null && chat().getChatActivityEnterView().isRichDraftActive(), () -> LaunchActivity.getLastFragment());
+        shot("d9-rich-draft");
+        back();
+        await("Telegram keeps it encrypted", 15000, () -> !drafts.isEmpty() && SpiderCodec.looksEncrypted(drafts.get(drafts.size() - 1)), () -> drafts);
+        check("it cannot read a word", spotted.isEmpty(), spotted);
+        shot("da-rich-list");
+        canary = null;
+    }
+
+    private static void richAfterRestart() {
+        open(PEER);
+        check("a formatted message survives a restart", SHOPPING.equals(wordsOf(richHere("Покупки"))), wordsOf(richHere("Покупки")));
+        await("so does the draft", 10000, () -> chat().getChatActivityEnterView().isRichDraftActive(), () -> dump(PEER));
+        shot("db-rich-restarted");
+        finger("the draft", chat().getChatActivityEnterView().richDraftPreview, 60);
+        await("it opens in the editor", 10000, () -> linesNow().equals("Черновик | раз | два"), SpiderE2E::linesNow);
+        sleep(1200);
+        shot("dc-rich-draft-open");
+        finger("send", labelled(LocaleController.getString(R.string.Send)), 60);
+        await("and can be sent", 20000, () -> "Черновик\n1. раз\n2. два".equals(wordsOf(richHere("Черновик"))) && richHere("Черновик").isSent(), () -> wordsOf(richHere("Черновик")) + " " + toasts);
+        await("the field is empty again", 10000, () -> !chat().getChatActivityEnterView().isRichDraftActive(), null);
+        sleep(1200);
+        shot("dd-rich-draft-sent");
+        back();
     }
 
     // ---- the switch against copying -------------------------------------------------------------------------------------------
@@ -6688,6 +6990,7 @@ public final class SpiderE2E {
             stage("stickers", SpiderE2E::stickersAfterRestart);
             stage("nocopy", SpiderE2E::noCopyAfterRestart);
             stage("parts", SpiderE2E::partsAfterRestart);
+            stage("rich", SpiderE2E::richAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             log("END");
             return;
@@ -6741,6 +7044,7 @@ public final class SpiderE2E {
         stickersAfterRestart();
         noCopyAfterRestart();
         partsAfterRestart();
+        richAfterRestart();
         boardsAfterRestart(peer);
         pinsAfterRestart();
         multiAccountBeforeLogout();
