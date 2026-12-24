@@ -2855,7 +2855,7 @@ public final class SpiderE2E {
 
     /** The long press that opens the menu of a message, then this row of it. */
     private static void menuOf(String title, String row, String picture) {
-        touch(title, -1, 900);
+        touch(title, -1, 60);
         await("the menu of «" + title + "» has «" + row + "»", 10000, () -> written(row) != null, SpiderE2E::windowTexts);
         if (picture != null) {
             shot(picture);
