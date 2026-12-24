@@ -1937,7 +1937,8 @@ public class RichMessageLayout {
 
         // A widget spans the bubble, its text paddings included; compact mode's paddings are the page's edges.
         final float minX = startsWithMedia() && blocks.get(0) instanceof RichWidgetBlock ? -padLeft : isCompactIn() ? 0 : padLeft;
-        if (act == MotionEvent.ACTION_DOWN && (event.getX() < minX || event.getX() > getMinWidth() + padRight)) {
+        // Spidergram: the left half of a checkbox lies beyond that line, a finger in the middle of the box missed it.
+        if (act == MotionEvent.ACTION_DOWN && (event.getX() < minX && !isOverCheckbox(event.getX(), event.getY()) || event.getX() > getMinWidth() + padRight)) {
             return false;
         }
 
@@ -2005,6 +2006,23 @@ public class RichMessageLayout {
             pressedBlock = null;
         }
         return handled;
+    }
+
+    /** Spidergram: whether this point (of the layout) is on the checkbox of a list. */
+    private boolean isOverCheckbox(float x, float y) {
+        int top = 0;
+        boolean lastVisible = false;
+        for (int i = 0; i < blocks.size(); i++) {
+            final RichBlock block = blocks.get(i);
+            if (!block.isVisible()) continue;
+            if (lastVisible) top += getGap();
+            if (block.checkbox != null && block.checkboxHit.contains(x - block.padding.left, y - top - block.padding.top)) {
+                return true;
+            }
+            top += block.getHeight();
+            lastVisible = true;
+        }
+        return false;
     }
 
     public static final int TEXT_FLAG_BLOCKS         = 0b1111;

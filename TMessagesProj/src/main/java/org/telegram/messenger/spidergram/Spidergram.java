@@ -478,7 +478,7 @@ public final class Spidergram {
 
     /**
      * MessagesController.processUpdates: a message has been made out of a short update. There was no room in that for a
-     * place, a contact, a poll or a checklist, so the text still is the ciphertext.
+     * place, a contact, a poll, a checklist or a formatted message, so the text still is the ciphertext.
      */
     public static void onShortBuilt(int account, TLRPC.Message message) {
         if (message == null || !SpiderCodec.looksEncrypted(message.message) || SpiderCodec.kind(message.message) != SpiderCodec.VERSION) {
@@ -528,7 +528,7 @@ public final class Spidergram {
         if (forwarded) {
             d = openForwarded(ownerUid, update.message, update.fwd_from, dialogId, person);
         }
-        if (d == null || d.body == null || d.extras().hasBoard()) {
+        if (d == null || d.body == null || d.extras().hasBoard() || d.extras().rich != null) {
             if (d == null && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId)) {
                 noteUnknownKey(ownerUid, dialogId, update.message, update.date);
             }
