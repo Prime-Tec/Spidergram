@@ -34147,10 +34147,10 @@ public class ChatActivity extends BaseFragment implements
                     if (isPeerNoForwards()) {
                         final CharSequence str;
                         if (getDialogId() > 0) {
-                            if (userInfo != null && currentUser != null && (userInfo.noforwards_peer_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byThem(currentAccount, currentUser.id))) {
+                            if (currentUser != null && (userInfo != null && userInfo.noforwards_peer_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byThem(currentAccount, currentUser.id))) {
                                 final String name = DialogObject.getShortName(currentUser);
                                 str = LocaleController.formatString(R.string.ForwardsRestrictedInfoUserBecauseUser, name);
-                            } else if (userInfo != null && currentUser != null && (userInfo.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byMe(currentAccount, currentUser.id))) {
+                            } else if (currentUser != null && (userInfo != null && userInfo.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byMe(currentAccount, currentUser.id))) {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUserBecauseYou);
                             } else {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUser);
