@@ -1070,6 +1070,7 @@ public final class SpiderE2E {
         stage("boards", () -> boards(peer));
         stage("gifs", () -> gifs(peer));
         stage("stickers", () -> stickers(peer));
+        stage("nocopy", () -> noCopy(peer));
         stage("ghost", () -> ghost(peer));
         stage("last", () -> lastOne(peer));
         prefs().edit().putBoolean("second", true).commit();
@@ -3795,6 +3796,196 @@ public final class SpiderE2E {
         back();
     }
 
+    // ---- the switch against copying -------------------------------------------------------------------------------------------
+
+    /** Who forbids it here. */
+    private static String forbidden() {
+        return (SpiderNoCopy.byMe(0, PEER) ? "me" : "-") + " " + (SpiderNoCopy.byThem(0, PEER) ? "they" : "-");
+    }
+
+    /** Whether the phone lets nobody take pictures of the screen. */
+    private static boolean isSecured() {
+        boolean[] out = new boolean[1];
+        ui(() -> out[0] = (LaunchActivity.instance.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0);
+        return out[0];
+    }
+
+    /** A picture of a screen that may not be taken. */
+    private static void openShot(String name) {
+        boolean secured = isSecured();
+        ui(() -> LaunchActivity.instance.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE));
+        shot(name);
+        if (secured) {
+            ui(() -> LaunchActivity.instance.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE));
+        }
+    }
+
+    /** What the menu of this message offers. */
+    private static ArrayList<String> menuOf(String text, String picture) {
+        MessageObject o = shown(text);
+        org.telegram.ui.Cells.ChatMessageCell cell = o == null ? null : cellOf(o);
+        if (cell == null) {
+            check("on the screen: " + text, false, dump(PEER));
+            return new ArrayList<>();
+        }
+        String reply = LocaleController.getString(R.string.Reply);
+        ArrayList<String> menu = windowTexts();
+        fingerAt(cell, (cell.getBackgroundDrawableLeft() + cell.getBackgroundDrawableRight()) / 2f, cell.getMeasuredHeight() / 2f, 60);
+        await("the menu of «" + text + "»", 10000, () -> written(reply) != null, SpiderE2E::windowTexts);
+        ArrayList<String> before = menu;
+        menu = windowTexts();
+        for (String t : before) {
+            menu.remove(t);
+        }
+        if (picture != null) {
+            openShot(picture);
+        }
+        ui(() -> chat().closeMenu());
+        await("closes again", 10000, () -> written(reply) == null, SpiderE2E::windowTexts);
+        sleep(900);
+        return menu;
+    }
+
+    /** The service lines of the open chat that are not about keys. */
+    private static ArrayList<String> switchLines() {
+        ArrayList<String> out = new ArrayList<>();
+        ui(() -> {
+            ArrayList<org.telegram.ui.Cells.ChatActionCell> all = new ArrayList<>();
+            collect(chat().getChatListView(), org.telegram.ui.Cells.ChatActionCell.class, all);
+            for (org.telegram.ui.Cells.ChatActionCell c : all) {
+                if (c.getSpiderLine() != null && SpiderNoCopy.isNotice(c.getMessageObject().messageOwner.message)) {
+                    out.add(c.getSpiderLine().toString());
+                }
+            }
+        });
+        return out;
+    }
+
+    /** The peer's message with this switch inside. */
+    private static void sayRule(Peer peer, String text, boolean on, int changed) throws Exception {
+        SpiderExtras e = new SpiderExtras();
+        e.noCopy = new SpiderNoCopy.Rule(on, changed);
+        peer.say(PEER, text, null, e, SpiderRelayCodec.FLAG_RELAY_ONLY);
+    }
+
+    private static void noCopy(Peer peer) throws Exception {
+        log("== the switch against copying");
+        String theirs = "Рецепт от второго", mine = "Мой рецепт", copy = LocaleController.getString(R.string.Copy), forward = LocaleController.getString(R.string.Forward);
+        String disable = LocaleController.getString(R.string.DisableSharing);
+        peer.skip(PEER);
+        open(PEER);
+        peer.say(PEER, theirs);
+        send(PEER, mine, null, null);
+        await("two messages", 30000, () -> shown(theirs) != null && shown(mine) != null && shown(mine).isSent(), () -> dump(PEER));
+        SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "mine is in the mailbox");
+        Spidergram.Body b = item == null ? null : peer.open(PEER, item);
+        check("a chat where nobody has touched it says nothing", b != null && mine.equals(b.text) && (b.extras == null || b.extras.noCopy == null), b);
+        ArrayList<String> menu = menuOf(theirs, null);
+        check("their message can be copied and forwarded", menu.contains(copy) && menu.contains(forward), menu);
+        check("and the screen photographed", !isSecured(), null);
+
+        ui(() -> {
+            Bundle args = new Bundle();
+            args.putLong("user_id", PEER);
+            chat().presentFragment(new org.telegram.ui.ProfileActivity(args));
+        });
+        await("the profile opens", 15000, () -> labelled(LocaleController.getString(R.string.AccDescrMoreOptions)) != null, SpiderE2E::windowTexts);
+        sleep(1500);
+        finger("the menu of the profile", labelled(LocaleController.getString(R.string.AccDescrMoreOptions)), 60);
+        await("has the switch", 10000, () -> written(disable) != null, SpiderE2E::windowTexts);
+        shot("a1-profile-menu");
+        finger("the switch", written(disable), 60);
+        ArrayList<org.telegram.ui.Stories.recorder.ButtonWithCounterView> buttons = new ArrayList<>();
+        await("no Premium is asked for, the sheet opens", 10000, () -> {
+            buttons.clear();
+            ui(() -> {
+                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                    collect(root, org.telegram.ui.Stories.recorder.ButtonWithCounterView.class, buttons);
+                }
+                buttons.removeIf(v -> !v.isShown());
+            });
+            return !buttons.isEmpty() && written(LocaleController.getString(R.string.DisableSharingInfoHeader1)) != null;
+        }, SpiderE2E::windowTexts);
+        check("and says what it is worth", written(SpiderStrings.NO_COPY_NOTE) != null, windowTexts());
+        shot("a2-sheet");
+        sleep(600);
+        finger("«Disable Sharing»", buttons.isEmpty() ? null : buttons.get(buttons.size() - 1), 60);
+        await("back in the chat there is a line about it", 15000, () -> chat() != null && switchLines().equals(Collections.singletonList(LocaleController.getString(R.string.DisableSharingActionYou))),
+                () -> (chat() == null ? "no chat" : String.valueOf(switchLines())) + windowTexts());
+        check("it is on", forbidden().equals("me -"), forbidden());
+        item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the other phone is told");
+        b = item == null ? null : peer.open(PEER, item);
+        check("with words for an older app and the switch for this one", b != null && SpiderStrings.NO_COPY_ON.equals(b.text) && b.extras != null && b.extras.noCopy != null && b.extras.noCopy.on, b == null ? null : b.text);
+        check("no pictures of the screen any more", isSecured(), null);
+        sleep(1200);
+        openShot("a3-line");
+        menu = menuOf(theirs, "a4-menu");
+        check("neither Copy nor Forward", !menu.contains(copy) && !menu.contains(forward), menu);
+        check("but why", menu.contains(LocaleController.getString(R.string.ForwardsRestrictedInfoUserBecauseYou)), menu);
+        final MessageObject secret = shown(theirs);
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(secret)), GROUP, false, false, true, 0, 0));
+        sleep(2500);
+        check("past the buttons it is not forwarded either", find(GROUP, theirs) == null, dump(GROUP));
+
+        // the other person as well
+        final int since = now();
+        sayRule(peer, SpiderStrings.NO_COPY_ON, true, since);
+        await("the other person forbids it too", 30000, () -> forbidden().equals("me they") && switchLines().size() == 2, () -> forbidden() + " " + switchLines());
+        check("the line has their name", switchLines().contains(LocaleController.formatString(R.string.DisableSharingActionOther, "Тимофей")), switchLines());
+        ui(() -> SpidergramUi.show(chat(), PEER));
+        await("the switch is on the encryption screen", 15000, () -> written(SpiderStrings.NO_COPY) != null || scrolled(), SpiderE2E::windowTexts);
+        sleep(900);
+        openShot("a5-encryption");
+        finger("the switch", written(SpiderStrings.NO_COPY), 60);
+        await("mine is off", 10000, () -> forbidden().equals("- they"), SpiderE2E::forbidden);
+        item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "that is told too");
+        b = item == null ? null : peer.open(PEER, item);
+        check("as off", b != null && SpiderStrings.NO_COPY_OFF.equals(b.text) && b.extras != null && b.extras.noCopy != null && !b.extras.noCopy.on, b == null ? null : b.text);
+        check("the screen says who still forbids it", windowTexts().stream().anyMatch(t -> t.startsWith(SpiderStrings.NO_COPY_THEIRS)), windowTexts());
+        sleep(900);
+        openShot("a6-encryption-theirs");
+        closeScreen();
+        menu = menuOf(theirs, null);
+        check("still forbidden, by them", !menu.contains(copy) && !menu.contains(forward) && menu.contains(AndroidUtilities.replaceTags(LocaleController.formatString(R.string.ForwardsRestrictedInfoUserBecauseUser, "Тимофей")).toString()), menu);
+
+        // and allows it again
+        sayRule(peer, SpiderStrings.NO_COPY_OFF, false, since + 5);
+        await("they allow it again", 30000, () -> forbidden().equals("- -") && !isSecured(), () -> forbidden() + " " + isSecured());
+        sayRule(peer, "Старое письмо", true, since - 100);
+        await("a letter from before that comes late", 30000, () -> shown("Старое письмо") != null, () -> dump(PEER));
+        check("changes nothing", forbidden().equals("- -"), forbidden());
+        sleep(900);
+        shot("a7-allowed");
+        menu = menuOf("Старое письмо", null);
+        check("Copy and Forward are back", menu.contains(copy) && menu.contains(forward), menu);
+        back();
+        prefs().edit().putBoolean("nocopy", true).commit();
+    }
+
+    /** Brings the switch of the encryption screen into sight. */
+    private static boolean scrolled() {
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+            if (!lists.isEmpty()) {
+                lists.get(0).scrollBy(0, AndroidUtilities.dp(120));
+            }
+        });
+        return false;
+    }
+
+    private static void noCopyAfterRestart() {
+        if (!prefs().getBoolean("nocopy", false)) {
+            return;
+        }
+        SpiderNoCopy.Rule mine = SpiderNoCopy.toSend(ME, PEER);
+        check("the switch is remembered", mine != null && !mine.on && forbidden().equals("- -"), forbidden());
+        open(PEER);
+        await("and its lines are still lines", 10000, () -> switchLines().size() >= 2, () -> switchLines() + " " + dump(PEER));
+        shot("a8-lines-restarted");
+        back();
+    }
+
     // ---- the ghost ----------------------------------------------------------------------------------------------------------
 
     /** What has left for Telegram that tells others something about this person. */
@@ -5895,6 +6086,7 @@ public final class SpiderE2E {
             stage("ghost", SpiderE2E::ghostAfterRestart);
             stage("gifs", SpiderE2E::gifsAfterRestart);
             stage("stickers", SpiderE2E::stickersAfterRestart);
+            stage("nocopy", SpiderE2E::noCopyAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             log("END");
             return;
@@ -5945,6 +6137,7 @@ public final class SpiderE2E {
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
         stickersAfterRestart();
+        noCopyAfterRestart();
         boardsAfterRestart(peer);
         pinsAfterRestart();
         multiAccountBeforeLogout();
