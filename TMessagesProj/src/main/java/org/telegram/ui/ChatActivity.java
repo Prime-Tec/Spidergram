@@ -20536,6 +20536,8 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private void addToSelectedMessages(MessageObject messageObject, boolean outside) {
+        // Spidergram: the pieces of a large file belong together.
+        outside |= messageObject != null && org.telegram.messenger.spidergram.SpiderParts.isPart(messageObject.getDocument());
         addToSelectedMessages(messageObject, outside, true);
     }
 
@@ -34147,10 +34149,10 @@ public class ChatActivity extends BaseFragment implements
                     if (isPeerNoForwards()) {
                         final CharSequence str;
                         if (getDialogId() > 0) {
-                            if (userInfo != null && currentUser != null && (userInfo.noforwards_peer_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byThem(currentAccount, currentUser.id))) {
+                            if (currentUser != null && (userInfo != null && userInfo.noforwards_peer_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byThem(currentAccount, currentUser.id))) {
                                 final String name = DialogObject.getShortName(currentUser);
                                 str = LocaleController.formatString(R.string.ForwardsRestrictedInfoUserBecauseUser, name);
-                            } else if (userInfo != null && currentUser != null && (userInfo.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byMe(currentAccount, currentUser.id))) {
+                            } else if (currentUser != null && (userInfo != null && userInfo.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byMe(currentAccount, currentUser.id))) {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUserBecauseYou);
                             } else {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUser);
@@ -35458,6 +35460,9 @@ public class ChatActivity extends BaseFragment implements
                 break;
             }
             case OPTION_SHARE: {
+                if (org.telegram.messenger.spidergram.SpiderParts.waits(currentAccount, selectedObject, selectedObjectGroup)) {
+                    break;
+                }
                 String path = selectedObject.messageOwner.attachPath;
                 if (path != null && path.length() > 0) {
                     File temp = new File(path);
@@ -42754,6 +42759,10 @@ public class ChatActivity extends BaseFragment implements
         public void didPressCancelSendButton(ChatMessageCell cell) {
             MessageObject message = cell.getMessageObject();
             if (message.messageOwner.send_state != 0) {
+                if (org.telegram.messenger.spidergram.SpiderParts.isPart(message.getDocument())) {
+                    getSendMessagesHelper().cancelSendingMessage(org.telegram.messenger.spidergram.SpiderParts.toCancel(message, getValidGroupedMessage(message)));
+                    return;
+                }
                 getSendMessagesHelper().cancelSendingMessage(message);
             }
         }
@@ -43712,6 +43721,9 @@ public class ChatActivity extends BaseFragment implements
             } else if (message.type == MessageObject.TYPE_FILE || message.type == MessageObject.TYPE_TEXT) {
                 if (org.telegram.messenger.spidergram.theme.SpiderThemeImport.isTheme(message)) {
                     org.telegram.messenger.spidergram.theme.SpiderThemeImport.open(ChatActivity.this, message, dialog_id);
+                    return;
+                }
+                if (org.telegram.messenger.spidergram.SpiderParts.waits(currentAccount, message, getValidGroupedMessage(message))) {
                     return;
                 }
                 if (message.getDocumentName().toLowerCase().endsWith("attheme")) {

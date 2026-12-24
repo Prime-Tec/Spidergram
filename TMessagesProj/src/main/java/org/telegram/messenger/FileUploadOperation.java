@@ -108,6 +108,9 @@ public class FileUploadOperation {
     private long spiderUnpackedSize;
     private boolean spiderPackDecided;
     private boolean spiderPacking;
+    /** Spidergram: the path is a note about a piece of a large file: that piece is read, encrypted and uploaded, never the note. */
+    private final boolean spiderNote;
+    private final org.telegram.messenger.spidergram.SpiderParts.Piece spiderPiece;
 
     public interface FileUploadOperationDelegate {
         void didFinishUploadingFile(FileUploadOperation operation, TLRPC.InputFile inputFile, TLRPC.InputEncryptedFile inputEncryptedFile, byte[] key, byte[] iv);
@@ -122,6 +125,8 @@ public class FileUploadOperation {
         estimatedSize = estimated;
         currentType = type;
         spider = !encrypted && org.telegram.messenger.spidergram.SpiderMedia.takeUploadMark(location);
+        spiderNote = org.telegram.messenger.spidergram.SpiderParts.isNote(location);
+        spiderPiece = org.telegram.messenger.spidergram.SpiderParts.piece(location);
         uploadFirstPartLater = estimated != 0 && !isEncrypted && !spider;
     }
 
@@ -442,7 +447,7 @@ public class FileUploadOperation {
         }
         if (spider && !spiderRelayDecided && stream == null) {
             spiderRelayDecided = true;
-            spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.uploadViaRelay(currentAccount, spiderSource().length());
+            spiderRelay = !spiderNote && org.telegram.messenger.spidergram.SpiderRelay.uploadViaRelay(currentAccount, spiderSource().length());
         }
         if (spiderRelay) {
             startRelayUpload();
@@ -451,7 +456,10 @@ public class FileUploadOperation {
         try {
             started = true;
             if (stream == null) {
-                File cacheFile = new File(uploadingFilePath);
+                if (spiderNote && (!spider || spiderPiece == null)) {
+                    throw new Exception("a piece of a large file goes up encrypted or not at all");
+                }
+                File cacheFile = spiderPiece != null ? spiderPiece.source : new File(uploadingFilePath);
 //                if (AndroidUtilities.isInternalUri(Uri.fromFile(cacheFile))) {
 //                    throw new FileLog.IgnoreSentException("trying to upload internal file");
 //                }
@@ -471,7 +479,7 @@ public class FileUploadOperation {
                 }
                 if (spider) {
                     spiderKey = org.telegram.messenger.spidergram.SpiderCrypto.randomBytes(org.telegram.messenger.spidergram.SpiderFile.KEY_BYTES);
-                    spiderStream = new org.telegram.messenger.spidergram.SpiderFile.Encryptor(spiderSource(), spiderKey);
+                    spiderStream = spiderPiece != null ? spiderPiece.encryptor(spiderKey) : new org.telegram.messenger.spidergram.SpiderFile.Encryptor(spiderSource(), spiderKey);
                     totalFileSize = spiderStream.length();
                 } else if (estimatedSize != 0) {
                     totalFileSize = estimatedSize;

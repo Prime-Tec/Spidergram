@@ -119,6 +119,8 @@ public final class SpiderMedia {
         SpiderExtras extras;
         /** A sticker: which one (it travels among the extras). */
         SpiderStickers.Info sticker;
+        /** A piece of a file that is too large for one message (among the extras, too). */
+        SpiderParts.Part part;
 
         boolean hasFile() {
             return kind == KIND_PHOTO || kind == KIND_DOCUMENT;
@@ -143,7 +145,7 @@ public final class SpiderMedia {
                         data.writeString(sizeType);
                     } else {
                         data.writeString(mime);
-                        Vector.serialize(data, attributes);
+                        Vector.serialize(data, part == null ? attributes : SpiderParts.named(attributes, part, true));
                     }
                     data.writeByteArray(preview == null ? new byte[0] : preview);
                 } else if (kind == KIND_GEO || kind == KIND_VENUE) {
@@ -170,6 +172,12 @@ public final class SpiderMedia {
                         all = new SpiderExtras();
                     }
                     all.sticker = sticker;
+                }
+                if (part != null) {
+                    if (all == null) {
+                        all = new SpiderExtras();
+                    }
+                    all.part = part;
                 }
                 data.writeByteArray(Spidergram.Body.pack(caption, entities, ref, all));
                 return data.toByteArray();
@@ -262,6 +270,7 @@ public final class SpiderMedia {
                 d.ref = body.ref;
                 d.extras = body.extras;
                 d.sticker = body.extras == null || d.kind != KIND_DOCUMENT ? null : body.extras.sticker;
+                d.part = body.extras == null ? null : SpiderParts.of(d, body.extras.part);
                 return d;
             } catch (Throwable e) {
                 return null;
@@ -709,6 +718,7 @@ public final class SpiderMedia {
         doc.thumbs.add(mark);
         doc.flags |= 1;
         SpiderStickers.mark(doc, d.sticker);
+        SpiderParts.mark(doc, d.part);
 
         TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
         media.document = doc;
@@ -782,6 +792,7 @@ public final class SpiderMedia {
                 d.preview = SpiderStickers.previewOf(media.document);
             }
             d.sticker = SpiderStickers.infoOf(media.document);
+            d.part = SpiderParts.of(media.document);
             if (media.spoiler) {
                 d.flags |= FLAG_SPOILER;
             }
@@ -875,7 +886,7 @@ public final class SpiderMedia {
     /** The next upload of this path goes to this encrypted chat. */
     public static void markUpload(int account, String path, long dialogId) {
         if (!TextUtils.isEmpty(path)) {
-            if (SpiderCaps.canPack(SpiderKeys.uidOf(account), dialogId)) {
+            if (!SpiderParts.isNote(path) && SpiderCaps.canPack(SpiderKeys.uidOf(account), dialogId)) {
                 packMarks.putIfAbsent(path, true);
             } else {
                 packMarks.put(path, false);
@@ -952,6 +963,7 @@ public final class SpiderMedia {
         volatile ArrayList<TLRPC.DocumentAttribute> attributes;
         volatile byte[] preview;
         volatile SpiderStickers.Info sticker;
+        volatile SpiderParts.Part part;
         volatile boolean spoiler;
         volatile boolean described;
         final long created = System.currentTimeMillis();
@@ -1006,6 +1018,7 @@ public final class SpiderMedia {
             d.attributes = attributes == null ? new ArrayList<>() : attributes;
             d.preview = preview;
             d.sticker = sticker;
+            d.part = part;
             d.flags = spoiler ? FLAG_SPOILER : 0;
             return d;
         }
@@ -1028,8 +1041,8 @@ public final class SpiderMedia {
             sent.realSize = size;
             sent.sourceIsCopy = true;
             sent.source = packed;
-        } else if (path != null) {
-            sent.source = new File(path);
+        } else if (path != null && !SpiderParts.isNote(path)) {
+            sent.source = new File(path); // a piece of a large file has no copy in the mailbox
         }
         if (relayObject != null) {
             sent.dropSource(); // it is there already
@@ -1154,6 +1167,7 @@ public final class SpiderMedia {
             }
         } else if (m != null && m.document != null) {
             TLRPC.Document doc = m.document;
+            s.part = SpiderParts.of(doc);
             boolean sticker = MessageObject.isStickerDocument(doc) || MessageObject.isAnimatedStickerDocument(doc, true) || MessageObject.isVideoStickerDocument(doc);
             if (sticker) {
                 s.preview = SpiderStickers.previewOf(doc);
@@ -1273,11 +1287,15 @@ public final class SpiderMedia {
 
     /** The forum topic a message being sent goes to (0 if unknown: the chat's own lock state then). */
     private static long topicOf(SendMessagesHelper.SendMessageParams params) {
-        if (params.replyToTopMsg != null) {
-            return params.replyToTopMsg.getId();
+        return topicOf(params.replyToMsg, params.replyToTopMsg);
+    }
+
+    static long topicOf(MessageObject replyToMsg, MessageObject replyToTopMsg) {
+        if (replyToTopMsg != null) {
+            return replyToTopMsg.getId();
         }
-        if (params.replyToMsg != null) {
-            return params.replyToMsg.isTopicMainMessage ? params.replyToMsg.getId() : params.replyToMsg.getTopicId();
+        if (replyToMsg != null) {
+            return replyToMsg.isTopicMainMessage ? replyToMsg.getId() : replyToMsg.getTopicId();
         }
         return 0;
     }
@@ -1344,7 +1362,7 @@ public final class SpiderMedia {
 
     /** SendMessagesHelper: only a picture that is a file of its own is uploaded as the thumb of a document. */
     public static boolean isThumbFile(TLRPC.PhotoSize size) {
-        return !(size instanceof TLRPC.TL_photoStrippedSize) && !(size instanceof TLRPC.TL_photoPathSize) && !SpiderStickers.isMarker(size);
+        return !(size instanceof TLRPC.TL_photoStrippedSize) && !(size instanceof TLRPC.TL_photoPathSize) && !SpiderStickers.isMarker(size) && !SpiderParts.isMark(size);
     }
 
     private static void sendCopy(int account, SendMessagesHelper.SendMessageParams params, TLRPC.TL_document original, File source, int waits) {

@@ -410,6 +410,7 @@ public final class Spidergram {
             SpiderExtras.applyForward(message, extras.forward);
         }
         if (decrypted.media != null) {
+            SpiderParts.accept(decrypted.media, decrypted.key == null ? 0 : decrypted.key.ownerUid, dialogId, decrypted.sender);
             if (!SpiderMedia.applyIncoming(message, decrypted.media, decrypted.key, dialogId)) {
                 message.message = SpiderStrings.MEDIA_MISMATCH;
                 message.entities = new ArrayList<>();
@@ -1703,7 +1704,13 @@ public final class Spidergram {
     /** SpiderRelay: an attachment message that came over the backup channel, or null. */
     static SpiderMedia.Descriptor openRelayMedia(long ownerUid, long dialogId, long senderId, String wire) {
         Decrypted d = decrypt(ownerUid, wire, dialogId, senderId, SpiderCodec.CONTEXT_MESSAGE);
-        return d == null || d.expired ? null : d.media;
+        if (d == null || d.expired) {
+            return null;
+        }
+        if (d.media != null) {
+            SpiderParts.accept(d.media, ownerUid, dialogId, d.sender);
+        }
+        return d.media;
     }
 
     /** SpiderRelay: the key a backup-channel message was sealed with (for the file marker). */

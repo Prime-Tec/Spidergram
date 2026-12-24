@@ -189,13 +189,21 @@ final class SpiderStrings {
 
     static final String NO_COPY_ON = "🚫 Spidergram: копировать и пересылать сообщения этого чата теперь нельзя";
     static final String NO_COPY_OFF = "✅ Spidergram: копировать и пересылать сообщения этого чата снова можно";
-    static final String NO_COPY = "Запретить копирование и пересылку";
-    static final String NO_COPY_NOTE = "Запрет действует у обоих, Premium не нужен, Telegram о нём не узнаёт. Соблюдает его само приложение: изменённый клиент или фото экрана с другого телефона он не остановит.";
+    static final String NO_COPY = "Запретить копирование";
+    static final String NO_COPY_NOTE = "Запрет на копирование и пересылку действует у обоих, Premium не нужен, Telegram о нём не узнаёт. Соблюдает его само приложение: изменённый клиент или фото экрана с другого телефона он не остановит.";
     static final String NO_COPY_OLD_APP = "Собеседнику нужно обновить Spidergram: в старой версии запрет у него не сработает.";
     static final String NO_COPY_THEIRS = "Собеседник запретил копирование и пересылку в этом чате. Снять свой запрет может только он";
     static final String NO_COPY_NEEDS_KEY = "Spidergram: ключ шифрования ещё не пришёл, включите запрет чуть позже";
     static final String NO_COPY_LATER = "Spidergram: шифрование сейчас выключено. Собеседник узнает, что запрет снят, из вашего следующего зашифрованного сообщения";
     static final String NO_COPY_FORWARD = "Spidergram: в чате, откуда эти сообщения, запрещены копирование и пересылка";
+
+    // ---- files that are too large for one message
+
+    static final String PART_LABEL = "Часть %1$d из %2$d · %3$s";
+    static final String PARTS_OLD_APP = "Spidergram: файл уйдёт частями. Тем, у кого старая версия, они придут как .001, .002 и так далее, их соединит любой архиватор, например 7-Zip";
+    static final String PARTS_NO_ROOM = "Spidergram: для этого файла не хватает места, освободите ещё %s";
+    static final String PARTS_WAITING = "Spidergram: файл откроется, когда придут все части, сейчас здесь %1$d из %2$d";
+    static final String PARTS_ONLY_SEALED = "Spidergram: такой большой файл можно переслать только в зашифрованный чат";
 
     // ---- devices and approvals
 

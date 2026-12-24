@@ -11466,6 +11466,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
 
             String str = AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)) + " " + FileLoader.getDocumentExtension(documentAttach);
             infoWidth = Math.min(maxWidth - dp(30), (int) Math.ceil(Theme.chat_infoPaint.measureText("000.0 mm / " + AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(documentAttach)))));
+            final String spiderPiece = org.telegram.messenger.spidergram.SpiderParts.label(documentAttach);
+            if (spiderPiece != null) {
+                str = spiderPiece;
+                infoWidth = Math.min(maxWidth - dp(30), Math.max(infoWidth, (int) Math.ceil(Theme.chat_infoPaint.measureText(str))));
+            }
             CharSequence str2 = TextUtils.ellipsize(str, Theme.chat_infoPaint, infoWidth, TextUtils.TruncateAt.END);
             try {
                 if (infoWidth < 0) {
@@ -15111,6 +15116,9 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             currentMessageObject.putInDownloadsStore = true;
         }
         if (buttonState == 0 && (!drawVideoImageButton || video)) {
+            if (documentAttachType == DOCUMENT_ATTACH_TYPE_DOCUMENT && !org.telegram.messenger.spidergram.SpiderParts.hasRoom(currentMessageObject, currentMessagesGroup)) {
+                return; // Spidergram: a large file in pieces
+            }
             if (documentAttachType == DOCUMENT_ATTACH_TYPE_AUDIO || documentAttachType == DOCUMENT_ATTACH_TYPE_MUSIC || documentAttachType == DOCUMENT_ATTACH_TYPE_ROUND && currentMessageObject != null && currentMessageObject.isVoiceTranscriptionOpen() && currentMessageObject.mediaExists) {
                 if (miniButtonState == 0) {
                     FileLoader.getInstance(currentAccount).loadFile(documentAttach, currentMessageObject, FileLoader.PRIORITY_NORMAL_UP, 0);
@@ -15164,6 +15172,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                     ChatMessageCell.this.invalidate();
                 } else if (currentMessageObject.type == MessageObject.TYPE_FILE) {
                     FileLoader.getInstance(currentAccount).loadFile(documentAttach, currentMessageObject, FileLoader.PRIORITY_NORMAL_UP, 0);
+                    org.telegram.messenger.spidergram.SpiderParts.loadOthers(currentAccount, currentMessageObject, currentMessagesGroup);
                     if (currentMessageObject.loadedFileSize > 0) {
                         createLoadingProgressLayout(documentAttach);
                     }
@@ -15221,6 +15230,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                         documentAttachType == DOCUMENT_ATTACH_TYPE_WALLPAPER
                     ) {
                         FileLoader.getInstance(currentAccount).cancelLoadFile(documentAttach);
+                        org.telegram.messenger.spidergram.SpiderParts.cancelOthers(currentAccount, currentMessageObject, currentMessagesGroup);
                     } else if (
                         currentMessageObject.type == MessageObject.TYPE_TEXT ||
                         currentMessageObject.type == MessageObject.TYPE_PHOTO ||

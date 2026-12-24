@@ -193,6 +193,8 @@ public class FileLoadOperation {
     /** Spidergram: the encrypted file is in the backup channel's storage (object id, hex), not on Telegram. */
     private String spiderRelayObject;
     private boolean spiderRelayStarted;
+    /** Spidergram: the document is a piece of a larger file and is decrypted into its place there ({@link org.telegram.messenger.spidergram.SpiderParts}). */
+    private TLRPC.Document spiderPiece;
     /** Spidergram: the big animation of an encrypted sticker is wanted, it is inside the sticker's file. */
     private boolean spiderEffect;
     private boolean preloadFinished;
@@ -508,6 +510,7 @@ public class FileLoadOperation {
                         totalBytesCount = spiderKey.cipherSize;
                     }
                     spiderRelayObject = org.telegram.messenger.spidergram.SpiderMedia.relayObject(documentLocation);
+                    spiderPiece = org.telegram.messenger.spidergram.SpiderParts.isPart(documentLocation) ? documentLocation : null;
                 }
             }
             if (key != null) {
@@ -1101,9 +1104,16 @@ public class FileLoadOperation {
             }
         }
         boolean finalFileExist = cacheFileFinalReady = cacheFileFinal.exists();
+        if (spiderPiece != null) {
+            final File holder = org.telegram.messenger.spidergram.SpiderParts.holder(spiderPiece);
+            finalFileExist = cacheFileFinalReady = holder != null;
+            if (holder != null) {
+                cacheFileFinal = holder;
+            }
+        }
         // Spidergram: the decrypted file is smaller than the encrypted one, and stays valid after its key is gone.
         final long expectedFinalSize = spiderKey == null ? totalBytesCount : spiderKey.usable() ? spiderKey.size() : cacheFileFinal.length();
-        if (finalFileExist && (parentObject instanceof TLRPC.TL_theme || (totalBytesCount != 0 && !ungzip && expectedFinalSize != cacheFileFinal.length())) && !delegate.isLocallyCreatedFile(cacheFileFinal.toString())) {
+        if (spiderPiece == null && finalFileExist && (parentObject instanceof TLRPC.TL_theme || (totalBytesCount != 0 && !ungzip && expectedFinalSize != cacheFileFinal.length())) && !delegate.isLocallyCreatedFile(cacheFileFinal.toString())) {
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("debug_loading: delete existing file cause file size mismatch " + cacheFileFinal.getName() + " totalSize=" + totalBytesCount + " existingFileSize=" + cacheFileFinal.length());
             }
@@ -1473,7 +1483,7 @@ public class FileLoadOperation {
             });
         }
         if (deleteFiles) {
-            if (cacheFileFinal != null) {
+            if (cacheFileFinal != null && spiderPiece == null) {
                 try {
                     if (!cacheFileFinal.delete()) {
                         cacheFileFinal.deleteOnExit();
@@ -1839,14 +1849,22 @@ public class FileLoadOperation {
         final byte[] localEncIv = encryptIv == null ? null : encryptIv.clone();
         filesQueue.postRunnable(() -> {
             boolean ok = false;
+            boolean full = false;
+            File holder = null;
             try {
-                org.telegram.messenger.spidergram.SpiderMedia.decrypt(cipher, plain, key);
-                if (spiderEffect) {
+                if (spiderPiece != null) {
+                    holder = org.telegram.messenger.spidergram.SpiderParts.take(currentAccount, spiderPiece, cipher, key);
+                } else {
+                    org.telegram.messenger.spidergram.SpiderMedia.decrypt(cipher, plain, key);
+                }
+                if (spiderPiece != null) {
+                    // it is in its place
+                } else if (spiderEffect) {
                     org.telegram.messenger.spidergram.SpiderStickers.leaveEffect(documentId, plain);
                 } else {
                     org.telegram.messenger.spidergram.SpiderStickers.onDecrypted(documentId, plain, storeFileName);
                 }
-                if (localEncrypt && localEncKey != null && localEncIv != null) {
+                if (localEncrypt && localEncKey != null && localEncIv != null && spiderPiece == null) {
                     try (RandomAccessFile raf = new RandomAccessFile(plain, "rw")) {
                         byte[] buf = new byte[65536];
                         int offset = 0;
@@ -1862,6 +1880,7 @@ public class FileLoadOperation {
                 ok = true;
             } catch (Throwable e) {
                 FileLog.e(e);
+                full = e instanceof Exception && AndroidUtilities.isENOSPC((Exception) e);
             }
             cipher.delete();
             if (!ok) {
@@ -1877,6 +1896,8 @@ public class FileLoadOperation {
                 }
             }
             final boolean decrypted = ok;
+            final int failure = full ? -1 : 0;
+            final File whole = holder;
             Utilities.stageQueue.postRunnable(() -> {
                 spiderDecrypting = false;
                 if (state != stateDownloading) {
@@ -1884,14 +1905,18 @@ public class FileLoadOperation {
                     return;
                 }
                 if (decrypted) {
-                    cacheFileTemp = plain;
+                    if (whole != null) {
+                        cacheFileFinal = whole;
+                        cacheFileFinalReady = true;
+                    }
+                    cacheFileTemp = whole != null ? null : plain;
                     spiderDecrypted = true;
                     onFinishLoadingFile(increment, finishCode, preload);
                 } else {
                     cacheFileParts = null;
                     cacheIvTemp = null;
                     cacheFilePreload = null;
-                    onFail(false, 0);
+                    onFail(false, failure);
                 }
             });
         });

@@ -269,6 +269,10 @@ public final class SpiderForward {
         }
         try {
             long topicId = topic == null ? 0 : topic.getId();
+            messages = SpiderParts.toForward(account, messages, Spidergram.isEncrypted(account, peer, topicId));
+            if (messages.isEmpty()) {
+                return 0;
+            }
             // Without Telegram even ordinary messages can go into an encrypted chat, through the backup channel.
             boolean relay = scheduleDate == 0 && SpiderRelay.telegramDown(account) && Spidergram.isEncrypted(account, peer, topicId);
             boolean any = false;
@@ -426,8 +430,8 @@ public final class SpiderForward {
     /** False if the server (or the backup channel) already has the encrypted file and only its key has to travel. */
     private static boolean needsUpload(int account, MessageObject m, Options o) {
         TLRPC.MessageMedia media = MessageObject.getMedia(m.messageOwner);
-        if (!isFile(media)) {
-            return false;
+        if (!isFile(media) || SpiderParts.isPart(media.document)) {
+            return false; // a piece of a large file goes into encrypted chats only, there Telegram has it already
         }
         if (DialogObject.isEncryptedDialog(o.peer) || !SpiderMedia.isEncrypted(media)) {
             return true; // a secret chat has its own encryption; a file in the clear must not be named to the server
@@ -554,7 +558,7 @@ public final class SpiderForward {
             if (media.photo != null) {
                 p = SendMessagesHelper.SendMessageParams.of((TLRPC.TL_photo) media.photo, null, o.peer, o.topic, o.topic, text, entities, null, params, o.notify, o.scheduleDate, o.scheduleRepeat, 0, m, false, media.spoiler);
             } else {
-                p = SendMessagesHelper.SendMessageParams.of((TLRPC.TL_document) media.document, null, null, o.peer, o.topic, o.topic, text, entities, null, params, o.notify, o.scheduleDate, o.scheduleRepeat, 0, m, null, false, media.spoiler);
+                p = SendMessagesHelper.SendMessageParams.of(SpiderParts.copyOf((TLRPC.TL_document) media.document), null, SpiderParts.pathOf(m), o.peer, o.topic, o.topic, text, entities, null, params, o.notify, o.scheduleDate, o.scheduleRepeat, 0, m, null, false, media.spoiler);
             }
         } else if (media instanceof TLRPC.TL_messageMediaContact) {
             TLRPC.TL_userRequest_old2 user = new TLRPC.TL_userRequest_old2();

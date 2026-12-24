@@ -12374,6 +12374,9 @@ public class MessageObject {
             TLRPC.Document document = getDocumentFast();
             attachPathExists = document != null && document.id == 0 && FilePathDatabase.fileExists(new File(messageOwner.attachPath));
         }
+        if (!mediaExists && !attachPathExists && type == TYPE_FILE) {
+            mediaExists = org.telegram.messenger.spidergram.SpiderParts.isHere(getDocumentFast()); // a piece of a large file, the others may be missing
+        }
         if (!mediaExists) {
             TLRPC.Document document = getDocumentFast();
             if (document != null) {

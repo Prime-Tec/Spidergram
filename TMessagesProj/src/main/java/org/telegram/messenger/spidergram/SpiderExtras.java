@@ -19,9 +19,10 @@ import java.util.ArrayList;
 
 /**
  * What an encrypted message carries besides its text: the quoted piece of the message it answers,
- * where it was forwarded from, the album it belongs to, a poll or a checklist, which sticker it is. Telegram keeps these next to the text in the
- * clear (and checks a quote against the text it stores, which here is ciphertext), so they travel
- * inside the encrypted body instead and are put back into the message when it is read.
+ * where it was forwarded from, the album it belongs to, a poll or a checklist, which sticker it is, which
+ * piece of a large file. Telegram keeps these next to the text in the clear (and checks a quote against the
+ * text it stores, which here is ciphertext), so they travel inside the encrypted body instead and are put
+ * back into the message when it is read.
  *
  * <pre>
  * extras = MAGIC(int32) || TL bytes( (tag(int32) || TL bytes value)* )
@@ -43,6 +44,7 @@ final class SpiderExtras {
     private static final int TAG_REPLY_ITEM = 7;
     private static final int TAG_STICKER = 8;
     private static final int TAG_NO_COPY = 9;
+    private static final int TAG_PART = 10;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -62,6 +64,8 @@ final class SpiderExtras {
     SpiderStickers.Info sticker;
     /** Whether the sender has forbidden copying and forwarding in this private chat, null if never touched. */
     SpiderNoCopy.Rule noCopy;
+    /** Its file is a piece of one that is too large for one message. */
+    SpiderParts.Part part;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -99,7 +103,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -175,6 +179,10 @@ final class SpiderExtras {
                 out.writeInt32(TAG_NO_COPY);
                 out.writeByteArray(noCopy.pack());
             }
+            if (part != null) {
+                out.writeInt32(TAG_PART);
+                out.writeByteArray(part.pack());
+            }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
                 out.writeByteArray(poll.pack());
@@ -229,6 +237,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_NO_COPY) {
             noCopy = SpiderNoCopy.Rule.unpack(value);
+            return;
+        } else if (tag == TAG_PART) {
+            part = SpiderParts.Part.unpack(value);
             return;
         }
         SerializedData v = new SerializedData(value);

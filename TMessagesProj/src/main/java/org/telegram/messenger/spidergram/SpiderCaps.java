@@ -29,6 +29,8 @@ final class SpiderCaps {
     private static final int PACK = 2;
     /** Level 3 (spider.34): keeps to the switch against copying ({@link SpiderNoCopy}). */
     static final int NO_COPY = 3;
+    /** The same build: joins a file that came in pieces ({@link SpiderParts}). */
+    static final int PARTS = 3;
     /** What this build says of itself. */
     static final int LEVEL = 3;
     private static final long PATIENCE = 10L * 24 * 3600;
