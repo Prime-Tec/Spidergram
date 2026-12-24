@@ -181,6 +181,10 @@ public final class SpiderE2E {
     }
 
     private static void ui(Runnable r) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            r.run(); // a helper inside a helper: it would wait for itself
+            return;
+        }
         CountDownLatch done = new CountDownLatch(1);
         AndroidUtilities.runOnUIThread(() -> {
             try {
@@ -4300,7 +4304,7 @@ public final class SpiderE2E {
         check("nothing of it goes out later", albums.size() == 3 && rows().size() == 3, albums.size() + describe(rows()));
 
         // and one for me
-        serverDelay = 700;
+        serverDelay = 6000; // long enough to stop them on the way
         filesAsked.clear();
         final byte[] lecture = noise(3_700_000, 7);
         sendsPieces(friend, "Лекция.mkv", lecture, "А это тебе");
@@ -4318,7 +4322,7 @@ public final class SpiderE2E {
         sleep(1500);
         shot("c5-parts-loading");
         pressButton(got.get(0));
-        await("one more stops all of them", 5000, () -> got.stream().noneMatch(SpiderE2E::isLoading), () -> describe(got));
+        await("one more stops all of them", 5000, () -> got.stream().noneMatch(o -> isLoading(o) || o.mediaExists), () -> describe(got));
         sleep(1500);
         int asked = filesAsked.size();
         sleep(2500);
@@ -4540,7 +4544,7 @@ public final class SpiderE2E {
         open(PLAIN);
         type("раз\nдва\nтри", false);
         sleep(1200);
-        check("where nothing is encrypted the editor is Telegram's matter", described(LocaleController.getString(R.string.ArticleEditor)) == null, null);
+        check("where nothing is encrypted the editor is Telegram's matter", !SpiderRich.isOurs(chat()) && !SpiderRich.premium(0, chat()), windowTexts());
         type("", false);
         back();
 
