@@ -3659,7 +3659,12 @@ public final class SpiderE2E {
             }
         });
         int before = stickersHere().size();
-        finger("the sticker in the panel", cell[0], 60);
+        // Not in the middle: the row may be half under the floating tabs of the panel.
+        if (cell[0] == null) {
+            check("the sticker is in the panel", false, windowTexts());
+        } else {
+            fingerAt(cell[0], cell[0].getWidth() / 2f, cell[0].getHeight() / 5f, 60);
+        }
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "the sticker is in the mailbox");
         MessageObject sent = nextSticker("and in the chat", before);
         if (sent != null) {
@@ -3867,7 +3872,9 @@ public final class SpiderE2E {
         ArrayList<String> out = new ArrayList<>();
         ui(() -> {
             ArrayList<org.telegram.ui.Cells.ChatActionCell> all = new ArrayList<>();
-            collect(chat().getChatListView(), org.telegram.ui.Cells.ChatActionCell.class, all);
+            if (chat() != null) {
+                collect(chat().getChatListView(), org.telegram.ui.Cells.ChatActionCell.class, all);
+            }
             for (org.telegram.ui.Cells.ChatActionCell c : all) {
                 if (c.getSpiderLine() != null && SpiderNoCopy.isNotice(c.getMessageObject().messageOwner.message)) {
                     out.add(c.getSpiderLine().toString());
@@ -3903,9 +3910,11 @@ public final class SpiderE2E {
         ui(() -> {
             Bundle args = new Bundle();
             args.putLong("user_id", PEER);
-            chat().presentFragment(new org.telegram.ui.ProfileActivity(args));
+            org.telegram.ui.ProfileActivity profile = new org.telegram.ui.ProfileActivity(args);
+            profile.setPlayProfileAnimation(1); // as from the header of the chat: then the switch leads back there
+            chat().presentFragment(profile);
         });
-        await("the profile opens", 15000, () -> labelled(LocaleController.getString(R.string.AccDescrMoreOptions)) != null, SpiderE2E::windowTexts);
+        await("the profile opens", 15000, () -> chat() == null && labelled(LocaleController.getString(R.string.AccDescrMoreOptions)) != null, SpiderE2E::windowTexts);
         sleep(1500);
         finger("the menu of the profile", labelled(LocaleController.getString(R.string.AccDescrMoreOptions)), 60);
         await("has the switch", 10000, () -> written(disable) != null, SpiderE2E::windowTexts);
