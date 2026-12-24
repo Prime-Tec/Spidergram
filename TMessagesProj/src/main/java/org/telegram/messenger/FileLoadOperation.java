@@ -193,6 +193,8 @@ public class FileLoadOperation {
     /** Spidergram: the encrypted file is in the backup channel's storage (object id, hex), not on Telegram. */
     private String spiderRelayObject;
     private boolean spiderRelayStarted;
+    /** Spidergram: the big animation of an encrypted sticker is wanted, it is inside the sticker's file. */
+    private boolean spiderEffect;
     private boolean preloadFinished;
     private File cacheFilePreload;
     private boolean supportsPreloading;
@@ -406,6 +408,16 @@ public class FileLoadOperation {
                 spiderRelayObject = imageLocation.photo != null
                         ? org.telegram.messenger.spidergram.SpiderMedia.relayObject(imageLocation.photo)
                         : org.telegram.messenger.spidergram.SpiderMedia.relayObject(imageLocation.photoId);
+            }
+        } else if (location instanceof TLRPC.TL_inputDocumentFileLocation) {
+            // Spidergram: the server has no thumbs of an encrypted document and is not asked for them.
+            spiderKey = org.telegram.messenger.spidergram.SpiderMedia.forId(documentId);
+            if (spiderKey != null) {
+                spiderEffect = true;
+                if (spiderKey.usable()) {
+                    totalBytesCount = spiderKey.cipherSize;
+                }
+                spiderRelayObject = org.telegram.messenger.spidergram.SpiderMedia.relayObject(documentId);
             }
         }
         ext = extension != null ? extension : "jpg";
@@ -1102,6 +1114,10 @@ public class FileLoadOperation {
         }
 
 
+        if (!finalFileExist && spiderKey != null && documentId != 0 && org.telegram.messenger.spidergram.SpiderStickers.fromPhone(documentId, spiderEffect, cacheFileFinal)) {
+            // Spidergram: this sticker has been on the phone already.
+            finalFileExist = cacheFileFinalReady = true;
+        }
         if (!finalFileExist && spiderKey != null && !spiderKey.usable()) {
             // Spidergram: encrypted attachment whose key was deleted by age; the server copy is unreadable.
             onFail(true, 0);
@@ -1825,6 +1841,11 @@ public class FileLoadOperation {
             boolean ok = false;
             try {
                 org.telegram.messenger.spidergram.SpiderMedia.decrypt(cipher, plain, key);
+                if (spiderEffect) {
+                    org.telegram.messenger.spidergram.SpiderStickers.leaveEffect(documentId, plain);
+                } else {
+                    org.telegram.messenger.spidergram.SpiderStickers.onDecrypted(documentId, plain, storeFileName);
+                }
                 if (localEncrypt && localEncKey != null && localEncIv != null) {
                     try (RandomAccessFile raf = new RandomAccessFile(plain, "rw")) {
                         byte[] buf = new byte[65536];

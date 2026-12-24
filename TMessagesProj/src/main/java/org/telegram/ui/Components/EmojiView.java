@@ -7108,6 +7108,9 @@ public class EmojiView extends FrameLayout implements
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
                     cell.setSticker(sticker, cacheParents.get(position), false);
+                    if (allowEmojisForNonPremium) {
+                        org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParents.get(position));
+                    }
                     cell.setRecent(recentStickers.contains(sticker));
                     break;
                 }
@@ -10031,6 +10034,9 @@ public class EmojiView extends FrameLayout implements
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
                     cell.setSticker(sticker, null, cacheParent.get(position), positionToEmoji.get(position), false);
+                    if (allowEmojisForNonPremium) {
+                        org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParent.get(position));
+                    }
                     cell.setRecent(recentStickers.contains(sticker) || favouriteStickers.contains(sticker));
                     break;
                 }

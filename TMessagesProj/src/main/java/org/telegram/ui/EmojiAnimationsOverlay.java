@@ -424,10 +424,13 @@ public class EmojiAnimationsOverlay implements NotificationCenter.NotificationCe
     }
 
     public boolean onTapItem(ChatMessageCell view, ChatActivity chatActivity, boolean userTapped) {
-        if (chatActivity.isSecretChat() || view.getMessageObject() == null || view.getMessageObject().getId() < 0) {
+        if (chatActivity.isSecretChat() || view.getMessageObject() == null || view.getMessageObject().getId() < 0 && !org.telegram.messenger.spidergram.SpiderStickers.canPlay(view.getMessageObject())) {
             return false;
         }
         if (!view.getMessageObject().isPremiumSticker() && chatActivity.currentUser == null) {
+            return false;
+        }
+        if (!userTapped && org.telegram.messenger.spidergram.SpiderStickers.waits(view.getMessageObject(), view.getPhotoImage().hasNotThumb())) {
             return false;
         }
         boolean show = showAnimationForCell(view, -1, userTapped, false);

@@ -281,7 +281,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
         if (stickersMap != null && stickersMap.containsKey(key)) {
             return;
         }
-        if (!UserConfig.getInstance(currentAccount).isPremium() && MessageObject.isPremiumSticker(document)) {
+        if (!UserConfig.getInstance(currentAccount).isPremium() && MessageObject.isPremiumSticker(document) && !org.telegram.messenger.spidergram.SpiderPremium.sealedChat(currentAccount, dialog_id, parentFragment)) {
             return;
         }
         if (stickers == null) {
@@ -306,7 +306,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
             if (stickersMap != null && stickersMap.containsKey(key)) {
                 continue;
             }
-            if (!UserConfig.getInstance(currentAccount).isPremium() && MessageObject.isPremiumSticker(document)) {
+            if (!UserConfig.getInstance(currentAccount).isPremium() && MessageObject.isPremiumSticker(document) && !org.telegram.messenger.spidergram.SpiderPremium.sealedChat(currentAccount, dialog_id, parentFragment)) {
                 continue;
             }
             for (int b = 0, size2 = document.attributes.size(); b < size2; b++) {

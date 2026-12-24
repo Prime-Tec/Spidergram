@@ -877,6 +877,11 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
 
         }
 
+        /** Spidergram: a sticker of an encrypted chat has been downloaded, its big animation can start. */
+        default void spiderStickerIsHere(ChatMessageCell cell) {
+
+        }
+
         default void didPressEffect(ChatMessageCell cell) {
 
         }
@@ -9128,7 +9133,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                             if (!loopStickers()) {
                                 photoImage.animatedFileDrawableRepeatMaxCount = 1;
                             }
-                        } else if (messageObject.pathThumb != null) {
+                        } else if (messageObject.pathThumb != null && !(messageObject.getDocument().id == 0 && messageObject.attachPathExists)) { // Spidergram: a sticker on its way to an encrypted chat has no number yet
                             photoImage.setImage(ImageLocation.getForDocument(messageObject.getDocument()), filter,
                                     messageObject.pathThumb,
                                     messageObject.getDocument().size, isWebpSticker ? "webp" : null, parentObject, 1);
@@ -15384,6 +15389,10 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
 
     @Override
     public void didSetImage(ImageReceiver imageReceiver, boolean set, boolean thumb, boolean memCache) {
+        if (set && !thumb && imageReceiver == photoImage && delegate != null && currentMessageObject != null && !currentMessageObject.messageOwner.premiumEffectWasPlayed
+                && org.telegram.messenger.spidergram.SpiderStickers.waits(currentMessageObject, false)) {
+            delegate.spiderStickerIsHere(this);
+        }
         if (currentMessageObject != null && set) {
             if (setCurrentDiceValue(!memCache && !currentMessageObject.wasUnread)) {
                 return;
