@@ -19,6 +19,7 @@ import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.Vector;
+import org.telegram.tgnet.tl.TL_iv;
 
 import java.util.ArrayList;
 
@@ -383,6 +384,7 @@ public final class Spidergram {
     /** The same ciphertext once more, under a new number: only the server can do that, or the author on purpose. */
     private static void noteRepeated(TLRPC.Message message) {
         String note = SpiderStrings.REPEATED;
+        SpiderRich.toWords(message);
         String text = message.message == null ? "" : message.message;
         message.message = text.isEmpty() ? note : note + "\n\n" + text;
         if (message.entities != null && !text.isEmpty()) {
@@ -433,6 +435,8 @@ public final class Spidergram {
         if (extras.hasBoard() && decrypted.key != null) {
             SpiderKeys.Key key = decrypted.key;
             SpiderBoards.show(key.ownerUid, message, dialogId, extras, key.dialogId, decrypted.sender, decrypted.sender == key.ownerUid || decrypted.sender <= 0 && asChat, date);
+        } else if (extras.rich != null) {
+            SpiderRich.show(message, extras.rich);
         }
     }
 
@@ -647,9 +651,10 @@ public final class Spidergram {
         if (body == null) {
             return;
         }
-        draft.message = body.text;
-        draft.entities = body.entities;
-        if (body.entities.isEmpty()) {
+        draft.rich_message = body.extras.rich;
+        draft.message = body.extras.rich != null ? "" : body.text;
+        draft.entities = body.extras.rich != null ? new ArrayList<>() : body.entities;
+        if (draft.entities.isEmpty()) {
             draft.flags &= ~8;
         } else {
             draft.flags |= 8;
@@ -1152,9 +1157,6 @@ public final class Spidergram {
             return wirePlain(account, dialogId, r.reply_to);
         }
         final SpiderKeys.Key key = sealing.key;
-        if (r.rich_message != null) {
-            throw new Blocked("rich");
-        }
         long sender = outgoingSender(account, dialogId, r.send_as);
         // Sent again (a retry, or after a restart): the same ciphertext as before, so the copy in
         // the backup channel and the one on Telegram are recognised as one message.
@@ -1162,7 +1164,7 @@ public final class Spidergram {
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         String wire = relay ? SpiderRelay.reuse(r.random_id, key) : null;
         if (wire == null) {
-            wire = seal(sealing, sender, r.message, r.entities, replyRefs.get(r.random_id), extrasFor(account, dialogId, sealing, r.reply_to, r.random_id), maxMessageChars(account));
+            wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, replyRefs.get(r.random_id), extrasFor(account, dialogId, sealing, r.reply_to, r.random_id), maxMessageChars(account));
         }
         noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
         if (relay) {
@@ -1171,12 +1173,15 @@ public final class Spidergram {
         Restore restore = new Restore();
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+        final TL_iv.TL_inputRichMessage rich = r.rich_message;
         final int flags = r.flags;
         r.message = wire;
+        r.rich_message = null; // Telegram gets a text like any other
         setWireEntities(r, wire);
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
+            r.rich_message = rich;
             r.flags = flags;
         });
         stripQuote(r.reply_to, restore);
@@ -1342,9 +1347,6 @@ public final class Spidergram {
             checkNotForeign(r.media);
             return null;
         }
-        if (r.rich_message != null) {
-            throw new Blocked("rich");
-        }
         final SpiderExtras extras = editExtras(account, dialogId, r.id, sealing);
         long sender = outgoingSender(account, dialogId, null);
         Restore restore = new Restore();
@@ -1392,11 +1394,14 @@ public final class Spidergram {
             });
             return restore;
         }
-        if ((r.flags & 2048) == 0) {
+        if ((r.flags & 2048) == 0 && r.rich_message == null) {
             return null;
         }
         SpiderMedia.Descriptor attachment = SpiderMedia.forEdit(uid, dialogId, r.id);
         if (attachment != null) {
+            if (r.rich_message != null) {
+                throw new Blocked("rich"); // a caption has no blocks
+            }
             // New caption of an encrypted attachment: the caption carries the file key, so re-seal it all.
             attachment.caption = r.message == null ? "" : r.message;
             attachment.entities = r.entities == null ? new ArrayList<>() : r.entities;
@@ -1418,21 +1423,25 @@ public final class Spidergram {
             });
             return restore;
         }
-        if (TextUtils.isEmpty(r.message)) {
+        if (TextUtils.isEmpty(r.message) && r.rich_message == null) {
             return null;
         }
-        String wire = seal(sealing, sender, r.message, r.entities, editRef(uid, dialogId, r.id), extras, maxMessageChars(account));
+        String wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, editRef(uid, dialogId, r.id), extras, maxMessageChars(account));
         if (sealing.here()) {
             SpiderRelay.onEdited(uid, dialogId, r.id, wire);
         }
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
+        final TL_iv.TL_inputRichMessage rich = r.rich_message;
         final int flags = r.flags;
         r.message = wire;
+        r.rich_message = null;
+        r.flags |= 2048;
         setWireEntities(r, wire);
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
+            r.rich_message = rich;
             r.flags = flags;
         });
         return restore;
@@ -1453,15 +1462,15 @@ public final class Spidergram {
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final TLRPC.InputMedia media = r.media;
-        final org.telegram.tgnet.tl.TL_iv.TL_inputRichMessage rich = r.rich_message;
+        final TL_iv.TL_inputRichMessage rich = r.rich_message;
         final int flags = r.flags;
         if (key == null) {
             r.message = ""; // no key yet: until it comes the draft is kept on this phone only
-        } else if (!TextUtils.isEmpty(r.message)) {
+        } else if (!TextUtils.isEmpty(r.message) || SpiderRich.of(rich) != null) {
             Sealing draft = new Sealing();
             draft.key = key;
             draft.context = SpiderCodec.CONTEXT_DRAFT;
-            r.message = seal(draft, 0, r.message, r.entities, null, null, Integer.MAX_VALUE);
+            r.message = sealText(draft, 0, r.message, r.entities, SpiderRich.of(rich) == null ? null : rich, null, new SpiderExtras(), Integer.MAX_VALUE);
         }
         r.entities = new ArrayList<>();
         r.media = null;
@@ -1750,10 +1759,10 @@ public final class Spidergram {
     /**
      * SpiderRelay: seals a text message for the backup channel alone, exactly as Telegram would
      * have got it. Null if it is not encrypted here, or not one the channel can carry (key
-     * exchange, "as the channel", rich text, too long: Telegram's own path then decides).
+     * exchange, "as the channel", too long: Telegram's own path then decides).
      */
     static RelayDraft draftForRelay(int account, TLRPC.TL_messages_sendMessage r) {
-        if (r == null || r.message == null || SpiderCodec.kind(r.message) == SpiderCodec.CONTROL || r.rich_message != null) {
+        if (r == null || r.message == null || SpiderCodec.kind(r.message) == SpiderCodec.CONTROL) {
             return null;
         }
         long dialogId = DialogIdOf.input(r.peer);
@@ -1774,7 +1783,7 @@ public final class Spidergram {
         String wire = SpiderRelay.reuse(r.random_id, key);
         if (wire == null) {
             try {
-                wire = seal(sealing, sender, r.message, r.entities, replyRefs.get(r.random_id), extrasFor(account, dialogId, sealing, r.reply_to, r.random_id), maxMessageChars(account));
+                wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, replyRefs.get(r.random_id), extrasFor(account, dialogId, sealing, r.reply_to, r.random_id), maxMessageChars(account));
             } catch (Blocked e) {
                 return null;
             }
@@ -1788,11 +1797,11 @@ public final class Spidergram {
     }
 
     /** SpiderServer: the new text of a message, for the backup channel alone. */
-    static String sealEdit(int account, long dialogId, String text, ArrayList<TLRPC.MessageEntity> entities) throws Blocked {
+    static String sealEdit(int account, long dialogId, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.TL_inputRichMessage rich) throws Blocked {
         long uid = SpiderKeys.uidOf(account);
         Sealing s = new Sealing();
         s.key = keyFor(uid, dialogId);
-        return s.key == null ? null : seal(s, uid, text, entities, null, null, Integer.MAX_VALUE);
+        return s.key == null ? null : sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
     }
 
     /** SpiderRelay: the text of a message that came over the backup channel, or null. */
@@ -1937,6 +1946,33 @@ public final class Spidergram {
         r.entities = wireEntities(wire);
         r.flags = r.entities.isEmpty() ? r.flags & ~8 : r.flags | 8;
     }
+
+    /** An ordinary text or a formatted message (rich != null: text is what goes with it, nothing): its blocks travel next to their words. */
+    private static String sealText(Sealing s, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.TL_inputRichMessage rich, Ref ref, SpiderExtras extras, int maxChars) throws Blocked {
+        if (rich != null) {
+            extras.rich = SpiderRich.of(rich);
+            if (extras.rich == null) {
+                throw new Blocked("rich");
+            }
+            entities = new ArrayList<>();
+            text = SpiderRich.words(extras.rich.blocks, entities);
+        }
+        return seal(s, senderId, text, entities, ref, extras, maxChars);
+    }
+
+    /** The editor of formatted messages: whether these blocks (and the quote they answer, or null) fit into one encrypted message of this chat. */
+    static boolean fitsMessage(int account, long dialogId, TL_iv.RichMessage rich, SpiderExtras.Quote quote) {
+        long uid = SpiderKeys.uidOf(account);
+        SpiderExtras extras = new SpiderExtras();
+        extras.rich = rich;
+        extras.quote = quote;
+        ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
+        byte[] body = Body.pack(uid, SpiderRich.words(rich.blocks, entities), entities, null, extras);
+        // The number of the message it answers and the like needs some room too.
+        return body.length <= SpiderCodec.MAX_BODY_BYTES && SpiderCodec.wireLength(body, false, SpiderCaps.canPack(uid, dialogId)) <= maxMessageChars(account) - ROOM_FOR_REPLY;
+    }
+
+    private static final int ROOM_FOR_REPLY = 150;
 
     private static String seal(Sealing s, long senderId, String text, ArrayList<TLRPC.MessageEntity> entities, Ref ref, SpiderExtras extras, int maxChars) throws Blocked {
         byte[] body = Body.pack(s.key.ownerUid, text, entities, ref, extras);

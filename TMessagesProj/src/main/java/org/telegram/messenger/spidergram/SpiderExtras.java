@@ -14,13 +14,14 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.SerializedData;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.Vector;
+import org.telegram.tgnet.tl.TL_iv;
 
 import java.util.ArrayList;
 
 /**
  * What an encrypted message carries besides its text: the quoted piece of the message it answers,
  * where it was forwarded from, the album it belongs to, a poll or a checklist, which sticker it is, which
- * piece of a large file. Telegram keeps these next to the text in the clear (and checks a quote against the
+ * piece of a large file, its blocks (headings, lists, tables). Telegram keeps these next to the text in the clear (and checks a quote against the
  * text it stores, which here is ciphertext), so they travel inside the encrypted body instead and are put
  * back into the message when it is read.
  *
@@ -45,6 +46,7 @@ final class SpiderExtras {
     private static final int TAG_STICKER = 8;
     private static final int TAG_NO_COPY = 9;
     private static final int TAG_PART = 10;
+    private static final int TAG_RICH = 11;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -66,6 +68,8 @@ final class SpiderExtras {
     SpiderNoCopy.Rule noCopy;
     /** Its file is a piece of one that is too large for one message. */
     SpiderParts.Part part;
+    /** The message has headings, lists, tables ({@link SpiderRich}); its text is for builds that do not know them. */
+    TL_iv.RichMessage rich;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -103,7 +107,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && rich == null && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -183,6 +187,10 @@ final class SpiderExtras {
                 out.writeInt32(TAG_PART);
                 out.writeByteArray(part.pack());
             }
+            if (rich != null) {
+                out.writeInt32(TAG_RICH);
+                out.writeByteArray(SpiderRich.pack(rich));
+            }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
                 out.writeByteArray(poll.pack());
@@ -240,6 +248,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_PART) {
             part = SpiderParts.Part.unpack(value);
+            return;
+        } else if (tag == TAG_RICH) {
+            rich = SpiderRich.unpack(value);
             return;
         }
         SerializedData v = new SerializedData(value);

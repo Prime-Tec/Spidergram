@@ -434,6 +434,12 @@ public class SharedLinkCell extends FrameLayout implements Theme.Colorable {
         }
         if (message != null && message.messageOwner != null && message.messageOwner.rich_message != null) {
             gatherRichMessageLinks(message.messageOwner.rich_message.blocks);
+            if (links.isEmpty()) {
+                // Spidergram: in a list, a table or a button
+                for (String link : org.telegram.messenger.spidergram.SpiderRich.linksOf(message.messageOwner)) {
+                    gatherLink(link);
+                }
+            }
             if (!links.isEmpty()) {
                 final String link = links.get(0).toString();
                 if (title == null || title.length() == 0) {

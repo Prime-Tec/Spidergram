@@ -257,7 +257,7 @@ public class RichEditorToolbar extends FrameLayout implements Theme.Colorable {
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 final int avail = MeasureSpec.getSize(widthMeasureSpec);
                 int reserved = getPaddingLeft() + getPaddingRight();
-                if (formattingLayout1 != null) {
+                if (formattingLayout1 != null && formattingLayout1.getVisibility() != View.GONE) {
                     formattingLayout1.measure(
                         MeasureSpec.makeMeasureSpec(avail, MeasureSpec.AT_MOST),
                         MeasureSpec.makeMeasureSpec(dp(44), MeasureSpec.EXACTLY));
@@ -461,6 +461,14 @@ public class RichEditorToolbar extends FrameLayout implements Theme.Colorable {
         for (final RichEditor.Button button : premiumButtons) {
             button.setPremiumLocked(locked);
         }
+    }
+
+    /** Spidergram: an editor for text alone and without Telegram's AI (what comes of it is encrypted, those two go to the servers readable). */
+    public void setTextOnly(boolean textOnly) {
+        final int visibility = textOnly ? View.GONE : View.VISIBLE;
+        aiButton.setVisibility(visibility);
+        formattingLayout1.setVisibility(visibility);
+        addButton.setVisibility(visibility);
     }
 
     // ---- public state setters ----

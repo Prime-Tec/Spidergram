@@ -35016,8 +35016,8 @@ public class ChatActivity extends BaseFragment implements
         }
 
         if (messageObject != null && messageObject.messageOwner != null && messageObject.messageOwner.rich_message != null) {
-            if (org.telegram.messenger.spidergram.SpiderGuard.on(this)) {
-                org.telegram.messenger.spidergram.SpiderGuard.explain("rich"); // Spidergram: its files would be uploaded readable, and the edit could not be sent
+            if (org.telegram.messenger.spidergram.SpiderRich.isOurs(this, messageObject) && !org.telegram.messenger.spidergram.SpiderRich.fits(messageObject.messageOwner.rich_message)) {
+                org.telegram.messenger.spidergram.SpiderGuard.explain("rich"); // Spidergram: an old one with files; the edit would be encrypted, and they cannot be
                 return;
             }
             presentFragment(
@@ -41030,11 +41030,11 @@ public class ChatActivity extends BaseFragment implements
             if (cell == null || getParentActivity() == null) {
                 return false;
             }
-            if (!MessagesController.getInstance(currentAccount).richEditorAllowed()) {
-                return false;
-            }
             final MessageObject messageObject = cell.getMessageObject();
             if (messageObject == null || messageObject.messageOwner == null || messageObject.messageOwner.rich_message == null) {
+                return false;
+            }
+            if (org.telegram.messenger.spidergram.SpiderRich.isOurs(ChatActivity.this, messageObject) ? !org.telegram.messenger.spidergram.SpiderRich.fits(messageObject.messageOwner.rich_message) : !MessagesController.getInstance(currentAccount).richEditorAllowed()) {
                 return false;
             }
             if (messageObject.translated && messageObject.messageOwner.translatedRichMessage != null) {

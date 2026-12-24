@@ -57,12 +57,14 @@ public class RichCommand {
         return cmds;
     }
 
-    public static ArrayList<RichCommand> match(String query) {
+    /** textOnly: without those that put in a file or a map. */
+    public static ArrayList<RichCommand> match(String query, boolean textOnly) {
         String q = query == null ? "" : query.trim();
         if (q.startsWith("/")) q = q.substring(1);
         q = q.toLowerCase();
         ArrayList<RichCommand> out = new ArrayList<>();
         for (RichCommand c : get()) {
+            if (textOnly && (c.icon == R.drawable.iv_media || c.icon == R.drawable.iv_audio || c.icon == R.drawable.iv_location)) continue;
             if (q.isEmpty() || c.matches(q)) out.add(c);
         }
         return out;

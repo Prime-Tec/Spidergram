@@ -535,7 +535,7 @@ public final class SpiderSearch {
                 return false;
             }
             return matches(m.message, words) || m.media != null && m.media.document != null && matches(FileLoader.getDocumentFileName(m.media.document), words)
-                    || matches(SpiderBoards.words(m.media), words);
+                    || matches(SpiderBoards.words(m.media), words) || matches(SpiderRich.textOf(m), words);
         }
     }
 

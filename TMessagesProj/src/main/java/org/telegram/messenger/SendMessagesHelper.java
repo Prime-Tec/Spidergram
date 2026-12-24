@@ -3654,6 +3654,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null || rich == null || messageObject.messageOwner == null) {
             return 0;
         }
+        if (org.telegram.messenger.spidergram.SpiderRich.refuses(messageObject, rich)) {
+            return 0;
+        }
+        org.telegram.messenger.spidergram.SpiderMedia.noteEdit(messageObject);
         if (messageObject.isEditing() && messageObject.messageOwner.reqId != 0) {
             getConnectionsManager().cancelRequest(messageObject.messageOwner.reqId, true);
             messageObject.messageOwner.reqId = 0;
@@ -4519,7 +4523,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             return;
         }
         if (richMessage != null && (DialogObject.isEncryptedDialog(peer)
-                || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0))) {
+                || org.telegram.messenger.spidergram.SpiderRich.refuses(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, richMessage))) {
             return;
         }
         if (message == null && caption == null && richMessage == null) {

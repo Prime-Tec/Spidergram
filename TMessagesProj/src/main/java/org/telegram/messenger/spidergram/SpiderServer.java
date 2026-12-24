@@ -116,13 +116,13 @@ final class SpiderServer {
     }
 
     private static TLObject edit(int account, TLRPC.TL_messages_editMessage r) {
-        if (r.rich_message != null || (r.flags & (32768 | 131072)) != 0 || !isOurs(account, r.peer, r.id)) {
+        if ((r.flags & (32768 | 131072)) != 0 || !isOurs(account, r.peer, r.id)) {
             return null; // Telegram edits it, with a copy for the others (Spidergram.wireEditMessage)
         }
         if (r.media != null && !(r.media instanceof TLRPC.TL_inputMediaEmpty) && !(r.media instanceof TLRPC.TL_inputMediaWebPage)) {
             return r.id > 0 ? null : error("SPIDERGRAM_BLOCKED_relay_media"); // another file: only with Telegram
         }
-        if ((r.flags & 2048) == 0) {
+        if ((r.flags & 2048) == 0 && r.rich_message == null) {
             return done(account);
         }
         long dialogId = org.telegram.messenger.DialogObject.getPeerDialogId(r.peer);
@@ -132,7 +132,7 @@ final class SpiderServer {
         ArrayList<TLRPC.MessageEntity> entities = r.entities == null ? new ArrayList<>() : new ArrayList<>(r.entities);
         String wire;
         try {
-            wire = Spidergram.sealEdit(account, dialogId, text, entities);
+            wire = Spidergram.sealEdit(account, dialogId, text, entities, r.rich_message);
         } catch (Spidergram.Blocked e) {
             Spidergram.notifyBlocked(e.getMessage());
             return error("SPIDERGRAM_BLOCKED_" + e.getMessage());
@@ -144,7 +144,7 @@ final class SpiderServer {
         if (!SpiderRelay.isRelayOnly(me, dialogId, r.id)) {
             SpiderChanges.rememberEdit(me, dialogId, id, me, wire, now);
         }
-        SpiderChanges.applyEdit(account, dialogId, r.id, me, text, entities, now);
+        SpiderChanges.applyEdit(account, dialogId, r.id, me, text, entities, SpiderRich.of(r.rich_message), now);
         return done(account);
     }
 

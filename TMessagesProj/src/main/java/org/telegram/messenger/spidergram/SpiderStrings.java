@@ -350,7 +350,7 @@ final class SpiderStrings {
         } else if ("too_long_caption".equals(reason)) {
             return "Spidergram: подпись не помещается рядом с ключом файла, сократите её";
         } else if ("rich".equals(reason)) {
-            return "Spidergram: расширенное форматирование не шифруется, отправьте обычным текстом";
+            return "Spidergram: фото, файлы и карты внутри оформленного текста зашифровать нельзя. Отправьте их отдельным сообщением";
         } else if ("inline".equals(reason)) {
             return "Spidergram: ответы инлайн-ботов не шифруются, сообщение не отправлено";
         } else if ("ephemeral".equals(reason)) {

@@ -26,6 +26,7 @@ import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_iv;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -336,8 +337,11 @@ public final class SpiderForward {
         if (isSealed(m)) {
             return true;
         }
-        if (!relay || m == null || m.messageOwner == null || m.messageOwner.action != null || m.getId() == 0 || m.messageOwner.rich_message != null) {
+        if (!relay || m == null || m.messageOwner == null || m.messageOwner.action != null || m.getId() == 0) {
             return false;
+        }
+        if (m.messageOwner.rich_message != null) {
+            return !m.messageOwner.rich_message.part && SpiderRich.fits(m.messageOwner.rich_message);
         }
         TLRPC.MessageMedia media = MessageObject.getMedia(m.messageOwner);
         if (media == null || media instanceof TLRPC.TL_messageMediaEmpty || media instanceof TLRPC.TL_messageMediaWebPage) {
@@ -545,6 +549,7 @@ public final class SpiderForward {
         }
         ArrayList<TLRPC.MessageEntity> entities = owner.entities == null ? new ArrayList<>() : new ArrayList<>(owner.entities);
         String text = owner.message == null ? "" : owner.message;
+        TL_iv.RichMessage rich = DialogObject.isEncryptedDialog(o.peer) ? null : SpiderRich.copy(owner.rich_message);
         SendMessagesHelper.SendMessageParams p;
         if (isFile(media)) {
             if (o.noCaption) {
@@ -585,11 +590,16 @@ public final class SpiderForward {
             } else {
                 p.todo = SpiderBoards.again((TLRPC.TL_messageMediaToDo) media);
             }
+        } else if (rich != null) {
+            p = SendMessagesHelper.SendMessageParams.ofRichMessage(rich, o.peer, o.topic, o.topic, null, params, o.notify, o.scheduleDate, o.scheduleRepeat);
         } else {
             String words = SpiderBoards.words(media);
             if (words != null) {
                 text = words; // a secret chat: no polls there
                 entities = new ArrayList<>();
+            } else if (owner.rich_message != null) {
+                entities = new ArrayList<>();
+                text = SpiderRich.words(owner.rich_message.blocks, entities);
             }
             if (TextUtils.isEmpty(text)) {
                 return;

@@ -83,6 +83,8 @@ public class RichEditorListView extends UniversalRecyclerView {
         void onContentChanged();
         void onHistoryChanged();
         void onOpenAttachRequest(int allowedLayouts, int initialLayoutType);
+        /** Spidergram: no files, maps and the like here: they would be uploaded readable. */
+        default boolean isTextOnly() { return false; }
         void onOpenLocationRequest(BlockRow row);
         void onSlashSuggest(RichTextCell cell, String query);
         void onListScrolled(int dy);
@@ -657,7 +659,11 @@ public class RichEditorListView extends UniversalRecyclerView {
     private List<BlockRow> resolvePastedMedia(List<BlockRow> blocks) {
         if (blocks == null) return null;
         final ArrayList<BlockRow> out = new ArrayList<>(blocks.size());
+        final boolean textOnly = delegate.isTextOnly();
         for (BlockRow row : blocks) {
+            if (textOnly && (isMedia(row.block) || row.block instanceof TL_iv.pageBlockAudio || row.block instanceof TL_iv.pageBlockDocument || row.block instanceof TL_iv.pageBlockMap)) {
+                continue;
+            }
             if (isGallery(row.block)) {
                 final ArrayList<TL_iv.PageBlock> items = galleryItems(row.block);
                 final ArrayList<TL_iv.PageBlock> keptItems = new ArrayList<>();
@@ -3516,6 +3522,7 @@ public class RichEditorListView extends UniversalRecyclerView {
             return Math.max(dp(28), (int) Math.ceil(widest) + dp(10));
         }
         @Override public void onCommand(BlockRow row, int command) { handleSlashCommand(row, command); }
+        @Override public boolean isTextOnly() { return delegate.isTextOnly(); }
         @Override public void onSlashSuggest(RichTextCell cell, String query) {
             delegate.onSlashSuggest(cell, query);
         }
@@ -3525,6 +3532,10 @@ public class RichEditorListView extends UniversalRecyclerView {
         if (command == RichTextCell.CMD_BUTTON) {
             final TL_iv.pageBlockButtonRow buttonRow = new TL_iv.pageBlockButtonRow();
             transformRow(row, buttonRow, 0, 0, false, false);
+            return;
+        }
+        if (command != RichTextCell.CMD_MATH && command != RichTextCell.CMD_DETAILS && delegate.isTextOnly()) {
+            org.telegram.messenger.spidergram.SpiderGuard.explain("rich");
             return;
         }
         pendingMediaRow = null;
@@ -4349,8 +4360,15 @@ public class RichEditorListView extends UniversalRecyclerView {
         });
     }
 
+    /** Spidergram: in an encrypted chat a file would be uploaded readable. The person is told why it is not taken. */
+    private boolean refusesFiles() {
+        if (!delegate.isTextOnly()) return false;
+        org.telegram.messenger.spidergram.SpiderGuard.explain("rich");
+        return true;
+    }
+
     void attachAudio(MessageObject mo) {
-        if (mo == null) return;
+        if (mo == null || refusesFiles()) return;
         final TLRPC.Document doc = mo.getDocument();
         if (doc == null) return;
         if (history != null) history.flush();
@@ -4410,7 +4428,7 @@ public class RichEditorListView extends UniversalRecyclerView {
     }
 
     private void attachDocument(TLRPC.Document doc, String path) {
-        if (doc == null) return;
+        if (doc == null || refusesFiles()) return;
         if (history != null) history.flush();
         final TL_iv.pageBlockDocument block = new TL_iv.pageBlockDocument();
         final BlockRow row = new BlockRow(block);
@@ -4648,7 +4666,7 @@ public class RichEditorListView extends UniversalRecyclerView {
     }
 
     void attachMedia(MediaController.PhotoEntry entry) {
-        if (entry == null) return;
+        if (entry == null || refusesFiles()) return;
         final String path = entry.imagePath != null ? entry.imagePath : entry.path;
         if (TextUtils.isEmpty(path)) return;
         if (history != null) history.flush();
@@ -4671,7 +4689,7 @@ public class RichEditorListView extends UniversalRecyclerView {
 
     void addMediaToRow(BlockRow row, MediaController.PhotoEntry entry) {
         if (row == null || entry == null) return;
-        if (!isMedia(row.block)) return;
+        if (!isMedia(row.block) || refusesFiles()) return;
         final String path = entry.imagePath != null ? entry.imagePath : entry.path;
         if (TextUtils.isEmpty(path)) return;
         if (history != null) history.flush();
@@ -4715,7 +4733,7 @@ public class RichEditorListView extends UniversalRecyclerView {
 
     private int lastExternalImageId = -1;
     void attachExternalMedia(Uri uri) {
-        if (uri == null) return;
+        if (uri == null || refusesFiles()) return;
         final BlockRow target = pendingMediaRow;
         pendingMediaRow = null;
         final Context context = getContext();

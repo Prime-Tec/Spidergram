@@ -487,6 +487,8 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
             @Override
             public void onHistoryChanged() { updateHistoryButtons(); updateSendButtonLock(); }
             @Override
+            public boolean isTextOnly() { return isSealed(); }
+            @Override
             public void onOpenAttachRequest(int a, int b) { openAttach(a, b); }
             @Override
             public void onOpenLocationRequest(BlockRow row) { openLocationPicker(row); }
@@ -626,7 +628,9 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
         ScaleStateListAnimator.apply(aiButton);
         aiButton.setContentDescription(getString(R.string.AIEditor));
         aiButton.setOnClickListener(v -> {
-            if (listView.isInSelectionMode()) {
+            if (isSealed()) {
+                org.telegram.messenger.spidergram.SpiderGuard.explain("ai");
+            } else if (listView.isInSelectionMode()) {
                 onAiStyleSelection();
             } else {
                 new RichAIComposeSheet(getContext(), currentAccount, getResourceProvider(), richMessage -> listView.addRichMessage(richMessage)).show();
@@ -684,7 +688,7 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
                 currentMenuVisible.dismiss();
                 currentMenuVisible = null;
             }
-            final boolean premiumLock = !MessagesController.getInstance(currentAccount).richEditorAllowed() && !UserConfig.getInstance(currentAccount).isPremium();
+            final boolean premiumLock = isPremiumLocked();
             final BlockRow row = listView.findFocusedRow();
             final ItemOptions o = ItemOptions.makeOptions(RichEditor.this, v, true).dontFocus();
             final ItemOptions headers = o.makeSwipeback();
@@ -816,7 +820,7 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 final int avail = MeasureSpec.getSize(widthMeasureSpec);
                 int reserved = getPaddingLeft() + getPaddingRight();
-                if (formattingLayout1 != null) {
+                if (formattingLayout1 != null && formattingLayout1.getVisibility() != View.GONE) {
                     formattingLayout1.measure(
                         MeasureSpec.makeMeasureSpec(avail, MeasureSpec.AT_MOST),
                         MeasureSpec.makeMeasureSpec(dp(44), MeasureSpec.EXACTLY));
@@ -1014,6 +1018,11 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
         container.getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> updateBlockButtons());
 
         updatePremiumButtons();
+        if (isSealed()) {
+            aiButton.setVisibility(View.GONE);
+            formattingLayout1.setVisibility(View.GONE);
+            addButton.setVisibility(View.GONE);
+        }
 
         if (convertToSimpleOnOpen) {
             listView.convertToSimple();
@@ -1379,6 +1388,10 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
     }
 
     private void onAiStyleSelection() {
+        if (isSealed()) {
+            org.telegram.messenger.spidergram.SpiderGuard.explain("ai");
+            return;
+        }
         final RichEditorListView.SelectionEdit edit = listView.beginSelectionEdit();
         if (edit == null) return;
         final TL_iv.RichMessage rich = edit.extractRichMessage();
@@ -1785,6 +1798,9 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
         openAttach(DEFAULT_ATTACH_LAYOUTS, 0);
     }
     private void openAttach(int allowedLayouts, int initialLayoutType) {
+        if (refusesFiles()) {
+            return;
+        }
         listView.pendingInsertRow = listView.findFocusedRow();
         ChatAttachAlert chatAttachAlert = new ChatAttachAlert(getContext(), this, false, false, true, getResourceProvider());
         chatAttachAlert.setDelegate(new ChatAttachAlert.ChatAttachViewDelegate() {
@@ -1877,6 +1893,9 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
 
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
+        if (resultCode == Activity.RESULT_OK && (requestCode == 21 || requestCode == 1 || requestCode == 14) && refusesFiles()) {
+            return;
+        }
         if (resultCode == Activity.RESULT_OK && requestCode == 21) {
             if (data != null && data.getData() != null) listView.attachDocument(data.getData());
             return;
@@ -1913,9 +1932,27 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
     }
 
     private boolean isSendLocked() {
-        return !MessagesController.getInstance(currentAccount).richEditorAllowed()
-            && !UserConfig.getInstance(currentAccount).isPremium()
-            && listView.isLossy();
+        return isPremiumLocked() && listView.isLossy();
+    }
+
+    /**
+     * Spidergram: what is written here is encrypted. Everything in the editor is free then (Telegram does not learn that the
+     * message is formatted), but it takes no files, and Telegram's AI is off: both would go to the servers readable.
+     */
+    private boolean isSealed() {
+        return org.telegram.messenger.spidergram.SpiderRich.isOurs(chatActivity, editingMessageObject);
+    }
+
+    private boolean isPremiumLocked() {
+        return !isSealed() && !MessagesController.getInstance(currentAccount).richEditorAllowed() && !UserConfig.getInstance(currentAccount).isPremium();
+    }
+
+    private boolean refusesFiles() {
+        if (!isSealed()) {
+            return false;
+        }
+        org.telegram.messenger.spidergram.SpiderGuard.explain("rich");
+        return true;
     }
 
     private void updateSendButtonLock() {
@@ -1932,6 +1969,9 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
     }
 
     private void openLocationPicker(BlockRow row) {
+        if (refusesFiles()) {
+            return;
+        }
         if (row == null || !(row.block instanceof TL_iv.pageBlockMap)) return;
         if (!AndroidUtilities.isMapsInstalled(this)) return;
         final ChatAttachAlert pickerAlert = new ChatAttachAlert(getContext(), this, false, false, false, getResourceProvider());
@@ -1995,7 +2035,12 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
         if (!listView.hasAnyText()) return;
         if (listView.hasPendingUploads()) return;
         if (!listView.isWithinLimits()) { updateSendButtonEnabled(); return; }
-        if (!MessagesController.getInstance(currentAccount).richEditorAllowed()) {
+        if (org.telegram.messenger.spidergram.SpiderGuard.ask(currentAccount, chatActivity.getDialogId(), () -> sendMessage(notify, scheduleDate, scheduleRepeatPeriod))) {
+            return; // Spidergram: the key has not come yet
+        }
+        // Spidergram: in an encrypted chat a text that needs no blocks goes as an ordinary message, every version shows it as it is
+        final boolean sealed = isSealed();
+        if (sealed ? editingMessageObject == null && !listView.isLossy() : !MessagesController.getInstance(currentAccount).richEditorAllowed()) {
             final ChatActivityEnterView enterView = chatActivity.getChatActivityEnterView();
             if (enterView == null) return;
             sent = true;
@@ -2004,6 +2049,9 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
             }
             enterView.sendConvertedRichAsSimple(listView.toSimpleMessage(), notify, scheduleDate, scheduleRepeatPeriod);
             finishFragment();
+            return;
+        }
+        if (sealed && org.telegram.messenger.spidergram.SpiderRich.stops(chatActivity, editingMessageObject, listView.flattenRowsToBlocks())) {
             return;
         }
         sent = true;
@@ -2538,7 +2586,7 @@ public class RichEditor extends BaseFragment implements NotificationCenter.Notif
     }
 
     private void updatePremiumButtons() {
-        final boolean premiumLock = !MessagesController.getInstance(currentAccount).richEditorAllowed() && !UserConfig.getInstance(currentAccount).isPremium();
+        final boolean premiumLock = isPremiumLocked();
         for (Button b : premiumButtons) {
             b.setPremiumLocked(premiumLock);
         }

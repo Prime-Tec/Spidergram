@@ -4493,6 +4493,8 @@ public class MediaDataController extends BaseController {
                     return MEDIA_URL;
                 }
             }
+        } else if (!org.telegram.messenger.spidergram.SpiderRich.linksOf(message).isEmpty()) {
+            return MEDIA_URL; // Spidergram: a formatted message has its links in its blocks
         }
         return -1;
     }
