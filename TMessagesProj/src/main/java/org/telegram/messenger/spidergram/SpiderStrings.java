@@ -197,6 +197,14 @@ final class SpiderStrings {
     static final String NO_COPY_LATER = "Spidergram: шифрование сейчас выключено. Собеседник узнает, что запрет снят, из вашего следующего зашифрованного сообщения";
     static final String NO_COPY_FORWARD = "Spidergram: в чате, откуда эти сообщения, запрещены копирование и пересылка";
 
+    // ---- files that are too large for one message
+
+    static final String PART_LABEL = "Часть %1$d из %2$d · %3$s";
+    static final String PARTS_OLD_APP = "Spidergram: файл уйдёт частями. Тем, у кого старая версия, они придут как .001, .002 и так далее, их соединит любой архиватор, например 7-Zip";
+    static final String PARTS_NO_ROOM = "Spidergram: для этого файла не хватает места, освободите ещё %s";
+    static final String PARTS_WAITING = "Spidergram: файл откроется, когда придут все части, сейчас здесь %1$d из %2$d";
+    static final String PARTS_ONLY_SEALED = "Spidergram: такой большой файл можно переслать только в зашифрованный чат";
+
     // ---- devices and approvals
 
     static final String DEVICES = "Устройства и коды";

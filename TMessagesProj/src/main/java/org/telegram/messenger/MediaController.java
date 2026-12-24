@@ -6070,6 +6070,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public static void saveFilesFromMessages(Context context, AccountInstance accountInstance, ArrayList<MessageObject> messageObjects, final MessagesStorage.IntCallback onSaved) {
+        messageObjects = org.telegram.messenger.spidergram.SpiderParts.toSave(accountInstance.getCurrentAccount(), messageObjects); // Spidergram: a large file in pieces is one file
         if (messageObjects == null || messageObjects.isEmpty()) {
             return;
         }

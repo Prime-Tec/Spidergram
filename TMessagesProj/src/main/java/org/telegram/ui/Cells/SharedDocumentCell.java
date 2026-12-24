@@ -508,7 +508,10 @@ public class SharedDocumentCell extends FrameLayout implements Theme.Colorable, 
         long date = (long) message.messageOwner.date * 1000;
         String fileSize = null;
         if (downloadedSize == 0) {
-            fileSize = AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(message.getDocument()));
+            fileSize = org.telegram.messenger.spidergram.SpiderParts.label(message.getDocument());
+            if (fileSize == null) {
+                fileSize = AndroidUtilities.formatFileSize(org.telegram.messenger.spidergram.SpiderMedia.shownSize(message.getDocument()));
+            }
         } else {
             fileSize = String.format(Locale.ENGLISH, "%s / %s", AndroidUtilities.formatFileSize(downloadedSize), AndroidUtilities.formatFileSize(message.getDocument().size));
         }

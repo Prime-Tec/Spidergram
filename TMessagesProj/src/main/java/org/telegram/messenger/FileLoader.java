@@ -899,6 +899,10 @@ public class FileLoader extends BaseController {
                 documentId = document.id;
                 dcId = document.dc_id;
             }
+            if (org.telegram.messenger.spidergram.SpiderParts.isPart(document)) {
+                documentId = 0; // Spidergram: a piece of a large file goes into that file, SpiderParts knows where it is
+                dcId = 0;
+            }
             if (MessageObject.isRoundVideoDocument(document)) {
                 documentId = 0;
                 dcId = 0;
@@ -1347,6 +1351,13 @@ public class FileLoader extends BaseController {
      * Return real file name. Used before file.exist()
      */
     public File getPathToAttach(TLObject attach, String size, String ext, boolean forceCache, boolean useFileDatabaseQueue) {
+        if (attach instanceof TLRPC.Document) {
+            // Spidergram: a piece of a large file has no file of its own, only the whole has one.
+            File spiderFile = org.telegram.messenger.spidergram.SpiderParts.file((TLRPC.Document) attach);
+            if (spiderFile != null) {
+                return spiderFile;
+            }
+        }
         File dir = null;
         long documentId = 0;
         int dcId = 0;
@@ -1733,6 +1744,7 @@ public class FileLoader extends BaseController {
         fileLoaderQueue.postRunnable(() -> {
             for (int a = 0; a < files.size(); a++) {
                 File file = files.get(a);
+                org.telegram.messenger.spidergram.SpiderParts.onDeleted(file); // Spidergram
                 File encrypted = new File(file.getAbsolutePath() + ".enc");
                 if (encrypted.exists()) {
                     try {

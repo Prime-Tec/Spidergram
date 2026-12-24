@@ -1695,6 +1695,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         for (int a = 0, N = checkReadyToSendGroups.size(); a < N; a++) {
             sendReadyToSendGroup(checkReadyToSendGroups.get(a), false, true);
         }
+        for (int a = 0; a < objects.size(); a++) {
+            org.telegram.messenger.spidergram.SpiderParts.forget(objects.get(a).messageOwner.attachPath); // Spidergram
+        }
         if (objects.size() == 1 && objects.get(0).isEditing() && objects.get(0).previousMedia != null) {
             revertEditingMessageObject(objects.get(0));
         } else if (objects.size() == 1 && objects.get(0).isEditing() && objects.get(0).isPoll()) {
@@ -9161,6 +9164,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             newMedia.document.size = sentMedia.document.size;
             newMedia.document.mime_type = sentMedia.document.mime_type;
             org.telegram.messenger.spidergram.SpiderStickers.onSent(newMedia.document, sentMedia.document);
+            if (org.telegram.messenger.spidergram.SpiderParts.isPart(sentMedia.document)) {
+                org.telegram.messenger.spidergram.SpiderParts.onSent(newMsgObj, sentMessage);
+                return;
+            }
 
             if ((sentMessage.flags & TLRPC.MESSAGE_FLAG_FWD) == 0 && (MessageObject.isOut(sentMessage) || sentMessage.dialog_id == getUserConfig().getClientUserId()) && !MessageObject.isQuickReply(sentMessage) && !org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(sentMedia)) {
                 if (MessageObject.isNewGifDocument(sentMedia.document)) {
@@ -9579,8 +9586,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         MimeTypeMap myMime = MimeTypeMap.getSingleton();
         TLRPC.TL_documentAttributeAudio attributeAudio = null;
         String extension = null;
+        // Spidergram: what does not fit into one message goes into an encrypted chat in pieces.
+        final boolean spiderPieces = editingMessageObject == null && pollSendParams == null;
         if (uri != null && path == null) {
-            if (checkFileSize(accountInstance, uri)) {
+            if (checkFileSize(accountInstance, uri, spiderPieces, dialogId, replyToMsg, replyToTopMsg)) {
                 return ERROR_TYPE_FILE_TOO_LARGE;
             }
             boolean hasExt = false;
@@ -9603,6 +9612,12 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         final File f = new File(path);
         if (!f.exists() || f.length() == 0) {
             return ERROR_TYPE_UNSUPPORTED;
+        }
+
+        final ArrayList<String> pieces = spiderPieces ? org.telegram.messenger.spidergram.SpiderParts.cut(accountInstance.getCurrentAccount(), dialogId, replyToMsg, replyToTopMsg, f) : null;
+        if (pieces != null) {
+            sendSpiderPieces(accountInstance, pieces, dialogId, replyToMsg, replyToTopMsg, storyItem, quote, entities, groupId, caption, notify, scheduleDate, scheduleRepeatPeriod, sendMessageChatArguments, effectId, invertMedia, payStars, monoForumPeerId, suggestionParams);
+            return 0;
         }
 
         if (!FileLoader.checkUploadFileSize(accountInstance.getCurrentAccount(), f.length())) {
@@ -9882,7 +9897,42 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         return 0;
     }
 
-    private static boolean checkFileSize(AccountInstance accountInstance, Uri uri) {
+    /** Spidergram: a file that is too large for one message, as an album of its encrypted pieces ({@link org.telegram.messenger.spidergram.SpiderParts}). */
+    private static void sendSpiderPieces(AccountInstance accountInstance, ArrayList<String> pieces, long dialogId, MessageObject replyToMsg, MessageObject replyToTopMsg, TL_stories.StoryItem storyItem, ChatActivity.ReplyQuote quote, ArrayList<TLRPC.MessageEntity> entities, long[] groupId, CharSequence caption, boolean notify, int scheduleDate, int scheduleRepeatPeriod, SendMessageChatArguments sendMessageChatArguments, long effectId, boolean invertMedia, long payStars, long monoForumPeerId, MessageSuggestionParams suggestionParams) {
+        if (groupId != null && groupId[0] != 0) {
+            // The files before it are an album of their own, and so are those after it.
+            finishGroup(accountInstance, groupId[0], scheduleDate);
+            groupId[0] = Utilities.random.nextLong();
+        }
+        final String group = "" + Utilities.random.nextLong();
+        for (int i = 0; i < pieces.size(); i++) {
+            final String path = pieces.get(i);
+            final TLRPC.TL_document document = org.telegram.messenger.spidergram.SpiderParts.document(accountInstance.getCurrentAccount(), path);
+            final boolean first = i == 0;
+            final boolean last = i == pieces.size() - 1;
+            final HashMap<String, String> params = new HashMap<>();
+            params.put("forceDocument", "1");
+            params.put("groupId", group);
+            if (last) {
+                params.put("final", "1");
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                // The caption stands under the last row, that is under the whole file.
+                SendMessageParams sendMessageParams = SendMessageParams.of(document, null, path, dialogId, replyToMsg, replyToTopMsg, last && caption != null ? caption.toString() : "", last ? entities : null, null, params, notify, scheduleDate, scheduleRepeatPeriod, 0, null, null, false);
+                sendMessageParams.replyToStoryItem = storyItem;
+                sendMessageParams.replyQuote = quote;
+                sendMessageParams.sendMessageChatArguments = sendMessageChatArguments;
+                sendMessageParams.effect_id = first ? effectId : 0;
+                sendMessageParams.invert_media = invertMedia;
+                sendMessageParams.payStars = payStars;
+                sendMessageParams.monoForumPeer = monoForumPeerId;
+                sendMessageParams.suggestionParams = suggestionParams;
+                accountInstance.getSendMessagesHelper().sendMessage(sendMessageParams);
+            });
+        }
+    }
+
+    private static boolean checkFileSize(AccountInstance accountInstance, Uri uri, boolean spiderPieces, long dialogId, MessageObject replyToMsg, MessageObject replyToTopMsg) {
         long len = 0;
         try {
             AssetFileDescriptor assetFileDescriptor = ApplicationLoader.applicationContext.getContentResolver().openAssetFileDescriptor(uri, "r", null);
@@ -9896,6 +9946,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             cursor.close();
         } catch (Exception e) {
             FileLog.e(e);
+        }
+        if (spiderPieces && org.telegram.messenger.spidergram.SpiderParts.needed(accountInstance.getCurrentAccount(), dialogId, replyToMsg, replyToTopMsg, len)) {
+            return false;
         }
         if (!FileLoader.checkUploadFileSize(accountInstance.getCurrentAccount(), len)) {
             return true;

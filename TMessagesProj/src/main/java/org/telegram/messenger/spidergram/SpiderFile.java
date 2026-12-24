@@ -93,6 +93,18 @@ public final class SpiderFile {
         return cipherLength(paddedLength(length));
     }
 
+    /** The longest file whose ciphertext is not longer than this. */
+    static long largestFor(long cipherLimit) {
+        long bucket = MIN_PADDED;
+        while (true) {
+            long next = bucket + Math.max(1, bucket / 20);
+            if (cipherLength(next) > cipherLimit) {
+                return bucket;
+            }
+            bucket = next;
+        }
+    }
+
     static long chunkCount(long plainLength) {
         return plainLength == 0 ? 1 : (plainLength + CHUNK - 1) / CHUNK;
     }
@@ -248,6 +260,8 @@ public final class SpiderFile {
     public static final class Encryptor implements Closeable {
         private final RandomAccessFile plain;
         private final byte[] key;
+        private final long fileLength;
+        private final long offset;
         private final long plainLength;
         private final long paddedLength;
         private final long cipherLength;
@@ -257,12 +271,23 @@ public final class SpiderFile {
         private long highestIndex = -1;
 
         public Encryptor(File file, byte[] key) throws IOException {
+            this(file, 0, -1, key);
+        }
+
+        /** Only a piece of the file: length bytes from offset on (-1: up to the end). */
+        public Encryptor(File file, long offset, long length, byte[] key) throws IOException {
             if (key == null || key.length != KEY_BYTES) {
                 throw new IllegalArgumentException("bad key");
             }
             this.plain = new RandomAccessFile(file, "r");
+            this.fileLength = plain.length();
+            if (offset < 0 || offset > fileLength || length > fileLength - offset) {
+                plain.close();
+                throw new IOException("no such piece");
+            }
             this.key = key.clone();
-            this.plainLength = plain.length();
+            this.offset = offset;
+            this.plainLength = length < 0 ? fileLength - offset : length;
             this.paddedLength = paddedLength(plainLength);
             this.cipherLength = SpiderFile.cipherLength(paddedLength);
         }
@@ -322,10 +347,10 @@ public final class SpiderFile {
             byte[] in = new byte[size];
             int real = (int) Math.max(0, Math.min(size, plainLength - start));
             if (real > 0) {
-                plain.seek(start);
+                plain.seek(offset + start);
                 plain.readFully(in, 0, real);
             }
-            if (plain.length() != plainLength) {
+            if (plain.length() != fileLength) {
                 throw new IOException("file changed while uploading");
             }
             try {
@@ -399,6 +424,37 @@ public final class SpiderFile {
                 //noinspection ResultOfMethodCallIgnored
                 out.delete();
             }
+        }
+    }
+
+    /**
+     * Decrypts a piece of a larger file straight into its place in {@code whole}, which has its full
+     * length already. If this throws, the place may hold a part of the piece: it does not count as here.
+     */
+    static void decryptInto(File in, File whole, long offset, byte[] key, long length) throws IOException, AuthenticationException {
+        long cipherLen = in.length();
+        if (length < 0 || cipherLen != encryptedLength(length)) {
+            throw new AuthenticationException("wrong size");
+        }
+        if (!whole.isFile()) {
+            throw new IOException("no place for the piece"); // deleted meanwhile; opening it would make a new one
+        }
+        try (InputStream input = new FileInputStream(in); RandomAccessFile file = new RandomAccessFile(whole, "rw")) {
+            if (offset < 0 || length > file.length() - offset) {
+                throw new IOException("no place for the piece");
+            }
+            file.seek(offset);
+            decrypt(input, cipherLen, new OutputStream() {
+                @Override
+                public void write(int b) throws IOException {
+                    file.write(b);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    file.write(b, off, len);
+                }
+            }, key, length);
         }
     }
 

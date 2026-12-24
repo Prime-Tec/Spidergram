@@ -755,6 +755,7 @@ public final class SpiderAuto {
         SpiderGifs.forgetAccount(userId);
         SpiderBoards.forgetAccount(userId);
         SpiderNoCopy.forgetAccount(userId);
+        SpiderParts.forgetAccount(userId);
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */

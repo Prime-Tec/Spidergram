@@ -4295,7 +4295,7 @@ public class AndroidUtilities {
             return;
         }
         TLRPC.Document document = message.getDocument();
-        if (document == null) {
+        if (document == null || org.telegram.messenger.spidergram.SpiderParts.waits(message)) {
             return;
         }
         File f = null;
@@ -4432,6 +4432,9 @@ public class AndroidUtilities {
     }
 
     public static boolean openForView(MessageObject message, Activity activity, Theme.ResourcesProvider resourcesProvider, boolean restrict) {
+        if (org.telegram.messenger.spidergram.SpiderParts.waits(message)) {
+            return true; // Spidergram: pieces of the file are missing
+        }
         File f = null;
         if (message.messageOwner.attachPath != null && message.messageOwner.attachPath.length() != 0) {
             f = new File(message.messageOwner.attachPath);

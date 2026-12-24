@@ -2259,7 +2259,7 @@ public class ImageLoader {
                 public void fileDidLoaded(final String location, final File finalFile, Object parentObject, final int type) {
                     fileProgresses.remove(location);
                     AndroidUtilities.runOnUIThread(() -> {
-                        if (finalFile != null && (location.endsWith(".mp4") || location.endsWith(".jpg"))) {
+                        if (finalFile != null && (location.endsWith(".mp4") || location.endsWith(".jpg")) && !org.telegram.messenger.spidergram.SpiderParts.isPartOf(parentObject)) {
                             FilePathDatabase.FileMeta meta = FileLoader.getFileMetadataFromParent(currentAccount, parentObject);
                             if (meta != null) {
                                 MessageObject messageObject = null;

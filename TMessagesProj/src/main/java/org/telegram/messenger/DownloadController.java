@@ -862,6 +862,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMedia(TLRPC.Message message) {
+        if (message != null && org.telegram.messenger.spidergram.SpiderParts.isPart(MessageObject.getDocument(message))) return 0; // Spidergram: a large file in pieces comes when asked for
         if (message != null && org.telegram.messenger.spidergram.SpiderMusic.isMuted(currentAccount, MessageObject.getDialogId(message), MessageObject.getDocument(message))) return 0;
         if (message == null || message.media instanceof TLRPC.TL_messageMediaStory) {
             return canPreloadStories() ? 2 : 0;
@@ -944,6 +945,7 @@ public class DownloadController extends BaseController implements NotificationCe
     }
 
     public int canDownloadMedia(TLRPC.Message message, TLRPC.MessageMedia media) {
+        if (media != null && org.telegram.messenger.spidergram.SpiderParts.isPart(media.document)) return 0; // Spidergram, as above
         if (message != null && media != null && org.telegram.messenger.spidergram.SpiderMusic.isMuted(currentAccount, MessageObject.getDialogId(message), media.document)) return 0;
         if (message == null || media instanceof TLRPC.TL_messageMediaStory) {
             return canPreloadStories() ? 2 : 0;
@@ -1745,6 +1747,7 @@ public class DownloadController extends BaseController implements NotificationCe
 
                     try {
                         File file = FileLoader.getInstance(currentAccount).getPathToMessage(messageObjects.get(i).messageOwner);
+                        org.telegram.messenger.spidergram.SpiderParts.onDeleted(file); // Spidergram
                         file.delete();
                     } catch (Exception e) {
                         FileLog.e(e);
