@@ -501,6 +501,9 @@ public class ConnectionsManager extends BaseController {
                     onWriteToSocket.run();
                 }
                 Utilities.stageQueue.postRunnable(() -> {
+                    if (org.telegram.messenger.spidergram.SpiderE2E.cancelled.remove(requestToken)) {
+                        return;
+                    }
                     final TLObject answer = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
                     if (onComplete != null) {
                         onComplete.run(answer, null);
@@ -701,6 +704,7 @@ public class ConnectionsManager extends BaseController {
     }
 
     public void cancelRequest(int token, boolean notifyServer, Runnable onCancelled) {
+        org.telegram.messenger.spidergram.SpiderE2E.cancelled.add(token);
         Utilities.stageQueue.postRunnable(() -> {
             if (onCancelled != null) {
                 listenCancel(token, () -> {

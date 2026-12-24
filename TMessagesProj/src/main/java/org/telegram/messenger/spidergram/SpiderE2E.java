@@ -3857,6 +3857,8 @@ public final class SpiderE2E {
     private static volatile boolean server;
     /** How long this Telegram thinks about each of its answers. */
     public static volatile long serverDelay;
+    /** Requests the app does not want an answer to any more. */
+    public static final java.util.Set<Integer> cancelled = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final java.util.concurrent.ConcurrentHashMap<Long, java.util.TreeMap<Integer, byte[]>> uploads = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentHashMap<Long, TLRPC.TL_document> documents = new java.util.concurrent.ConcurrentHashMap<>();
     /** The texts of the albums that have come to this Telegram. */
@@ -4455,6 +4457,7 @@ public final class SpiderE2E {
             for (org.telegram.ui.iv.RichEditText v : lines()) {
                 if (v.isFocused()) {
                     android.view.inputmethod.InputConnection in = v.onCreateInputConnection(new android.view.inputmethod.EditorInfo());
+                    in.finishComposingText(); // the keyboard of the phone marks the word at the cursor as its own
                     ok[0] = text.equals("<") ? in.deleteSurroundingText(1, 0) : in.commitText(text, 1);
                     break;
                 }
