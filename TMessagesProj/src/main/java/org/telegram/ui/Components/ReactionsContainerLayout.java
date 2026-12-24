@@ -541,6 +541,13 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
         }
     }
 
+    /** Spidergram: reactions Telegram sells are open here, those with Spidergram see them. */
+    private boolean spiderOpen;
+
+    public boolean isSpiderOpen() {
+        return spiderOpen;
+    }
+
     public boolean showCustomEmojiReaction() {
         return allReactionsAvailable || showExpandableReactions;
     }
@@ -1165,6 +1172,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             }
         }
         hasStar = false;
+        spiderOpen = type == TYPE_DEFAULT && org.telegram.messenger.spidergram.SpiderNotes.isOpen(message);
         if (type == TYPE_TAGS) {
             allReactionsAvailable = UserConfig.getInstance(currentAccount).isPremium();
             fillRecentReactionsList(visibleReactions);
@@ -1211,8 +1219,11 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             allReactionsAvailable = true;
             fillRecentReactionsList(visibleReactions);
         }
+        if (spiderOpen && !hitLimit && reactionsChat != null && !(reactionsChat.available_reactions instanceof TLRPC.TL_chatReactionsNone)) {
+            allReactionsAvailable = true;
+        }
         filterReactions(visibleReactions);
-        showExpandableReactions = !hitLimit && (!allReactionsAvailable && visibleReactions.size() > 16 || allReactionsAvailable && !UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).premiumFeaturesBlocked());
+        showExpandableReactions = !hitLimit && (!allReactionsAvailable && visibleReactions.size() > 16 || allReactionsAvailable && !spiderOpen && !UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).premiumFeaturesBlocked());
         if (type == TYPE_TAGS && !UserConfig.getInstance(currentAccount).isPremium()) {
             showExpandableReactions = false;
         }
@@ -1472,7 +1483,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
         } else {
             for (int i = 0; i < topReactions.size(); i++) {
                 ReactionsLayoutInBubble.VisibleReaction visibleReaction = ReactionsLayoutInBubble.VisibleReaction.fromTL(topReactions.get(i));
-                if (!hashSet.contains(visibleReaction) && (type == TYPE_TAGS || UserConfig.getInstance(currentAccount).isPremium() || visibleReaction.documentId == 0)) {
+                if (!hashSet.contains(visibleReaction) && (type == TYPE_TAGS || spiderOpen || UserConfig.getInstance(currentAccount).isPremium() || visibleReaction.documentId == 0)) {
                     hashSet.add(visibleReaction);
                     visibleReactions.add(visibleReaction);
                     added++;

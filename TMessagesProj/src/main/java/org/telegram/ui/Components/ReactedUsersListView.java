@@ -276,6 +276,7 @@ public class ReactedUsersListView extends FrameLayout {
         if (offset != null)
             getList.flags |= 2;
         ConnectionsManager.getInstance(currentAccount).sendRequest(getList, (response, error) -> {
+            org.telegram.messenger.spidergram.SpiderNotes.addTo(currentAccount, getList, response); // those Telegram does not know of
             AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(currentAccount).doOnIdle(() -> {
                 if (response instanceof TLRPC.TL_messages_messageReactionsList) {
                     TLRPC.TL_messages_messageReactionsList res = (TLRPC.TL_messages_messageReactionsList) response;

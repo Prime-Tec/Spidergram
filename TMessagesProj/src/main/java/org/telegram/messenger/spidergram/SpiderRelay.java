@@ -3554,6 +3554,16 @@ public final class SpiderRelay {
     }
 
     private static JSONObject callServer(JSONObject request) throws Exception {
+        int[] status = new int[1];
+        JSONObject answer = exchange(request, status);
+        if (answer == null && status[0] != 200) {
+            lastError = "HTTP " + status[0];
+        }
+        return answer;
+    }
+
+    /** One question to our server, also of {@link SpiderCircle}. Null if there is no answer to it; status[0] says why. */
+    static JSONObject exchange(JSONObject request, int[] status) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(URL).openConnection();
         try {
             c.setConnectTimeout(8000);
@@ -3567,9 +3577,8 @@ public final class SpiderRelay {
             try (OutputStream out = c.getOutputStream()) {
                 out.write(body);
             }
-            int code = c.getResponseCode();
-            if (code != 200) {
-                lastError = "HTTP " + code;
+            status[0] = c.getResponseCode();
+            if (status[0] != 200) {
                 return null;
             }
             try (InputStream in = c.getInputStream()) {

@@ -260,15 +260,18 @@ public final class SpiderChanges {
                 Map.Entry<Long, Reacted> r = it.next();
                 long userId = r.getKey();
                 long known = 0;
+                boolean partly = false;
                 for (TLRPC.MessagePeerReaction p : reactions.recent_reactions) {
                     if (p != null && p.peer_id != null && p.peer_id.user_id == userId) {
                         known = Math.max(known, p.date);
+                        partly = true;
                     }
                 }
-                if (known > r.getValue().date) {
+                partly &= isPart(reactions, userId, r.getValue().list);
+                if (known > r.getValue().date && !partly) {
                     it.remove(); // they have reacted anew, with Telegram
                     scheduleSave();
-                } else if (known != r.getValue().date || r.getValue().list.isEmpty()) {
+                } else if (known != r.getValue().date || partly || r.getValue().list.isEmpty()) {
                     put(reactions, userId, r.getValue().list, r.getValue().date, userId == ownerUid);
                     changed = true;
                 }
@@ -336,7 +339,7 @@ public final class SpiderChanges {
     }
 
     /** The changed message takes the place of the old one on the screen and in the chat list. UI thread. */
-    private static void replace(int account, long dialogId, TLRPC.Message m) {
+    static void replace(int account, long dialogId, TLRPC.Message m) {
         MessagesController controller = MessagesController.getInstance(account);
         MessageObject object = new MessageObject(account, m, true, true);
         ArrayList<MessageObject> objects = new ArrayList<>();
@@ -363,8 +366,9 @@ public final class SpiderChanges {
         final long ownerUid = SpiderKeys.uidOf(account);
         change(account, dialogId, msgId, m -> {
             TLRPC.TL_messageReactions reactions = copy(m.reactions);
+            boolean partly = isPart(reactions, userId, list);
             for (TLRPC.MessagePeerReaction p : reactions.recent_reactions) {
-                if (p.peer_id != null && p.peer_id.user_id == userId && p.date > date) {
+                if (!partly && p.peer_id != null && p.peer_id.user_id == userId && p.date > date) {
                     return false; // newer ones are here already
                 }
             }
@@ -449,7 +453,7 @@ public final class SpiderChanges {
     // ---- reactions as Telegram keeps them -----------------------------------------------------------------
 
     /** A copy whose counters can be changed while the old one is on the screen. */
-    private static TLRPC.TL_messageReactions copy(TLRPC.TL_messageReactions from) {
+    static TLRPC.TL_messageReactions copy(TLRPC.TL_messageReactions from) {
         TLRPC.TL_messageReactions r = new TLRPC.TL_messageReactions();
         if (from == null) {
             return r;
@@ -489,12 +493,19 @@ public final class SpiderChanges {
                 }
             }
         }
+        int counted = 0;
+        for (TLRPC.ReactionCount c : r.results) {
+            counted += c.count;
+        }
+        // With many reactions Telegram names only the last people. Then this one is among those it has counted.
+        boolean unnamed = !me && counted > r.recent_reactions.size();
         for (Iterator<TLRPC.MessagePeerReaction> it = r.recent_reactions.iterator(); it.hasNext(); ) {
             TLRPC.MessagePeerReaction p = it.next();
             if (p == null || p.peer_id == null || p.peer_id.user_id != userId) {
                 continue;
             }
             it.remove();
+            unnamed = false;
             TLRPC.ReactionCount c = me ? null : countOf(r, p.reaction);
             if (c != null && --c.count <= 0) {
                 r.results.remove(c);
@@ -515,7 +526,9 @@ public final class SpiderChanges {
                 c.reaction = reaction;
                 r.results.add(c);
             }
-            c.count++;
+            if (!unnamed || !x.told || c.count == 0) {
+                c.count++;
+            }
             order++;
             if (me) {
                 c.chosen = true;
@@ -527,7 +540,70 @@ public final class SpiderChanges {
         r.flags = r.recent_reactions.isEmpty() ? r.flags & ~2 : r.flags | 2;
     }
 
-    private static TLRPC.ReactionCount countOf(TLRPC.TL_messageReactions r, TLRPC.Reaction reaction) {
+    /** True if Telegram knows of no reaction of this person that is not in the list: it does not take all of them. */
+    private static boolean isPart(TLRPC.TL_messageReactions r, long userId, List<SpiderRelayCodec.Reaction> list) {
+        for (TLRPC.MessagePeerReaction p : r.recent_reactions) {
+            if (p == null || p.peer_id == null || p.peer_id.user_id != userId) {
+                continue;
+            }
+            boolean found = false;
+            for (SpiderRelayCodec.Reaction x : list) {
+                found |= x.told && same(toTelegram(x), p.reaction);
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The windows that show who has reacted: adds what Telegram does not know. False if this is no message of ours. */
+    static boolean addTo(int account, long dialogId, int msgId, TLRPC.Reaction only, TLRPC.TL_messages_messageReactionsList to) {
+        long ownerUid = SpiderKeys.uidOf(account);
+        String id = ownerUid == 0 ? null : SpiderRelay.wireOf(ownerUid, dialogId, msgId);
+        if (id == null) {
+            return false;
+        }
+        TreeMap<Long, Reacted> all;
+        synchronized (lock) {
+            ensureLoaded();
+            Known e = entries.get(entryKey(ownerUid, id));
+            if (e == null || e.ownerUid != ownerUid || e.reactions.isEmpty()) {
+                return true;
+            }
+            all = new TreeMap<>(e.reactions);
+        }
+        for (Map.Entry<Long, Reacted> e : all.entrySet()) {
+            for (SpiderRelayCodec.Reaction x : e.getValue().list) {
+                TLRPC.Reaction reaction = toTelegram(x);
+                boolean there = only != null && !same(only, reaction);
+                for (TLRPC.MessagePeerReaction p : to.reactions) {
+                    there |= p.peer_id != null && p.peer_id.user_id == e.getKey() && same(p.reaction, reaction);
+                }
+                if (there) {
+                    continue;
+                }
+                TLRPC.TL_messagePeerReaction p = new TLRPC.TL_messagePeerReaction();
+                p.peer_id = new TLRPC.TL_peerUser();
+                p.peer_id.user_id = e.getKey();
+                p.reaction = reaction;
+                p.date = (int) e.getValue().date;
+                to.reactions.add(p);
+                to.count++;
+                boolean known = false;
+                for (TLRPC.User u : to.users) {
+                    known |= u.id == e.getKey();
+                }
+                TLRPC.User user = known ? null : MessagesController.getInstance(account).getUser(e.getKey());
+                if (user != null) {
+                    to.users.add(user);
+                }
+            }
+        }
+        return true;
+    }
+
+    static TLRPC.ReactionCount countOf(TLRPC.TL_messageReactions r, TLRPC.Reaction reaction) {
         for (TLRPC.ReactionCount c : r.results) {
             if (same(c.reaction, reaction)) {
                 return c;

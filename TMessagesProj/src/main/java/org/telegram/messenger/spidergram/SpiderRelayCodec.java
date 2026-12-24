@@ -222,6 +222,8 @@ final class SpiderRelayCodec {
     static final class Reaction {
         final String emoji;
         final long document;
+        /** Telegram has been told of this one; of the others it has not. */
+        boolean told;
 
         Reaction(String emoji, long document) {
             this.emoji = emoji;
@@ -229,9 +231,9 @@ final class SpiderRelayCodec {
         }
     }
 
-    /** count(1) ( 1 || length(1) || utf-8 | 2 || document(8) )* */
+    /** count(1) ( 1 || length(1) || utf-8 | 2 || document(8) )* [number of the one Telegram knows, from 1 (1)] */
     static byte[] packReactions(java.util.List<Reaction> list) {
-        ByteBuffer b = ByteBuffer.allocate(1 + MAX_REACTIONS * 66);
+        ByteBuffer b = ByteBuffer.allocate(2 + MAX_REACTIONS * 66);
         int n = Math.min(MAX_REACTIONS, list.size());
         b.put((byte) n);
         for (int i = 0; i < n; i++) {
@@ -242,6 +244,12 @@ final class SpiderRelayCodec {
                 b.put((byte) 1).put((byte) length).put(text, 0, length);
             } else {
                 b.put((byte) 2).putLong(r.document);
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (list.get(i).told) {
+                b.put((byte) (i + 1));
+                break;
             }
         }
         return SpiderCodec.slice(b.array(), 0, b.position());
@@ -267,6 +275,10 @@ final class SpiderRelayCodec {
                 } else {
                     return null;
                 }
+            }
+            int told = b.hasRemaining() ? b.get() : 0;
+            if (told > 0 && told <= n) {
+                out.get(told - 1).told = true;
             }
             return out;
         } catch (RuntimeException e) {

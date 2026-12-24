@@ -430,6 +430,7 @@ public final class SpidergramUi {
         long uid = SpiderKeys.uidOf(account);
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
+        SpiderNotesUi.look();
         SpiderRelay.wake();
         SpiderKeys.prune();
         SpiderGhost.onChatOpened(account, dialogId, fragment.getTopicId());
@@ -479,6 +480,11 @@ public final class SpidergramUi {
         } catch (Exception e) {
             return null; // read from the backup channel's thread while the screens change
         }
+    }
+
+    /** SpiderCircle: this phone takes part now, or does not any more. */
+    static void onCircle() {
+        SpiderNotesUi.look();
     }
 
     /** The backup channel came up or went down: while Telegram is not connected, the header of the chat depends on it. */

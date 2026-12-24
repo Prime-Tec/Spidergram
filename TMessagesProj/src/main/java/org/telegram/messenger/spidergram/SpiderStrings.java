@@ -331,6 +331,11 @@ final class SpiderStrings {
     static final String POLL_NAMES = "Опрос и голоса зашифрованы, результаты считают телефоны участников. Поэтому и в анонимном опросе их телефоны технически знают, кто за что проголосовал.";
     static final String REPEATED = "⚠️ Spidergram: повтор, это сообщение уже приходило раньше";
     static final String CALL_NO_KEY = "🔒 Зашифровано, ключа к этому сообщению пока нет";
+    // ---- what Telegram gives only with Premium, passed on between Spidergram phones ----
+
+    static final String NOTES_FIRST = "Это видят те, у кого есть Spidergram. Telegram об этом не узнает";
+    static final String NOTES_ALONE = "У собеседника нет Spidergram, поэтому это видите только вы";
+
     static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 

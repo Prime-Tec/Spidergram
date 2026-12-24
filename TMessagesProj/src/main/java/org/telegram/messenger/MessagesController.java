@@ -4798,6 +4798,9 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public boolean putUser(TLRPC.User user, boolean fromCache, boolean force) {
+        if (user != null) {
+            org.telegram.messenger.spidergram.SpiderCircle.meet(user.id);
+        }
         if (user == null) {
             return false;
         }
@@ -17929,6 +17932,7 @@ public class MessagesController extends BaseController implements NotificationCe
 
                 // Spidergram: reactions of people who cannot reach Telegram right now.
                 org.telegram.messenger.spidergram.SpiderChanges.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
+                org.telegram.messenger.spidergram.SpiderNotes.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
                 getMessagesStorage().updateMessageReactions(dialogId, update.msg_id, update.reactions);
 
                 if (update.updateUnreadState) {

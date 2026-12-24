@@ -1743,6 +1743,10 @@ public final class Spidergram {
             if (ghost != null) {
                 return ghost;
             }
+            TLObject note = SpiderNotes.answer(account, request);
+            if (note != null) {
+                return note;
+            }
             if (!SpiderKeys.hasAny()) {
                 return null;
             }
