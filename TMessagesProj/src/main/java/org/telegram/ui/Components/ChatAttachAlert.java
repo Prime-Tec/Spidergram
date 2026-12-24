@@ -2824,9 +2824,6 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                     }
                     showLayout(emojiLayout);
                 } else if (num == LAYOUT_TYPE_RICH) {
-                    if (org.telegram.messenger.spidergram.SpiderGuard.on(baseFragment)) {
-                        return;
-                    }
                     if (richLayout == null) {
                         layouts[10] = richLayout = new ChatAttachAlertRichLayout(this, getContext(), currentAccount, resourcesProvider);
                     }
@@ -8496,7 +8493,8 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                     } else if (position == richButton) {
                         attachButton.setTextAndIcon(LAYOUT_TYPE_RICH, getString(R.string.AttachArticle), GlassTabView.TabAnimation.ARTICLE);
                         attachButton.setTag(LAYOUT_TYPE_RICH);
-                        needPremium = !MessagesController.getInstance(currentAccount).storyEntitiesAllowed();
+                        needPremium = !MessagesController.getInstance(currentAccount).storyEntitiesAllowed()
+                                && !org.telegram.messenger.spidergram.SpiderRich.isOurs(baseFragment); // Spidergram: free where it is encrypted
                     }
                     naturalWidths.put(position, (int) attachButton.glassTabView.measureAttachTabWidth());
                     attachButton.glassTabView.setAdditionalWidth(getAdditionalWidth(position));

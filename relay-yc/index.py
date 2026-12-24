@@ -31,6 +31,29 @@
 #   POST {"op":"reg","boxes":[k,...],"devs":[hex,...],"token":t}   -> {"ok":true}
 #   POST {"op":"wake","k":b64,"dev":hex}                           -> {"woken":n}
 #
+# People: what somebody without Premium puts next to their name (emoji status, colors) is seen by those who have
+# Spidergram. A device joins with a proof that Telegram gave it: Telegram signs the data it opens a Mini App with
+# (user id, time, our start parameter = the hash of the device's keys), and that signature can be checked with
+# Telegram's public key. Nothing of the proof is kept: the row of a person is filed under the hash of the user id and
+# holds the public keys of their devices and their look. There is no way to ask for a list of people, only for
+# somebody whose id is known. So that phones need not ask about everybody they see, there is a map: 2048 counters, one
+# for all the people whose hash begins with the same 11 bits. Zero = nobody there; it changes when one of them does.
+#
+#   POST {"op":"join"}                                             -> {"bot":s}     (whose Mini App gives the proof)
+#   POST {"op":"join","init":s,"dev":hex,"ed":b64,"x":b64}         -> {"at":n}      (403 = no proof)
+#   POST {"op":"look","h":hex,"dev":hex,"d":b64,"sig":b64}         -> {"ok":true}   (404 = this device has not joined)
+#   POST {"op":"leave","h":hex,"dev":hex,"at":n,"sig":b64}         -> {"ok":true}
+#   POST {"op":"who","ids":[hex,...]}                              -> {"who":[{"d":b64,"l":b64}|null,...]}
+#   POST {"op":"poll",...,"map":n}                                 -> {...,"map":{"v":n,"d":b64}}   (if n is not the newest)
+#
+# Notes: reactions, animated emoji and effects that Telegram takes only from those who pay, for messages in ordinary
+# chats. All of them lie in one box that every phone reads, so nobody can see from here who reads which chat. A note is
+# encrypted with what is known to those who see the message, or for the devices of the two people of a private chat;
+# only devices that have joined may write one.
+#
+#   POST {"op":"note","h":hex,"dev":hex,"d":b64,"sig":b64}         -> {"seq":n}
+#   POST {"op":"poll",...,"notes":after}                           -> {...,"notes":{"last":n,"items":[...]}}
+#
 # Attachments: an encrypted file (SpiderFile container) is cut into chunks of at most 2 MiB and kept
 # in a private Object Storage bucket for 14 days (bucket lifecycle rule; the bucket is capped at 1 GB).
 # The object id is 16 random bytes chosen by the sender and known only to the chat (it travels inside
@@ -88,6 +111,26 @@ SUB_TTL = "P30D"          # a phone registers again every few days
 MAX_WAKE = 50             # phones per wake-up
 WAKE_GAP = 5              # seconds between two wake-ups of one phone
 _DEV = re.compile(r"^[0-9a-f]{16}$")
+_PERSON = re.compile(r"^[0-9a-f]{32}$")
+
+PROOF_BOT = os.environ.get("PROOF_BOT", "")        # the id of the bot whose Mini App data is signed for us
+PROOF_NAME = os.environ.get("PROOF_NAME", "")      # and its username
+# Telegram's key for "validating data for third-party use" (core.telegram.org/bots/webapps)
+PROOF_KEY = os.environ.get("PROOF_KEY", "e7bf03a2fa4602af4580703d88dda5bb59f32ed8b02a56c187fe7d34caed242d")
+PROOF_AGE = 3600          # seconds a proof is good for
+PEOPLE_TTL = "P200D"      # a phone joins again every month
+DEVICE_DAYS = 100         # a device that did not is forgotten
+MAX_DEVICES = 8
+DEVICE = 8 + 4 + 32 + 32  # name, when it joined, Ed25519 and X25519 public keys
+MAX_LOOK = 256
+MAX_ASK = 100
+CLOCK = 600               # how wrong the clock of a phone may be
+BUCKETS = 2048
+MAP_BOX = b"people-map"   # its row lies among the boxes, whose names are 32 bytes long
+NOTES_BOX = b"notes"      # so does this one
+NOTES_BACK = 3000         # how far back a phone may begin
+MAX_NOTE = 4096
+NOTES_A_MINUTE = 60       # from one person (as far as one instance of this function knows)
 _TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{20,512}$")
 
 _pool = None
@@ -114,6 +157,7 @@ KV_RETRIES = ydb.RetrySettings(max_retries=4, idempotent=True)
 STRUCT = ydb.StructType
 BOX_KEY = STRUCT().add_member("box", ydb.PrimitiveType.String)
 ITEM_KEY = STRUCT().add_member("box", ydb.PrimitiveType.String).add_member("seq", ydb.PrimitiveType.Uint64)
+PERSON_KEY = STRUCT().add_member("h", ydb.PrimitiveType.String)
 LIVE_ROW = (
     ydb.BulkUpsertColumns()
     .add_column("box", ydb.PrimitiveType.String)
@@ -186,6 +230,10 @@ def _ensure_schema(pool):
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS subs (box String NOT NULL, dev String NOT NULL, token String, ts Timestamp, "
         "woke Timestamp, PRIMARY KEY (box, dev)) WITH (TTL = Interval(\"%s\") ON ts)" % SUB_TTL
+    )
+    pool.execute_with_retries(
+        "CREATE TABLE IF NOT EXISTS people (h String NOT NULL, devs String, look String, ts Timestamp, "
+        "PRIMARY KEY (h)) WITH (TTL = Interval(\"%s\") ON ts)" % PEOPLE_TTL
     )
     _schema_ready = True
 
@@ -265,7 +313,10 @@ def _send(pool, req):
     d = base64.b64decode(req["d"], validate=True)
     if not 0 < len(d) <= MAX_ITEM:
         return 413, {"error": "size"}
-    days = min(ITEM_DAYS, max(1, int(req.get("ttl") or ITEM_DAYS)))
+    return _put(pool, box, d, min(ITEM_DAYS, max(1, int(req.get("ttl") or ITEM_DAYS))))
+
+
+def _put(pool, box, d, days):
     params = {
         "$box": (box, ydb.PrimitiveType.String),
         "$d": (d, ydb.PrimitiveType.String),
@@ -344,11 +395,23 @@ def _poll(pool, req):
     for b in wanted:
         boxes.append(_box(b["k"]))
         afters.append(max(0, int(b.get("after", 0))))
+    known = req.get("map")
+    if req.get("notes") is not None:
+        boxes.append(NOTES_BOX)
+        afters.append(max(0, int(req["notes"])))
     out = [{"last": 0, "items": []} for _ in boxes]
-    if not boxes:
-        return 200, {"boxes": out, "more": False}
+    answer = {"boxes": out[:len(wanted)], "more": False}
+    if len(boxes) > len(wanted):
+        answer["notes"] = out[-1]
+    if not boxes and known is None:
+        return 200, answer
     # Two accounts of one phone may ask for the same box, each from its own place.
-    rows = _read("boxes", BOX_KEY, [{"box": box} for box in dict.fromkeys(boxes)], ["box", "last", "live"])
+    names = list(dict.fromkeys(boxes)) + ([MAP_BOX] if known is not None else [])
+    rows = _read("boxes", BOX_KEY, [{"box": box} for box in names], ["box", "last", "live"])
+    for row in rows:
+        if row.box == MAP_BOX and int(row.last or 0) != known:
+            answer["map"] = {"v": int(row.last or 0), "d": base64.b64encode(row.live or b"").decode("ascii")}
+    rows = [row for row in rows if row.box != MAP_BOX]
     lasts = {row.box: int(row.last or 0) for row in rows}
     now = int(time.time())
     lives = {row.box: _live_records(row.live, now) for row in rows}
@@ -362,13 +425,15 @@ def _poll(pool, req):
             out[i]["live"] = lives[box]
         # A cursor past the end means the box was reset: the client starts over (it skips duplicates).
         after = afters[i] if afters[i] <= last else 0
+        if box == NOTES_BOX:
+            after = max(after, last - NOTES_BACK)
         if last > after:
             news.append([i, after])
             upto = min(last, after + room)
             room -= upto - after
             keys.update({(box, seq): None for seq in range(after + 1, upto + 1)})
     if not news:
-        return 200, {"boxes": out, "more": False}
+        return 200, answer
     # The numbers in a box have no gaps, so what is new can be asked for by name.
     for row in _read("items", ITEM_KEY, [{"box": box, "seq": seq} for box, seq in keys], ["box", "seq", "d"]):
         keys[(row.box, int(row.seq))] = row.d
@@ -381,7 +446,8 @@ def _poll(pool, req):
             room -= upto - after
             more |= upto < last
             out[i]["items"] = [_item(seq, keys[(boxes[i], seq)]) for seq in range(after + 1, upto + 1)]
-        return 200, {"boxes": out, "more": more}
+        answer["more"] = more
+        return 200, answer
     # Something is missing: it has expired, or its row was not to be seen yet. A query reads everything at one moment
     # and knows (the last numbers were read before it, so all that belongs to them is there).
     wanted = [{"box": box, "after": after} for box, after in dict.fromkeys((boxes[i], after) for i, after in news)]
@@ -392,11 +458,262 @@ def _poll(pool, req):
         out[i]["items"] = [_item(seq, got[seq]) for seq in sorted(got)]
         if not more:
             out[i]["upto"] = lasts[boxes[i]]
-    return 200, {"boxes": out, "more": more}
+    answer["more"] = more
+    return 200, answer
 
 
 def _item(seq, d):
     return {"s": seq, "d": base64.b64encode(d).decode("ascii")}
+
+
+# ---- people ---------------------------------------------------------------------------------------------
+
+# Ed25519 (RFC 8032), checking only: a few milliseconds, some times a day, and no package to install for it.
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _point(b):
+    y = int.from_bytes(b, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= _P:
+        return None
+    u = (y * y - 1) % _P
+    v = (_D * y * y + 1) % _P
+    x = u * pow(v, 3, _P) * pow(u * pow(v, 7, _P), (_P - 5) // 8, _P) % _P
+    if (v * x * x - u) % _P:
+        x = x * _I % _P
+        if (v * x * x - u) % _P:
+            return None
+    if x == 0 and sign:
+        return None
+    if x & 1 != sign:
+        x = _P - x
+    return x, y, 1, x * y % _P
+
+
+def _add(p, q):
+    a = (p[1] - p[0]) * (q[1] - q[0]) % _P
+    b = (p[1] + p[0]) * (q[1] + q[0]) % _P
+    c = 2 * p[3] * q[3] * _D % _P
+    d = 2 * p[2] * q[2] % _P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return e * f % _P, g * h % _P, f * g % _P, e * h % _P
+
+
+_B = _point((4 * pow(5, _P - 2, _P) % _P).to_bytes(32, "little"))
+
+
+def _signed(key, sig, text):
+    """True if this is the Ed25519 signature of the text."""
+    a = _point(key) if len(key) == 32 and len(sig) == 64 else None
+    s = int.from_bytes(sig[32:], "little")
+    if a is None or s >= _L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + key + text).digest(), "little") % _L
+    a = (_P - a[0], a[1], 1, _P - a[3])
+    sums = (_B, a, _add(a, _B))
+    q = (0, 1, 1, 0)
+    for i in range(252, -1, -1):
+        q = _add(q, q)
+        n = (s >> i & 1) | (k >> i & 1) << 1
+        if n:
+            q = _add(q, sums[n - 1])
+    z = pow(q[2], _P - 2, _P)
+    x, y = q[0] * z % _P, q[1] * z % _P
+    return (y | (x & 1) << 255).to_bytes(32, "little") == sig[:32]
+
+
+def _b64url(b):
+    return base64.urlsafe_b64encode(b).decode("ascii").rstrip("=")
+
+
+def _proven(init, want, now):
+    """The user id in the data that Telegram signed for our bot, or None. want = the start parameter it has to carry."""
+    if not PROOF_BOT or not isinstance(init, str) or len(init) > 8192:
+        return None
+    pairs = urllib.parse.parse_qsl(init, keep_blank_values=True, strict_parsing=True)
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        return None
+    sig = data.pop("signature", "")
+    data.pop("hash", None)
+    text = PROOF_BOT + ":WebAppData\n" + "\n".join("%s=%s" % (k, data[k]) for k in sorted(data))
+    if not re.match(r"^[A-Za-z0-9_-]{86}$", sig):
+        return None
+    if not _signed(bytes.fromhex(PROOF_KEY), base64.urlsafe_b64decode(sig + "=="), text.encode("utf-8")):
+        return None
+    if data.get("start_param") != want or not -CLOCK <= now - int(data.get("auth_date") or 0) <= PROOF_AGE:
+        return None
+    uid = json.loads(data.get("user") or "{}").get("id")
+    return uid if isinstance(uid, int) and 0 < uid < 1 << 63 else None
+
+
+def _person(uid):
+    return hashlib.sha256(b"spidergram/people/1" + uid.to_bytes(8, "big")).digest()[:16]
+
+
+PERSON = """
+DECLARE $h AS String;
+DECLARE $map AS String;
+SELECT devs, look FROM people WHERE h = $h;
+SELECT last, live FROM boxes WHERE box = $map;
+"""
+
+PERSON_IS = """
+DECLARE $h AS String;
+DECLARE $devs AS String;
+DECLARE $look AS String;
+DECLARE $map AS String;
+DECLARE $v AS Uint64;
+DECLARE $d AS String;
+UPSERT INTO people (h, devs, look, ts) VALUES ($h, $devs, $look, CurrentUtcTimestamp());
+UPSERT INTO boxes (box, last, live) VALUES ($map, $v, $d);
+"""
+
+
+def _devices(devs):
+    devs = devs or b""
+    return [devs[at:at + DEVICE] for at in range(0, len(devs) - DEVICE + 1, DEVICE)]
+
+
+def _change_person(pool, h, change):
+    """change(devices, look) -> the new pair, or None to leave everything as it is. False if it did."""
+    string = ydb.PrimitiveType.String
+
+    def callee(tx):
+        person, row = [], []
+        with tx.execute(PERSON, {"$h": (h, string), "$map": (MAP_BOX, string)}) as sets:
+            for rs in sets:   # they come in parts, and one without rows need not come at all
+                (row if rs.index else person).extend(rs.rows)
+        new = change(_devices(person[0].devs if person else None), (person[0].look if person else None) or b"")
+        if new is None:
+            return False
+        counts = bytearray((row[0].live if row else None) or bytes(BUCKETS))
+        n = int.from_bytes(h[:2], "big") >> 5
+        counts[n] = counts[n] % 255 + 1
+        params = {
+            "$h": (h, string), "$devs": (b"".join(new[0]), string), "$look": (new[1], string), "$map": (MAP_BOX, string),
+            "$v": (int((row[0].last if row else None) or 0) + 1, ydb.PrimitiveType.Uint64), "$d": (bytes(counts), string),
+        }
+        with tx.execute(PERSON_IS, params) as sets:
+            for _ in sets:   # to the end: that is where an error would come
+                pass
+        return True
+
+    return pool.retry_tx_sync(callee)
+
+
+def _join(pool, req):
+    if "init" not in req:
+        return 200, {"bot": PROOF_NAME if PROOF_BOT else ""}
+    dev = req.get("dev") or ""
+    ed = base64.b64decode(req["ed"], validate=True)
+    x = base64.b64decode(req["x"], validate=True)
+    if not _DEV.match(dev) or len(ed) != 32 or len(x) != 32:
+        return 400, {"error": "device"}
+    dev = bytes.fromhex(dev)
+    now = int(time.time())
+    want = _b64url(hashlib.sha256(b"spidergram/join/1" + dev + ed + x).digest())
+    try:
+        uid = _proven(req.get("init"), want, now)
+    except (ValueError, TypeError, AttributeError):
+        uid = None
+    if uid is None:
+        return 403, {"error": "proof"}
+    record = dev + now.to_bytes(4, "big") + ed + x
+
+    def change(devs, look):
+        keep = [d for d in devs if d[:8] != dev and now - int.from_bytes(d[8:12], "big") < DEVICE_DAYS * 86400]
+        return [record] + keep[:MAX_DEVICES - 1], look
+
+    _change_person(pool, _person(uid), change)
+    return 200, {"at": now}
+
+
+def _by_device(devs, dev, sig, text):
+    """True if one of these devices has signed it."""
+    return any(d[:8] == dev and _signed(d[12:44], sig, text) for d in devs)
+
+
+def _look(pool, req):
+    h, dev = req.get("h") or "", req.get("dev") or ""
+    d = base64.b64decode(req["d"], validate=True)
+    sig = base64.b64decode(req["sig"], validate=True)
+    if not _PERSON.match(h) or not _DEV.match(dev) or not 9 <= len(d) <= MAX_LOOK or len(sig) != 64:
+        return 400, {"error": "look"}
+    h, dev = bytes.fromhex(h), bytes.fromhex(dev)
+    at = int.from_bytes(d[1:9], "big")   # version, time, the rest is for the phones
+    if abs(at - time.time()) > 86400:
+        return 400, {"error": "time"}
+    found = [False]
+
+    def change(devs, look):
+        found[0] = _by_device(devs, dev, sig, b"spidergram/look/1" + h + dev + d)
+        if not found[0] or look == d or len(look) >= 9 and int.from_bytes(look[1:9], "big") > at:
+            return None
+        return devs, d
+
+    _change_person(pool, h, change)
+    return (200, {"ok": True}) if found[0] else (404, {"error": "device"})
+
+
+def _leave(pool, req):
+    h, dev, at = req.get("h") or "", req.get("dev") or "", int(req.get("at") or 0)
+    sig = base64.b64decode(req["sig"], validate=True)
+    if not _PERSON.match(h) or not _DEV.match(dev) or not 0 < at < 1 << 63 or len(sig) != 64 or abs(at - time.time()) > 86400:
+        return 400, {"error": "leave"}
+    h, dev = bytes.fromhex(h), bytes.fromhex(dev)
+
+    def change(devs, look):
+        if not _by_device(devs, dev, sig, b"spidergram/leave/1" + h + dev + at.to_bytes(8, "big")):
+            return None
+        left = [d for d in devs if d[:8] != dev]
+        return left, look if left else b""   # the last one takes the look along
+
+    _change_person(pool, h, change)
+    return 200, {"ok": True}
+
+
+def _who(pool, req):
+    ids = req.get("ids") or []
+    if not isinstance(ids, list) or not 0 < len(ids) <= MAX_ASK or not all(isinstance(h, str) and _PERSON.match(h) for h in ids):
+        return 400, {"error": "ids"}
+    rows = {row.h: row for row in _read("people", PERSON_KEY, [{"h": h} for h in dict.fromkeys(map(bytes.fromhex, ids))], ["h", "devs", "look"])}
+    out = []
+    for h in ids:
+        row = rows.get(bytes.fromhex(h))
+        text = lambda b: base64.b64encode(b or b"").decode("ascii")
+        out.append({"d": text(row.devs), "l": text(row.look)} if row is not None and row.devs else None)
+    return 200, {"who": out}
+
+
+_written = {}   # person -> when they have written notes in the last minute
+
+
+def _note(pool, req):
+    h, dev = req.get("h") or "", req.get("dev") or ""
+    d = base64.b64decode(req["d"], validate=True)
+    sig = base64.b64decode(req["sig"], validate=True)
+    if not _PERSON.match(h) or not _DEV.match(dev) or len(sig) != 64:
+        return 400, {"error": "note"}
+    if not 0 < len(d) <= MAX_NOTE:
+        return 413, {"error": "size"}
+    h, dev = bytes.fromhex(h), bytes.fromhex(dev)
+    now = time.time()
+    if len(_written) > 1000:
+        _written.clear()
+    times = [t for t in _written.get(h, ()) if now - t < 60]
+    if len(times) >= NOTES_A_MINUTE:
+        return 429, {"error": "too many"}
+    rows = _read("people", PERSON_KEY, [{"h": h}], ["h", "devs"])
+    if not rows or not _by_device(_devices(rows[0].devs), dev, sig, b"spidergram/note/1" + h + dev + d):
+        return 404, {"error": "device"}
+    _written[h] = times + [now]
+    return _put(pool, NOTES_BOX, d, ITEM_DAYS)
 
 
 REG = """
@@ -635,7 +952,8 @@ def handler(event, context):
         op = req.get("op")
         if op == "ping":
             return _reply(200, {"ok": True})
-        ops = {"send": _send, "poll": _poll, "live": _live, "reg": _reg, "wake": _wake}
+        ops = {"send": _send, "poll": _poll, "live": _live, "reg": _reg, "wake": _wake,
+               "join": _join, "look": _look, "leave": _leave, "who": _who, "note": _note}
         if op not in ops:
             return _reply(400, {"error": "op"})
         _cost = [] if req.get("cost") is True else None
