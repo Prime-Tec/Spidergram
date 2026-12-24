@@ -798,7 +798,9 @@ public final class SpiderE2E {
         if (serverFiles != null && account == 0 && request instanceof TLRPC.TL_upload_getFile) {
             TLRPC.TL_upload_getFile req = (TLRPC.TL_upload_getFile) request;
             String what = req.location.id + " " + req.location.thumb_size;
-            filesAsked.add(what);
+            if (!what.startsWith("50002")) { // GIFs of another stage, this Telegram does not have them
+                filesAsked.add(what);
+            }
             byte[] b = serverFiles.get(what);
             if (b != null) {
                 try {
@@ -998,9 +1000,16 @@ public final class SpiderE2E {
         return only().isEmpty();
     }
 
-    private static void stage(String name, Stage s) throws Exception {
+    private static void stage(String name, Stage s) {
         if (whole() || java.util.Arrays.asList(only().split(",")).contains(name)) {
-            s.run();
+            try {
+                s.run();
+            } catch (Throwable e) { // the other stages do not depend on this one
+                Log.e(TAG, name, e);
+                check("the stage " + name + " without an exception", false, e);
+                serverFiles = null;
+                serverGifs = null;
+            }
         }
     }
 
@@ -3625,6 +3634,7 @@ public final class SpiderE2E {
         write(picture, ball);
         write(picture2, ball);
         serverFiles.put(mine.id + " f", gzip(rain));
+        mine.video_thumbs.get(0).size = gzip(rain).length; // the download waits for as many bytes
         ui(() -> MediaDataController.getInstance(0).addRecentSticker(MediaDataController.TYPE_IMAGE, null, mine, now(), false));
         open(PEER);
         ui(() -> chat().getChatActivityEnterView().getEmojiButton().performClick());
@@ -3632,7 +3642,6 @@ public final class SpiderE2E {
         finger("the tab with stickers", written(LocaleController.getString(R.string.AccDescrStickers)), 60);
         File big = cache(-mine.id + "_1102.tgs");
         await("the panel of an encrypted chat brings the big animation", 20000, big::exists, () -> filesAsked + " " + windowTexts());
-        filesAsked.removeIf(f -> f.startsWith("50002")); // the GIFs of the stage before, which the test's Telegram does not have
         check("with one request, as for any sticker it shows", filesAsked.equals(Collections.singletonList(mine.id + " f")), filesAsked);
         sleep(700);
         shot("96-sticker-panel");
