@@ -339,7 +339,10 @@ public final class SpiderE2E {
     }
 
     private static TLRPC.TL_message message(long dialogId, long from, int id, String text, int date) {
-        TLRPC.TL_message m = new TLRPC.TL_message();
+        return message(new TLRPC.TL_message(), dialogId, from, id, text, date);
+    }
+
+    private static TLRPC.TL_message message(TLRPC.TL_message m, long dialogId, long from, int id, String text, int date) {
         m.id = id;
         m.date = date;
         m.message = text;
@@ -3666,8 +3669,13 @@ public final class SpiderE2E {
             }
         });
         int before = stickersHere().size();
-        // The sender's own animation plays by itself on faster phones only (Telegram's rule), and this one counts as slow.
-        ui(() -> SharedConfig.overrideDevicePerformanceClass(SharedConfig.PERFORMANCE_CLASS_HIGH));
+        // The sender's own animation plays by itself on faster phones only (Telegram's rule), and this one counts as slow:
+        // its settings of power saving are those of a slow one too.
+        int lite = org.telegram.messenger.LiteMode.getValue(true);
+        ui(() -> {
+            SharedConfig.overrideDevicePerformanceClass(SharedConfig.PERFORMANCE_CLASS_HIGH);
+            org.telegram.messenger.LiteMode.toggleFlag(org.telegram.messenger.LiteMode.FLAG_ANIMATED_STICKERS_CHAT, true);
+        });
         // Not in the middle: the row may be half under the floating tabs of the panel.
         if (cell[0] == null) {
             check("the sticker is in the panel", false, windowTexts());
@@ -3684,7 +3692,10 @@ public final class SpiderE2E {
             }, () -> about(sent) + ", " + sent.messageOwner.attachPath + " " + sent.attachPathExists);
             playsBySelf("its big animation plays on the sender's phone", sent, "97-sticker-sent");
         }
-        ui(() -> SharedConfig.overrideDevicePerformanceClass(-1));
+        ui(() -> {
+            SharedConfig.overrideDevicePerformanceClass(-1);
+            org.telegram.messenger.LiteMode.setAllFlags(lite);
+        });
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
         SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
         check("the letter has its outline", d != null && java.util.Arrays.equals(d.preview, SpiderStickers.previewOf(mine)), d == null || d.preview == null ? null : d.preview.length);
@@ -3969,7 +3980,12 @@ public final class SpiderE2E {
     }
 
     private static TLRPC.TL_message fileMessage(long dialogId, long from, int id, String text, TLRPC.TL_document document) {
-        TLRPC.TL_message m = message(dialogId, from, id, text, now());
+        TLRPC.TL_message m = message(new TLRPC.TL_message() {
+            @Override
+            protected void writeAttachPath(org.telegram.tgnet.OutputSerializedData stream) {
+                // that tail is for the phone's own storage, the wire has none
+            }
+        }, dialogId, from, id, text, now());
         TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
         media.document = document;
         media.flags |= 1;
