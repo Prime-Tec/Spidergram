@@ -1470,7 +1470,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 message.obj.messageOwner.attachPath = cacheFile.toString();
                                 if (!document.thumbs.isEmpty()) {
                                     final TLRPC.PhotoSize photoSize = document.thumbs.get(0);
-                                    if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
+                                    if (org.telegram.messenger.spidergram.SpiderMedia.isThumbFile(photoSize)) {
                                         message.photoSize = photoSize;
                                         message.locationParent = document;
                                     }
@@ -3420,7 +3420,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                     delayedMessage.inputUploadMedia = uploadedDocument;
                     if (!document.thumbs.isEmpty()) {
                         TLRPC.PhotoSize photoSize = document.thumbs.get(0);
-                        if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
+                        if (org.telegram.messenger.spidergram.SpiderMedia.isThumbFile(photoSize)) {
                             delayedMessage.photoSize = photoSize;
                             delayedMessage.locationParent = document;
                         }
@@ -3469,7 +3469,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         delayedMessage.obj = messageObject;
                         if (!document.thumbs.isEmpty() && (videoEditedInfo == null || !videoEditedInfo.isSticker)) {
                             TLRPC.PhotoSize photoSize = document.thumbs.get(0);
-                            if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
+                            if (org.telegram.messenger.spidergram.SpiderMedia.isThumbFile(photoSize)) {
                                 delayedMessage.photoSize = photoSize;
                                 delayedMessage.locationParent = document;
                             }
@@ -5738,7 +5738,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         delayedMessage.inputUploadMedia = uploadedDocument;
                         if (!document.thumbs.isEmpty()) {
                             TLRPC.PhotoSize photoSize = document.thumbs.get(0);
-                            if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
+                            if (org.telegram.messenger.spidergram.SpiderMedia.isThumbFile(photoSize)) {
                                 delayedMessage.photoSize = photoSize;
                                 delayedMessage.locationParent = document;
                             }
@@ -5820,7 +5820,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             delayedMessage.performMediaUpload = performMediaUpload;
                             if (!document.thumbs.isEmpty()) {
                                 TLRPC.PhotoSize photoSize = document.thumbs.get(0);
-                                if (!(photoSize instanceof TLRPC.TL_photoStrippedSize)) {
+                                if (org.telegram.messenger.spidergram.SpiderMedia.isThumbFile(photoSize)) {
                                     delayedMessage.photoSize = photoSize;
                                     delayedMessage.locationParent = document;
                                 }
@@ -9160,6 +9160,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             }
             newMedia.document.size = sentMedia.document.size;
             newMedia.document.mime_type = sentMedia.document.mime_type;
+            org.telegram.messenger.spidergram.SpiderStickers.onSent(newMedia.document, sentMedia.document);
 
             if ((sentMessage.flags & TLRPC.MESSAGE_FLAG_FWD) == 0 && (MessageObject.isOut(sentMessage) || sentMessage.dialog_id == getUserConfig().getClientUserId()) && !MessageObject.isQuickReply(sentMessage) && !org.telegram.messenger.spidergram.SpiderMedia.isEncrypted(sentMedia)) {
                 if (MessageObject.isNewGifDocument(sentMedia.document)) {

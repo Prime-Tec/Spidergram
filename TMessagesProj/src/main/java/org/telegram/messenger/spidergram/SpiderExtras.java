@@ -19,7 +19,7 @@ import java.util.ArrayList;
 
 /**
  * What an encrypted message carries besides its text: the quoted piece of the message it answers,
- * where it was forwarded from, the album it belongs to, a poll or a checklist. Telegram keeps these next to the text in the
+ * where it was forwarded from, the album it belongs to, a poll or a checklist, which sticker it is. Telegram keeps these next to the text in the
  * clear (and checks a quote against the text it stores, which here is ciphertext), so they travel
  * inside the encrypted body instead and are put back into the message when it is read.
  *
@@ -41,6 +41,7 @@ final class SpiderExtras {
     private static final int TAG_POLL = 5;
     private static final int TAG_LIST = 6;
     private static final int TAG_REPLY_ITEM = 7;
+    private static final int TAG_STICKER = 8;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -56,6 +57,8 @@ final class SpiderExtras {
     /** It answers one option of a poll, or one item of a checklist (0 = none). */
     byte[] replyOption;
     int replyTask;
+    /** Its file is a sticker: which one, and whether it has a big animation. */
+    SpiderStickers.Info sticker;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -93,7 +96,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -161,6 +164,10 @@ final class SpiderExtras {
                 v.writeByteArray(replyOption == null ? new byte[0] : replyOption);
                 put(out, TAG_REPLY_ITEM, v);
             }
+            if (sticker != null) {
+                out.writeInt32(TAG_STICKER);
+                out.writeByteArray(sticker.pack());
+            }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
                 out.writeByteArray(poll.pack());
@@ -209,6 +216,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_LIST) {
             todo = SpiderBoard.Tasks.unpack(value);
+            return;
+        } else if (tag == TAG_STICKER) {
+            sticker = SpiderStickers.Info.unpack(value);
             return;
         }
         SerializedData v = new SerializedData(value);

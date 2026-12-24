@@ -27090,7 +27090,7 @@ public class ChatActivity extends BaseFragment implements
                         }
                     }
                 }
-                if (messageObject.wasJustSent && (getUserConfig().isPremium() || messageObject.isAnimatedAnimatedEmoji() || messageObject.getEffect() != null) && !(SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_LOW || !LiteMode.isEnabled(messageObject.isAnimatedAnimatedEmoji() ? LiteMode.FLAG_ANIMATED_EMOJI_CHAT : LiteMode.FLAG_ANIMATED_STICKERS_CHAT))) {
+                if (messageObject.wasJustSent && (getUserConfig().isPremium() || messageObject.isAnimatedAnimatedEmoji() || messageObject.getEffect() != null || messageObject.isPremiumSticker() && org.telegram.messenger.spidergram.SpiderPremium.isSealed(messageObject)) && !(SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_LOW || !LiteMode.isEnabled(messageObject.isAnimatedAnimatedEmoji() ? LiteMode.FLAG_ANIMATED_EMOJI_CHAT : LiteMode.FLAG_ANIMATED_STICKERS_CHAT))) {
                     messageObject.forcePlayEffect = true;
                 }
             }
@@ -41109,6 +41109,15 @@ public class ChatActivity extends BaseFragment implements
                 return inProgress && System.currentTimeMillis() - commentLoadingStartedAt > 1000;
             }
             return inProgress;
+        }
+
+        @Override
+        public void spiderStickerIsHere(ChatMessageCell cell) {
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!paused && chatListView != null) {
+                    updateMessagesVisiblePart(false);
+                }
+            });
         }
 
         @Override

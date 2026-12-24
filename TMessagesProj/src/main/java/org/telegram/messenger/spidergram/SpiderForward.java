@@ -628,13 +628,15 @@ public final class SpiderForward {
                 String name = FileLoader.getAttachFileName(old);
                 int dot = name.lastIndexOf('.');
                 File copy = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), "spider_" + Utilities.random.nextLong() + (dot >= 0 ? name.substring(dot) : ""));
-                copy(file, copy);
                 TLRPC.TL_document doc = new TLRPC.TL_document();
                 doc.date = date;
                 doc.file_reference = new byte[0];
                 doc.mime_type = old.mime_type;
-                doc.size = copy.length();
                 doc.attributes = SpiderMedia.copyAttributes(old.attributes);
+                if (DialogObject.isEncryptedDialog(o.peer) || !SpiderStickers.copy(old, file, copy, doc, Spidergram.isEncrypted(account, o.peer, o.topic == null ? 0 : o.topic.getId()))) {
+                    copy(file, copy);
+                    doc.size = copy.length();
+                }
                 for (TLRPC.PhotoSize s : old.thumbs) {
                     if (s instanceof TLRPC.TL_photoStrippedSize && s.bytes != null) {
                         doc.thumbs.add(stripped(s));

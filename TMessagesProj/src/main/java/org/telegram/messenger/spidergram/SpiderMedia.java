@@ -117,6 +117,8 @@ public final class SpiderMedia {
         /** What the message answers, if Telegram's reply id cannot say it. */
         Spidergram.Ref ref;
         SpiderExtras extras;
+        /** A sticker: which one (it travels among the extras). */
+        SpiderStickers.Info sticker;
 
         boolean hasFile() {
             return kind == KIND_PHOTO || kind == KIND_DOCUMENT;
@@ -162,7 +164,14 @@ public final class SpiderMedia {
                     data.writeString(vcard);
                     data.writeInt64(userId);
                 }
-                data.writeByteArray(Spidergram.Body.pack(caption, entities, ref, extras));
+                SpiderExtras all = extras;
+                if (sticker != null) {
+                    if (all == null) {
+                        all = new SpiderExtras();
+                    }
+                    all.sticker = sticker;
+                }
+                data.writeByteArray(Spidergram.Body.pack(caption, entities, ref, all));
                 return data.toByteArray();
             } finally {
                 data.cleanup();
@@ -220,7 +229,8 @@ public final class SpiderMedia {
                         d.attributes = cleanAttributes(raw);
                     }
                     d.preview = data.readByteArray(true);
-                    if (d.preview != null && (d.preview.length == 0 || d.preview.length > MAX_PREVIEW || d.preview[0] != 1)) {
+                    if (d.preview != null && (d.preview.length == 0 || d.preview.length > MAX_PREVIEW
+                            || d.preview[0] != 1 && !(d.kind == KIND_DOCUMENT && SpiderStickers.isOutline(d.preview)))) {
                         d.preview = null;
                     }
                 } else if (d.kind == KIND_GEO || d.kind == KIND_VENUE) {
@@ -251,6 +261,7 @@ public final class SpiderMedia {
                 d.entities = body.entities;
                 d.ref = body.ref;
                 d.extras = body.extras;
+                d.sticker = body.extras == null || d.kind != KIND_DOCUMENT ? null : body.extras.sticker;
                 return d;
             } catch (Throwable e) {
                 return null;
@@ -394,6 +405,7 @@ public final class SpiderMedia {
                 markers.put(document.id, marker);
                 noteRelayObject(document.id, document.access_hash, document.file_reference);
             }
+            SpiderStickers.onDeserialized(document);
         }
     }
 
@@ -534,9 +546,13 @@ public final class SpiderMedia {
         return key != null && key.usable() ? key.size() : document == null ? 0 : document.size;
     }
 
-    /** The encrypted file of a photo is a document on the server, so photos are downloaded as one. */
+    /**
+     * The encrypted file of a photo is a document on the server, so photos are downloaded as one. The big
+     * animation of a sticker is inside the sticker's file (SpiderStickers).
+     */
     public static TLRPC.InputFileLocation documentLocation(TLRPC.InputFileLocation location) {
-        if (!(location instanceof TLRPC.TL_inputPhotoFileLocation)) {
+        if (!(location instanceof TLRPC.TL_inputPhotoFileLocation)
+                && !(location instanceof TLRPC.TL_inputDocumentFileLocation && !TextUtils.isEmpty(location.thumb_size))) {
             return location;
         }
         TLRPC.TL_inputDocumentFileLocation out = new TLRPC.TL_inputDocumentFileLocation();
@@ -672,7 +688,10 @@ public final class SpiderMedia {
         doc.size = d.cipherSize;
         doc.mime_type = d.mime;
         doc.attributes = d.attributes;
-        if (d.preview != null) {
+        TLRPC.TL_photoPathSize outline = SpiderStickers.outlineFrom(d.preview);
+        if (outline != null) {
+            doc.thumbs.add(outline);
+        } else if (d.preview != null && !SpiderStickers.isOutline(d.preview)) {
             TLRPC.TL_photoStrippedSize stripped = new TLRPC.TL_photoStrippedSize();
             stripped.type = "i";
             stripped.bytes = d.preview;
@@ -685,6 +704,7 @@ public final class SpiderMedia {
         mark.location = location(doc.id, 1000 + marker.charAt(0));
         doc.thumbs.add(mark);
         doc.flags |= 1;
+        SpiderStickers.mark(doc, d.sticker);
 
         TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
         media.document = doc;
@@ -754,6 +774,10 @@ public final class SpiderMedia {
                     d.preview = s.bytes;
                 }
             }
+            if (d.preview == null) {
+                d.preview = SpiderStickers.previewOf(media.document);
+            }
+            d.sticker = SpiderStickers.infoOf(media.document);
             if (media.spoiler) {
                 d.flags |= FLAG_SPOILER;
             }
@@ -775,6 +799,7 @@ public final class SpiderMedia {
         }
         // Flush cached decrypted file keys so a logged-out account's keys cannot stay usable in RAM.
         openedKeys.clear();
+        SpiderStickers.forgetAccount();
         String prefix = ownerUid + ":";
         for (String k : messages.keySet()) {
             if (k.startsWith(prefix)) {
@@ -922,6 +947,7 @@ public final class SpiderMedia {
         volatile String mime;
         volatile ArrayList<TLRPC.DocumentAttribute> attributes;
         volatile byte[] preview;
+        volatile SpiderStickers.Info sticker;
         volatile boolean spoiler;
         volatile boolean described;
         final long created = System.currentTimeMillis();
@@ -975,6 +1001,7 @@ public final class SpiderMedia {
             d.mime = mime == null ? "application/octet-stream" : mime;
             d.attributes = attributes == null ? new ArrayList<>() : attributes;
             d.preview = preview;
+            d.sticker = sticker;
             d.flags = spoiler ? FLAG_SPOILER : 0;
             return d;
         }
@@ -1124,7 +1151,10 @@ public final class SpiderMedia {
         } else if (m != null && m.document != null) {
             TLRPC.Document doc = m.document;
             boolean sticker = MessageObject.isStickerDocument(doc) || MessageObject.isAnimatedStickerDocument(doc, true) || MessageObject.isVideoStickerDocument(doc);
-            if (!sticker && !MessageObject.isVoiceDocument(doc)) {
+            if (sticker) {
+                s.preview = SpiderStickers.previewOf(doc);
+                s.sticker = SpiderStickers.infoOf(doc);
+            } else if (!MessageObject.isVoiceDocument(doc)) {
                 for (TLRPC.PhotoSize size : doc.thumbs) {
                     if (size instanceof TLRPC.TL_photoStrippedSize) {
                         s.preview = size.bytes;
@@ -1293,6 +1323,7 @@ public final class SpiderMedia {
     }
 
     private static File cachedFile(int account, TLRPC.Document document) {
+        SpiderGifs.restore(account, document); // the only copy of a GIF may be the one kept on this phone
         FileLoader loader = FileLoader.getInstance(account);
         File[] candidates = {loader.getPathToAttach(document, true), loader.getPathToAttach(document, false)};
         for (File f : candidates) {
@@ -1304,6 +1335,20 @@ public final class SpiderMedia {
     }
 
     private static void sendCopy(int account, SendMessagesHelper.SendMessageParams params, TLRPC.TL_document original, File source) {
+        sendCopy(account, params, original, source, 15);
+    }
+
+    /** SendMessagesHelper: only a picture that is a file of its own is uploaded as the thumb of a document. */
+    public static boolean isThumbFile(TLRPC.PhotoSize size) {
+        return !(size instanceof TLRPC.TL_photoStrippedSize) && !(size instanceof TLRPC.TL_photoPathSize) && !SpiderStickers.isMarker(size);
+    }
+
+    private static void sendCopy(int account, SendMessagesHelper.SendMessageParams params, TLRPC.TL_document original, File source, int waits) {
+        if (waits > 0 && SpiderStickers.effectIsComing(account, original)) {
+            // The panel has just shown it: its big animation will be here in a moment.
+            Utilities.globalQueue.postRunnable(() -> sendCopy(account, params, original, source, waits - 1), 100);
+            return;
+        }
         Utilities.globalQueue.postRunnable(() -> {
             File copy = null;
             try {
@@ -1311,14 +1356,6 @@ public final class SpiderMedia {
                 int dot = ext.lastIndexOf('.');
                 ext = dot >= 0 ? ext.substring(dot) : "";
                 copy = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_CACHE), "spider_" + Utilities.random.nextLong() + ext);
-                try (InputStream in = new FileInputStream(source);
-                     OutputStream out = new FileOutputStream(copy)) {
-                    byte[] buf = new byte[64 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                    }
-                }
                 TLRPC.TL_document local = new TLRPC.TL_document();
                 local.id = 0;
                 local.access_hash = 0;
@@ -1326,8 +1363,18 @@ public final class SpiderMedia {
                 local.date = ConnectionsManager.getInstance(account).getCurrentTime();
                 local.file_reference = new byte[0];
                 local.mime_type = original.mime_type;
-                local.size = copy.length();
                 local.attributes = copyAttributes(original.attributes);
+                if (!SpiderStickers.copy(original, source, copy, local, true)) {
+                    try (InputStream in = new FileInputStream(source);
+                         OutputStream out = new FileOutputStream(copy)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    local.size = copy.length();
+                }
                 for (TLRPC.PhotoSize size : original.thumbs) {
                     if (size instanceof TLRPC.TL_photoStrippedSize && size.bytes != null) {
                         TLRPC.TL_photoStrippedSize stripped = new TLRPC.TL_photoStrippedSize();
