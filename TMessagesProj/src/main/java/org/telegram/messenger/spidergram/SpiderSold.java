@@ -28,8 +28,8 @@ import java.util.Map;
 import java.util.WeakHashMap;
 
 /**
- * What Telegram sells and a message of this account has in it: animated emoji and effects. They are taken out of the
- * request on its way; when Telegram has given the message its number, a note ({@link SpiderNotes}) says what was in it,
+ * What Telegram sells and a message of this account has in it: animated emoji and effects, or that a wallpaper is for
+ * both of a private chat ({@link SpiderWalls}). They are taken out of the request on its way; when Telegram has given the message its number, a note ({@link SpiderNotes}) says what was in it,
  * and those with Spidergram see it. In encrypted chats all this travels inside the message, there is nothing to do.
  */
 public final class SpiderSold {
@@ -373,6 +373,14 @@ public final class SpiderSold {
                 }
                 cut.quote(r.reply_to);
                 return cut.changed ? cut.restore : null;
+            } else if (request instanceof TLRPC.TL_messages_setChatWallPaper) {
+                final TLRPC.TL_messages_setChatWallPaper r = (TLRPC.TL_messages_setChatWallPaper) request;
+                if (!r.for_both || UserConfig.getInstance(account).isPremium()) {
+                    return null;
+                }
+                r.for_both = false;
+                taken.put(request, new ArrayList<>());
+                return () -> r.for_both = true;
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -422,6 +430,10 @@ public final class SpiderSold {
     public static TLObject onAnswered(int account, TLObject request, TLObject response, TLRPC.TL_error error) {
         try {
             List<Taken> list = taken.isEmpty() ? null : taken.remove(request);
+            if (request instanceof TLRPC.TL_messages_setChatWallPaper) {
+                SpiderWalls.onAnswered(account, (TLRPC.TL_messages_setChatWallPaper) request, response, list != null);
+                return response;
+            }
             if (request instanceof TLRPC.TL_messages_forwardMessages) {
                 list = forwarded(account, (TLRPC.TL_messages_forwardMessages) request);
             }

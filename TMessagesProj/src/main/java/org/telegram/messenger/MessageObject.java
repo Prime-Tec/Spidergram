@@ -642,6 +642,8 @@ public class MessageObject {
     public boolean isCurrentWallpaper() {
         if (!isWallpaperAction() || messageOwner == null || messageOwner.action == null || messageOwner.action.wallpaper == null)
             return false;
+        if (org.telegram.messenger.spidergram.SpiderWalls.of(currentAccount, getDialogId()) != null) // Spidergram: for both, without Premium
+            return org.telegram.messenger.spidergram.SpiderWalls.isCurrent(this);
         TLRPC.UserFull userFull = MessagesController.getInstance(currentAccount).getUserFull(getDialogId());
         if (userFull == null || userFull.wallpaper == null || !userFull.wallpaper_overridden)
             return false;

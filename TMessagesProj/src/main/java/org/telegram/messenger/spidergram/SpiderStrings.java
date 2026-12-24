@@ -336,9 +336,13 @@ final class SpiderStrings {
     static final String NOTES_FIRST = "Это видят те, у кого есть Spidergram. Telegram об этом не узнает";
     static final String NOTES_ALONE = "У собеседника нет Spidergram, поэтому это видите только вы";
     static final String NOTES_LATER = "Отложенные сообщения уходят без премиум-эмодзи и премиум-эффектов";
+    static final String WALL_ALONE = "У собеседника нет Spidergram. Он увидит сообщение об обоях и сможет поставить их сам";
+    static final String WALL_PLAIN_TITLE = "Картинку увидит Telegram";
+    static final String WALL_PLAIN = "Обои не шифруются: Telegram хранит их у себя, а в чате появится сообщение с этой картинкой.";
+    static final String WALL_PLAIN_YES = "Поставить";
 
     static final String CIRCLE = "Премиум для своих";
-    static final String CIRCLE_INFO = "Премиум-реакции, эмодзи и эффекты в сообщениях, статус и цвета имени без подписки Telegram Premium. Их видят только те, у кого есть Spidergram, а Telegram о них не узнаёт.\n\n"
+    static final String CIRCLE_INFO = "Премиум-реакции, эмодзи и эффекты в сообщениях, статус, цвета имени и обои для обоих без подписки Telegram Premium. Их видят только те, у кого есть Spidergram, а Telegram о них не узнаёт.\n\n"
             + "Всё это передаёт сервер Spidergram. Он знает, что этот аккаунт пользуется Spidergram, и хранит его статус и цвета. Реакции и эмодзи к сообщению расшифрует только тот, у кого есть это сообщение.\n\n"
             + "Если выключить, телефон ничего из этого не отправляет и не показывает.";
     static final String CIRCLE_WAITING = "Подключение ещё не закончено: нужна связь с Telegram и с сервером Spidergram. Дальше всё произойдёт само.";

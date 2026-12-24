@@ -788,6 +788,7 @@ public final class SpiderCircle {
             save(me);
         }
         SpiderLook.onSwitched();
+        SpiderWalls.onSwitched();
         wake(100);
         AndroidUtilities.runOnUIThread(SpidergramUi::onCircle);
     }
@@ -828,6 +829,7 @@ public final class SpiderCircle {
         started = true;
         wake(100);
         SpiderLook.onSwitched();
+        SpiderWalls.onSwitched();
         AndroidUtilities.runOnUIThread(SpidergramUi::onCircle);
     }
 
@@ -880,6 +882,7 @@ public final class SpiderCircle {
         }
         SpiderNotes.forgetAccount(uid);
         SpiderLook.forgetAccount(uid);
+        SpiderWalls.forgetAccount(uid);
         if (me != null) {
             queue.postRunnable(() -> {
                 try {

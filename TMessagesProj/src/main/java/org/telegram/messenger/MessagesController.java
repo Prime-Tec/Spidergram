@@ -4306,6 +4306,9 @@ public class MessagesController extends BaseController implements NotificationCe
             if (uploadingAvatar != null && uploadingAvatar.equals(location)) {
                 uploadingAvatar = null;
             } else if (uploadingWallpaper != null && uploadingWallpaper.equals(location)) {
+                if (uploadingWallpaperInfo != null) {
+                    org.telegram.messenger.spidergram.SpiderWalls.hide(currentAccount, uploadingWallpaperInfo.dialogId, false); // Spidergram: ours is there again
+                }
                 uploadingWallpaper = null;
                 uploadingWallpaperInfo = null;
             } else {
@@ -22119,6 +22122,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     TLRPC.UserFull userFull = getUserFull(uploadingWallpaperInfo.dialogId);
                     if (userFull != null) {
                         userFull.wallpaper = uploadingWallpaperInfo.prevUserWallpaper;
+                        org.telegram.messenger.spidergram.SpiderWalls.hide(currentAccount, uploadingWallpaperInfo.dialogId, false); // Spidergram: ours is there again
                         NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.userInfoDidLoad, uploadingWallpaperInfo.dialogId, userFull);
                     }
                 } else {

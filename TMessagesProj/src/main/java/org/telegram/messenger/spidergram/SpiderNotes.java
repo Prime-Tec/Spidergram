@@ -82,7 +82,8 @@ public final class SpiderNotes {
     static final class About {
         /** The first half is its name in the common box, the second half makes the key. */
         final byte[] secret;
-        /** The other one of a private chat, else 0. */
+        /** The two of a private chat, this account and the other one: nobody else has a say there. Elsewhere 0. */
+        final long self;
         final long partner;
         /** Who wrote it; 0 = Telegram does not say. */
         final long sender;
@@ -92,8 +93,9 @@ public final class SpiderNotes {
         final long content;
         final boolean edited;
 
-        About(byte[] secret, long partner, long sender, boolean anonymous, long content, boolean edited) {
+        About(byte[] secret, long self, long partner, long sender, boolean anonymous, long content, boolean edited) {
             this.secret = secret;
+            this.self = self;
             this.partner = partner;
             this.sender = sender;
             this.anonymous = anonymous;
@@ -159,7 +161,7 @@ public final class SpiderNotes {
             b.put((byte) 'u').putLong(Math.min(me, partner)).putLong(Math.max(me, partner)).putLong(m.date).putLong(sender);
         }
         byte[] secret = SpiderControl.sha256(ascii("spidergram/note/1"), Arrays.copyOf(b.array(), b.position()));
-        return new About(secret, partner, sender, anonymous, content, m.edit_date != 0);
+        return new About(secret, partner == 0 ? 0 : me, partner, sender, anonymous, content, m.edit_date != 0);
     }
 
     /** Different for two messages of one second, the same on every phone. */
@@ -535,7 +537,11 @@ public final class SpiderNotes {
         if (about.anonymous || author == 0) {
             return false;
         }
-        return kind == REACTION || kind == WALLPAPER || kind == EMOJI && author == about.sender || kind == EFFECT && author == about.sender && about.partner != 0;
+        boolean isPrivate = about.partner != 0;
+        if (isPrivate && author != about.partner && author != about.self) {
+            return false;
+        }
+        return kind == REACTION || kind == WALLPAPER && isPrivate || kind == EMOJI && author == about.sender || kind == EFFECT && author == about.sender && isPrivate;
     }
 
     private static void read(About about) {
@@ -739,7 +745,7 @@ public final class SpiderNotes {
                         n.content = c.getLong(6);
                         n.kind = c.getInt(7);
                         n.data = c.getBlob(8);
-                        about = new About(c.getBlob(3), c.getLong(2), 0, false, 0, false);
+                        about = new About(c.getBlob(3), owner, c.getLong(2), 0, false, 0, false);
                     }
                 }
             }
@@ -933,18 +939,24 @@ public final class SpiderNotes {
         try {
             boolean ours = hasOurs(m.reactions);
             boolean on = SpiderCircle.on(account);
+            boolean wall = on && SpiderWalls.isWall(m);
             if (on) {
                 expect(m);
             }
-            if (!ours && (!on || !hasNames())) {
+            if (!ours && !wall && (!on || !hasNames())) {
                 return false;
             }
             About about = on ? of(account, m) : null;
             List<Row> rows = about == null ? Collections.<Row>emptyList() : about(about);
             boolean reacted = false;
+            boolean forBoth = false;
+            boolean takenOff = false;
             for (Row r : rows) {
                 if (r.kind == REACTION) {
                     reacted = true;
+                } else if (r.kind == WALLPAPER) {
+                    forBoth |= r.author == about.sender && r.data[0] == SpiderWalls.FOR_BOTH;
+                    takenOff |= r.author != about.sender && r.data[0] == SpiderWalls.TAKEN_OFF;
                 } else if (r.kind == EMOJI) {
                     changed |= putEmoji(m, r.data, r.date);
                 } else if (r.kind == EFFECT && m.effect == 0 && r.data.length == 8) {
@@ -952,6 +964,9 @@ public final class SpiderNotes {
                     m.flags2 |= 4;
                     changed = true;
                 }
+            }
+            if (wall && about != null && about.partner != 0) {
+                changed |= SpiderWalls.onShow(account, m, about.partner, forBoth, takenOff);
             }
             if (!ours && !reacted) {
                 return changed;
@@ -977,7 +992,8 @@ public final class SpiderNotes {
 
     /** A message has just come from somebody with Spidergram: a note about it may be on its way. */
     private static void expect(TLRPC.Message m) {
-        if (m.out || m.date < SpiderCircle.clock() - 15 || m.message == null || m.message.isEmpty() || m.peer_id == null) {
+        boolean wall = SpiderWalls.isWall(m);
+        if (m.out || m.date < SpiderCircle.clock() - 15 || !wall && (m.message == null || m.message.isEmpty()) || m.peer_id == null) {
             return;
         }
         long from = m.peer_id.user_id != 0 ? MessageObject.getDialogId(m) : m.from_id == null ? 0 : m.from_id.user_id;

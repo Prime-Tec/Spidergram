@@ -108,7 +108,8 @@ public class StoryThemeSheet extends FrameLayout {
                     }
                 } else {
                     TLRPC.UserFull userFull = MessagesController.getInstance(entry.currentAccount).getUserFull(entry.backgroundWallpaperPeerId);
-                    if (userFull != null) {
+                    wallpaper = org.telegram.messenger.spidergram.SpiderWalls.of(entry.currentAccount, entry.backgroundWallpaperPeerId); // Spidergram: for both, without Premium
+                    if (wallpaper == null && userFull != null) {
                         wallpaper = userFull.wallpaper;
                     }
                 }

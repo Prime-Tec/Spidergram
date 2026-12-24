@@ -1467,7 +1467,7 @@ public class ThemePreviewActivity extends BaseFragment implements DownloadContro
                     ScaleStateListAnimator.apply(applyButton2, 0.033f, 1.2f);
                     TLRPC.User user = getMessagesController().getUser(dialogId);
                     SpannableStringBuilder text = new SpannableStringBuilder("");
-                    if (!getUserConfig().isPremium()) {
+                    if (!org.telegram.messenger.spidergram.SpiderWalls.canGiveBoth(currentAccount, dialogId)) { // Spidergram: also without Premium
                         text.append("l ");
                         text.setSpan(new ColoredImageSpan(R.drawable.msg_mini_lock3), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     }
@@ -2471,9 +2471,13 @@ public class ThemePreviewActivity extends BaseFragment implements DownloadContro
                 return;
             }
         }
-        if (!getUserConfig().isPremium() && forBoth) {
+        if (forBoth && !org.telegram.messenger.spidergram.SpiderWalls.canGiveBoth(currentAccount, dialogId)) { // Spidergram: also without Premium
             showDialog(new PremiumFeatureBottomSheet(this, PremiumPreviewFragment.PREMIUM_FEATURE_WALLPAPER, true));
             return;
+        }
+        if ((currentWallpaper instanceof WallpapersListActivity.FileWallpaper || currentWallpaper instanceof MediaController.SearchImage)
+                && org.telegram.messenger.spidergram.SpiderWalls.ask(this, dialogId, () -> applyWallpaperBackground(forBoth))) {
+            return; // Spidergram: in an encrypted chat a picture must not go to Telegram unnoticed
         }
         if (currentWallpaper instanceof WallpapersListActivity.EmojiWallpaper) {
             if (delegate != null) {
@@ -2691,6 +2695,7 @@ public class ThemePreviewActivity extends BaseFragment implements DownloadContro
         if (done) {
             if (dialogId != 0) {
                 needFinishFragment = false;
+                org.telegram.messenger.spidergram.SpiderWalls.hide(currentAccount, dialogId, true); // Spidergram: this one is newer
 
                 if (path != null && getMessagesController().uploadingWallpaperInfo == wallpaperInfo) {
                     tlwallPaper = new TLRPC.TL_wallPaper();

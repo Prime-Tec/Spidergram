@@ -165,16 +165,30 @@ public final class SpiderNotesUi {
     private static final Set<Long> told = Collections.synchronizedSet(new HashSet<>());
 
     /** Something Telegram does not know of has been put into this chat: who is going to see it. Once in a while. */
-    static void explain(final int account, final long dialogId) {
-        final String text;
-        if (dialogId > 0 && !SpiderCircle.knows(dialogId)) {
-            text = told.add(dialogId) ? SpiderStrings.NOTES_ALONE : null;
+    static void explain(int account, long dialogId) {
+        if (dialogId <= 0 || SpiderCircle.knows(dialogId)) {
+            first(account);
+        } else if (told.add(dialogId)) {
+            tell(account, SpiderStrings.NOTES_ALONE);
+        }
+    }
+
+    /** A wallpaper for both has been chosen. */
+    static void explainWall(int account, long dialogId) {
+        if (SpiderCircle.knows(dialogId)) {
+            first(account);
         } else {
-            text = SpiderCircle.isExplained() ? null : SpiderStrings.NOTES_FIRST;
+            tell(account, SpiderStrings.WALL_ALONE);
         }
-        if (text == null) {
-            return;
+    }
+
+    private static void first(int account) {
+        if (!SpiderCircle.isExplained()) {
+            tell(account, SpiderStrings.NOTES_FIRST);
         }
+    }
+
+    private static void tell(final int account, final String text) {
         AndroidUtilities.runOnUIThread(() -> {
             ChatActivity chat = SpidergramUi.chatOnScreen();
             if (chat != null && chat.getCurrentAccount() == account && !chat.isPaused()) {

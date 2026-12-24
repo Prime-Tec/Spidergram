@@ -808,20 +808,22 @@ public class WallpapersListActivity extends BaseFragment implements Notification
         Theme.ThemeInfo themeInfo = Theme.getActiveTheme();
         if (dialogId != 0) {
             TLRPC.UserFull userFull = getMessagesController().getUserFull(dialogId);
-            if (userFull != null && userFull.wallpaper != null) {
-                selectedBackgroundSlug = userFull.wallpaper.slug;
+            final TLRPC.WallPaper spiderWall = org.telegram.messenger.spidergram.SpiderWalls.of(currentAccount, dialogId); // Spidergram: for both, without Premium
+            final TLRPC.WallPaper wallpaper = spiderWall != null ? spiderWall : userFull != null ? userFull.wallpaper : null;
+            if (wallpaper != null) {
+                selectedBackgroundSlug = wallpaper.slug;
                 if (selectedBackgroundSlug == null) {
                     selectedBackgroundSlug = "";
                 }
-                if (userFull.wallpaper.settings != null) {
-                    selectedColor = userFull.wallpaper.settings.background_color;
-                    selectedGradientColor1 = userFull.wallpaper.settings.second_background_color;
-                    selectedGradientColor2 = userFull.wallpaper.settings.third_background_color;
-                    selectedGradientColor3 = userFull.wallpaper.settings.fourth_background_color;
-                    selectedGradientRotation = userFull.wallpaper.settings.rotation;
-                    selectedIntensity = userFull.wallpaper.settings.intensity;
-                    selectedBackgroundMotion = userFull.wallpaper.settings.motion;
-                    selectedBackgroundBlurred = userFull.wallpaper.settings.blur;
+                if (wallpaper.settings != null) {
+                    selectedColor = wallpaper.settings.background_color;
+                    selectedGradientColor1 = wallpaper.settings.second_background_color;
+                    selectedGradientColor2 = wallpaper.settings.third_background_color;
+                    selectedGradientColor3 = wallpaper.settings.fourth_background_color;
+                    selectedGradientRotation = wallpaper.settings.rotation;
+                    selectedIntensity = wallpaper.settings.intensity;
+                    selectedBackgroundMotion = wallpaper.settings.motion;
+                    selectedBackgroundBlurred = wallpaper.settings.blur;
                 }
             }
         } else {
