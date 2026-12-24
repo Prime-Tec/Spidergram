@@ -637,6 +637,7 @@ public final class SpiderRelay {
                 if (t == null) {
                     int replyTo = Spidergram.replyToId(r.reply_to);
                     noteReply(account, r.random_id, m, msgObj.replyMessageObject, replyTo);
+                    Spidergram.noteEffect(r);
                     if (!telegramDown(account)) {
                         return false; // Telegram is here: it sends, with a copy to the mailbox (see onSealed)
                     }
@@ -658,6 +659,7 @@ public final class SpiderRelay {
                 if (t == null) {
                     int replyTo = Spidergram.replyToId(r.reply_to);
                     noteReply(account, r.random_id, m, msgObj.replyMessageObject, replyTo);
+                    Spidergram.noteEffect(r);
                     Spidergram.RelayDraft draft = Spidergram.draftMediaForRelay(account, r.peer, r.reply_to, r.send_as, r.media, r.message, r.entities, r.random_id);
                     if (draft == null || !draft.mustRelay && !telegramDown(account)) {
                         return false;
@@ -691,6 +693,7 @@ public final class SpiderRelay {
                 return false;
             }
             ensureLoaded();
+            Spidergram.noteEffect(r);
             int replyTo = Spidergram.replyToId(r.reply_to);
             ArrayList<Taken> items = new ArrayList<>();
             boolean must = false;
@@ -2826,6 +2829,7 @@ public final class SpiderRelay {
             SpiderExtras.applyQuote(m.reply_to, extras.quote);
         }
         extras.applyReplyItem(m.reply_to);
+        extras.applyEffect(m, dialogId);
         if (fresh && attachment != null && (MessageObject.isVoiceMessage(m) || MessageObject.isRoundVideoMessage(m))) {
             m.media_unread = true; // not played yet
         }

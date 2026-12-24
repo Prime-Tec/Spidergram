@@ -335,6 +335,7 @@ final class SpiderStrings {
 
     static final String NOTES_FIRST = "Это видят те, у кого есть Spidergram. Telegram об этом не узнает";
     static final String NOTES_ALONE = "У собеседника нет Spidergram, поэтому это видите только вы";
+    static final String NOTES_LATER = "Отложенные сообщения уходят без премиум-эмодзи и премиум-эффектов";
 
     static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";

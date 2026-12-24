@@ -8386,6 +8386,9 @@ public class MediaDataController extends BaseController {
                 threads = new LongSparseArray<>();
                 drafts.put(dialogId, threads);
             }
+            if (fromServer) {
+                org.telegram.messenger.spidergram.SpiderSold.completeDraft(currentAccount, dialogId, threads.get(threadId), draft);
+            }
             threads.put(threadId, draft);
             if (threadId == 0) {
                 messagesController.putDraftDialogIfNeed(dialogId, draft);

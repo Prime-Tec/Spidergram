@@ -47,6 +47,7 @@ final class SpiderExtras {
     private static final int TAG_NO_COPY = 9;
     private static final int TAG_PART = 10;
     private static final int TAG_RICH = 11;
+    private static final int TAG_EFFECT = 12;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -70,6 +71,8 @@ final class SpiderExtras {
     SpiderParts.Part part;
     /** The message has headings, lists, tables ({@link SpiderRich}); its text is for builds that do not know them. */
     TL_iv.RichMessage rich;
+    /** Private chats: the animation that is played when the message comes, 0 = none. */
+    long effect;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -107,7 +110,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && rich == null && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && rich == null && effect == 0 && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -190,6 +193,11 @@ final class SpiderExtras {
             if (rich != null) {
                 out.writeInt32(TAG_RICH);
                 out.writeByteArray(SpiderRich.pack(rich));
+            }
+            if (effect != 0) {
+                SerializedData v = new SerializedData();
+                v.writeInt64(effect);
+                put(out, TAG_EFFECT, v);
             }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
@@ -277,6 +285,8 @@ final class SpiderExtras {
                 forward = f;
             } else if (tag == TAG_GROUP) {
                 groupId = v.readInt64(true);
+            } else if (tag == TAG_EFFECT) {
+                effect = v.readInt64(true);
             } else if (tag == TAG_REPLY_FROM) {
                 ReplyFrom r = new ReplyFrom();
                 v.readInt32(true);
@@ -313,6 +323,13 @@ final class SpiderExtras {
             out.add(e);
         }
         return out;
+    }
+
+    void applyEffect(TLRPC.Message m, long dialogId) {
+        if (effect != 0 && dialogId > 0 && m.effect == 0) {
+            m.effect = effect;
+            m.flags2 |= 4;
+        }
     }
 
     // ---- quotes -----------------------------------------------------------------------------------

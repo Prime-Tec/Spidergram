@@ -7806,6 +7806,9 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
             resetKeyboardMetrics();
         }
         writeButton.setEffect(effectId = 0);
+        final boolean spiderEmoji = org.telegram.messenger.spidergram.SpiderSold.emojiIn(baseFragment);
+        commentTextView.allowEmojisForNonPremium(spiderEmoji);
+        topCommentTextView.allowEmojisForNonPremium(spiderEmoji);
         botButtonWasVisible = false;
         botButtonProgressWasVisible = false;
         botMainButtonOffsetY = 0;

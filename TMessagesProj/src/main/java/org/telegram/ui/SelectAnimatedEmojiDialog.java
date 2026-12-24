@@ -2339,7 +2339,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     imageView.setDrawable(drawable);
                 }
 
-                if (!UserConfig.getInstance(currentAccount).isPremium() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
+                if (!isUnlocked() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
                     imageView.createPremiumLockView();
                     imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     imageView.setEmojicon(null);
@@ -2374,7 +2374,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     } else {
                         documentId = visibleReaction.documentId;
                     }
-                    if (type == TYPE_EFFECTS && visibleReaction != null && !UserConfig.getInstance(currentAccount).isPremium() && visibleReaction.isEffect && visibleReaction.premium) {
+                    if (type == TYPE_EFFECTS && visibleReaction != null && !isUnlocked() && visibleReaction.isEffect && visibleReaction.premium) {
                         imageView.createPremiumLockView();
                         imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     } else {
@@ -2732,7 +2732,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     imageView.setDrawable(drawable);
                 }
 
-                if (!UserConfig.getInstance(currentAccount).isPremium() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
+                if (!isUnlocked() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
                     imageView.createPremiumLockView();
                     imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     imageView.setEmojicon(null);

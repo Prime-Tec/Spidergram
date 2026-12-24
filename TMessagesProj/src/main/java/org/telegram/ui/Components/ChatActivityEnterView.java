@@ -11294,7 +11294,8 @@ public class ChatActivityEnterView extends FrameLayout implements
             spiderButton.setContentDescription(org.telegram.messenger.spidergram.SpidergramUi.lockDescription(state));
         }
         if (emojiView != null) {
-            emojiView.allowEmojisForNonPremium(org.telegram.messenger.spidergram.SpiderPremium.sealedChat(parentFragment));
+            emojiView.allowEmojisForNonPremium(org.telegram.messenger.spidergram.SpiderSold.emojiIn(parentFragment));
+            emojiView.allowStickersForNonPremium(org.telegram.messenger.spidergram.SpiderPremium.sealedChat(parentFragment));
         }
         int visibility = show ? VISIBLE : GONE;
         if (spiderButton.getVisibility() != visibility) {
@@ -12027,7 +12028,7 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
 
     public static boolean checkPremiumAnimatedEmoji(int currentAccount, long dialogId, BaseFragment parentFragment, FrameLayout container, CharSequence message) {
-        if (message == null || parentFragment == null || org.telegram.messenger.spidergram.SpiderPremium.sealedChat(currentAccount, dialogId, parentFragment)) {
+        if (message == null || parentFragment == null || org.telegram.messenger.spidergram.SpiderSold.emojiIn(currentAccount, dialogId, parentFragment)) {
             return false;
         }
         final boolean isPremium = UserConfig.getInstance(currentAccount).isPremium();
@@ -16731,7 +16732,8 @@ public class ChatActivityEnterView extends FrameLayout implements
             }
         };
         emojiView.shouldDrawStickerSettings = true;
-        emojiView.allowEmojisForNonPremium(org.telegram.messenger.spidergram.SpiderPremium.sealedChat(parentFragment));
+        emojiView.allowEmojisForNonPremium(org.telegram.messenger.spidergram.SpiderSold.emojiIn(parentFragment));
+        emojiView.allowStickersForNonPremium(org.telegram.messenger.spidergram.SpiderPremium.sealedChat(parentFragment));
         if (!shouldDrawBackground) {
             emojiView.updateColors();
         }

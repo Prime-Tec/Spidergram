@@ -16,6 +16,7 @@ import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.UserObject;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_update;
@@ -63,7 +64,9 @@ public final class SpiderNotes {
     /** As many as Telegram allows with Premium. */
     private static final int MAX_REACTIONS = 3;
     private static final int FLAG_REACTIONS = 1048576;
-    private static final int MAX_EMOJI = 250;
+    private static final int MAX_EMOJI = 230;
+    /** A note about emoji: a mark of the text, then where which one is. */
+    private static final int EMOJI_HEAD = 4;
     private static final int EMOJI_BYTES = 2 + 1 + 2 + 8;
 
     private static final int MAX_KEPT = 20_000;
@@ -169,20 +172,25 @@ public final class SpiderNotes {
         } else if (media != null && media.document != null && !(media instanceof TLRPC.TL_messageMediaWebPage)) {
             what = "d" + media.document.id;
         } else if (media == null || media instanceof TLRPC.TL_messageMediaEmpty || media instanceof TLRPC.TL_messageMediaWebPage) {
-            StringBuilder sb = new StringBuilder("t");
-            for (int i = 0; m.message != null && i < m.message.length(); i++) {
-                char c = m.message.charAt(i);
-                if (c > ' ' && !Character.isSpaceChar(c)) { // the server may trim
-                    sb.append(c);
-                }
-            }
-            what = sb.toString();
+            what = "t" + squeezed(m.message);
             text = true;
         } else {
             what = "m";
         }
         long hash = ByteBuffer.wrap(SpiderControl.sha256(what.getBytes(StandardCharsets.UTF_8))).getLong();
         return text ? hash | 1 : hash & ~1L | 2;
+    }
+
+    /** Without its spaces: the server may trim a text. */
+    private static String squeezed(String text) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; text != null && i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c > ' ' && !Character.isSpaceChar(c)) {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     // ---- how a note is written -----------------------------------------------------------------------------------
@@ -692,8 +700,18 @@ public final class SpiderNotes {
         return true;
     }
 
+    /** Whether there is something of this kind already that this account says about the message. */
+    static boolean hasSaid(long me, About about, int kind) {
+        for (Row r : about(about)) {
+            if (r.author == me && r.kind == kind) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isNothing(int kind, byte[] data) {
-        return kind == REACTION && (data.length == 0 || data[0] == 0) || kind == EMOJI && data.length == 0;
+        return kind == REACTION && (data.length == 0 || data[0] == 0) || kind == EMOJI && data.length <= EMOJI_HEAD;
     }
 
     /** SpiderCircle: sends what waits. */
@@ -928,7 +946,7 @@ public final class SpiderNotes {
                 if (r.kind == REACTION) {
                     reacted = true;
                 } else if (r.kind == EMOJI) {
-                    changed |= putEmoji(m, r.data);
+                    changed |= putEmoji(m, r.data, r.date);
                 } else if (r.kind == EFFECT && m.effect == 0 && r.data.length == 8) {
                     m.effect = ByteBuffer.wrap(r.data).getLong();
                     m.flags2 |= 4;
@@ -1277,9 +1295,17 @@ public final class SpiderNotes {
         return ByteBuffer.wrap(SpiderControl.sha256(text.substring(offset, offset + length).getBytes(StandardCharsets.UTF_8))).getShort();
     }
 
-    /** Where in this text which emoji are animated. */
+    private static int markOf(String text) {
+        return ByteBuffer.wrap(SpiderControl.sha256(squeezed(text).getBytes(StandardCharsets.UTF_8))).getInt();
+    }
+
+    /** Where in this text which emoji are animated: all of them. */
     static byte[] packEmoji(String text, List<TLRPC.MessageEntity> emoji) {
-        ByteBuffer b = ByteBuffer.allocate(EMOJI_BYTES * Math.min(MAX_EMOJI, emoji.size()));
+        if (text == null) {
+            text = "";
+        }
+        ByteBuffer b = ByteBuffer.allocate(EMOJI_HEAD + EMOJI_BYTES * Math.min(MAX_EMOJI, emoji.size()));
+        b.putInt(markOf(text));
         for (TLRPC.MessageEntity e : emoji) {
             if (b.remaining() == 0) {
                 break;
@@ -1291,53 +1317,106 @@ public final class SpiderNotes {
         return Arrays.copyOf(b.array(), b.position());
     }
 
-    /** True if something has changed. A list the message had stays as it was: it may be in use. */
-    static boolean putEmoji(TLRPC.Message m, byte[] data) {
-        String text = m.message == null ? "" : m.message;
-        ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
-        if (m.entities != null) {
-            entities.addAll(m.entities);
+    /**
+     * Puts the emoji of a note from that time into the message. If the note is about this very text, the message has no
+     * others; if the text has been changed since, those are added that still fit. True if something has changed. The
+     * list that the message had stays as it was: it may be in use.
+     */
+    static boolean putEmoji(TLRPC.Message m, byte[] data, int date) {
+        if (data.length < EMOJI_HEAD) {
+            return false;
         }
-        boolean changed = false;
+        String text = m.message == null ? "" : m.message;
         ByteBuffer b = ByteBuffer.wrap(data);
+        boolean exact = b.getInt() == markOf(text) && m.edit_date <= date + 5;
+        ArrayList<TLRPC.MessageEntity> emoji = new ArrayList<>();
         while (b.remaining() >= EMOJI_BYTES) {
             int offset = b.getShort() & 0xffff;
             int length = b.get() & 0xff;
             short check = b.getShort();
             long document = b.getLong();
-            if (length == 0 || offset + length > text.length() || check(text, offset, length) != check) {
-                continue; // the text has been changed since
+            if (length == 0 || document == 0 || offset + length > text.length() || check(text, offset, length) != check || overlaps(emoji, offset, length)) {
+                continue;
             }
-            boolean there = false;
-            for (int i = entities.size() - 1; i >= 0; i--) {
-                TLRPC.MessageEntity e = entities.get(i);
-                if (e instanceof TLRPC.TL_messageEntityCustomEmoji && e.offset < offset + length && e.offset + e.length > offset) {
-                    if (((TLRPC.TL_messageEntityCustomEmoji) e).document_id == document) {
-                        there = true;
-                    } else {
-                        entities.remove(i);
-                        changed = true;
-                    }
+            TLRPC.TL_messageEntityCustomEmoji e = new TLRPC.TL_messageEntityCustomEmoji();
+            e.offset = offset;
+            e.length = length;
+            e.document_id = document;
+            emoji.add(e);
+        }
+        ArrayList<TLRPC.MessageEntity> entities = new ArrayList<>();
+        ArrayList<TLRPC.MessageEntity> before = new ArrayList<>();
+        for (int i = 0; m.entities != null && i < m.entities.size(); i++) {
+            TLRPC.MessageEntity e = m.entities.get(i);
+            (e instanceof TLRPC.TL_messageEntityCustomEmoji ? before : entities).add(e);
+        }
+        if (!exact) {
+            for (int i = emoji.size() - 1; i >= 0; i--) {
+                if (overlaps(before, emoji.get(i).offset, emoji.get(i).length)) {
+                    emoji.remove(i);
                 }
             }
-            if (!there && document != 0) {
-                TLRPC.TL_messageEntityCustomEmoji e = new TLRPC.TL_messageEntityCustomEmoji();
-                e.offset = offset;
-                e.length = length;
-                e.document_id = document;
-                entities.add(e);
-                changed = true;
+            emoji.addAll(before);
+        }
+        if (sameEmoji(before, emoji)) {
+            return false;
+        }
+        entities.addAll(emoji);
+        m.entities = entities;
+        if (entities.isEmpty()) {
+            m.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        } else {
+            m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        }
+        return true;
+    }
+
+    private static boolean overlaps(List<TLRPC.MessageEntity> entities, int offset, int length) {
+        for (TLRPC.MessageEntity e : entities) {
+            if (e.offset < offset + length && e.offset + e.length > offset) {
+                return true;
             }
         }
-        if (changed) {
-            m.entities = entities;
-            if (entities.isEmpty()) {
-                m.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
-            } else {
-                m.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        return false;
+    }
+
+    private static boolean sameEmoji(List<TLRPC.MessageEntity> a, List<TLRPC.MessageEntity> b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        HashSet<String> all = new HashSet<>();
+        for (TLRPC.MessageEntity e : a) {
+            all.add(e.offset + ":" + e.length + ":" + ((TLRPC.TL_messageEntityCustomEmoji) e).document_id);
+        }
+        for (TLRPC.MessageEntity e : b) {
+            if (!all.contains(e.offset + ":" + e.length + ":" + ((TLRPC.TL_messageEntityCustomEmoji) e).document_id)) {
+                return false;
             }
         }
-        return changed;
+        return true;
+    }
+
+    // ---- which chats ---------------------------------------------------------------------------------------------
+
+    /** Whether a note can go with what this account writes in this chat: which emoji are animated, what effect it has. */
+    static boolean carries(int account, long dialogId) {
+        try {
+            long me = SpiderKeys.uidOf(account);
+            if (me == 0 || dialogId == 0 || dialogId == me || DialogObject.isEncryptedDialog(dialogId) || UserConfig.getInstance(account).isPremium() || !SpiderCircle.on(me)) {
+                return false;
+            }
+            MessagesController controller = MessagesController.getInstance(account);
+            if (dialogId > 0) {
+                TLRPC.User user = controller.getUser(dialogId);
+                return user != null && !user.bot && !UserObject.isService(dialogId) && !UserObject.isReplyUser(dialogId);
+            }
+            TLRPC.Chat chat = controller.getChat(-dialogId);
+            // The author of a post is not to be known, so nobody could say what is in it.
+            return chat != null && !ChatObject.isChannelAndNotMegaGroup(chat) && !ChatObject.isMonoForum(chat) && !isDisguised(account, dialogId);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
     }
 
     /** SpiderCircle: whether to look for news more often. */

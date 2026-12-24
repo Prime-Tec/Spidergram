@@ -544,8 +544,15 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
     /** Spidergram: reactions Telegram sells are open here, those with Spidergram see them. */
     private boolean spiderOpen;
 
+    /** The same for message effects. */
+    private boolean spiderEffects;
+
+    public void openSpiderEffects(boolean open) {
+        spiderEffects = open;
+    }
+
     public boolean isSpiderOpen() {
-        return spiderOpen;
+        return spiderOpen || spiderEffects;
     }
 
     public boolean showCustomEmojiReaction() {
@@ -2068,7 +2075,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             }
 
             final boolean userIsPremium = UserConfig.getInstance(currentAccount).isPremium();
-            isLocked = type == TYPE_TAGS && !userIsPremium || type == TYPE_MESSAGE_EFFECTS && react.premium && !userIsPremium;
+            isLocked = type == TYPE_TAGS && !userIsPremium || type == TYPE_MESSAGE_EFFECTS && react.premium && !userIsPremium && !spiderEffects;
             if (isLocked && lockIconView == null) {
                 lockIconView = new PremiumLockIconView(getContext(), PremiumLockIconView.TYPE_STICKERS_PREMIUM_LOCKED);
                 lockIconView.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
