@@ -6437,6 +6437,10 @@ public class MessageObject {
     public static SpannableStringBuilder checkboxSpan(boolean enabled) {
         return span(enabled ? "✅" : "☑️", enabled ? R.drawable.iv_checkbox_on : R.drawable.iv_checkbox_off);
     }
+    /** Spidergram: the editor writes "1.", the server "1". */
+    private static String withoutDot(String num) {
+        return num != null && num.endsWith(".") ? num.substring(0, num.length() - 1) : num;
+    }
     public static CharSequence formatRichBlock(TL_iv.PageBlock block, boolean isOut, boolean photoViewer, int maxLength, SpannableStringBuilder out, TL_iv.RichMessage richMessage) {
         if (
             block instanceof TL_iv.pageBlockTitle ||
@@ -6527,7 +6531,7 @@ public class MessageObject {
                 final TL_iv.PageListOrderedItem item = list.items.get(j);
                 if (item instanceof TL_iv.TL_pageListOrderedItemText) {
                     final TL_iv.TL_pageListOrderedItemText i = (TL_iv.TL_pageListOrderedItemText) item;
-                    out.append(i.num);
+                    out.append(withoutDot(i.num));
                     out.append(". ");
                     if (i.checkbox) {
                         out.append(checkboxSpan(i.checked)).append(" ");
@@ -6535,7 +6539,7 @@ public class MessageObject {
                     formatRichText(i.text, isOut, photoViewer, maxLength, out, 0);
                 } else if (item instanceof TL_iv.TL_pageListOrderedItemBlocks) {
                     final TL_iv.TL_pageListOrderedItemBlocks i = (TL_iv.TL_pageListOrderedItemBlocks) item;
-                    out.append(i.num);
+                    out.append(withoutDot(i.num));
                     out.append(". ");
                     if (i.checkbox) {
                         out.append(checkboxSpan(i.checked)).append(" ");
