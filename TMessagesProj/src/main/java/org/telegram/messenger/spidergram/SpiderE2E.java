@@ -525,6 +525,12 @@ public final class SpiderE2E {
             return null;
         }
 
+        /** Everything that is in the mailbox by now has been seen. */
+        void skip(long dialogId) throws Exception {
+            next(dialogId, (byte) -1);
+            inbox.clear();
+        }
+
         SpiderRelayCodec.Item await(long dialogId, byte type, String name) {
             SpiderRelayCodec.Item[] got = new SpiderRelayCodec.Item[1];
             SpiderE2E.await(name, 30000, () -> (got[0] = next(dialogId, type)) != null, null);
@@ -959,6 +965,26 @@ public final class SpiderE2E {
 
     // ---- the walk -------------------------------------------------------------------------------------------------------
 
+    private interface Stage {
+        void run() throws Exception;
+    }
+
+    /** e2e/ONLY names the stages to run (the whole walk takes a quarter of an hour); empty = all of them. */
+    private static String only() {
+        String s = property("debug.spider.only");
+        return s == null ? "" : s.trim();
+    }
+
+    private static boolean whole() {
+        return only().isEmpty();
+    }
+
+    private static void stage(String name, Stage s) throws Exception {
+        if (whole() || java.util.Arrays.asList(only().split(",")).contains(name)) {
+            s.run();
+        }
+    }
+
     private static boolean started;
 
     public static void start() {
@@ -1000,32 +1026,32 @@ public final class SpiderE2E {
         }, null);
         sleep(8000); // Telegram counts as gone only after a while
 
-        listAndNotifications(peer);
-        privateChat(peer);
-        forwards(peer);
-        telegramTwins(peer);
-        longText(peer);
-        manyInGroup(peer);
-        search(peer);
-        files(peer);
-        gallery(peer);
-        forwardFiles(peer);
-        voice(peer);
-        partly(peer);
-        forumTopics(peer);
-        settings();
-        notificationsAndReply(peer);
-        jumps(peer);
-        music(peer);
-        pins();
-        securityAndTrust();
-        multiAccountAndTrust();
-        leaks();
-        keyLine(peer);
-        boards(peer);
-        gifs(peer);
-        ghost(peer);
-        lastOne(peer);
+        stage("list", () -> listAndNotifications(peer));
+        stage("private", () -> privateChat(peer));
+        stage("forwards", () -> forwards(peer));
+        stage("twins", () -> telegramTwins(peer));
+        stage("long", () -> longText(peer));
+        stage("many", () -> manyInGroup(peer));
+        stage("search", () -> search(peer));
+        stage("files", () -> files(peer));
+        stage("gallery", () -> gallery(peer));
+        stage("forwardfiles", () -> forwardFiles(peer));
+        stage("voice", () -> voice(peer));
+        stage("partly", () -> partly(peer));
+        stage("forum", () -> forumTopics(peer));
+        stage("settings", () -> settings());
+        stage("reply", () -> notificationsAndReply(peer));
+        stage("jumps", () -> jumps(peer));
+        stage("music", () -> music(peer));
+        stage("pins", () -> pins());
+        stage("trust", () -> securityAndTrust());
+        stage("accounts", () -> multiAccountAndTrust());
+        stage("leaks", () -> leaks());
+        stage("keys", () -> keyLine(peer));
+        stage("boards", () -> boards(peer));
+        stage("gifs", () -> gifs(peer));
+        stage("ghost", () -> ghost(peer));
+        stage("last", () -> lastOne(peer));
         prefs().edit().putBoolean("second", true).commit();
         log("RESTART");
     }
@@ -2951,6 +2977,8 @@ public final class SpiderE2E {
         log("== polls and checklists");
         final String q = "Куда идём в субботу?", asks = "Столица Австралии?", more = "Что взять к чаю?", list = "Сборы в поход";
         peer.topic = 0;
+        peer.skip(PEER);
+        peer.skip(GROUP);
         spotted.clear();
         canary = "суббот";
         open(PEER);
@@ -2978,6 +3006,8 @@ public final class SpiderE2E {
         });
         sleep(700);
         check("it says that the phones know who voted for what", windowTexts().contains(SpiderBoards.NAMES_NOTE), windowTexts());
+        finger("one answer only", written(LocaleController.getString(R.string.PollV2AllowMultipleAnswers)), 60);
+        sleep(900);
         shot("82-poll-settings");
         finger("«Create»", labelled(LocaleController.getString(R.string.Create)), 60);
         await("the poll is sent", 20000, () -> board(q) != null && board(q).isSent(), () -> dump(PEER) + windowTexts());
@@ -2993,6 +3023,7 @@ public final class SpiderE2E {
             back();
             return;
         }
+        org.telegram.ui.Cells.ChatMessageCell cell;
         final long id = SpiderBoard.idOf(Spidergram.wireChatId(ME, PEER), ME, SpiderBoard.POLL, p.pack());
         check("both phones have the same number for it", ((TLRPC.TL_messageMediaPoll) MessageObject.getMedia(board(q))).poll.id == id, id);
         letter(peer, PEER, vote(id, p.options.get(1).option));
@@ -3054,6 +3085,7 @@ public final class SpiderE2E {
             return false;
         }, () -> dump(PEER));
         TLRPC.TL_poll quick = new TLRPC.TL_poll();
+        quick.multiple_choice = true;
         quick.question = words("Короткий опрос?");
         for (int i = 0; i < 2; i++) {
             TLRPC.TL_pollAnswer a = new TLRPC.TL_pollAnswer();
@@ -3067,7 +3099,19 @@ public final class SpiderE2E {
         SpiderBoards.pack(x, in, "", null, 0);
         shortUpdate(761, peer.seal(PEER, SpiderBoards.readable(x, true), null, x));
         stateIs("and a poll is a poll", "Короткий опрос?", "Да 0, Нет 0, people 0");
+        sleep(1200);
+        touch("Короткий опрос?", 0, 60);
+        sleep(700);
+        touch("Короткий опрос?", 1, 60);
+        sleep(700);
         shot("87-short-updates");
+        cell = cellOf("Короткий опрос?");
+        if (cell != null) { // «Vote» is painted under the options
+            fingerAt(cell, (cell.getPollButtonsLeft() + cell.getPollButtonsRight()) / 2f, cell.getPollButtonBottom(1) + AndroidUtilities.dp(22), 60);
+        }
+        stateIs("where several answers can be given at once", "Короткий опрос?", "Да 1*, Нет 1*, people 1");
+        l = letterFrom(peer, PEER, SpiderBoard.Letter.VOTE, "both reach the other phone");
+        check("in one letter", l.options.size() == 2, l.options.size());
         back();
 
         // a quiz, a poll with room for more options, a checklist
@@ -3091,7 +3135,7 @@ public final class SpiderE2E {
         final long moreId = pollOf(peer, GROUP, open, null, null, "Печенье", "Лимон");
         stateIs("a poll with room for more options arrives", more, "Печенье 0, Лимон 0, people 0");
         sleep(1000);
-        org.telegram.ui.Cells.ChatMessageCell cell = cellOf(more);
+        cell = cellOf(more);
         android.graphics.Rect add = new android.graphics.Rect();
         check("it has a place for one more", cell != null && cell.getPollAddButtonBounds(add), cell);
         if (cell != null) {
@@ -3162,7 +3206,7 @@ public final class SpiderE2E {
             shot("93-list");
         }
         String files = tab(PEER, MediaDataController.MEDIA_FILE);
-        check("the tab with files has not changed", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
+        check("the tab with files has not changed", !whole() || files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
         canary = null;
         back();
     }
@@ -3258,6 +3302,8 @@ public final class SpiderE2E {
 
     private static void gifs(Peer peer) throws Exception {
         log("== saved GIFs");
+        peer.topic = 0;
+        peer.skip(PEER);
         ArrayList<TLRPC.Document> list = new ArrayList<>();
         for (int i = 200; i > 0; i--) {
             list.add(gif(i));
@@ -3297,7 +3343,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> chat().getChatActivityEnterView().getEmojiButton().performClick());
         sleep(1500);
-        finger("the tab with GIFs", labelled(LocaleController.getString(R.string.AccDescrGIFs)), 60);
+        finger("the tab with GIFs", written(LocaleController.getString(R.string.AccDescrGIFs)), 60);
         sleep(1500);
         shot("95-gif-panel");
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
@@ -5440,6 +5486,13 @@ public final class SpiderE2E {
     }
 
     private static void afterRestart(Peer peer) throws Exception {
+        if (!whole()) {
+            stage("ghost", SpiderE2E::ghostAfterRestart);
+            stage("gifs", SpiderE2E::gifsAfterRestart);
+            stage("boards", () -> boardsAfterRestart(peer));
+            log("END");
+            return;
+        }
         counts("after the restart");
         ghostAfterRestart();
         gifsAfterRestart();

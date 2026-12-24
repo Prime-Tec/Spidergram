@@ -23,7 +23,9 @@ python3 -m pip install -q --break-system-packages pillow 2>&1 | tail -1
 python3 e2e/libs.py || exit 1
 echo "== gradle $(date +%T)"
 TASK=assembleAfatDebug
-if [ -f e2e/MINIFY ]; then
+# e2e/ONLY: just these stages of the walk ("boards,gifs"), in a build without the optimizer
+ONLY="$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')"
+if [ -f e2e/MINIFY ] && [ -z "$ONLY" ]; then
   # The same optimizer and settings as the release, signed with the debug key.
   sed -i 's/signingConfig signingConfigs.release/signingConfig signingConfigs.debug/' TMessagesProj_AppStandalone/build.gradle
   TASK=assembleAfatStandalone
@@ -55,6 +57,7 @@ adb shell "echo -e 'GET / HTTP/1.0\r\n\r\n' | nc -w 3 10.0.2.2 8099 | tail -1"
 adb install -r -g "$APK" | tail -2
 adb logcat -c
 adb shell setprop debug.spider.e2e 1
+[ -z "$ONLY" ] || { adb shell setprop debug.spider.only "$ONLY"; echo "== only $ONLY"; }
 python3 e2e/drive.py
 CODE=$?
 curl -s http://127.0.0.1:8099/; echo
