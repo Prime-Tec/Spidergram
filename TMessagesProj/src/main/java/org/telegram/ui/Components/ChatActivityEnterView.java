@@ -8885,8 +8885,7 @@ public class ChatActivityEnterView extends FrameLayout implements
     }
     private void showRichButton(boolean show_) {
         final boolean dictating = dictation != null && dictation.isActive(); // [DICTATION] no expand button during voice-to-text
-        final boolean show = !dictating && (richDraftActive || show_) && parentFragment != null && !parentFragment.isSecretChat() && editingMessageObject == null && MessagesController.getInstance(currentAccount).richEditorAvailable()
-            && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment); // Spidergram: articles cannot be encrypted
+        final boolean show = !dictating && (richDraftActive || show_) && parentFragment != null && !parentFragment.isSecretChat() && editingMessageObject == null && org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment);
 
         if (shownRichButton == show) return;
         shownRichButton = show;
@@ -11277,11 +11276,14 @@ public class ChatActivityEnterView extends FrameLayout implements
         }
         final boolean guarded = org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
         if (spiderGuarded != guarded) {
-            // The AI and article buttons go and come back together with the lock.
+            // The AI button goes and comes back together with the lock, formatted messages ask for Premium or not.
             spiderGuarded = guarded;
             if (aiButton != null && richButton != null) {
                 updateButtons();
                 updateAiAlways();
+            }
+            if (richDraftActive && sendButton != null) {
+                sendButton.setLocked(!org.telegram.messenger.spidergram.SpiderRich.premium(currentAccount, parentFragment));
             }
         }
         boolean show = parentFragment != null && editingMessageObject == null && parentFragment.getChatMode() == 0
@@ -11807,11 +11809,7 @@ public class ChatActivityEnterView extends FrameLayout implements
         if (aiAlwaysIntercept()) {
             return true; // [AI-ALWAYS] rewritten first, sent automatically afterwards
         }
-        if (richDraftActive && org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
-            sendRichDraftAsSimpleMessage(); // Spidergram: an article cannot be encrypted, its text goes as an ordinary message
-            return true;
-        }
-        if (richDraftActive && !UserConfig.getInstance(currentAccount).isPremium()) {
+        if (richDraftActive && !org.telegram.messenger.spidergram.SpiderRich.premium(currentAccount, parentFragment)) {
             RichEditor.openConversionSheet(getContext(), this::openRichEditorWithoutFormatting, () -> {
                 if (parentFragment != null) {
                     parentFragment.showDialog(new PremiumFeatureBottomSheet(parentFragment, PremiumPreviewFragment.PREMIUM_FEATURE_RICH_EDITOR, true));
@@ -11939,9 +11937,11 @@ public class ChatActivityEnterView extends FrameLayout implements
                 millisecondsRecorded = 0;
                 return;
             } else if (richDraftActive && richDraftMessage != null) {
-                if (org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id, parentFragment != null ? parentFragment.getTopicId() : 0)) {
-                    // Spidergram: rich articles cannot be encrypted, send their text as a normal message.
-                    sendRichDraftAsSimpleMessage();
+                if (org.telegram.messenger.spidergram.SpiderRich.stops(parentFragment, null, richDraftMessage.blocks)) {
+                    return; // Spidergram: it cannot be encrypted, the draft stays
+                }
+                if (!org.telegram.messenger.spidergram.SpiderRich.premium(currentAccount, parentFragment)) {
+                    sendMessage(); // the key has not come, and the person agreed to go on without it: Telegram's rules again
                     return;
                 }
                 sendRichDraft(notify, scheduleDate, scheduleRepeatPeriod, payStars);
@@ -15456,11 +15456,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     public void openRichEditor() {
         if (messageEditText == null || parentFragment == null) return;
-        if (!MessagesController.getInstance(currentAccount).richEditorAvailable()) return;
-        if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
-            richDraftToField(); // Spidergram: articles are not encrypted and their files are uploaded at once: edited as ordinary text here
-            return;
-        }
+        if (!org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment)) return;
         final RichEditor editor;
         if (richDraftMessage != null) {
             editor = new RichEditor(richDraftMessage);
@@ -15495,7 +15491,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     public void openRichEditorWithHtml(CharSequence before, String html, CharSequence after) {
         if (messageEditText == null || parentFragment == null) return;
-        if (!MessagesController.getInstance(currentAccount).richEditorAvailable()) return;
+        if (!org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment)) return;
         final RichEditor editor = new RichEditor(html, true).setHtmlSurrounding(before, after);
         editor.setResourceProvider(resourcesProvider);
         editor.setChatActivity(parentFragment);
@@ -15530,8 +15526,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             if (rows == null || rows.isEmpty()) return false;
 
             if (RichMessageConvert.isLossy(rows, authors)) {
-                if (!MessagesController.getInstance(currentAccount).richEditorAvailable()
-                        || org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) { // Spidergram: pasted as ordinary text
+                if (!org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment)) {
                     return false;
                 }
                 final int selStart = Math.max(0, messageEditText.getSelectionStart());
@@ -15596,7 +15591,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     public void setRichDraftPreview(TL_iv.RichMessage rich) {
         if (richDraftPreview == null) return;
-        if (!MessagesController.getInstance(currentAccount).richEditorAvailable())
+        if (!org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment))
             rich = null;
         richDraftMessage = rich;
         updateRichDraftPreview();
@@ -15615,7 +15610,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             }
             emojiButton.setVisibility(View.GONE);
             deleteRichDraftButton.setVisibility(View.VISIBLE);
-            sendButton.setLocked(!UserConfig.getInstance(currentAccount).isPremium());
+            sendButton.setLocked(!org.telegram.messenger.spidergram.SpiderRich.premium(currentAccount, parentFragment));
         } else {
             richDraftPreview.setVisibility(View.GONE);
             if (messageEditText != null) {
@@ -15681,7 +15676,7 @@ public class ChatActivityEnterView extends FrameLayout implements
     private void openRichEditorWithoutFormatting() {
         final TL_iv.RichMessage rich = richDraftMessage;
         if (rich == null || messageEditText == null || parentFragment == null) return;
-        if (!MessagesController.getInstance(currentAccount).richEditorAvailable()) {
+        if (!org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, parentFragment)) {
             sendRichDraftAsSimpleMessage();
             return;
         }
@@ -18558,7 +18553,7 @@ public class ChatActivityEnterView extends FrameLayout implements
             updateGiftButton(true);
         } else if (id == NotificationCenter.currentUserPremiumStatusChanged) {
             if (richDraftActive && sendButton != null) {
-                sendButton.setLocked(!UserConfig.getInstance(currentAccount).isPremium());
+                sendButton.setLocked(!org.telegram.messenger.spidergram.SpiderRich.premium(currentAccount, parentFragment));
             }
             dictRefreshHoldMode(); // [DICT-HOLD] speech_to_text "premium": Premium bought or lost
         } else if (id == NotificationCenter.appConfigUpdated) {

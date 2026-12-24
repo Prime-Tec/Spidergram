@@ -8623,8 +8623,7 @@ public class ChatAttachAlert extends AttachSheetDialog implements NotificationCe
                 if (plainTextEnabled) {
                     locationButton = buttonsCount++;
                 }
-                if (plainTextEnabled && MessagesController.getInstance(currentAccount).richEditorAvailable()
-                        && !org.telegram.messenger.spidergram.SpiderGuard.on(baseFragment)) {
+                if (plainTextEnabled && org.telegram.messenger.spidergram.SpiderRich.available(currentAccount, baseFragment)) {
                     richButton = buttonsCount++;
                 }
 

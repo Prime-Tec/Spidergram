@@ -113,6 +113,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
             @Override public void onSelectionChanged() { updateFormattingPanel(); updateToolbarBlockType(); }
             @Override public void onContentChanged() { updateSendButtonLoading(); updateSendButtonLocked(); scheduleLimitCheck(); }
             @Override public void onHistoryChanged() { updateHistoryButtons(); updateSendButtonLocked(); }
+            @Override public boolean isTextOnly() { return isSealed(); }
             @Override public void onOpenAttachRequest(int a, int b) { openAttach(a, b); }
             @Override public void onOpenLocationRequest(BlockRow row) { openLocationPicker(row); }
             @Override public void onSlashSuggest(RichTextCell cell, String query) {
@@ -160,6 +161,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
         toolbar = new RichEditorToolbar(context, toolbarDelegate);
         toolbar.setBackVisible(false);
         toolbar.setTopGradientVisible(false);
+        toolbar.setTextOnly(isSealed());
         updateSendButtonLocked();
         addView(toolbar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.FILL));
         // while the keyboard rises the layout is already resized and the toolbar still follows the keyboard below it
@@ -180,6 +182,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
         @Override public void onRedo() { listView.redo(); }
         @Override public void onEmoji() { toggleEmojiPopup(); }
         @Override public void onAi() {
+            if (refusesAi()) return;
             new RichAIComposeSheet(getContext(), currentAccount, resourcesProvider, richMessage -> listView.addRichMessage(richMessage)).show();
         }
         @Override public void onAttach() { listView.pendingMediaRow = null; openAttach(DEFAULT_ATTACH_LAYOUTS, 0); }
@@ -193,6 +196,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
         @Override public void onMath() { listView.onMathClicked(); }
         @Override public void onQuote() { listView.toggleQuoteOnSelection(); updateFormattingButtons(); }
         @Override public void onAiStyle() {
+            if (refusesAi()) return;
             final RichEditorListView.SelectionEdit edit = listView.beginSelectionEdit();
             if (edit == null) return;
             final TL_iv.RichMessage rich = edit.extractRichMessage();
@@ -413,7 +417,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
         }
         final ItemOptions o = ItemOptions.makeOptions(this, resourcesProvider, v, true).dontFocus();
         final ItemOptions headers = o.makeSwipeback();
-        final boolean premiumLock = !MessagesController.getInstance(currentAccount).richEditorAllowed() && !UserConfig.getInstance(currentAccount).isPremium();
+        final boolean premiumLock = isPremiumLocked();
 
         headers.add(R.drawable.ic_ab_back, getString(R.string.Back), () -> o.closeSwipeback());
         headers.addGap();
@@ -939,6 +943,8 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
     public void onShow(ChatAttachAlert.AttachAlertLayout previousLayout) {
         parentAlert.actionBar.setTitle("");
         listView.adapter.update(false);
+        toolbar.setTextOnly(isSealed()); // the lock may have changed since
+        updateSendButtonLocked();
         updateAttachButtons(false);
         post(this::updateToolbarTopOffset);
     }
@@ -982,7 +988,10 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
             updateSendButtonEnabled();
             return false;
         }
-        if (!MessagesController.getInstance(currentAccount).richEditorAllowed()) {
+        if (org.telegram.messenger.spidergram.SpiderGuard.ask(currentAccount, parentAlert.getDialogId(), () -> sendSelectedItems(notify, scheduleDate, scheduleRepeatPeriod, effectId, invertMedia))) {
+            return false; // Spidergram: the key has not come yet
+        }
+        if (isSealed() ? isOrdinary() : !MessagesController.getInstance(currentAccount).richEditorAllowed()) {
             // non-premium user with non-lossy content: send it as a simple message via the composer
             if (parentAlert.baseFragment instanceof ChatActivity) {
                 final ChatActivityEnterView enterView = ((ChatActivity) parentAlert.baseFragment).getChatActivityEnterView();
@@ -996,6 +1005,9 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
         }
         ArrayList<TL_iv.PageBlock> sendBlocks = listView.flattenRowsToBlocks();
         if (sendBlocks.isEmpty()) {
+            return false;
+        }
+        if (org.telegram.messenger.spidergram.SpiderRich.stops(parentAlert.baseFragment, null, sendBlocks)) {
             return false;
         }
         ArrayList<TLRPC.Photo> sendPhotos = listView.collectPhotos();
@@ -1046,7 +1058,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
     private MessageSendPreview messageSendPreview;
 
     private boolean showSendPreview(View view) {
-        if (!UserConfig.getInstance(currentAccount).isPremium()) {
+        if (!isSealed() && !UserConfig.getInstance(currentAccount).isPremium()) {
             new PremiumFeatureBottomSheet(parentAlert.baseFragment, getContext(), currentAccount, PremiumPreviewFragment.PREMIUM_FEATURE_RICH_EDITOR, true).show();
             return true;
         }
@@ -1165,6 +1177,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
     }
 
     private void openLocationPicker(BlockRow row) {
+        if (refusesFiles()) return;
         if (parentAlert.baseFragment == null) return;
         if (row == null || !(row.block instanceof TL_iv.pageBlockMap)) return;
         if (!AndroidUtilities.isMapsInstalled(parentAlert.baseFragment)) return;
@@ -1201,6 +1214,7 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
     }
 
     private void openAttach(int allowedLayouts, int initialLayoutType) {
+        if (refusesFiles()) return;
         if (parentAlert.baseFragment == null) return;
         final ChatAttachAlert alert = new ChatAttachAlert(getContext(), parentAlert.baseFragment, false, false, true, resourcesProvider);
         alert.setDelegate(new ChatAttachAlert.ChatAttachViewDelegate() {
@@ -1275,12 +1289,12 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
     }
 
     public void onExternalMediaPicked(Intent data) {
-        if (data == null || data.getData() == null) return;
+        if (data == null || data.getData() == null || refusesFiles()) return;
         listView.attachExternalMedia(data.getData());
     }
 
     public void onExternalDocumentPicked(Intent data) {
-        if (data == null || data.getData() == null) return;
+        if (data == null || data.getData() == null || refusesFiles()) return;
         listView.attachDocument(data.getData());
     }
 
@@ -1304,17 +1318,41 @@ public class ChatAttachAlertRichLayout extends ChatAttachAlert.AttachAlertLayout
 
     private void updateSendButtonLocked() {
         if (toolbar != null) {
-            final boolean premiumLocked = !MessagesController.getInstance(currentAccount).richEditorAllowed()
-                && !UserConfig.getInstance(currentAccount).isPremium();
+            final boolean premiumLocked = isPremiumLocked();
             toolbar.getSendButton().setLocked(premiumLocked && listView.isLossy());
             toolbar.setPremiumLocked(premiumLocked);
         }
     }
 
     private boolean isSendLocked() {
-        return !MessagesController.getInstance(currentAccount).richEditorAllowed()
-            && !UserConfig.getInstance(currentAccount).isPremium()
-            && listView.isLossy();
+        return isPremiumLocked() && listView.isLossy();
+    }
+
+    /** Spidergram: what is written here is encrypted (see RichEditor.isSealed). */
+    private boolean isSealed() {
+        return org.telegram.messenger.spidergram.SpiderRich.isOurs(parentAlert.baseFragment);
+    }
+
+    private boolean isPremiumLocked() {
+        return !isSealed() && !MessagesController.getInstance(currentAccount).richEditorAllowed() && !UserConfig.getInstance(currentAccount).isPremium();
+    }
+
+    /** A text that needs no blocks: it goes as an ordinary message, unless the message field has a text of its own. */
+    private boolean isOrdinary() {
+        final ChatActivityEnterView enterView = ((ChatActivity) parentAlert.baseFragment).getChatActivityEnterView();
+        return !listView.isLossy() && enterView != null && TextUtils.isEmpty(enterView.getFieldText()) && !enterView.isRichDraftActive();
+    }
+
+    private boolean refusesFiles() {
+        if (!isSealed()) return false;
+        org.telegram.messenger.spidergram.SpiderGuard.explain("rich");
+        return true;
+    }
+
+    private boolean refusesAi() {
+        if (!isSealed()) return false;
+        org.telegram.messenger.spidergram.SpiderGuard.explain("ai");
+        return true;
     }
 
     private void showConversionSheet() {

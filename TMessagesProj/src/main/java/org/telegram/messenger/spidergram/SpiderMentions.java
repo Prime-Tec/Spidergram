@@ -48,6 +48,7 @@ final class SpiderMentions {
 
     /** True if the text names this person: @username of theirs, or their name picked from the list. */
     static boolean names(TLRPC.Message message, long me) {
+        message = SpiderRich.asText(message);
         if (message.message == null || message.entities == null) {
             return false;
         }

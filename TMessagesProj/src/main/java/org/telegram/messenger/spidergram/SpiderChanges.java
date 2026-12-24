@@ -23,6 +23,7 @@ import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.NativeByteBuffer;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_iv;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -214,7 +215,7 @@ public final class SpiderChanges {
             } else if (isAuthor(ownerUid, message, dialogId, editor)) {
                 Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, editor, wire);
                 if (body != null) {
-                    setText(message, body.text, body.entities, edited);
+                    setText(message, body.text, body.entities, body.extras.rich, edited);
                 }
             }
         }
@@ -292,9 +293,10 @@ public final class SpiderChanges {
         return m.from_id != null && m.from_id.user_id == userId;
     }
 
-    private static void setText(TLRPC.Message m, String text, ArrayList<TLRPC.MessageEntity> entities, long date) {
+    private static void setText(TLRPC.Message m, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.RichMessage rich, long date) {
         m.message = text == null ? "" : text;
         m.entities = entities == null ? new ArrayList<>() : new ArrayList<>(entities);
+        SpiderRich.show(m, rich);
         SpiderEntities.complete(m.message, m.entities);
         if (m.entities.isEmpty()) {
             m.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
@@ -307,13 +309,13 @@ public final class SpiderChanges {
     }
 
     /** The author gave a message another text (or caption). */
-    static void applyEdit(final int account, final long dialogId, final int msgId, final long editor, final String text, final ArrayList<TLRPC.MessageEntity> entities, final long date) {
+    static void applyEdit(final int account, final long dialogId, final int msgId, final long editor, final String text, final ArrayList<TLRPC.MessageEntity> entities, final TL_iv.RichMessage rich, final long date) {
         final long ownerUid = SpiderKeys.uidOf(account);
         change(account, dialogId, msgId, m -> {
             if (!isAuthor(ownerUid, m, dialogId, editor) || m.edit_date > date) {
                 return false;
             }
-            setText(m, text, entities, date);
+            setText(m, text, entities, rich, date);
             m.send_state = MessageObject.MESSAGE_SEND_STATE_SENT; // it was "being edited" on the phone that edits
             return true;
         }, m -> replace(account, dialogId, m));

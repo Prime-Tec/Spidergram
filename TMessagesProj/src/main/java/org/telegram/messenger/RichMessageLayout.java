@@ -9910,7 +9910,7 @@ public class RichMessageLayout {
 
         private void toggleCheckbox() {
             if (!canToggleCheckbox()) return;
-            if (!MessagesController.getInstance(root.currentAccount).richEditorAllowed()) {
+            if (!MessagesController.getInstance(root.currentAccount).richEditorAllowed() && !org.telegram.messenger.spidergram.SpiderPremium.isSealed(root.messageObject)) {
                 new PremiumFeatureBottomSheet(root.cell.getContext(), PremiumPreviewFragment.PREMIUM_FEATURE_RICH_EDITOR, true, root.resourcesProvider).show();
                 return;
             }

@@ -83,6 +83,7 @@ public class RichTextCell extends FrameLayout implements Theme.Colorable, TextSe
                 (int) Math.ceil(paint.measureText(marker)) + dp(10));
         }
         default void onCommand(BlockRow row, int command) {}
+        default boolean isTextOnly() { return false; }
         default void onSlashSuggest(RichTextCell cell, String query) {}
     }
 
@@ -194,7 +195,7 @@ public class RichTextCell extends FrameLayout implements Theme.Colorable, TextSe
                 delegate.onSlashSuggest(RichTextCell.this, null);
                 final String sq = slashQuery(text);
                 if (sq != null) {
-                    final ArrayList<RichCommand> matched = RichCommand.match(sq);
+                    final ArrayList<RichCommand> matched = RichCommand.match(sq, isTextOnly());
                     if (!matched.isEmpty()) {
                         selectCommand(matched.get(0));
                         return;
@@ -1159,6 +1160,10 @@ public class RichTextCell extends FrameLayout implements Theme.Colorable, TextSe
             if (c == ' ' || c == '\n' || c == '\t') return null;
         }
         return text;
+    }
+
+    boolean isTextOnly() {
+        return delegate != null && delegate.isTextOnly();
     }
 
     public void selectCommand(RichCommand cmd) {

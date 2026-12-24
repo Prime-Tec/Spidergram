@@ -2507,7 +2507,7 @@ public final class SpiderRelay {
             SpiderChanges.forgetEdit(ownerUid, id);
         }
         if (!byTelegram) {
-            SpiderChanges.applyEdit(account, dialogId, msgId, item.userId, body != null ? body.text : media.caption, body != null ? body.entities : media.entities, item.date);
+            SpiderChanges.applyEdit(account, dialogId, msgId, item.userId, body != null ? body.text : media.caption, body != null ? body.entities : media.entities, body != null ? body.extras.rich : null, item.date);
         }
         return true;
     }
@@ -2779,6 +2779,9 @@ public final class SpiderRelay {
             m.entities = body.entities;
             m.media = new TLRPC.TL_messageMediaEmpty();
             SpiderBoards.show(ownerUid, m, dialogId, extras, dialogId, item.userId, mine, m.date);
+            if (extras.rich != null && !extras.hasBoard()) {
+                SpiderRich.show(m, extras.rich);
+            }
         }
         SpiderEntities.complete(m.message, m.entities);
         if (!m.entities.isEmpty()) {

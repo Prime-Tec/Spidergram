@@ -39,7 +39,7 @@ public class RichCommandSuggestions {
             hide();
             return;
         }
-        final ArrayList<RichCommand> matched = RichCommand.match(query);
+        final ArrayList<RichCommand> matched = RichCommand.match(query, cell.isTextOnly());
         if (matched.isEmpty()) {
             hide();
             return;
