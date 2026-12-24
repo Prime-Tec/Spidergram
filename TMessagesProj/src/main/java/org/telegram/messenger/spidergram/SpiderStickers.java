@@ -147,6 +147,11 @@ public final class SpiderStickers {
         return null;
     }
 
+    /** A sticker of an encrypted chat. */
+    public static boolean isOurs(TLRPC.Document document) {
+        return infoOf(document) != null;
+    }
+
     /**
      * Makes this document, put together on the phone, the sticker the record describes. The app then
      * takes it for a Premium sticker of Telegram's if it has a big animation.
@@ -534,7 +539,8 @@ public final class SpiderStickers {
         }
         asked.put(sticker.id, now);
         if (effectOf(sticker) == null && DownloadController.getInstance(account).canDownloadMedia(DownloadController.AUTODOWNLOAD_TYPE_PHOTO, effect.size)) {
-            FileLoader.getInstance(account).loadFile(ImageLocation.getForDocument(effect, sticker), parent, "tgs", FileLoader.PRIORITY_LOW, 1);
+            // Not "low": such a download waits until all the others are over, one that hangs would hold it up for ever.
+            FileLoader.getInstance(account).loadFile(ImageLocation.getForDocument(effect, sticker), parent, "tgs", FileLoader.PRIORITY_NORMAL, 1);
         }
     }
 

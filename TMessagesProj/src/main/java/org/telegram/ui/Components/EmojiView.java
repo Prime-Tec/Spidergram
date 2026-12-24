@@ -321,6 +321,12 @@ public class EmojiView extends FrameLayout implements
             if (emojiAdapter != null) {
                 emojiAdapter.notifyDataSetChanged();
             }
+            if (stickersGridAdapter != null) {
+                stickersGridAdapter.notifyDataSetChanged();
+            }
+            if (stickersSearchGridAdapter != null) {
+                stickersSearchGridAdapter.notifyDataSetChanged();
+            }
         });
     }
 
@@ -7107,6 +7113,7 @@ public class EmojiView extends FrameLayout implements
                 case 0: {
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
+                    cell.setSpiderFree(allowEmojisForNonPremium);
                     cell.setSticker(sticker, cacheParents.get(position), false);
                     if (allowEmojisForNonPremium) {
                         org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParents.get(position));
@@ -10033,6 +10040,7 @@ public class EmojiView extends FrameLayout implements
                 case 0: {
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
+                    cell.setSpiderFree(allowEmojisForNonPremium);
                     cell.setSticker(sticker, null, cacheParent.get(position), positionToEmoji.get(position), false);
                     if (allowEmojisForNonPremium) {
                         org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParent.get(position));

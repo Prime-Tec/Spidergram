@@ -297,6 +297,13 @@ public class StickerEmojiCell extends FrameLayout implements NotificationCenter.
         }
     }
 
+    /** Spidergram: in an encrypted chat Premium stickers need no Premium; the badge says that they have a big animation. */
+    private boolean spiderFree;
+
+    public void setSpiderFree(boolean free) {
+        spiderFree = free;
+    }
+
     private void updatePremiumStatus(boolean animated) {
         if (isPremiumSticker) {
             showPremiumLock = true;
@@ -304,7 +311,8 @@ public class StickerEmojiCell extends FrameLayout implements NotificationCenter.
             showPremiumLock = false;
         }
         FrameLayout.LayoutParams layoutParams = (LayoutParams) premiumIconView.getLayoutParams();
-        if (!UserConfig.getInstance(currentAccount).isPremium()) {
+        final boolean locked = !UserConfig.getInstance(currentAccount).isPremium() && !spiderFree;
+        if (locked) {
             layoutParams.height = layoutParams.width = AndroidUtilities.dp(24);
             layoutParams.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             layoutParams.rightMargin = 0;
@@ -317,7 +325,7 @@ public class StickerEmojiCell extends FrameLayout implements NotificationCenter.
             layoutParams.rightMargin = AndroidUtilities.dp(8);
             premiumIconView.setPadding(AndroidUtilities.dp(1), AndroidUtilities.dp(1), AndroidUtilities.dp(1), AndroidUtilities.dp(1));
         }
-        premiumIconView.setLocked(!UserConfig.getInstance(currentAccount).isPremium());
+        premiumIconView.setLocked(locked);
         AndroidUtilities.updateViewVisibilityAnimated(premiumIconView, showPremiumLock, 0.9f, animated);
         invalidate();
     }

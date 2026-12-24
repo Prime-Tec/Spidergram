@@ -469,6 +469,10 @@ public final class SpiderMedia {
         markers.put(container.id, marker);
         openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
         relayObjects.put(container.id, SpiderControl.toHex(objectId));
+        if (mediaById.size() > MAX_REMEMBERED) {
+            mediaById.clear();
+        }
+        mediaById.put(container.id, media); // it may be sent on at once
         return media;
     }
 
