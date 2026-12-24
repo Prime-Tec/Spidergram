@@ -3044,12 +3044,12 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 } else if (id == delete_group) {
                     leaveChatPressed(true);
                 } else if (id == enable_no_forwards) {
-                    if (!getUserConfig().isPremium()) {
+                    if (!getUserConfig().isPremium() && !org.telegram.messenger.spidergram.SpiderNoCopy.ours(currentAccount, userId)) {
                         new PremiumFeatureBottomSheet(ProfileActivity.this, getContext(), currentAccount, false, PremiumPreviewFragment.PREMIUM_FEATURE_SHARING_DISABLE, false, null).show();
                         return;
                     }
 
-                    AlertsCreator.showDisableSharingInfo(context, resourcesProvider, () -> toggleNoForwards(true));
+                    AlertsCreator.showDisableSharingInfo(context, resourcesProvider, org.telegram.messenger.spidergram.SpiderNoCopy.note(currentAccount, userId), () -> toggleNoForwards(true));
                 } else if (id == disable_no_forwards) {
                     toggleNoForwards(false);
                 } else if (id == delete_topic) {
@@ -9927,6 +9927,9 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 if (infoChanged) {
                     updateProfileData(true);
                 }
+                if ((mask & MessagesController.UPDATE_MASK_CHAT) != 0) {
+                    updateSpiderNoCopy();
+                }
                 if ((mask & MessagesController.UPDATE_MASK_PHONE) != 0) {
                     if (listView != null) {
                         RecyclerListView.Holder holder = (RecyclerListView.Holder) listView.findViewHolderForPosition(phoneRow);
@@ -10165,7 +10168,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                         otherItem.hideSubItem(bot_privacy);
                     }
 
-                    final boolean forwardsAllowed = !userInfo.noforwards_my_enabled && !userInfo.noforwards_peer_enabled;
+                    final boolean forwardsAllowed = !isPeerNoForwards();
                     otherItem.setSubItemShown(enable_no_forwards, forwardsAllowed);
                     otherItem.setSubItemShown(disable_no_forwards, !forwardsAllowed);
                 }
@@ -13110,11 +13113,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     otherItem.addSubItem(start_secret_chat, R.drawable.msg_secret, LocaleController.getString(R.string.StartEncryptedChat));
                     otherItem.setSubItemShown(start_secret_chat, DialogObject.isEmpty(getMessagesController().isUserContactBlocked(userId)));
 
-                    if (userInfo != null) {
+                    if (userInfo != null || org.telegram.messenger.spidergram.SpiderNoCopy.ours(currentAccount, userId)) {
                         otherItem.addSubItem(enable_no_forwards, R.drawable.menu_share_off_24, getString(R.string.DisableSharing));
                         otherItem.addSubItem(disable_no_forwards, R.drawable.menu_share_on_24, getString(R.string.EnableSharing));
 
-                        final boolean forwardsAllowed = !userInfo.noforwards_my_enabled && !userInfo.noforwards_peer_enabled;
+                        final boolean forwardsAllowed = !isPeerNoForwards();
                         otherItem.setSubItemShown(enable_no_forwards, forwardsAllowed);
                         otherItem.setSubItemShown(disable_no_forwards, !forwardsAllowed);
                     }
@@ -17738,7 +17741,18 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     public boolean isPeerNoForwards() {
         return currentChat != null ?
             getMessagesController().isChatNoForwards(currentChat) :
-            getMessagesController().isUserNoForwards(userInfo);
+            getMessagesController().isUserNoForwards(userInfo) || currentEncryptedChat == null && org.telegram.messenger.spidergram.SpiderNoCopy.forbids(currentAccount, userId); // Spidergram
+    }
+
+    // Spidergram: somebody has touched the switch of this private chat while its profile is open
+    private void updateSpiderNoCopy() {
+        if (flagSecure != null) {
+            flagSecure.invalidate();
+        }
+        if (otherItem != null) {
+            otherItem.setSubItemShown(enable_no_forwards, !isPeerNoForwards());
+            otherItem.setSubItemShown(disable_no_forwards, isPeerNoForwards());
+        }
     }
 
 

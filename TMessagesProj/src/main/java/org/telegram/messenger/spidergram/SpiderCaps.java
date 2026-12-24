@@ -26,7 +26,11 @@ import java.util.concurrent.ConcurrentHashMap;
 final class SpiderCaps {
 
     /** Level 2 (spider.25): SpiderPack texts, compressed files, sealed mailbox items. */
-    static final int LEVEL = 2;
+    private static final int PACK = 2;
+    /** Level 3 (spider.34): keeps to the switch against copying ({@link SpiderNoCopy}). */
+    static final int NO_COPY = 3;
+    /** What this build says of itself. */
+    static final int LEVEL = 3;
     private static final long PATIENCE = 10L * 24 * 3600;
     private static final long CACHE_MS = 30_000;
     private static final String PREF_LEVELS = "caps";
@@ -83,7 +87,23 @@ final class SpiderCaps {
         }
         for (String device : others) {
             Integer level = levels.get(device);
-            if (level == null || level < LEVEL) {
+            if (level == null || level < PACK) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether every other approved device of this chat has said that its build has this level. No patience ends this. */
+    static synchronized boolean everybodyHas(long ownerUid, long dialogId, int wanted) {
+        List<String> others = SpiderAuto.trustedOthers(ownerUid, dialogId);
+        if (others == null) {
+            return false;
+        }
+        load();
+        for (String device : others) {
+            Integer level = levels.get(device);
+            if (level == null || level < wanted) {
                 return false;
             }
         }

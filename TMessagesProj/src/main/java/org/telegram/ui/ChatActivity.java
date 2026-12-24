@@ -1841,7 +1841,7 @@ public class ChatActivity extends BaseFragment implements
     }
 
     private boolean isSpiderKey(MessageObject message) {
-        return spiderKeyLines() && org.telegram.messenger.spidergram.SpiderKeyLine.isQuiet(message);
+        return spiderKeyLines() && org.telegram.messenger.spidergram.SpiderKeyLine.isLine(message);
     }
 
     private boolean canPressSpiderKeys(ChatActionCell cell, float x, float y) {
@@ -23557,6 +23557,8 @@ public class ChatActivity extends BaseFragment implements
                 if (flagSecure != null) {
                     flagSecure.invalidate();
                 }
+            } else if ((updateMask & MessagesController.UPDATE_MASK_CHAT) != 0 && flagSecure != null) {
+                flagSecure.invalidate(); // Spidergram: the switch against copying of a private chat
             }
             if (currentUser != null && UserObject.isBotForum(currentUser)) {
                 final TLRPC.User user = getMessagesController().getUser(currentUser.id);
@@ -34145,10 +34147,10 @@ public class ChatActivity extends BaseFragment implements
                     if (isPeerNoForwards()) {
                         final CharSequence str;
                         if (getDialogId() > 0) {
-                            if (userInfo != null && currentUser != null && userInfo.noforwards_peer_enabled) {
+                            if (userInfo != null && currentUser != null && (userInfo.noforwards_peer_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byThem(currentAccount, currentUser.id))) {
                                 final String name = DialogObject.getShortName(currentUser);
                                 str = LocaleController.formatString(R.string.ForwardsRestrictedInfoUserBecauseUser, name);
-                            } else if (userInfo != null && currentUser != null && userInfo.noforwards_my_enabled) {
+                            } else if (userInfo != null && currentUser != null && (userInfo.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.byMe(currentAccount, currentUser.id))) {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUserBecauseYou);
                             } else {
                                 str = LocaleController.getString(R.string.ForwardsRestrictedInfoUser);
@@ -49059,7 +49061,7 @@ public class ChatActivity extends BaseFragment implements
     public boolean isPeerNoForwards() {
         return currentChat != null ?
             getMessagesController().isChatNoForwards(currentChat) :
-            getMessagesController().isUserNoForwards(userInfo);
+            getMessagesController().isUserNoForwards(userInfo) || currentUser != null && currentEncryptedChat == null && org.telegram.messenger.spidergram.SpiderNoCopy.forbids(currentAccount, currentUser.id); // Spidergram: before the profile is loaded too
     }
 
     private PollAddOptionFieldLayout pollAddOptionFieldLayout;

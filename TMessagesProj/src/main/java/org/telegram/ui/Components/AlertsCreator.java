@@ -9237,7 +9237,7 @@ public class AlertsCreator {
         return sheet[0] = builder.create();
     }
 
-    public static void showDisableSharingInfo(Context context, Theme.ResourcesProvider resourcesProvider, Runnable onClick) {
+    public static void showDisableSharingInfo(Context context, Theme.ResourcesProvider resourcesProvider, CharSequence spiderNote, Runnable onClick) {
         if (context == null) {
             return;
         }
@@ -9292,6 +9292,14 @@ public class AlertsCreator {
             cell.imageView.setImageResource(R.drawable.menu_download_off_24);
             ThemeBind.colorFilter(cell.imageView, Theme.key_windowBackgroundWhiteBlackText, resourcesProvider, PorterDuff.Mode.SRC_ATOP);
             linearLayout.addView(cell, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 6, 0, 6, 8));
+        }
+        if (spiderNote != null) { // Spidergram: what it is worth in an encrypted chat
+            final TextView noteView = new TextView(context);
+            noteView.setText(spiderNote);
+            noteView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            noteView.setGravity(Gravity.CENTER);
+            ThemeBind.textColor(noteView, Theme.key_windowBackgroundWhiteGrayText, resourcesProvider);
+            linearLayout.addView(noteView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER, 24, 2, 24, 6));
         }
         {
             ButtonWithCounterView button = new ButtonWithCounterView(context, resourcesProvider);

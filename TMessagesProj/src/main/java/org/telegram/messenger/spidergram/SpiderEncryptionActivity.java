@@ -48,6 +48,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     private static final int ID_CREATE_KEY = 3;
     private static final int ID_DISABLE = 4;
     private static final int ID_DELETE = 5;
+    private static final int ID_NO_COPY = 6;
 
     /** The screen that is open now, refreshed when key-exchange messages arrive. */
     private static WeakReference<SpiderEncryptionActivity> open = new WeakReference<>(null);
@@ -219,6 +220,11 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         }
         items.add(UItem.asShadow(shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null)));
 
+        if (dm && (!keys.isEmpty() || SpiderNoCopy.byMe(account, dialogId))) {
+            items.add(UItem.asCheck(ID_NO_COPY, SpiderStrings.NO_COPY).setChecked(SpiderNoCopy.byMe(account, dialogId)));
+            items.add(UItem.asShadow(SpiderNoCopy.byThem(account, dialogId) ? SpiderStrings.NO_COPY_THEIRS + ".\n\n" + SpiderNoCopy.note(account, dialogId) : SpiderNoCopy.note(account, dialogId)));
+        }
+
         items.add(UItem.asHeader(SpiderStrings.SCREEN_MORE));
         if (keys.isEmpty()) {
             items.add(UItem.asButton(ID_CREATE_KEY, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY));
@@ -260,6 +266,10 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                     SpidergramUi.refresh(this);
                     SpidergramUi.bulletin(this, SpiderStrings.ROTATED);
                 });
+                break;
+            case ID_NO_COPY:
+                MessagesController.getInstance(account).toggleChatNoForwards(dialogId, !SpiderNoCopy.byMe(account, dialogId));
+                update();
                 break;
             case ID_DISABLE:
                 SpidergramUi.confirm(this, SpiderStrings.DISABLE_AUTO, SpiderStrings.DISABLE_AUTO_CONFIRM, () -> {
