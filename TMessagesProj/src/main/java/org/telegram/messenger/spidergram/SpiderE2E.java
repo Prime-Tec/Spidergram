@@ -1009,6 +1009,11 @@ public final class SpiderE2E {
                 check("the stage " + name + " without an exception", false, e);
                 serverFiles = null;
                 serverGifs = null;
+                server = false;
+                telegramUp = false;
+                serverDelay = 0;
+                canary = null;
+                SpiderParts.limitForTests = 0;
             }
         }
     }
@@ -1080,9 +1085,11 @@ public final class SpiderE2E {
         stage("gifs", () -> gifs(peer));
         stage("stickers", () -> stickers(peer));
         stage("nocopy", () -> noCopy(peer));
+        stage("parts", SpiderE2E::parts);
         stage("ghost", () -> ghost(peer));
         stage("last", () -> lastOne(peer));
-        prefs().edit().putBoolean("second", true).commit();
+        Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
+        prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
         log("RESTART");
     }
 
@@ -3659,6 +3666,8 @@ public final class SpiderE2E {
             }
         });
         int before = stickersHere().size();
+        // The sender's own animation plays by itself on faster phones only (Telegram's rule), and this one counts as slow.
+        ui(() -> SharedConfig.overrideDevicePerformanceClass(SharedConfig.PERFORMANCE_CLASS_HIGH));
         // Not in the middle: the row may be half under the floating tabs of the panel.
         if (cell[0] == null) {
             check("the sticker is in the panel", false, windowTexts());
@@ -3675,6 +3684,7 @@ public final class SpiderE2E {
             }, () -> about(sent) + ", " + sent.messageOwner.attachPath + " " + sent.attachPathExists);
             playsBySelf("its big animation plays on the sender's phone", sent, "97-sticker-sent");
         }
+        ui(() -> SharedConfig.overrideDevicePerformanceClass(-1));
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
         SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
         check("the letter has its outline", d != null && java.util.Arrays.equals(d.preview, SpiderStickers.previewOf(mine)), d == null || d.preview == null ? null : d.preview.length);
@@ -3815,6 +3825,555 @@ public final class SpiderE2E {
         }
         check("all of it from the phone", filesAsked.isEmpty(), filesAsked);
         back();
+    }
+
+    // ---- files that do not fit into one message ----------------------------------------------------------------------------------
+
+    static final long FILES = 777004L;
+    static final long FILES_GROUP_ID = 1999000021L;
+    static final long FILES_GROUP = -FILES_GROUP_ID;
+
+    /** While this is on, Telegram takes files and albums for {@link #FILES} and its group (after beforeWire, as the real one does). */
+    private static volatile boolean server;
+    /** How long this Telegram thinks about each of its answers. */
+    public static volatile long serverDelay;
+    private static final java.util.concurrent.ConcurrentHashMap<Long, java.util.TreeMap<Integer, byte[]>> uploads = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Long, TLRPC.TL_document> documents = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The texts of the albums that have come to this Telegram. */
+    private static final CopyOnWriteArrayList<String> albums = new CopyOnWriteArrayList<>();
+    private static final java.util.concurrent.atomic.AtomicInteger serverMessage = new java.util.concurrent.atomic.AtomicInteger(1200);
+    private static final java.util.concurrent.atomic.AtomicLong serverDocument = new java.util.concurrent.atomic.AtomicLong(8_000_000);
+    private static final CopyOnWriteArrayList<String> toasts = new CopyOnWriteArrayList<>();
+    /** What another app would have been asked to open. */
+    private static final CopyOnWriteArrayList<String> opened = new CopyOnWriteArrayList<>();
+
+    static void onToast(String text) {
+        if (on) {
+            toasts.add(text);
+        }
+    }
+
+    /** AndroidUtilities.openForView (test branch): no other app comes to the front. */
+    public static boolean onOpen(File f, String name) {
+        if (on) {
+            opened.add(f == null || !f.exists() ? "nothing" : f.getPath() + "|" + name);
+        }
+        return on;
+    }
+
+    /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
+    public static byte[] serve(TLObject request, int account) {
+        if (!server || account != 0) {
+            return null;
+        }
+        try {
+            TLObject answer = null;
+            if (request instanceof TLRPC.TL_upload_saveFilePart) {
+                TLRPC.TL_upload_saveFilePart r = (TLRPC.TL_upload_saveFilePart) request;
+                keep(r.file_id, r.file_part, r.bytes);
+                answer = new TLRPC.TL_boolTrue();
+            } else if (request instanceof TLRPC.TL_upload_saveBigFilePart) {
+                TLRPC.TL_upload_saveBigFilePart r = (TLRPC.TL_upload_saveBigFilePart) request;
+                keep(r.file_id, r.file_part, r.bytes);
+                answer = new TLRPC.TL_boolTrue();
+            } else if (request instanceof TLRPC.TL_messages_uploadMedia) {
+                TLRPC.InputMedia media = ((TLRPC.TL_messages_uploadMedia) request).media;
+                ByteArrayOutputStream all = new ByteArrayOutputStream();
+                for (byte[] part : uploads.get(media.file.id).values()) {
+                    all.write(part, 0, part.length);
+                }
+                TLRPC.TL_messageMediaDocument m = new TLRPC.TL_messageMediaDocument();
+                m.flags |= 1;
+                m.document = document(all.toByteArray(), media.mime_type, media.attributes);
+                answer = m;
+            } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
+                TLRPC.TL_messages_sendMultiMedia r = (TLRPC.TL_messages_sendMultiMedia) request;
+                long dialogId = peerIdOf(r.peer);
+                if (dialogId == FILES || dialogId == FILES_GROUP) {
+                    TLRPC.TL_updates u = new TLRPC.TL_updates();
+                    u.date = now();
+                    ArrayList<TLRPC.TL_message> album = new ArrayList<>();
+                    for (TLRPC.TL_inputSingleMedia s : r.multi_media) {
+                        TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
+                        id.id = serverMessage.incrementAndGet();
+                        id.random_id = s.random_id;
+                        u.updates.add(id);
+                        album.add(fileMessage(dialogId, ME, id.id, s.message, documents.get(((TLRPC.TL_inputMediaDocument) s.media).id.id)));
+                        albums.add(s.message);
+                    }
+                    addAlbum(u, dialogId, album);
+                    answer = u;
+                }
+            }
+            return answer == null ? null : bytes(answer);
+        } catch (Throwable e) {
+            Log.e(TAG, "serve", e);
+            check("this Telegram understands the request", false, request.getClass().getSimpleName() + " " + e);
+            return null;
+        }
+    }
+
+    /** ConnectionsManager (test branch): the answer, read the way everything from the network is. */
+    public static TLObject read(TLObject request, byte[] b, int account) {
+        int before = Spidergram.pushAccount(account);
+        try {
+            NativeByteBuffer in = new NativeByteBuffer(b.length);
+            in.writeBytes(b);
+            in.position(0);
+            in.setDataSourceType(org.telegram.tgnet.TLDataSourceType.NETWORK);
+            TLObject answer = request.deserializeResponse(in, in.readInt32(true), true);
+            in.reuse();
+            return answer;
+        } catch (Exception e) {
+            Log.e(TAG, "read", e);
+            return null;
+        } finally {
+            Spidergram.popAccount(before);
+        }
+    }
+
+    private static byte[] bytes(TLObject o) {
+        SerializedData out = new SerializedData();
+        o.serializeToStream(out);
+        return out.toByteArray();
+    }
+
+    private static void keep(long file, int part, NativeByteBuffer b) {
+        java.nio.ByteBuffer d = b.buffer.duplicate();
+        d.rewind();
+        byte[] a = new byte[d.remaining()];
+        d.get(a);
+        synchronized (uploads) {
+            java.util.TreeMap<Integer, byte[]> parts = uploads.get(file);
+            if (parts == null) {
+                uploads.put(file, parts = new java.util.TreeMap<>());
+            }
+            parts.put(part, a);
+        }
+    }
+
+    /** A file on this Telegram, which can be downloaded from now on. */
+    private static TLRPC.TL_document document(byte[] content, String mime, ArrayList<TLRPC.DocumentAttribute> attributes) {
+        TLRPC.TL_document d = new TLRPC.TL_document();
+        d.id = serverDocument.incrementAndGet();
+        d.access_hash = 5;
+        d.file_reference = new byte[]{4};
+        d.date = now();
+        d.mime_type = mime;
+        d.size = content.length;
+        d.dc_id = 2;
+        d.attributes.addAll(attributes);
+        serverFiles.put(d.id + " ", content);
+        documents.put(d.id, d);
+        return d;
+    }
+
+    private static TLRPC.TL_message fileMessage(long dialogId, long from, int id, String text, TLRPC.TL_document document) {
+        TLRPC.TL_message m = message(dialogId, from, id, text, now());
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = document;
+        media.flags |= 1;
+        m.media = media;
+        return m;
+    }
+
+    /** These messages as one album, as new ones. */
+    private static void addAlbum(TLRPC.TL_updates u, long dialogId, ArrayList<TLRPC.TL_message> album) {
+        int pts = dialogId > 0 ? MessagesStorage.getInstance(0).getLastPtsValue() : Math.max(MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId), 1);
+        for (TLRPC.TL_message m : album) {
+            m.grouped_id = 5_000_000_000L + album.get(0).id;
+            m.flags |= 131072;
+            if (dialogId > 0) {
+                TL_update.TL_updateNewMessage n = new TL_update.TL_updateNewMessage();
+                n.message = m;
+                n.pts = ++pts;
+                n.pts_count = 1;
+                u.updates.add(n);
+            } else {
+                TL_update.TL_updateNewChannelMessage n = new TL_update.TL_updateNewChannelMessage();
+                n.message = m;
+                n.pts = ++pts;
+                n.pts_count = 1;
+                u.updates.add(n);
+            }
+        }
+    }
+
+    /** Updates from Telegram, over the wire. */
+    private static void arrives(TLRPC.TL_updates u) {
+        SerializedData in = new SerializedData(bytes(u));
+        int before = Spidergram.pushAccount(0);
+        TLRPC.Updates got;
+        try {
+            got = TLRPC.Updates.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(before);
+        }
+        org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(got, false));
+    }
+
+    private static byte[] noise(int length, int seed) {
+        byte[] b = new byte[length];
+        new java.util.Random(seed).nextBytes(b);
+        return b;
+    }
+
+    /** The other person's build cuts this file and sends the pieces. */
+    private static void sendsPieces(Peer from, String name, byte[] content, String caption) throws Exception {
+        File source = new File(ApplicationLoader.applicationContext.getExternalFilesDir(null), name);
+        write(source, content);
+        ArrayList<String> notes = SpiderParts.cut(0, FILES, 0, source);
+        SpiderKeys.Key k = SpiderKeys.keys(ME, FILES).get(0);
+        ArrayList<TLRPC.TL_message> album = new ArrayList<>();
+        for (int i = 0; i < notes.size(); i++) {
+            SpiderParts.Piece p = SpiderParts.piece(notes.get(i));
+            SpiderMedia.Descriptor x = new SpiderMedia.Descriptor();
+            x.kind = SpiderMedia.KIND_DOCUMENT;
+            x.fileKey = SpiderCrypto.randomBytes(SpiderFile.KEY_BYTES);
+            x.plainSize = p.length;
+            x.cipherSize = SpiderFile.encryptedLength(p.length);
+            x.mime = SpiderMedia.CONTAINER_MIME;
+            x.attributes.add(fileName(p.name));
+            x.part = p.part;
+            x.caption = i == notes.size() - 1 ? caption : "";
+            ByteArrayOutputStream cipher = new ByteArrayOutputStream();
+            try (SpiderFile.Encryptor enc = p.encryptor(x.fileKey)) {
+                byte[] buf = new byte[65536];
+                for (int n; (n = enc.read(buf)) > 0; ) {
+                    cipher.write(buf, 0, n);
+                }
+            }
+            String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, FILES), from.uid, x.pack(), true, true);
+            album.add(fileMessage(FILES, FILES, serverMessage.incrementAndGet(), wire, document(cipher.toByteArray(), SpiderMedia.CONTAINER_MIME, new ArrayList<>(Collections.singletonList(fileName(SpiderMedia.CONTAINER_NAME))))));
+            SpiderParts.forget(notes.get(i));
+        }
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = now();
+        u.users.add(MessagesController.getInstance(0).getUser(FILES));
+        addAlbum(u, FILES, album);
+        arrives(u);
+    }
+
+    /** The rows of the open chat that are pieces of large files: the oldest album first, each in the order of its pieces. */
+    private static ArrayList<MessageObject> rows() {
+        ArrayList<MessageObject> out = new ArrayList<>();
+        ui(() -> {
+            ChatActivity c = chat();
+            for (int i = c == null ? -1 : c.messages.size() - 1; i >= 0; i--) {
+                MessageObject o = c.messages.get(i);
+                if (o != null && SpiderParts.isPart(o.getDocument())) {
+                    out.add(o);
+                }
+            }
+        });
+        // Numbers of messages that are on their way go down.
+        out.sort((a, b) -> a.getId() < 0 && b.getId() < 0 ? b.getId() - a.getId() : a.getId() < 0 ? 1 : b.getId() < 0 ? -1 : a.getId() - b.getId());
+        return out;
+    }
+
+    private static String describe(List<MessageObject> rows) {
+        StringBuilder b = new StringBuilder();
+        for (MessageObject o : rows) {
+            b.append("\n  ").append(o.getId()).append(' ').append(o.getDocumentName()).append(" «").append(SpiderParts.label(o.getDocument())).append("» ")
+                    .append(o.isSending() ? "sending" : o.isSendError() ? "not sent" : "there").append(o.mediaExists ? " media" : "").append(o.attachPathExists ? " file" : "")
+                    .append(isLoading(o) ? " loading" : "").append(cellOf(o) == null ? " off the screen" : "").append(" doc ").append(o.getDocument().id);
+        }
+        return b + "\n  toasts " + toasts + ", asked for " + filesAsked;
+    }
+
+    private static boolean isLoading(MessageObject o) {
+        return org.telegram.messenger.FileLoader.getInstance(0).isLoadingFile(org.telegram.messenger.FileLoader.getAttachFileName(o.getDocument()));
+    }
+
+    /** A finger on the round button of a file. */
+    private static void pressButton(MessageObject o) {
+        org.telegram.ui.Cells.ChatMessageCell c = cellOf(o);
+        if (c == null) {
+            check("on the screen: " + SpiderParts.label(o.getDocument()), false, describe(rows()));
+            return;
+        }
+        android.graphics.RectF r = new android.graphics.RectF();
+        ui(() -> r.set(c.getRadialProgress().getProgressRect()));
+        fingerAt(c, r.centerX(), r.centerY(), 60);
+    }
+
+    /** A finger on the name of a file. */
+    private static void pressName(MessageObject o) {
+        org.telegram.ui.Cells.ChatMessageCell c = cellOf(o);
+        if (c == null) {
+            check("on the screen: " + SpiderParts.label(o.getDocument()), false, describe(rows()));
+            return;
+        }
+        android.graphics.RectF r = new android.graphics.RectF();
+        ui(() -> r.set(c.getRadialProgress().getProgressRect()));
+        fingerAt(c, r.right + AndroidUtilities.dp(50), r.centerY() - AndroidUtilities.dp(8), 60);
+    }
+
+    private static boolean inOrder(List<MessageObject> rows) {
+        boolean ok = true;
+        int bottom = Integer.MIN_VALUE;
+        for (int i = 0; i < rows.size(); i++) {
+            SpiderParts.Part p = SpiderParts.of(rows.get(i).getDocument());
+            org.telegram.ui.Cells.ChatMessageCell c = cellOf(rows.get(i));
+            ok &= p.index == i && p.count == rows.size() && c != null && c.getTop() > bottom;
+            bottom = c == null ? bottom : c.getTop();
+        }
+        return ok;
+    }
+
+    /** Files of this kind that are lying about in the folders of the app. */
+    private static ArrayList<String> leftovers(String... endings) {
+        ArrayList<String> out = new ArrayList<>();
+        for (int type : new int[]{org.telegram.messenger.FileLoader.MEDIA_DIR_CACHE, org.telegram.messenger.FileLoader.MEDIA_DIR_FILES, org.telegram.messenger.FileLoader.MEDIA_DIR_DOCUMENT}) {
+            File[] all = org.telegram.messenger.FileLoader.getDirectory(type).listFiles();
+            for (int i = 0; all != null && i < all.length; i++) {
+                for (String end : endings) {
+                    if (all[i].getName().endsWith(end) && !out.contains(all[i].getPath())) {
+                        out.add(all[i].getPath());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Every row opens this file. */
+    private static void allOpen(String name, List<MessageObject> rows, File file) {
+        ArrayList<String> want = new ArrayList<>();
+        opened.clear();
+        for (MessageObject o : rows) {
+            pressName(o);
+            sleep(900);
+            want.add(file.getPath() + "|" + o.getFileName());
+        }
+        check(name, opened.equals(want), opened + ", wanted " + want);
+    }
+
+    private static void parts() throws Exception {
+        log("== files that do not fit into one message");
+        final MessagesController controller = MessagesController.getInstance(0);
+        final MessagesStorage storage = MessagesStorage.getInstance(0);
+        ArrayList<TLRPC.User> users = new ArrayList<>(Collections.singletonList(user(FILES, "Кинолюб", "Тестов", "kino_test")));
+        TLRPC.TL_channel club = group();
+        club.id = FILES_GROUP_ID;
+        club.title = "Киноклуб";
+        ArrayList<TLRPC.Chat> chats = new ArrayList<>(Collections.singletonList(club));
+        storage.putUsersAndChats(users, chats, true, true);
+        ui(() -> {
+            controller.putUsers(users, false);
+            controller.putChats(chats, false);
+        });
+        TL_update.TL_updateNewMessage hello = new TL_update.TL_updateNewMessage();
+        hello.message = fromTelegram(FILES, FILES, 1190, "Скинешь тот фильм?", now() - 600);
+        hello.pts = storage.getLastPtsValue() + 1;
+        hello.pts_count = 1;
+        SpiderRelay.apply(0, new ArrayList<>(Collections.singletonList(hello)));
+        deliverChannelMessage(FILES_GROUP, fromTelegram(FILES_GROUP, FILES, 1100, "Что смотрим?", now() - 600));
+        await("two more chats", 15000, () -> controller.dialogs_dict.get(FILES) != null && controller.dialogs_dict.get(FILES_GROUP) != null, null);
+        Peer friend = new Peer(FILES);
+        SpiderAuto.e2eJoin(FILES, ME, friend.id.bundle);
+        SpiderAuto.e2eJoin(FILES_GROUP, ME, friend.id.bundle);
+        sleep(1000);
+
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        filesAsked.clear();
+        toasts.clear();
+        albums.clear();
+        SpiderParts.limitForTests = 1_500_000;
+        telegramUp = true;
+        server = true;
+        serverDelay = 1500;
+        final byte[] film = noise(4_100_000, 5);
+        final File source = new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Кинопремьера.mkv");
+        write(source, film);
+        spotted.clear();
+        canary = "Кинопремьера";
+        open(FILES);
+
+        // sent the way a person does it
+        attach(LocaleController.getString(R.string.ChatDocument));
+        await("the file is offered", 15000, () -> written("Кинопремьера.mkv") != null, SpiderE2E::windowTexts);
+        finger("the file", written("Кинопремьера.mkv"), 60);
+        sleep(1200);
+        ui(() -> chat().chatAttachAlert.getCommentView().setText("Вот он, целиком"));
+        shot("c1-parts-chosen");
+        View[] send = new View[1];
+        ui(() -> {
+            ArrayList<org.telegram.ui.Components.ChatActivityEnterView.SendButton> all = new ArrayList<>();
+            collect(chat().chatAttachAlert.getWindow().getDecorView(), org.telegram.ui.Components.ChatActivityEnterView.SendButton.class, all);
+            for (View v : all) {
+                if (v.isShown() && v.getWidth() > 0) {
+                    send[0] = v;
+                }
+            }
+        });
+        finger("the arrow", send[0], 60);
+        await("the file goes as three rows of one album", 20000, () -> rows().size() == 3, () -> describe(rows()));
+        ArrayList<MessageObject> mine = rows();
+        check("which say what they are", mine.size() == 3 && mine.get(0).getDocumentName().equals("Кинопремьера.mkv") && SpiderParts.label(mine.get(0).getDocument()).startsWith("Часть 1 из 3")
+                && mine.stream().allMatch(o -> o.getGroupId() == mine.get(0).getGroupId() && o.getGroupId() != 0), describe(mine));
+        sleep(1000);
+        check("in their order", inOrder(mine), describe(mine));
+        shot("c2-parts-sending");
+        await("all three are sent", 60000, () -> rows().size() == 3 && rows().stream().allMatch(o -> o.isSent() && o.getId() > 0), () -> describe(rows()));
+        ArrayList<MessageObject> sent = rows();
+        check("still in their order", inOrder(sent), describe(sent));
+        check("a word about the build of the other person", toasts.contains(SpiderStrings.PARTS_OLD_APP), toasts);
+        check("nothing readable has left the phone", spotted.isEmpty(), spotted);
+        canary = null;
+        check("each text fits under a file of Telegram", albums.size() == 3 && albums.stream().allMatch(w -> w.length() <= 1024), albums.size());
+        File ext = ApplicationLoader.applicationContext.getExternalFilesDir(null);
+        File joined = new File(ext, "joined");
+        joined.delete();
+        try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(joined, "rw")) {
+            f.setLength(film.length);
+        }
+        long largest = 0;
+        StringBuilder names = new StringBuilder();
+        for (int i = 0; i < albums.size(); i++) {
+            SpiderMedia.Descriptor d = Spidergram.openRelayMedia(ME, FILES, ME, albums.get(i));
+            TLRPC.Document onServer = documents.get(sent.get(i).getDocument().id);
+            byte[] cipher = onServer == null ? null : serverFiles.get(onServer.id + " ");
+            if (d == null || d.part == null || cipher == null) {
+                check("a letter about piece " + i, false, d);
+                continue;
+            }
+            File c = new File(ext, "cipher5");
+            write(c, cipher);
+            SpiderFile.decryptInto(c, joined, d.part.offset, d.fileKey, d.plainSize);
+            largest = Math.max(largest, cipher.length);
+            names.append(d.attributes.get(0).file_name).append(d.caption.isEmpty() ? "" : " + " + d.caption).append("; ");
+        }
+        check("the other phone can put the film together", java.util.Arrays.equals(film, read(joined)), joined.length());
+        check("no file is larger than allowed", largest > 1_000_000 && largest <= 1_500_000, largest);
+        check("the caption stands under the last one", names.toString().equals("Кинопремьера.mkv; Кинопремьера.mkv; Кинопремьера.mkv + Вот он, целиком; "), names);
+        check("the mailbox has not seen any of it", friend.next(FILES, SpiderRelayCodec.TYPE_MESSAGE) == null, null);
+        check("no notes are left", leftovers(".piece").isEmpty(), leftovers(".piece"));
+        shot("c3-parts-sent");
+        allOpen("every row opens the file it was cut from", sent, source);
+
+        // the next one is cancelled half way
+        friend.post(FILES, SpiderRelayCodec.TYPE_HELLO, SpiderRelayCodec.FLAG_RELAY_ONLY, null, new byte[]{(byte) SpiderCaps.LEVEL});
+        friend.post(FILES_GROUP, SpiderRelayCodec.TYPE_HELLO, SpiderRelayCodec.FLAG_RELAY_ONLY, null, new byte[]{(byte) SpiderCaps.LEVEL});
+        await("the other person has updated", 40000, () -> {
+            SpiderRelay.wake();
+            sleep(2000);
+            return SpiderCaps.everybodyHas(ME, FILES, SpiderCaps.PARTS);
+        }, null);
+        toasts.clear();
+        serverDelay = 4000;
+        File dull = new File(ext, "Не тот фильм.avi");
+        write(dull, noise(3_300_000, 6));
+        ui(() -> SendMessagesHelper.prepareSendingDocument(AccountInstance.getInstance(0), dull.getAbsolutePath(), dull.getAbsolutePath(), null, null, "video/x-msvideo", FILES, null, null, null, null, null, true, 0, null, null, false));
+        await("another file is on its way", 20000, () -> rows().size() == 6, () -> describe(rows()));
+        sleep(1500);
+        check("no word about old builds any more", toasts.isEmpty(), toasts);
+        ArrayList<MessageObject> doomed = new ArrayList<>(rows());
+        if (doomed.size() == 6) {
+            pressButton(doomed.get(4));
+        }
+        await("cancelling one row cancels the file", 10000, () -> rows().size() == 3, () -> describe(rows()));
+        await("and its notes are gone", 10000, () -> leftovers(".piece").isEmpty(), () -> leftovers(".piece"));
+        sleep(5000);
+        check("nothing of it goes out later", albums.size() == 3 && rows().size() == 3, albums.size() + describe(rows()));
+
+        // and one for me
+        serverDelay = 700;
+        filesAsked.clear();
+        final byte[] lecture = noise(3_700_000, 7);
+        sendsPieces(friend, "Лекция.mkv", lecture, "А это тебе");
+        await("a file in pieces comes", 20000, () -> rows().size() == 6, () -> describe(rows()));
+        ArrayList<MessageObject> got = new ArrayList<>(rows().subList(Math.min(3, rows().size()), rows().size()));
+        if (got.size() != 3) {
+            throw new Exception("no album to go on with");
+        }
+        sleep(2500);
+        check("nothing is downloaded unasked", filesAsked.isEmpty() && got.stream().noneMatch(o -> o.mediaExists || isLoading(o)), describe(got));
+        check("its rows are in order, too", inOrder(got) && got.get(2).getDocumentName().equals("Лекция.mkv") && shown("А это тебе") != null, describe(got));
+        shot("c4-parts-got");
+        pressButton(got.get(1));
+        await("one tap brings all pieces", 5000, () -> got.stream().allMatch(SpiderE2E::isLoading), () -> describe(got));
+        sleep(1500);
+        shot("c5-parts-loading");
+        pressButton(got.get(0));
+        await("one more stops all of them", 5000, () -> got.stream().noneMatch(SpiderE2E::isLoading), () -> describe(got));
+        sleep(1500);
+        int asked = filesAsked.size();
+        sleep(2500);
+        check("really", filesAsked.size() == asked && asked > 0, asked + " -> " + filesAsked.size());
+        check("no piece has arrived so soon", got.stream().noneMatch(o -> o.mediaExists), describe(got));
+        toasts.clear();
+        pressName(got.get(2));
+        await("a tap on a name asks for all of them again", 5000, () -> got.stream().allMatch(o -> isLoading(o) || o.mediaExists), () -> describe(got));
+        check("and says what is missing", toasts.size() == 1 && toasts.get(0).equals(String.format(SpiderStrings.PARTS_WAITING, 0, 3)), toasts);
+        serverDelay = 0;
+        await("all pieces are here", 60000, () -> got.stream().allMatch(o -> o.mediaExists && !isLoading(o)), () -> describe(got));
+        File whole = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.get(0).messageOwner);
+        check("and they are the file, byte by byte", whole.isFile() && java.util.Arrays.equals(lecture, read(whole)), whole + " " + whole.length());
+        check("with its name", whole.getName().equals("Лекция.mkv"), whole);
+        check("nothing is left of the way there", leftovers(".part", ".temp", ".enc", ".pt").isEmpty(), leftovers(".part", ".temp", ".enc", ".pt"));
+        sleep(1000);
+        shot("c6-parts-here");
+        opened.clear();
+        allOpen("every row opens it", got, whole);
+        int[] saved = {-1};
+        ui(() -> org.telegram.messenger.MediaController.saveFilesFromMessages(LaunchActivity.instance, AccountInstance.getInstance(0), new ArrayList<>(got), n -> saved[0] = n));
+        await("it is saved into the downloads once", 20000, () -> saved[0] == 1, () -> saved[0]);
+
+        // sent on
+        int texts = albums.size(), files = uploads.size(), plain = all(PLAIN).length;
+        toasts.clear();
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got.get(1))), PLAIN, false, false, true, 0, 0));
+        sleep(2500);
+        check("not into a chat without encryption", albums.size() == texts && all(PLAIN).length == plain && toasts.contains(SpiderStrings.PARTS_ONLY_SEALED), toasts + " " + all(PLAIN).length);
+        ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got.get(1))), FILES_GROUP, false, false, true, 0, 0));
+        await("one row takes the whole file with it", 20000, () -> albums.size() == texts + 3, () -> albums.size() + " " + toasts);
+        check("nothing is uploaded for that", uploads.size() == files, uploads.size());
+        back();
+        open(FILES_GROUP);
+        await("the group has the file", 15000, () -> rows().size() == 3 && rows().stream().allMatch(MessageObject::isSent), () -> describe(rows()));
+        ArrayList<MessageObject> passed = rows();
+        check("in order", inOrder(passed), describe(passed));
+        shot("c7-parts-group");
+        allOpen("and here it opens as well", passed, whole);
+        back();
+        shot("c8-parts-list");
+        prefs().edit().putString("parts", source.getPath() + "|" + whole.getPath()).commit();
+        server = false;
+        telegramUp = false;
+        serverFiles = null;
+        SpiderParts.limitForTests = 0;
+    }
+
+    private static void partsAfterRestart() throws Exception {
+        String s = prefs().getString("parts", null);
+        if (s == null) {
+            return;
+        }
+        File source = new File(s.split("\\|")[0]), whole = new File(s.split("\\|")[1]);
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        filesAsked.clear();
+        open(FILES);
+        await("the large files survive a restart", 20000, () -> rows().size() == 6, () -> describe(rows()));
+        ArrayList<MessageObject> l = rows();
+        if (l.size() == 6) {
+            check("nothing is to be downloaded", l.subList(0, 3).stream().allMatch(o -> o.attachPathExists) && l.subList(3, 6).stream().allMatch(o -> o.mediaExists), describe(l));
+            check("the rows are in order", inOrder(l.subList(0, 3)) && inOrder(l.subList(3, 6)), describe(l));
+            shot("c9-parts-restarted");
+            allOpen("mine open", l.subList(0, 3), source);
+            allOpen("theirs open", l.subList(3, 6), whole);
+            TLRPC.Document one = l.get(3).getDocument();
+            ArrayList<Integer> ids = new ArrayList<>();
+            for (MessageObject o : l.subList(3, 6)) {
+                ids.add(o.getId());
+            }
+            ui(() -> MessagesController.getInstance(0).deleteMessages(ids, null, null, FILES, 0, false, 0));
+            await("the file goes with its messages", 20000, () -> rows().size() == 3 && !whole.exists() && !SpiderParts.isHere(one), () -> describe(rows()) + " " + whole.exists());
+            check("mine is not touched", source.isFile() && source.length() == 4_100_000, source.length());
+        }
+        check("all of it from the phone", filesAsked.isEmpty(), filesAsked);
+        back();
+        serverFiles = null;
     }
 
     // ---- the switch against copying -------------------------------------------------------------------------------------------
@@ -6112,6 +6671,7 @@ public final class SpiderE2E {
             stage("gifs", SpiderE2E::gifsAfterRestart);
             stage("stickers", SpiderE2E::stickersAfterRestart);
             stage("nocopy", SpiderE2E::noCopyAfterRestart);
+            stage("parts", SpiderE2E::partsAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             log("END");
             return;
@@ -6149,7 +6709,8 @@ public final class SpiderE2E {
             }
         }
         check("the backup channel does not get them a second time", posted > 0 && again == 0, posted + " key messages, repeated: " + again);
-        check("and the read position survives", Integer.valueOf(761).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
+        int read = prefs().getInt("read", 0);
+        check("and the read position survives", read >= 761 && Integer.valueOf(read).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), read + " " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
         await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
@@ -6163,6 +6724,7 @@ public final class SpiderE2E {
         counts("at the end");
         stickersAfterRestart();
         noCopyAfterRestart();
+        partsAfterRestart();
         boardsAfterRestart(peer);
         pinsAfterRestart();
         multiAccountBeforeLogout();

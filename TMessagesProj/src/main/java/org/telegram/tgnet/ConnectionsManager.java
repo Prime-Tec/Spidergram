@@ -449,7 +449,7 @@ public class ConnectionsManager extends BaseController {
                         } else if (onCompleteTimestamp != null) {
                             onCompleteTimestamp.run(e2eError == null ? e2eAnswer : null, e2eError, 0);
                         }
-                    });
+                    }, org.telegram.messenger.spidergram.SpiderE2E.serverDelay);
                     return;
                 }
             }
@@ -480,6 +480,7 @@ public class ConnectionsManager extends BaseController {
                 return;
             }
             NativeByteBuffer buffer;
+            final byte[] e2eServed;
             try {
                 // Spidergram may put a different request of the same answer type on the wire.
                 final TLObject wireObject = spiderRestore instanceof org.telegram.messenger.spidergram.Spidergram.Substitute
@@ -487,12 +488,28 @@ public class ConnectionsManager extends BaseController {
                 buffer = new NativeByteBuffer(wireObject.getObjectSize());
                 wireObject.serializeToStream(buffer);
                 org.telegram.messenger.spidergram.SpiderE2E.onWire(wireObject);
+                e2eServed = org.telegram.messenger.spidergram.SpiderE2E.serve(wireObject, currentAccount);
             } finally {
                 if (spiderRestore != null) {
                     spiderRestore.run();
                 }
             }
             object.freeResources();
+            if (e2eServed != null) { // test branch: this Telegram has understood the request
+                buffer.reuse();
+                if (onWriteToSocket != null) {
+                    onWriteToSocket.run();
+                }
+                Utilities.stageQueue.postRunnable(() -> {
+                    final TLObject answer = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
+                    if (onComplete != null) {
+                        onComplete.run(answer, null);
+                    } else if (onCompleteTimestamp != null) {
+                        onCompleteTimestamp.run(answer, null, 0);
+                    }
+                }, org.telegram.messenger.spidergram.SpiderE2E.serverDelay);
+                return;
+            }
 
             long startRequestTime = 0;
             if (BuildVars.DEBUG_PRIVATE_VERSION && BuildVars.LOGS_ENABLED || (connectionType & ConnectionTypeDownload) != 0) {

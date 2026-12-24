@@ -2278,6 +2278,7 @@ public final class Spidergram {
     }
 
     static void toast(final String text) {
+        SpiderE2E.onToast(text);
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 Toast.makeText(ApplicationLoader.applicationContext, text, Toast.LENGTH_LONG).show();
