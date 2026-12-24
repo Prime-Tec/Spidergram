@@ -4640,8 +4640,10 @@ public final class SpiderE2E {
         }
         TLRPC.messages_Messages found = ask(searchIn(PEER, "физика", 0));
         check("a search finds a word in its table", found != null && found.messages.size() == 1 && found.messages.get(0).id == 782, texts(found));
-        String links = tab(PEER, MediaDataController.MEDIA_URL);
-        check("the tab with links has both", links.contains("«План на неделю»") && links.contains("«Покупки на завтра»"), links);
+        await("the tab with links has both", 10000, () -> { // what the phone has comes first, the rest after it
+            String links = tab(PEER, MediaDataController.MEDIA_URL);
+            return links.contains("«План на неделю»") && links.contains("«Покупки на завтра»");
+        }, () -> tab(PEER, MediaDataController.MEDIA_URL));
         Bundle where = new Bundle();
         where.putLong("dialog_id", PEER);
         where.putInt("start_from", org.telegram.ui.Components.SharedMediaLayout.TAB_LINKS);
