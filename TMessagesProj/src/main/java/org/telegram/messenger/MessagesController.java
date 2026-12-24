@@ -4662,7 +4662,7 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public boolean isUserNoForwards(long userId) {
-        return isUserNoForwards(getUserFull(userId));
+        return isUserNoForwards(getUserFull(userId)) || org.telegram.messenger.spidergram.SpiderNoCopy.forbids(currentAccount, userId); // Spidergram
     }
 
     public boolean isUserNoForwards(TLRPC.UserFull userFull) {
@@ -4670,7 +4670,7 @@ public class MessagesController extends BaseController implements NotificationCe
             return false;
         }
 
-        return userFull.noforwards_peer_enabled || userFull.noforwards_my_enabled;
+        return userFull.noforwards_peer_enabled || userFull.noforwards_my_enabled || org.telegram.messenger.spidergram.SpiderNoCopy.forbids(currentAccount, userFull.id); // Spidergram
     }
 
     public TLRPC.User getUser(Long id) {
@@ -13558,6 +13558,9 @@ public class MessagesController extends BaseController implements NotificationCe
     public static final int TOGGLE_NO_FORWARDS_RESULT_PENDING = 2;
 
     public void toggleChatNoForwards(long dialogId, int msgId, boolean enabled, Utilities.Callback2<Integer, TLRPC.TL_error> callback) {
+        if (org.telegram.messenger.spidergram.SpiderNoCopy.toggle(currentAccount, dialogId, enabled, callback)) {
+            return; // Spidergram: in an encrypted chat the switch goes inside the messages
+        }
         TLRPC.TL_messages_toggleNoForwards req = new TLRPC.TL_messages_toggleNoForwards();
         req.peer = getInputPeer(dialogId);
         req.enabled = enabled;

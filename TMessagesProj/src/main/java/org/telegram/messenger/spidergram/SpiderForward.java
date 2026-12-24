@@ -260,6 +260,10 @@ public final class SpiderForward {
     public static Integer intercept(int account, ArrayList<MessageObject> messages, long peer, boolean noAuthor, boolean noCaption, boolean notify,
                                     int scheduleDate, int scheduleRepeat, MessageObject topic, int videoTimestamp, long payStars, long monoForumPeer,
                                     MessageSuggestionParams suggestion) {
+        ArrayList<MessageObject> allowed = messages == null ? null : SpiderNoCopy.allowed(account, messages);
+        if (messages != null && allowed.size() != messages.size()) {
+            return allowed.isEmpty() ? 0 : SendMessagesHelper.getInstance(account).sendMessage(allowed, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion);
+        }
         if (messages == null || !SpiderKeys.hasAny()) {
             return null;
         }

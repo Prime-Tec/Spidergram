@@ -808,7 +808,11 @@ public final class Spidergram {
         if (key.dialogId != dialogId) {
             return null;
         }
-        return tryOpen(envelope, key, context, senderId);
+        Decrypted d = tryOpen(envelope, key, context, senderId);
+        if (d != null && context == SpiderCodec.CONTEXT_MESSAGE && dialogId > 0 && (senderId == ownerUid || senderId == dialogId)) {
+            SpiderNoCopy.onMessage(ownerUid, dialogId, senderId == ownerUid, d.extras().noCopy);
+        }
+        return d;
     }
 
     private static void noteUnknownKey(long ownerUid, long dialogId, String text, long date) {
@@ -1081,6 +1085,9 @@ public final class Spidergram {
         e.replyFrom = replyFroms.get(randomId);
         Long group = groupIds.get(randomId);
         e.groupId = group == null ? 0 : group;
+        if (s.here()) {
+            e.noCopy = SpiderNoCopy.toSend(SpiderKeys.uidOf(account), dialogId);
+        }
         if (s.forward != null) {
             SpiderExtras.Forward f = s.forward.header;
             f.target = dialogId <= 0 ? dialogId : wireChatId(SpiderKeys.uidOf(account), dialogId);

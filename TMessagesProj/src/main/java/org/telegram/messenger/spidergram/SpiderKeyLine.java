@@ -23,6 +23,7 @@ import java.util.List;
  * Key-exchange messages on the chat's screen. However many of them come one after another, they take one
  * service line; a tap opens the list and another one closes it. Warnings and questions (a new device in
  * your account, a device that waits for approval, a forged message...) are never put away here.
+ * The message about the switch against copying ({@link SpiderNoCopy}) is a line of its own, as Telegram draws it.
  *
  * The list of a chat is newest first. The line belongs to the oldest message of its row, so what comes
  * later only changes the number on it and nothing on the screen moves.
@@ -151,7 +152,28 @@ public final class SpiderKeyLine {
             state.text = text;
             state.quiet = isQuiet(text);
         }
-        return state.quiet && message.type == MessageObject.TYPE_TEXT && !message.isDateObject && !message.isSponsored()
+        return state.quiet && plain(message);
+    }
+
+    /** Whether this message is shown as a line and not as a bubble. */
+    public static boolean isLine(MessageObject message) {
+        return isQuiet(message) || isNotice(message);
+    }
+
+    private static boolean isNotice(MessageObject message) {
+        if (message == null || message.messageOwner == null || message.contentType != 0 || !SpiderNoCopy.isNotice(message.messageOwner.message)
+                || message.getDialogId() <= 0 || !plain(message)) {
+            return false;
+        }
+        if (message.spiderKeys == null) {
+            message.spiderKeys = new State(); // remembers how it was shown last
+            message.spiderKeys.text = message.messageOwner.message;
+        }
+        return true;
+    }
+
+    private static boolean plain(MessageObject message) {
+        return message.type == MessageObject.TYPE_TEXT && !message.isDateObject && !message.isSponsored()
                 && message.messageOwner.fwd_from == null && message.messageOwner.reply_markup == null
                 && !message.hasReactions() && !message.isSendError();
     }
@@ -188,7 +210,7 @@ public final class SpiderKeyLine {
     public static int at(List<MessageObject> list, int index) {
         MessageObject message = list.get(index);
         if (!isQuiet(message)) {
-            return BUBBLE;
+            return isNotice(message) ? 2 + (message.messageOwner.message.hashCode() & 0x3fffffff) : BUBBLE;
         }
         if (index + 1 < list.size() && together(message, list.get(index + 1))) {
             return FOLDED;
@@ -206,6 +228,9 @@ public final class SpiderKeyLine {
 
     /** The text of the line that this message shows. */
     public static CharSequence text(int account, List<MessageObject> list, int index) {
+        if (isNotice(list.get(index))) {
+            return SpiderNoCopy.line(account, list.get(index));
+        }
         int newest = newest(list, index);
         int count = index - newest + 1;
         boolean open = isOpen(list, newest, index);

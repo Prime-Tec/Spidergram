@@ -42,6 +42,7 @@ final class SpiderExtras {
     private static final int TAG_LIST = 6;
     private static final int TAG_REPLY_ITEM = 7;
     private static final int TAG_STICKER = 8;
+    private static final int TAG_NO_COPY = 9;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -59,6 +60,8 @@ final class SpiderExtras {
     int replyTask;
     /** Its file is a sticker: which one, and whether it has a big animation. */
     SpiderStickers.Info sticker;
+    /** Whether the sender has forbidden copying and forwarding in this private chat, null if never touched. */
+    SpiderNoCopy.Rule noCopy;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -96,7 +99,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -168,6 +171,10 @@ final class SpiderExtras {
                 out.writeInt32(TAG_STICKER);
                 out.writeByteArray(sticker.pack());
             }
+            if (noCopy != null) {
+                out.writeInt32(TAG_NO_COPY);
+                out.writeByteArray(noCopy.pack());
+            }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
                 out.writeByteArray(poll.pack());
@@ -219,6 +226,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_STICKER) {
             sticker = SpiderStickers.Info.unpack(value);
+            return;
+        } else if (tag == TAG_NO_COPY) {
+            noCopy = SpiderNoCopy.Rule.unpack(value);
             return;
         }
         SerializedData v = new SerializedData(value);
