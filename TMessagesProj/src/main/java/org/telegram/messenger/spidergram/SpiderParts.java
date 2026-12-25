@@ -689,6 +689,8 @@ public final class SpiderParts {
             if (m != message && !isHere(m.getDocument())) {
                 m.loadingCancelled = true;
                 FileLoader.getInstance(account).cancelLoadFile(m.getDocument());
+                // Nobody tells its row, which would go on showing the cross.
+                NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.fileLoadFailed, FileLoader.getAttachFileName(m.getDocument()), 1);
             }
         }
     }
