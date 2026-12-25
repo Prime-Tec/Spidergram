@@ -5213,7 +5213,7 @@ public final class SpiderE2E {
         return null;
     }
 
-    private static TLRPC.TL_photo moving() {
+    private static TLRPC.Photo moving() {
         TLRPC.TL_photo p = new TLRPC.TL_photo();
         p.id = 9_000_010L;
         p.access_hash = 3;
@@ -5231,7 +5231,11 @@ public final class SpiderE2E {
         v.size = 3000;
         p.video_sizes.add(v);
         p.flags |= 2;
-        return p;
+        // As it comes from the wire: only there the sizes learn where their files are.
+        org.telegram.tgnet.SerializedData out = new org.telegram.tgnet.SerializedData();
+        p.serializeToStream(out);
+        org.telegram.tgnet.SerializedData in = new org.telegram.tgnet.SerializedData(out.toByteArray());
+        return TLRPC.Photo.TLdeserialize(in, in.readInt32(false), false);
     }
 
     /** The line about a new wallpaper of the chat with {@link #PLAIN}. */
