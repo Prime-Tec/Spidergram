@@ -2874,6 +2874,9 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                             updateMediaPaths(msgObj1, message, message.id, null, true, message.params);
                                             int existFlags = msgObj1.getMediaExistanceFlags();
                                             newMsgObj1.id = message.id;
+                                            if (!scheduled && !currentSchedule) {
+                                                newMsgObj1.date = message.date; // Spidergram, as below
+                                            }
                                             sentCount++;
 
                                             if (scheduled != currentSchedule) {
@@ -8063,6 +8066,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                         getMessagesController().dialogs_read_outbox_max.put(message.dialog_id, value);
                                     }
                                     message.unread = value < message.id;
+                                    newMsgObj.date = message.date; // Spidergram, as below
                                 }
                             } else {
                                 isSentError = true;
@@ -8596,6 +8600,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                                 existFlags = msgObj.getMediaExistanceFlags();
                                 newMsgObj.id = message.id;
                                 if (!currentSchedule && !scheduled) {
+                                    newMsgObj.date = message.date; // Spidergram: SpiderNotes finds the message by it, and it may be a second off
                                     org.telegram.messenger.spidergram.Spidergram.onSent(currentAccount, msgObj, newMsgObj);
                                 }
                             } else {
