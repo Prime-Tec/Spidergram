@@ -4050,6 +4050,8 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
             } else {
                 emojiTabs.showGifts(false);
             }
+        } else {
+            emojiTabs.showGifts(false); // Spidergram: the tab is there from the start, but would lead nowhere
         }
         if (type == TYPE_STICKER_SET_EMOJI) {
             for (String[] section : EmojiData.dataColored) {
