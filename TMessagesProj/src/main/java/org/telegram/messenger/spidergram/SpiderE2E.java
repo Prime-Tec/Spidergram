@@ -814,7 +814,7 @@ public final class SpiderE2E {
         if (serverFiles != null && account == 0 && request instanceof TLRPC.TL_upload_getFile) {
             TLRPC.TL_upload_getFile req = (TLRPC.TL_upload_getFile) request;
             String what = req.location.id + " " + req.location.thumb_size;
-            if (!what.startsWith("50002")) { // GIFs of another stage, this Telegram does not have them
+            if (!what.startsWith("5000")) { // GIFs of another stage, this Telegram does not have them
                 filesAsked.add(what);
             }
             byte[] b = serverFiles.get(what);
@@ -1113,6 +1113,7 @@ public final class SpiderE2E {
         stage("tags", SpiderE2E::tags);
         stage("folders", SpiderE2E::folders);
         stage("ghost", () -> ghost(peer));
+        stage("rich", SpiderE2E::richDraft);
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
@@ -3859,6 +3860,7 @@ public final class SpiderE2E {
             return;
         }
         MessageObject last = l.get(l.size() - 1);
+        ui(() -> chat().scrollToMessageId(last.getId(), 0, false, 0, true, 0));
         await("and are drawn", 10000, () -> {
             org.telegram.ui.Cells.ChatMessageCell c = cellOf(last);
             return c != null && c.getPhotoImage().hasNotThumb();
@@ -4728,6 +4730,14 @@ public final class SpiderE2E {
         shot("d8-rich-attach");
         ui(() -> chat().chatAttachAlert.dismiss());
         sleep(1500);
+        back();
+        canary = null;
+    }
+
+    /** A draft that is there after the restart. Late, because other stages write into this chat. */
+    private static void richDraft() throws Exception {
+        final String lists = LocaleController.getString(R.string.AccDescrIVListStyle);
+        open(PEER);
         canary = "Черновик";
         drafts.clear();
         openEditor("Черновик\nраз\nдва", null);
@@ -5219,7 +5229,7 @@ public final class SpiderE2E {
         p.access_hash = 3;
         p.file_reference = new byte[]{4};
         p.date = now() - 5000;
-        p.dc_id = 2;
+        p.dc_id = 4; // the emoji of dc 2 never come here and fill its queue
         TLRPC.TL_photoSize s = new TLRPC.TL_photoSize();
         s.type = "a";
         s.w = s.h = 160;
@@ -5640,7 +5650,7 @@ public final class SpiderE2E {
         TLRPC.TL_user u = user(MOVING, "Живая", "Аватарка", "moving_test");
         u.photo = new TLRPC.TL_userProfilePhoto();
         u.photo.photo_id = 9_000_010L;
-        u.photo.dc_id = 2;
+        u.photo.dc_id = 4;
         u.photo.has_video = true;
         u.flags |= 32;
         TLRPC.TL_updates all = new TLRPC.TL_updates();
@@ -5981,8 +5991,11 @@ public final class SpiderE2E {
     }
 
     private static void closeScreen() {
-        ui(() -> LaunchActivity.getLastFragment().finishFragment());
-        sleep(1200);
+        final org.telegram.ui.ActionBar.BaseFragment now = LaunchActivity.getLastFragment();
+        for (int i = 0; i < 3 && LaunchActivity.getLastFragment() == now; i++) { // it does not hear while another one still moves in
+            ui(now::finishFragment);
+            sleep(1200);
+        }
     }
 
     private static void scrollToEnd() {
