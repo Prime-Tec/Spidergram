@@ -1020,6 +1020,8 @@ public final class SpiderE2E {
                 serverFiles = null;
                 serverGifs = null;
                 server = false;
+                sells = false;
+                connected = false;
                 telegramUp = false;
                 serverDelay = 0;
                 canary = null;
@@ -1097,6 +1099,9 @@ public final class SpiderE2E {
         stage("nocopy", () -> noCopy(peer));
         stage("parts", SpiderE2E::parts);
         stage("rich", () -> rich(peer));
+        stage("circle", SpiderE2E::circle);
+        stage("tags", SpiderE2E::tags);
+        stage("folders", SpiderE2E::folders);
         stage("ghost", () -> ghost(peer));
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
@@ -3885,6 +3890,17 @@ public final class SpiderE2E {
 
     /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
     public static byte[] serve(TLObject request, int account) {
+        if (sells && account == 0) {
+            try {
+                TLObject answer = sold(request);
+                if (answer != null) {
+                    return bytes(answer);
+                }
+            } catch (Throwable e) {
+                Log.e(TAG, "sold", e);
+                check("this Telegram understands the request", false, request.getClass().getSimpleName() + " " + e);
+            }
+        }
         if (!server || account != 0) {
             return null;
         }
@@ -4895,6 +4911,837 @@ public final class SpiderE2E {
         await("and its lines are still lines", 10000, () -> switchLines().size() >= 2, () -> switchLines() + " " + dump(PEER));
         shot("a8-lines-restarted");
         back();
+    }
+
+    // ---- what Telegram sells: reactions, emoji, effects, looks, wallpapers, tags, folders ---------------------------------
+
+    static final long BOT = 777888L;
+    /** Somebody with a video for a picture. */
+    static final long MOVING = 777010L;
+    private static final long EMOJI = 7_000_000L;
+    /** {@link ConnectionsManager#getConnectionState} (test branch): as if there were a connection. */
+    public static volatile boolean connected;
+    /** While this is on, Telegram answers like one that sells all this and has not been paid. */
+    private static volatile boolean sells;
+    /** What it has been asked that has to do with it. */
+    private static final CopyOnWriteArrayList<String> soldAsked = new CopyOnWriteArrayList<>();
+    private static final ArrayList<TLRPC.DialogFilter> serverFolders = new ArrayList<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Integer, TLRPC.TL_message> savedMessages = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The phone of {@link #PLAIN}. */
+    private static SpiderCircle.Me other;
+    private static int plainPts;
+
+    private static TLRPC.TL_document emoji(int n, boolean custom, String alt) {
+        TLRPC.TL_document d = sticker(n);
+        d.id = EMOJI + n;
+        d.video_thumbs.clear();
+        d.flags &= ~2;
+        if (custom) {
+            d.attributes.removeIf(a -> a instanceof TLRPC.TL_documentAttributeSticker);
+            TLRPC.TL_documentAttributeCustomEmoji a = new TLRPC.TL_documentAttributeCustomEmoji();
+            a.alt = alt;
+            TLRPC.TL_inputStickerSetID set = new TLRPC.TL_inputStickerSetID();
+            set.id = 4343;
+            set.access_hash = 1;
+            a.stickerset = set;
+            d.attributes.add(a);
+        }
+        return d;
+    }
+
+    private static TLRPC.TL_availableReaction reaction(String emoji, boolean premium, int n) {
+        TLRPC.TL_availableReaction r = new TLRPC.TL_availableReaction();
+        r.reaction = emoji;
+        r.title = emoji;
+        r.premium = premium;
+        r.static_icon = r.appear_animation = r.select_animation = r.activate_animation = r.effect_animation = r.around_animation = r.center_icon = emoji(n, false, emoji);
+        r.flags |= 2 | (premium ? 4 : 0);
+        return r;
+    }
+
+    private static void sells(boolean on) throws Exception {
+        sells = on;
+        connected = on;
+        if (!on) {
+            serverFiles = null;
+            return;
+        }
+        String[] colors = {"0.9,0.3,0.2", "0.2,0.6,0.9", "0.3,0.8,0.3", "0.9,0.7,0.1", "0.7,0.3,0.9"};
+        java.util.concurrent.ConcurrentHashMap<String, byte[]> files = new java.util.concurrent.ConcurrentHashMap<>();
+        for (int n = 1; n <= 30; n++) {
+            files.put((EMOJI + n) + " ", gzip(lottie("e" + n, colors[n % colors.length], 180, 1 + n % 3, 60)));
+        }
+        serverFiles = files;
+    }
+
+    private static String nameOf(TLRPC.Reaction r) {
+        return r instanceof TLRPC.TL_reactionCustomEmoji ? String.valueOf(((TLRPC.TL_reactionCustomEmoji) r).document_id - EMOJI) : r instanceof TLRPC.TL_reactionEmoji ? ((TLRPC.TL_reactionEmoji) r).emoticon : "?";
+    }
+
+    private static TLRPC.TL_message onWireOnly() {
+        return new TLRPC.TL_message() {
+            @Override
+            protected void writeAttachPath(org.telegram.tgnet.OutputSerializedData stream) {
+                // that tail is for the phone's own storage, the wire has none
+            }
+        };
+    }
+
+    private static int nextPts() {
+        plainPts = Math.max(plainPts, MessagesStorage.getInstance(0).getLastPtsValue()) + 1;
+        return plainPts;
+    }
+
+    private static TL_update.TL_updateNewMessage news(TLRPC.Message m) {
+        TL_update.TL_updateNewMessage u = new TL_update.TL_updateNewMessage();
+        u.message = m;
+        u.pts = nextPts();
+        u.pts_count = 1;
+        return u;
+    }
+
+    /** What this Telegram says, as bytes on the wire; null = nothing. */
+    private static TLObject sold(TLObject request) throws Exception {
+        if (request instanceof TLRPC.TL_contacts_resolveUsername && "spider_test_bot".equals(((TLRPC.TL_contacts_resolveUsername) request).username)) {
+            TLRPC.TL_contacts_resolvedPeer r = new TLRPC.TL_contacts_resolvedPeer();
+            r.peer = new TLRPC.TL_peerUser();
+            r.peer.user_id = BOT;
+            TLRPC.TL_user bot = user(BOT, "Spider", null, "spider_test_bot");
+            bot.flags &= ~4;
+            bot.bot = true;
+            bot.flags |= 16384;
+            r.users.add(bot);
+            return r;
+        }
+        if (request instanceof TLRPC.TL_messages_requestMainWebView) {
+            TLRPC.TL_messages_requestMainWebView q = (TLRPC.TL_messages_requestMainWebView) request;
+            soldAsked.add("proof " + q.bot.user_id);
+            TLRPC.TL_webViewResultUrl r = new TLRPC.TL_webViewResultUrl();
+            String init = http(new JSONObject().put("op", "test_sign").put("uid", ME).put("start", q.start_param)).getString("init");
+            r.url = "https://example.org/app#tgWebAppData=" + java.net.URLEncoder.encode(init, "UTF-8") + "&tgWebAppVersion=8.0&tgWebAppPlatform=android";
+            return r;
+        }
+        if (request instanceof TLRPC.TL_contacts_resetTopPeerRating) {
+            soldAsked.add("not among the apps");
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_messages_getCustomEmojiDocuments) {
+            org.telegram.tgnet.Vector<TLRPC.Document> v = new org.telegram.tgnet.Vector<>(TLRPC.Document::TLdeserialize);
+            for (long id : ((TLRPC.TL_messages_getCustomEmojiDocuments) request).document_id) {
+                if (id > EMOJI && id <= EMOJI + 30) {
+                    v.objects.add(emoji((int) (id - EMOJI), true, "\uD83D\uDD77"));
+                }
+            }
+            return v;
+        }
+        if (request instanceof TLRPC.TL_messages_getAvailableReactions) {
+            TLRPC.TL_messages_availableReactions r = new TLRPC.TL_messages_availableReactions();
+            r.hash = 5;
+            r.reactions.add(reaction("\uD83D\uDC4D", false, 1));
+            r.reactions.add(reaction("\u2764", false, 2));
+            r.reactions.add(reaction("\uD83D\uDD4A", true, 3));
+            r.reactions.add(reaction("\uD83D\uDC33", true, 4));
+            return r;
+        }
+        if (request instanceof TLRPC.TL_messages_getAvailableEffects) {
+            TLRPC.TL_messages_availableEffects r = new TLRPC.TL_messages_availableEffects();
+            r.hash = 6;
+            for (int i = 0; i < 2; i++) {
+                TLRPC.TL_availableEffect e = new TLRPC.TL_availableEffect();
+                e.id = 501 + i;
+                e.emoticon = i == 0 ? "\uD83D\uDD25" : "\uD83C\uDF89";
+                e.premium_required = true;
+                e.effect_sticker_id = EMOJI + 11 + i;
+                e.effect_animation_id = EMOJI + 13 + i;
+                e.flags |= 2 | 4;
+                r.effects.add(e);
+                r.documents.add(emoji(11 + i, false, e.emoticon));
+                r.documents.add(emoji(13 + i, false, e.emoticon));
+            }
+            return r;
+        }
+        if (request instanceof TLRPC.TL_messages_sendReaction) {
+            TLRPC.TL_messages_sendReaction q = (TLRPC.TL_messages_sendReaction) request;
+            StringBuilder b = new StringBuilder("reaction " + q.msg_id);
+            TL_update.TL_updateMessageReactions u = new TL_update.TL_updateMessageReactions();
+            u.peer = new TLRPC.TL_peerUser();
+            u.peer.user_id = peerIdOf(q.peer);
+            u.msg_id = q.msg_id;
+            u.reactions = new TLRPC.TL_messageReactions();
+            for (TLRPC.Reaction r : q.reaction) {
+                b.append(' ').append(nameOf(r));
+                TLRPC.TL_reactionCount c = new TLRPC.TL_reactionCount();
+                c.reaction = r;
+                c.chosen = true;
+                c.flags |= 1;
+                c.count = 1;
+                u.reactions.results.add(c);
+            }
+            soldAsked.add(b.toString());
+            TLRPC.TL_updates all = new TLRPC.TL_updates();
+            all.date = now();
+            all.updates.add(u);
+            return all;
+        }
+        if (request instanceof TLRPC.TL_messages_sendMessage && peerIdOf(((TLRPC.TL_messages_sendMessage) request).peer) == PLAIN) {
+            TLRPC.TL_messages_sendMessage q = (TLRPC.TL_messages_sendMessage) request;
+            boolean custom = false;
+            for (TLRPC.MessageEntity e : q.entities) {
+                custom |= e instanceof TLRPC.TL_messageEntityCustomEmoji;
+            }
+            soldAsked.add("message " + q.message + (custom ? " with emoji" : "") + (q.effect != 0 || (q.flags & 262144) != 0 ? " with an effect" : ""));
+            TLRPC.TL_updates all = new TLRPC.TL_updates();
+            all.date = now();
+            TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
+            id.random_id = q.random_id;
+            id.id = ++plainId;
+            all.updates.add(id);
+            TLRPC.TL_message m = message(onWireOnly(), PLAIN, ME, id.id, q.message, now());
+            m.out = true;
+            all.updates.add(news(m));
+            return all;
+        }
+        if (request instanceof TLRPC.TL_messages_setChatWallPaper) {
+            TLRPC.TL_messages_setChatWallPaper q = (TLRPC.TL_messages_setChatWallPaper) request;
+            soldAsked.add("wallpaper " + (q.for_both ? "for both" : "for me"));
+            TLRPC.TL_updates all = new TLRPC.TL_updates();
+            all.date = now();
+            all.updates.add(news(wall(ME, ++plainId, 0x3355aa)));
+            return all;
+        }
+        if (request instanceof TL_account.updateEmojiStatus || request instanceof TL_account.updateColor) {
+            soldAsked.add(request.getClass().getSimpleName());
+            return null;
+        }
+        if (request instanceof TLRPC.TL_users_getFullUser) {
+            long id = ((TLRPC.TL_users_getFullUser) request).id.user_id;
+            TLRPC.User u = MessagesController.getInstance(0).getUser(id);
+            if (u == null || id == BOT) {
+                return null;
+            }
+            soldAsked.add("about " + id);
+            TLRPC.TL_users_userFull r = new TLRPC.TL_users_userFull();
+            TLRPC.TL_userFull full = new TLRPC.TL_userFull();
+            full.id = id;
+            full.settings = new TLRPC.TL_peerSettings();
+            full.notify_settings = new TLRPC.TL_peerNotifySettings();
+            if (id == MOVING) {
+                full.profile_photo = moving();
+                full.flags |= 4;
+            }
+            r.full_user = full;
+            r.users.add(u);
+            return r;
+        }
+        if (request instanceof TLRPC.TL_messages_getMessages) {
+            TLRPC.TL_messages_messages r = new TLRPC.TL_messages_messages();
+            soldAsked.add("messages " + ((TLRPC.TL_messages_getMessages) request).id);
+            for (int id : ((TLRPC.TL_messages_getMessages) request).id) {
+                if (savedMessages.containsKey(id)) {
+                    r.messages.add(savedMessages.get(id));
+                }
+            }
+            r.users.add(MessagesController.getInstance(0).getUser(ME));
+            return r;
+        }
+        if (request instanceof TLRPC.TL_messages_getDialogFilters) {
+            TLRPC.TL_messages_dialogFilters r = new TLRPC.TL_messages_dialogFilters();
+            synchronized (serverFolders) {
+                r.filters.addAll(serverFolders);
+            }
+            return r.filters.isEmpty() ? null : r;
+        }
+        if (request instanceof TLRPC.TL_messages_updateDialogFilter) {
+            soldAsked.add("folder " + ((TLRPC.TL_messages_updateDialogFilter) request).id);
+            return new TLRPC.TL_boolTrue();
+        }
+        if (request instanceof TLRPC.TL_messages_updateDialogFiltersOrder) {
+            soldAsked.add("order " + ((TLRPC.TL_messages_updateDialogFiltersOrder) request).order);
+            return new TLRPC.TL_boolTrue();
+        }
+        return null;
+    }
+
+    private static TLRPC.TL_photo moving() {
+        TLRPC.TL_photo p = new TLRPC.TL_photo();
+        p.id = 9_000_010L;
+        p.access_hash = 3;
+        p.file_reference = new byte[]{4};
+        p.date = now() - 5000;
+        p.dc_id = 2;
+        TLRPC.TL_photoSize s = new TLRPC.TL_photoSize();
+        s.type = "a";
+        s.w = s.h = 160;
+        s.size = 1000;
+        p.sizes.add(s);
+        TLRPC.TL_videoSize v = new TLRPC.TL_videoSize();
+        v.type = "p";
+        v.w = v.h = 160;
+        v.size = 3000;
+        p.video_sizes.add(v);
+        p.flags |= 2;
+        return p;
+    }
+
+    /** The line about a new wallpaper of the chat with {@link #PLAIN}. */
+    private static TLRPC.TL_messageService wall(long from, int id, int color) {
+        TLRPC.TL_messageService m = new TLRPC.TL_messageService();
+        m.id = id;
+        m.date = now();
+        m.peer_id = new TLRPC.TL_peerUser();
+        m.peer_id.user_id = PLAIN;
+        m.from_id = new TLRPC.TL_peerUser();
+        m.from_id.user_id = from;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_FROM_ID;
+        m.out = from == ME;
+        TLRPC.TL_messageActionSetChatWallPaper a = new TLRPC.TL_messageActionSetChatWallPaper();
+        a.wallpaper = new TLRPC.TL_wallPaperNoFile();
+        a.wallpaper.id = 0;
+        a.wallpaper.flags |= 4;
+        a.wallpaper.settings = new TLRPC.TL_wallPaperSettings();
+        a.wallpaper.settings.background_color = color;
+        a.wallpaper.settings.second_background_color = 0xffcc66;
+        a.wallpaper.settings.flags |= 1 | 16;
+        m.action = a;
+        return m;
+    }
+
+    /** {@link #PLAIN} writes over Telegram. */
+    private static MessageObject writes(String text) {
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = now();
+        u.users.add(MessagesController.getInstance(0).getUser(PLAIN));
+        u.updates.add(news(message(onWireOnly(), PLAIN, PLAIN, ++plainId, text, now())));
+        arrives(u);
+        await("«" + text + "» comes", 15000, () -> shown(text) != null, () -> dump(PLAIN));
+        return shown(text);
+    }
+
+    /** What {@link #PLAIN}'s phone tells the others about this message. */
+    private static void remarks(TLRPC.Message m, int kind, byte[] data) throws Exception {
+        SpiderNotes.About about = SpiderNotes.of(0, m);
+        SpiderNotes.Note n = new SpiderNotes.Note();
+        n.author = PLAIN;
+        n.device = other.device;
+        n.date = now();
+        n.content = about.content;
+        n.kind = kind;
+        n.data = data;
+        byte[] d = SpiderNotes.sealLetter(Collections.singletonList(SpiderCircle.keysOf(ME, false).openingPublic), about.tag(), SpiderNotes.pack(n, about.tag(), other));
+        byte[] person = SpiderCircle.personOf(PLAIN);
+        http(new JSONObject().put("op", "note").put("h", SpiderControl.toHex(person)).put("dev", SpiderCircle.deviceName(other)).put("d", b64(d))
+                .put("sig", b64(other.sign("spidergram/note/1", person, SpiderControl.longBytes(other.device), d))));
+        SpiderCircle.wake(100);
+    }
+
+    /** What {@link #PLAIN}'s phone can read about this message: kinds of notes by this account, the last one's data in seen[0]. */
+    private static String reads(TLRPC.Message m, byte[][] seen) throws Exception {
+        SpiderNotes.About about = SpiderNotes.of(0, m);
+        JSONArray all = http(new JSONObject().put("op", "test_notes")).getJSONArray("notes");
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < all.length(); i++) {
+            byte[] raw = SpiderNotes.openLetter(other, Base64.decode(all.getString(i), Base64.NO_WRAP));
+            if (raw == null || !java.util.Arrays.equals(java.util.Arrays.copyOf(raw, 16), about.tag())) {
+                continue;
+            }
+            SpiderNotes.Note n = SpiderNotes.unpack(java.util.Arrays.copyOfRange(raw, 16, raw.length));
+            SpiderCircle.Me me = SpiderCircle.keysOf(ME, false);
+            boolean genuine = n.author == ME && SpiderNotes.isGenuine(n, about.tag(), new SpiderCircle.Device(me.device, me.signingPublic, me.openingPublic));
+            out.append(out.length() == 0 ? "" : " ").append(n.kind).append(genuine ? "" : "?");
+            seen[0] = n.data;
+        }
+        return out.toString();
+    }
+
+    private static String reactionsOf(MessageObject o) {
+        StringBuilder b = new StringBuilder();
+        if (o != null && o.messageOwner.reactions != null) {
+            for (TLRPC.ReactionCount c : o.messageOwner.reactions.results) {
+                b.append(b.length() == 0 ? "" : " ").append(nameOf(c.reaction)).append(c.count).append(c.chosen ? "*" : "");
+            }
+        }
+        return b.toString();
+    }
+
+    private static String emojiOf(MessageObject o) {
+        StringBuilder b = new StringBuilder();
+        for (TLRPC.MessageEntity e : o == null ? new ArrayList<TLRPC.MessageEntity>() : o.messageOwner.entities) {
+            if (e instanceof TLRPC.TL_messageEntityCustomEmoji) {
+                b.append(e.offset).append('+').append(e.length).append('=').append(((TLRPC.TL_messageEntityCustomEmoji) e).document_id - EMOJI).append(' ');
+            }
+        }
+        return b.toString().trim();
+    }
+
+    /** What the row of reactions offers; a lock is marked with "!". */
+    private static ArrayList<org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView> offered(ArrayList<String> names) {
+        ArrayList<org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView> out = new ArrayList<>();
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                collect(root, org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView.class, out);
+            }
+            for (int i = out.size() - 1; i >= 0; i--) {
+                org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView h = out.get(i);
+                if (h.currentReaction == null || !h.isShown() || h.getWidth() == 0) {
+                    out.remove(i);
+                }
+            }
+            for (org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView h : out) {
+                names.add((h.currentReaction.emojicon != null ? h.currentReaction.emojicon : String.valueOf(h.currentReaction.documentId - EMOJI))
+                        + (h.lockIconView != null && h.lockIconView.getVisibility() == View.VISIBLE ? "!" : ""));
+            }
+        });
+        return out;
+    }
+
+    /** Opens the menu of this message and puts a finger on this reaction. */
+    private static void reacts(MessageObject o, String emoji, String picture) {
+        org.telegram.ui.Cells.ChatMessageCell cell = cellOf(o);
+        if (cell == null) {
+            check("on the screen: " + o.messageText, false, null);
+            return;
+        }
+        fingerAt(cell, (cell.getBackgroundDrawableLeft() + cell.getBackgroundDrawableRight()) / 2f, cell.getMeasuredHeight() / 2f, 60);
+        ArrayList<String> names = new ArrayList<>();
+        await("the row of reactions has " + emoji, 10000, () -> {
+            names.clear();
+            offered(names);
+            return names.contains(emoji);
+        }, () -> names + " " + windowTexts());
+        sleep(1200);
+        if (picture != null) {
+            shot(picture);
+        }
+        names.clear();
+        ArrayList<org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView> all = offered(names);
+        check("nothing in it is locked", !String.valueOf(names).contains("!"), names);
+        if (names.contains(emoji)) {
+            finger(emoji, all.get(names.indexOf(emoji)), 60);
+        }
+        sleep(1500);
+    }
+
+    private static TLRPC.User userNow(long id) {
+        return MessagesController.getInstance(0).getUser(id);
+    }
+
+    private static String lookOf(long id) {
+        TLRPC.User u = userNow(id);
+        Long status = org.telegram.messenger.UserObject.getEmojiStatusDocumentId(u);
+        return "status " + (status == null ? 0 : status - EMOJI) + " name " + (u.color == null ? -1 : u.color.color) + " profile " + (u.profile_color == null ? -1 : u.profile_color.color);
+    }
+
+    private static void circle() throws Exception {
+        log("== what Telegram sells");
+        sells(true);
+        soldAsked.clear();
+        check("nobody takes part before the server takes people in", !SpiderCircle.on(0), null);
+        http(new JSONObject().put("op", "test_bot"));
+        ui(SpiderCircle::onAppResumed);
+        await("this phone shows whose account it is and takes part", 60000, () -> SpiderCircle.on(0), () -> soldAsked);
+        await("the bot does not stay among the apps", 10000, () -> soldAsked.contains("not among the apps"), () -> soldAsked);
+        check("Telegram was asked once", soldAsked.indexOf("proof " + BOT) >= 0 && soldAsked.indexOf("proof " + BOT) == soldAsked.lastIndexOf("proof " + BOT), soldAsked);
+
+        // The other one takes part as well, with a look of their own.
+        other = new SpiderCircle.Me(PLAIN);
+        SpiderPq.KeyPair signing = SpiderPq.ed25519Generate(), opening = SpiderPq.x25519Generate();
+        other.device = 99;
+        other.signing = signing.privateKey;
+        other.signingPublic = signing.publicKey;
+        other.opening = opening.privateKey;
+        other.openingPublic = opening.publicKey;
+        String init = http(new JSONObject().put("op", "test_sign").put("uid", PLAIN).put("start", SpiderCircle.startParam(other))).getString("init");
+        http(new JSONObject().put("op", "join").put("init", init).put("dev", SpiderCircle.deviceName(other)).put("ed", b64(other.signingPublic)).put("x", b64(other.openingPublic)));
+        SpiderLook.Look look = new SpiderLook.Look();
+        look.at = now();
+        look.status = EMOJI + 7;
+        look.name = 5;
+        look.nameIcon = EMOJI + 8;
+        look.profile = 3;
+        byte[] d = look.pack(), person = SpiderCircle.personOf(PLAIN);
+        http(new JSONObject().put("op", "look").put("h", SpiderControl.toHex(person)).put("dev", SpiderCircle.deviceName(other)).put("d", b64(d))
+                .put("sig", b64(other.sign("spidergram/look/1", person, SpiderControl.longBytes(other.device), d))));
+        SpiderCircle.wake(100);
+        await("the status and the colours of the other one are seen here", 90000, () -> lookOf(PLAIN).equals("status 7 name 5 profile 3"), () -> lookOf(PLAIN));
+        sleep(2500);
+        shot("70-status-in-list");
+
+        reactionsAndEmoji();
+        effects();
+        looks();
+        wallpapers();
+        avatars();
+
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderCircleActivity()));
+        sleep(2000);
+        shot("79-circle-screen");
+        closeScreen();
+        sells(false);
+    }
+
+    private static void reactionsAndEmoji() throws Exception {
+        ui(() -> org.telegram.messenger.MediaDataController.getInstance(0).loadReactions(false, 0));
+        await("the reactions Telegram knows", 20000, () -> org.telegram.messenger.MediaDataController.getInstance(0).getReactionsMap().size() == 4, () -> org.telegram.messenger.MediaDataController.getInstance(0).getReactionsMap().keySet());
+        open(PLAIN);
+        MessageObject first = writes("Поставь мне реакцию");
+        final int id = first.getId();
+        reacts(first, "\uD83D\uDD4A", "71-reactions-no-locks");
+        await("a premium reaction stands under the message", 15000, () -> reactionsOf(shown("Поставь мне реакцию")).equals("\uD83D\uDD4A1*"), () -> reactionsOf(shown("Поставь мне реакцию")));
+        byte[][] seen = new byte[1][];
+        await("the other phone can read it", 20000, () -> reads(first.messageOwner, seen).equals("1"), () -> reads(first.messageOwner, seen));
+        reacts(shown("Поставь мне реакцию"), "\uD83D\uDC4D", null);
+        await("an ordinary one goes to Telegram and both stand there", 15000, () -> {
+            String r = reactionsOf(shown("Поставь мне реакцию"));
+            return r.contains("\uD83D\uDD4A1*") && r.contains("\uD83D\uDC4D1*");
+        }, () -> reactionsOf(shown("Поставь мне реакцию")));
+        check("Telegram heard only of the ordinary one", soldAsked.contains("reaction " + id + " \uD83D\uDC4D") && !String.valueOf(soldAsked).contains("\uD83D\uDD4A"), soldAsked);
+        TLRPC.TL_reactionCustomEmoji custom = new TLRPC.TL_reactionCustomEmoji();
+        custom.document_id = EMOJI + 9;
+        remarks(first.messageOwner, SpiderNotes.REACTION, SpiderRelayCodec.packReactions(SpiderChanges.fromTelegram(new ArrayList<>(Collections.singletonList(custom)))));
+        await("theirs is seen here", 60000, () -> reactionsOf(shown("Поставь мне реакцию")).contains("91"), () -> reactionsOf(shown("Поставь мне реакцию")));
+
+        // animated emoji
+        final String text = "Паук \uD83D\uDD77 бежит";
+        ui(() -> {
+            android.text.SpannableStringBuilder s = new android.text.SpannableStringBuilder(text);
+            s.setSpan(new org.telegram.ui.Components.AnimatedEmojiSpan(EMOJI + 5, null), 5, 7, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            chat().getChatActivityEnterView().setFieldText(s);
+        });
+        sleep(1200);
+        shot("72-emoji-in-field");
+        ui(() -> chat().getChatActivityEnterView().getSendButton().performClick());
+        await("a message with an animated emoji is sent", 20000, () -> shown(text) != null && shown(text).isSent() && shown(text).getId() > 0, SpiderE2E::windowTexts);
+        await("it is animated here", 10000, () -> emojiOf(shown(text)).equals("5+2=5"), () -> emojiOf(shown(text)));
+        check("Telegram got an ordinary one", soldAsked.contains("message " + text), soldAsked);
+        await("and the other phone knows which it was", 20000, () -> reads(shown(text).messageOwner, seen).equals("2"), () -> reads(shown(text).messageOwner, seen));
+        final String theirs = "А у меня \uD83D\uDD77 другой";
+        MessageObject m = writes(theirs);
+        TLRPC.TL_messageEntityCustomEmoji e = new TLRPC.TL_messageEntityCustomEmoji();
+        e.offset = 9;
+        e.length = 2;
+        e.document_id = EMOJI + 6;
+        remarks(m.messageOwner, SpiderNotes.EMOJI, SpiderNotes.packEmoji(theirs, new ArrayList<>(Collections.singletonList(e))));
+        await("theirs is animated here", 60000, () -> emojiOf(shown(theirs)).equals("9+2=6"), () -> emojiOf(shown(theirs)));
+        sleep(3000);
+        shot("73-reactions-and-emoji");
+    }
+
+    private static void effects() throws Exception {
+        ui(() -> MessagesController.getInstance(0).getAvailableEffects());
+        await("the effects Telegram knows", 20000, () -> MessagesController.getInstance(0).getAvailableEffects() != null, () -> soldAsked);
+        type("С огнём", false);
+        sleep(1000);
+        finger("the button to send, for long", chat().getChatActivityEnterView().getSendButton(), 900);
+        ArrayList<String> names = new ArrayList<>();
+        await("effects are offered", 10000, () -> {
+            names.clear();
+            return !offered(names).isEmpty();
+        }, SpiderE2E::windowTexts);
+        sleep(1200);
+        shot("74-effects");
+        names.clear();
+        ArrayList<org.telegram.ui.Components.ReactionsContainerLayout.ReactionHolderView> all = offered(names);
+        check("none of them is locked", !String.valueOf(names).contains("!"), names);
+        if (!all.isEmpty()) {
+            finger("an effect", all.get(0), 60);
+        }
+        sleep(2500);
+        shot("75-effect-chosen");
+        View[] button = new View[1];
+        ui(() -> {
+            for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+                ArrayList<org.telegram.ui.Components.ChatActivityEnterView.SendButton> l = new ArrayList<>();
+                collect(root, org.telegram.ui.Components.ChatActivityEnterView.SendButton.class, l);
+                for (View v : l) {
+                    if (v.isShown() && v != chat().getChatActivityEnterView().getSendButton()) {
+                        button[0] = v;
+                    }
+                }
+            }
+        });
+        finger("send", button[0], 60);
+        await("a message with an effect is sent", 20000, () -> shown("С огнём") != null && shown("С огнём").isSent() && shown("С огнём").getId() > 0, SpiderE2E::windowTexts);
+        await("it has the effect here", 10000, () -> shown("С огнём").messageOwner.effect == 501 || shown("С огнём").messageOwner.effect == 502, () -> shown("С огнём").messageOwner.effect);
+        check("Telegram got it without", soldAsked.contains("message С огнём"), soldAsked);
+        byte[][] seen = new byte[1][];
+        await("the other phone knows of the effect", 20000, () -> reads(shown("С огнём").messageOwner, seen).equals("3"), () -> reads(shown("С огнём").messageOwner, seen));
+        MessageObject m = writes("С хлопушкой");
+        remarks(m.messageOwner, SpiderNotes.EFFECT, SpiderControl.longBytes(502));
+        await("theirs has one here", 60000, () -> shown("С хлопушкой").messageOwner.effect == 502, () -> shown("С хлопушкой").messageOwner.effect);
+        shot("76-effect");
+        back();
+    }
+
+    /** The status and the colours of this account. */
+    private static void looks() throws Exception {
+        ui(() -> {
+            if (LaunchActivity.getLastFragment() instanceof org.telegram.ui.DialogsActivity) {
+                ((org.telegram.ui.DialogsActivity) LaunchActivity.getLastFragment()).showSelectStatusDialog();
+            }
+        });
+        sleep(2500);
+        shot("77-status-popup");
+        ui(() -> LaunchActivity.instance.onBackPressed());
+        sleep(1500);
+        TLRPC.TL_emojiStatus s = new TLRPC.TL_emojiStatus();
+        s.document_id = EMOJI + 10;
+        ui(() -> MessagesController.getInstance(0).updateEmojiStatus(s));
+        ui(() -> {
+            for (int i = 0; i < 2; i++) {
+                TL_account.updateColor r = new TL_account.updateColor();
+                r.for_profile = i == 1;
+                TLRPC.TL_peerColor c = new TLRPC.TL_peerColor();
+                c.color = 2 + i;
+                c.flags |= 1;
+                r.color = c;
+                r.flags |= 4;
+                ConnectionsManager.getInstance(0).sendRequest(r, null);
+            }
+        });
+        await("my status and colours are set here", 15000, () -> lookOf(ME).equals("status 10 name 2 profile 3"), () -> lookOf(ME));
+        await("and on our server", 20000, () -> {
+            String l = http(new JSONObject().put("op", "who").put("ids", new JSONArray().put(SpiderControl.toHex(SpiderCircle.personOf(ME))))).getJSONArray("who").getJSONObject(0).getString("l");
+            SpiderLook.Look there = SpiderLook.Look.parse(Base64.decode(l, Base64.NO_WRAP));
+            return there != null && there.status == EMOJI + 10 && there.name == 2 && there.profile == 3;
+        }, null);
+        check("Telegram has not heard of it", !soldAsked.contains("updateEmojiStatus") && !soldAsked.contains("updateColor"), soldAsked);
+        sleep(1500);
+        shot("77-my-status");
+        android.os.Bundle args = new android.os.Bundle();
+        args.putLong("user_id", PLAIN);
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.ProfileActivity(args)));
+        sleep(3500);
+        shot("77-their-profile");
+        closeScreen();
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.PeerColorActivity(0)));
+        sleep(3000);
+        shot("77-colours");
+        closeScreen();
+    }
+
+    private static void wallpapers() throws Exception {
+        open(PLAIN);
+        TLRPC.TL_messageService m = wall(PLAIN, ++plainId, 0xaa5533);
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = now();
+        u.updates.add(news(m));
+        arrives(u);
+        sleep(3000);
+        check("a wallpaper they have set for themselves is not mine", SpiderWalls.of(0, PLAIN) == null, null);
+        remarks(m, SpiderNotes.WALLPAPER, new byte[]{SpiderWalls.FOR_BOTH});
+        await("for both: it is here, too", 60000, () -> SpiderWalls.of(0, PLAIN) != null && SpiderWalls.of(0, PLAIN).settings.background_color == 0xaa5533, () -> dump(PLAIN));
+        sleep(2500);
+        shot("78-their-wallpaper");
+        soldAsked.clear();
+        sleep(1100); // the next one is from another second
+        ui(() -> {
+            org.telegram.ui.ActionBar.Theme.OverrideWallpaperInfo info = new org.telegram.ui.ActionBar.Theme.OverrideWallpaperInfo();
+            info.color = 0x3355aa;
+            info.gradientColor1 = 0xffcc66;
+            info.forBoth = true;
+            info.dialogId = PLAIN;
+            org.telegram.messenger.ChatThemeController.getInstance(0).setWallpaperToPeer(PLAIN, null, info, null, null);
+        });
+        await("mine goes to Telegram as one for me", 15000, () -> soldAsked.contains("wallpaper for me") && !soldAsked.contains("wallpaper for both"), () -> soldAsked);
+        byte[][] seen = new byte[1][];
+        final int id = plainId;
+        await("and the other phone hears that it is for both", 20000, () -> {
+            TLRPC.TL_messageService mine = wall(ME, id, 0x3355aa);
+            for (int back = 0; back < 40; back++) { // the second in which it was set
+                mine.date = now() - back;
+                if (reads(mine, seen).equals("4")) {
+                    return seen[0][0] == SpiderWalls.FOR_BOTH;
+                }
+            }
+            return false;
+        }, null);
+        await("theirs is gone", 10000, () -> SpiderWalls.of(0, PLAIN) == null, null);
+        sleep(1500);
+        shot("78-my-wallpaper");
+        back();
+    }
+
+    private static void avatars() throws Exception {
+        TLRPC.TL_user u = user(MOVING, "Живая", "Аватарка", "moving_test");
+        u.photo = new TLRPC.TL_userProfilePhoto();
+        u.photo.photo_id = 9_000_010L;
+        u.photo.dc_id = 2;
+        u.photo.has_video = true;
+        u.flags |= 32;
+        TLRPC.TL_updates all = new TLRPC.TL_updates();
+        all.date = now();
+        all.users.add(u);
+        all.updates.add(news(message(onWireOnly(), MOVING, MOVING, ++plainId, "У меня живая аватарка", now())));
+        filesAsked.clear();
+        soldAsked.clear();
+        arrives(all);
+        await("somebody with a moving picture is in the list", 15000, () -> find(MOVING, "У меня живая аватарка") != null, () -> dump(MOVING));
+        await("where the video is gets asked", 40000, () -> soldAsked.contains("about " + MOVING), () -> soldAsked);
+        await("and the video is loaded", 30000, () -> String.valueOf(filesAsked).contains("9000010 p"), () -> filesAsked);
+        sleep(5000);
+        check("asked for once", soldAsked.indexOf("about " + MOVING) == soldAsked.lastIndexOf("about " + MOVING), soldAsked);
+    }
+
+    private static void circleAfterRestart() throws Exception {
+        sells(true);
+        ui(SpiderCircle::onAppResumed);
+        await("this phone still takes part", 15000, () -> SpiderCircle.on(0), null);
+        await("looks are still there after a restart", 20000, () -> lookOf(PLAIN).equals("status 7 name 5 profile 3") && lookOf(ME).equals("status 10 name 2 profile 3"), () -> lookOf(PLAIN) + ", " + lookOf(ME));
+        open(PLAIN);
+        await("so is the effect", 15000, () -> shown("С хлопушкой") != null && shown("С хлопушкой").messageOwner.effect == 502, () -> dump(PLAIN));
+        await("and the emoji", 15000, () -> emojiOf(shown("А у меня \uD83D\uDD77 другой")).equals("9+2=6"), () -> emojiOf(shown("А у меня \uD83D\uDD77 другой")));
+        await("and the reactions", 15000, () -> {
+            String r = reactionsOf(shown("Поставь мне реакцию"));
+            return r.contains("\uD83D\uDD4A1*") && r.contains("91");
+        }, () -> reactionsOf(shown("Поставь мне реакцию")));
+        ui(() -> SpiderCircle.setEnabled(false));
+        await("whoever switches it off sees none of it", 20000, () -> !reactionsOf(shown("Поставь мне реакцию")).contains("\uD83D\uDD4A"), () -> reactionsOf(shown("Поставь мне реакцию")));
+        shot("79-switched-off");
+        ui(() -> SpiderCircle.setEnabled(true));
+        await("and takes part again", 90000, () -> SpiderCircle.on(0), () -> soldAsked);
+        back();
+        sells(false);
+    }
+
+    // ---- tags in Saved Messages ----------------------------------------------------------------------------------------------
+
+    private static void saves(String text) {
+        TLRPC.TL_message m = message(onWireOnly(), ME, ME, ++plainId, text, now());
+        m.out = true;
+        m.saved_peer_id = new TLRPC.TL_peerUser();
+        m.saved_peer_id.user_id = ME;
+        m.flags |= 1 << 28;
+        savedMessages.put(m.id, m);
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = now();
+        u.users.add(MessagesController.getInstance(0).getUser(ME));
+        u.updates.add(news(m));
+        arrives(u);
+        await("«" + text + "» is saved", 15000, () -> find(ME, text) != null, () -> dump(ME));
+    }
+
+    private static void tags() throws Exception {
+        log("== tags");
+        sells(true);
+        ui(() -> org.telegram.messenger.MediaDataController.getInstance(0).loadReactions(false, 0));
+        await("the reactions Telegram knows", 20000, () -> org.telegram.messenger.MediaDataController.getInstance(0).getReactionsMap().size() == 4, null);
+        saves("Лабораторная по физхимии");
+        saves("Рецепт пирога");
+        saves("Конспект по механике");
+        soldAsked.clear();
+        open(ME);
+        reacts(shown("Лабораторная по физхимии"), "\uD83D\uDC4D", "80-tags-panel");
+        await("a tag stands under the message", 15000, () -> reactionsOf(shown("Лабораторная по физхимии")).equals("\uD83D\uDC4D1*") && shown("Лабораторная по физхимии").messageOwner.reactions.reactions_as_tags, () -> reactionsOf(shown("Лабораторная по физхимии")));
+        reacts(shown("Лабораторная по физхимии"), "\u2764", null);
+        await("and a second one", 15000, () -> reactionsOf(shown("Лабораторная по физхимии")).split(" ").length == 2, () -> reactionsOf(shown("Лабораторная по физхимии")));
+        reacts(shown("Конспект по механике"), "\uD83D\uDC4D", null);
+        await("another message with a tag", 15000, () -> reactionsOf(shown("Конспект по механике")).equals("\uD83D\uDC4D1*"), () -> reactionsOf(shown("Конспект по механике")));
+        check("Telegram does not hear of tags", !String.valueOf(soldAsked).contains("reaction"), soldAsked);
+        sleep(1500);
+        shot("81-tags");
+        ui(() -> chat().openSearchWithText(""));
+        sleep(3000);
+        shot("82-tags-in-search");
+        ui(() -> chat().setTagFilter(org.telegram.ui.Components.Reactions.ReactionsLayoutInBubble.VisibleReaction.fromEmojicon("\uD83D\uDC4D")));
+        await("the messages with a tag are looked up by their numbers", 15000, () -> String.valueOf(soldAsked).contains("messages ["), () -> soldAsked);
+        sleep(3000);
+        shot("83-tag-chosen");
+        ui(() -> chat().setTagFilter(null));
+        sleep(1000);
+        back();
+        if (chat() != null) {
+            back();
+        }
+        sells(false);
+    }
+
+    private static void tagsAfterRestart() throws Exception {
+        open(ME);
+        await("tags survive a restart", 15000, () -> reactionsOf(shown("Лабораторная по физхимии")).split(" ").length == 2 && reactionsOf(shown("Конспект по механике")).equals("\uD83D\uDC4D1*"),
+                () -> reactionsOf(shown("Лабораторная по физхимии")) + ", " + reactionsOf(shown("Конспект по механике")));
+        back();
+    }
+
+    // ---- more than ten folders -----------------------------------------------------------------------------------------------
+
+    private static String foldersNow() {
+        StringBuilder b = new StringBuilder();
+        ui(() -> {
+            for (MessagesController.DialogFilter f : MessagesController.getInstance(0).getDialogFilters()) {
+                b.append(b.length() == 0 ? "" : " ").append(f.id).append(f.locked ? "!" : "");
+            }
+        });
+        return b.toString();
+    }
+
+    private static void newFolder(String name) {
+        ui(() -> {
+            MessagesController.DialogFilter f = new MessagesController.DialogFilter();
+            f.id = 2;
+            while (MessagesController.getInstance(0).dialogFiltersById.get(f.id) != null) {
+                f.id++;
+            }
+            f.id = SpiderFolders.idFor(0, f.id);
+            f.name = name;
+            org.telegram.ui.FilterCreateActivity.saveFilterToServer(f, MessagesController.DIALOG_FILTER_FLAG_GROUPS, name, new ArrayList<>(), false, 3, new ArrayList<>(), new ArrayList<>(),
+                    new org.telegram.messenger.support.LongSparseIntArray(), true, false, true, true, false, LaunchActivity.getLastFragment(), null);
+        });
+        sleep(1500);
+    }
+
+    private static void folders() throws Exception {
+        log("== folders");
+        synchronized (serverFolders) {
+            serverFolders.clear();
+            serverFolders.add(new TLRPC.TL_dialogFilterDefault());
+            for (int id = 2; id <= 11; id++) {
+                TLRPC.TL_dialogFilter f = new TLRPC.TL_dialogFilter();
+                f.id = id;
+                f.groups = true;
+                f.title.text = "Папка " + (id - 1);
+                serverFolders.add(f);
+            }
+        }
+        sells(true);
+        ui(() -> MessagesController.getInstance(0).loadRemoteFilters(true));
+        await("ten folders from Telegram", 20000, () -> foldersNow().equals("0 2 3 4 5 6 7 8 9 10 11"), SpiderE2E::foldersNow);
+        soldAsked.clear();
+        newFolder("Одиннадцатая");
+        newFolder("Двенадцатая");
+        await("two more, not locked", 10000, () -> foldersNow().equals("0 2 3 4 5 6 7 8 9 10 11 1000 1001"), SpiderE2E::foldersNow);
+        check("Telegram does not hear of them", soldAsked.isEmpty(), soldAsked);
+        ui(() -> MessagesController.getInstance(0).loadRemoteFilters(true));
+        sleep(4000);
+        check("they stay when Telegram's list comes again", foldersNow().equals("0 2 3 4 5 6 7 8 9 10 11 1000 1001"), foldersNow());
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.FiltersSetupActivity()));
+        sleep(2500);
+        scrollToEnd();
+        shot("84-twelve-folders");
+        ui(() -> ((org.telegram.ui.FiltersSetupActivity) LaunchActivity.getLastFragment()).createFolder(LaunchActivity.instance.getActionBarLayout()));
+        await("one more can be made", 10000, () -> LaunchActivity.getLastFragment() instanceof org.telegram.ui.FilterCreateActivity, () -> LaunchActivity.getLastFragment());
+        closeScreen();
+        closeScreen();
+        // The first of ours moves to the front.
+        ui(() -> {
+            ArrayList<MessagesController.DialogFilter> all = MessagesController.getInstance(0).dialogFilters;
+            all.add(1, all.remove(11));
+            for (int i = 0; i < all.size(); i++) {
+                all.get(i).order = i;
+            }
+            MessagesStorage.getInstance(0).saveDialogFiltersOrder();
+            NotificationCenter.getInstance(0).postNotificationName(NotificationCenter.dialogFiltersUpdated);
+        });
+        sleep(1500);
+        ui(() -> MessagesController.getInstance(0).loadRemoteFilters(true));
+        sleep(4000);
+        check("it keeps its place", foldersNow().equals("0 1000 2 3 4 5 6 7 8 9 10 11 1001"), foldersNow());
+        shot("85-tabs");
+        sells(false);
+    }
+
+    private static void foldersAfterRestart() throws Exception {
+        await("all folders are there after a restart", 20000, () -> foldersNow().equals("0 1000 2 3 4 5 6 7 8 9 10 11 1001"), SpiderE2E::foldersNow);
+        shot("86-tabs-restarted");
     }
 
     // ---- the ghost ----------------------------------------------------------------------------------------------------------
@@ -7000,6 +7847,9 @@ public final class SpiderE2E {
             stage("nocopy", SpiderE2E::noCopyAfterRestart);
             stage("parts", SpiderE2E::partsAfterRestart);
             stage("rich", SpiderE2E::richAfterRestart);
+            stage("circle", SpiderE2E::circleAfterRestart);
+            stage("tags", SpiderE2E::tagsAfterRestart);
+            stage("folders", SpiderE2E::foldersAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             log("END");
             return;
@@ -7053,6 +7903,9 @@ public final class SpiderE2E {
         stickersAfterRestart();
         noCopyAfterRestart();
         partsAfterRestart();
+        circleAfterRestart();
+        tagsAfterRestart();
+        foldersAfterRestart();
         richAfterRestart();
         boardsAfterRestart(peer);
         pinsAfterRestart();

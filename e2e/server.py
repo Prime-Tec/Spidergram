@@ -1,12 +1,92 @@
 # A copy of relay-yc/index.py in memory, for the emulator (same answers, nothing stored).
 import base64
 import hashlib
+import importlib.util
 import json
+import os
 import sys
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+class Anything:
+    """In place of the package for the database, which is not needed here."""
+    def __getattr__(self, name):
+        return self
+
+    def __call__(self, *a, **k):
+        return self
+
+
+sys.modules["ydb"] = sys.modules["ydb.iam"] = Anything()
+_spec = importlib.util.spec_from_file_location("relay", os.path.join(HERE, "..", "relay-yc", "index.py"))
+R = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(R)   # who takes part, and the notes: the real code, with its tables in memory
+
+SEED = hashlib.sha512(b"made up, for the emulator only").digest()
+PEOPLE = {}   # person -> (devices, look)
+MAP = [0, bytes(R.BUCKETS)]
+NOTES = []
+
+
+def _times(n):
+    q, p = (0, 1, 1, 0), R._B
+    while n:
+        if n & 1:
+            q = R._add(q, p)
+        p = R._add(p, p)
+        n >>= 1
+    z = pow(q[2], R._P - 2, R._P)
+    x, y = q[0] * z % R._P, q[1] * z % R._P
+    return (y | (x & 1) << 255).to_bytes(32, "little")
+
+
+_A = int.from_bytes(SEED[:32], "little") & ((1 << 254) - 8) | 1 << 254
+R.PROOF_KEY = _times(_A).hex()
+R.PROOF_NAME = "spider_test_bot"
+
+
+def _sign(text):
+    """As Telegram would: an Ed25519 signature."""
+    r = int.from_bytes(hashlib.sha512(SEED[32:] + text).digest(), "little") % R._L
+    p = _times(r)
+    k = int.from_bytes(hashlib.sha512(p + bytes.fromhex(R.PROOF_KEY) + text).digest(), "little") % R._L
+    return p + ((r + k * _A) % R._L).to_bytes(32, "little")
+
+
+def _init(uid, start):
+    data = {"query_id": "AAE", "auth_date": str(int(time.time())), "start_param": start, "user": json.dumps({"id": uid, "first_name": "Дима & «Ко» +1=2%"}, ensure_ascii=False)}
+    text = R.PROOF_BOT + ":WebAppData\n" + "\n".join("%s=%s" % (k, data[k]) for k in sorted(data))
+    data["signature"] = R._b64url(_sign(text.encode()))
+    data["hash"] = "00"
+    return urlencode(data, quote_via=quote)
+
+
+def _change_person(pool, h, change):
+    devs, look = PEOPLE.get(h, (b"", b""))
+    new = change(R._devices(devs), look)
+    if new is None:
+        return False
+    PEOPLE[h] = (b"".join(new[0]), new[1])
+    counts, n = bytearray(MAP[1]), int.from_bytes(h[:2], "big") >> 5
+    counts[n] = counts[n] % 255 + 1
+    MAP[:] = [MAP[0] + 1, bytes(counts)]
+    return True
+
+
+def _put(pool, where, d, days):
+    NOTES.append(d)
+    return 200, {"seq": len(NOTES)}
+
+
+R._change_person = _change_person
+R._put = _put
+R._read = lambda name, kind, keys, columns: [types.SimpleNamespace(h=k["h"], devs=PEOPLE[k["h"]][0], look=PEOPLE[k["h"]][1]) for k in keys if k["h"] in PEOPLE]
 
 LOCK = threading.Lock()
 ITEMS = {}   # box -> [(ts, raw)]
@@ -73,7 +153,23 @@ class H(BaseHTTPRequestHandler):
                     if live:
                         e["live"] = live
                     out.append(e)
-                return self.reply(200, {"boxes": out, "more": False})
+                answer = {"boxes": out, "more": False}
+                if r.get("notes") is not None:
+                    after = r["notes"] if r["notes"] <= len(NOTES) else 0
+                    answer["notes"] = {"last": len(NOTES), "items": [R._item(i + 1, NOTES[i]) for i in range(after, len(NOTES))][:100]}
+                    answer["more"] = len(NOTES) - after > 100
+                if r.get("map") is not None and r["map"] != MAP[0]:
+                    answer["map"] = {"v": MAP[0], "d": base64.b64encode(MAP[1]).decode()}
+                return self.reply(200, answer)
+            if op in ("join", "look", "leave", "who", "note"):
+                return self.reply(*{"join": R._join, "look": R._look, "leave": R._leave, "who": R._who, "note": R._note}[op](None, r))
+            if op == "test_bot":
+                R.PROOF_BOT = "777888"
+                return self.reply(200, {})
+            if op == "test_sign":
+                return self.reply(200, {"init": _init(r["uid"], r["start"])})
+            if op == "test_notes":
+                return self.reply(200, {"notes": [base64.b64encode(d).decode() for d in NOTES]})
             if op in ("reg", "wake"):
                 return self.reply(200, {"ok": True, "woken": 0})
         self.reply(400, {"error": "op"})

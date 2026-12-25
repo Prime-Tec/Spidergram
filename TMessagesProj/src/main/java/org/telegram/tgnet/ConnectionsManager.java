@@ -743,6 +743,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public int getConnectionState() {
+        if (org.telegram.messenger.spidergram.SpiderE2E.connected) {
+            return ConnectionStateConnected;
+        }
         if (connectionState == ConnectionStateConnected && isUpdating) {
             return ConnectionStateUpdating;
         }
