@@ -5156,7 +5156,7 @@ public final class SpiderE2E {
             id.random_id = q.random_id;
             id.id = ++plainId;
             all.updates.add(id);
-            TLRPC.TL_message m = message(onWireOnly(), PLAIN, ME, id.id, q.message, now());
+            TLRPC.TL_message m = message(onWireOnly(), PLAIN, ME, id.id, q.message, now() + 1); // never the second in which the phone sent it
             m.out = true;
             all.updates.add(news(m));
             return all;
@@ -6116,6 +6116,7 @@ public final class SpiderE2E {
         await("a message in the mailbox", 60000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 1, () -> SpiderRelay.unreadCount(0, PEER, 0));
         final int lives = asked("live");
         open(PEER);
+        ui(() -> chat().scrollToLastMessage(false, false)); // an earlier stage may have left the chat scrolled up, and it opens there
         await("it is read here", 20000, () -> SpiderRelay.unreadCount(0, PEER, 0) == 0, () -> SpiderRelay.unreadCount(0, PEER, 0));
         final String voice = SpiderRelayCodec.wireId(postVoice(peer));
         SpiderRelay.wake();
