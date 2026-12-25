@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.Base64;
 
@@ -391,6 +392,8 @@ public final class SpiderCircle {
     // ---- the loop ------------------------------------------------------------------------------------------------
 
     private static volatile boolean started;
+    /** When tick comes next, by the clock of the queue; 0 = it does not, or it is running. Under the lock of tick. */
+    private static long wakeAtMs;
     private static long lastPollMs;
     private static long expectMs;
     private static int failures;
@@ -408,8 +411,15 @@ public final class SpiderCircle {
         if (!started) {
             return;
         }
-        queue.cancelRunnable(tick);
-        queue.postRunnable(tick, delayMs);
+        final long at = SystemClock.uptimeMillis() + delayMs;
+        synchronized (tick) {
+            if (wakeAtMs != 0 && wakeAtMs <= at) {
+                return; // it comes sooner than that: a note that wants to go out does not wait for the next question
+            }
+            wakeAtMs = at;
+            queue.cancelRunnable(tick);
+            queue.postRunnable(tick, delayMs);
+        }
     }
 
     /** Something that has to do with the database, or with the server: on this class's own queue. */
@@ -427,6 +437,9 @@ public final class SpiderCircle {
     }
 
     private static void tick() {
+        synchronized (tick) {
+            wakeAtMs = 0;
+        }
         long next = POLL_MS;
         try {
             next = tickInternal();
