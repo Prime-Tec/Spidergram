@@ -40,6 +40,10 @@ if [ -f e2e/FROM ]; then
   cp "$APK" $UPDATE; rm -rf /tmp/keep; mkdir /tmp/keep; cp -r e2e relay-yc /tmp/keep/
   git fetch -q --depth 1 origin "$(tr -d ' \r\n' < e2e/FROM)" && git checkout -q -f FETCH_HEAD || exit 1
   rm -rf TMessagesProj_AppStandalone/build/outputs TMessagesProj/e2e_libs
+  # Its modules in Java are of other versions, one lies elsewhere. The native ones are not built here.
+  rm -rf .git/modules/TMessagesProj/lib/jlatexmath .git/modules/TMessagesProj_Modules/media TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath TMessagesProj/lib/jlatexmath
+  git submodule sync -q
+  git submodule update -q --init --recursive --force TMessagesProj/lib/jlatexmath TMessagesProj_Modules/media || exit 1
   python3 e2e/libs.py || exit 1
   ./gradlew.real --no-daemon :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
   APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
