@@ -3131,6 +3131,7 @@ public final class SpiderE2E {
         stateIs("the poll can be stopped", q, "В горы 1*, В кино 0, Останусь дома 1, people 2, closed");
         l = letterFrom(peer, PEER, SpiderBoard.Letter.CLOSE, "the end of the poll reaches the other phone");
         check("as the end", l.op == SpiderBoard.Letter.CLOSE && l.board == id, l.op);
+        sleep(2100); // a vote of the same second still counts, on every phone
         letter(peer, PEER, vote(id, p.options.get(0).option));
         peer.say(PEER, "После конца опроса");
         SpiderRelay.wake();
@@ -3652,7 +3653,7 @@ public final class SpiderE2E {
         for (TLRPC.PhotoSize t : o.getDocument().thumbs) {
             b.append(' ').append(t instanceof TLRPC.TL_photoPathSize ? "path" : t instanceof TLRPC.TL_photoSizeEmpty ? "mark" : "other");
         }
-        return b.append(", files ").append(filesAsked).toString();
+        return b.append(", files ").append(filesAsked).append(", queues ").append(org.telegram.messenger.FileLoader.getInstance(0).e2eDump()).toString();
     }
 
     /** Waits for one more sticker in the open chat than there were. */
@@ -3801,7 +3802,8 @@ public final class SpiderE2E {
         file.date = now();
         file.mime_type = "application/octet-stream";
         file.size = y.cipherSize;
-        file.dc_id = 2;
+        file.dc_id = 4; // files that nobody has fill the queue of dc 2
+        log("queues: " + org.telegram.messenger.FileLoader.getInstance(0).e2eDump());
         media.document = file;
         media.flags |= 1;
         m.media = media;

@@ -198,6 +198,15 @@ public class FileLoader extends BaseController {
     private final FileLoaderPriorityQueue[] smallFilesQueue = new FileLoaderPriorityQueue[5];
     private final FileLoaderPriorityQueue[] largeFilesQueue = new FileLoaderPriorityQueue[5];
 
+    /** e2e branch: what waits to be downloaded. */
+    public String e2eDump() {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < smallFilesQueue.length; i++) {
+            b.append(smallFilesQueue[i].e2eDump()).append(largeFilesQueue[i].e2eDump());
+        }
+        return b.toString();
+    }
+
     public final static long DEFAULT_MAX_FILE_SIZE = 1024L * 1024L * 2000L;
     public final static long DEFAULT_MAX_FILE_SIZE_PREMIUM = DEFAULT_MAX_FILE_SIZE * 2L;
 

@@ -36,6 +36,19 @@ public class FileLoaderPriorityQueue {
         this.workerQueue = workerQueue;
     }
 
+    /** e2e branch: what waits here. */
+    public String e2eDump() {
+        StringBuilder b = new StringBuilder();
+        try {
+            for (FileLoadOperation o : allOperations) {
+                b.append(' ').append(o.getFileName()).append(o.wasStarted() ? " started " : " waits ").append(o.getPriority()).append(';');
+            }
+        } catch (Exception e) {
+            b.append(" changing");
+        }
+        return b.length() == 0 ? "" : name + ":" + b + "  ";
+    }
+
     public void add(FileLoadOperation operation) {
         if (operation == null) {
             return;
