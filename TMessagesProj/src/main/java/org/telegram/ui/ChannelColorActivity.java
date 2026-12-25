@@ -954,6 +954,11 @@ public class ChannelColorActivity extends BaseFragment implements NotificationCe
             }
 
             @Override
+            protected boolean isSpiderOpen() {
+                return false;
+            }
+
+            @Override
             protected float getScrimDrawableTranslationY() {
                 return 0;
             }

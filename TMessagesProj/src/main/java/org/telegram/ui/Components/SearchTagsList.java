@@ -270,7 +270,7 @@ public class SearchTagsList extends FrameLayout implements NotificationCenter.No
             if (position < 0 || position >= items.size()) {
                 return;
             }
-            if (!UserConfig.getInstance(currentAccount).isPremium()) {
+            if (!org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount)) {
                 new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_SAVED_TAGS, true).show();
                 return;
             }
@@ -301,9 +301,9 @@ public class SearchTagsList extends FrameLayout implements NotificationCenter.No
             }
         });
         listView.setOnItemLongClickListener((view, position) -> {
-            if (position < 0 || position >= items.size() || !UserConfig.getInstance(currentAccount).isPremium())
+            if (position < 0 || position >= items.size() || !org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount))
                 return false;
-            if (!UserConfig.getInstance(currentAccount).isPremium()) {
+            if (!org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount)) {
                 new PremiumFeatureBottomSheet(fragment, PremiumPreviewFragment.PREMIUM_FEATURE_SAVED_TAGS, true).show();
                 return true;
             }
@@ -653,7 +653,7 @@ public class SearchTagsList extends FrameLayout implements NotificationCenter.No
             adapter.notifyDataSetChanged();
         }
 
-        if (shownPremiumLayout = !UserConfig.getInstance(currentAccount).isPremium()) {
+        if (shownPremiumLayout = !org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount)) {
             createPremiumLayout();
             if (!notify) {
                 premiumLayout.setVisibility(View.VISIBLE);

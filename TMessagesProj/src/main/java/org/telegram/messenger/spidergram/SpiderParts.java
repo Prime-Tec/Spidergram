@@ -549,7 +549,7 @@ public final class SpiderParts {
                 save(p, w);
             }
             if (last) {
-                tell(account, p, FileLoader.getAttachFileName(document), file);
+                tell(account, p, file);
             }
             return file;
         }
@@ -581,15 +581,15 @@ public final class SpiderParts {
         throw last != null ? last : new java.io.IOException("no folder for files");
     }
 
-    /** The other rows of the album learn that their file is there now. */
-    private static void tell(int account, Part p, String last, File file) {
+    /** All rows of the album learn that their file is there now, also those whose download was stopped too late. */
+    private static void tell(int account, Part p, File file) {
         final String[] names;
         synchronized (downloads) {
             names = downloads.get(p.local);
         }
         AndroidUtilities.runOnUIThread(() -> {
             for (int i = 0; names != null && i < names.length; i++) {
-                if (names[i] != null && !names[i].equals(last)) {
+                if (names[i] != null) {
                     NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.fileLoaded, names[i], file);
                 }
             }

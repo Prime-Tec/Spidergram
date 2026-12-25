@@ -408,6 +408,7 @@ public final class Spidergram {
             SpiderExtras.applyQuote(message.reply_to, extras.quote);
         }
         extras.applyReplyItem(message.reply_to);
+        extras.applyEffect(message, dialogId);
         if (extras.forward != null && message.fwd_from == null) {
             SpiderExtras.applyForward(message, extras.forward);
         }
@@ -478,7 +479,7 @@ public final class Spidergram {
 
     /**
      * MessagesController.processUpdates: a message has been made out of a short update. There was no room in that for a
-     * place, a contact, a poll, a checklist or a formatted message, so the text still is the ciphertext.
+     * place, a contact, a poll, a checklist, a formatted message or an effect, so the text still is the ciphertext.
      */
     public static void onShortBuilt(int account, TLRPC.Message message) {
         if (message == null || !SpiderCodec.looksEncrypted(message.message) || SpiderCodec.kind(message.message) != SpiderCodec.VERSION) {
@@ -528,7 +529,7 @@ public final class Spidergram {
         if (forwarded) {
             d = openForwarded(ownerUid, update.message, update.fwd_from, dialogId, person);
         }
-        if (d == null || d.body == null || d.extras().hasBoard() || d.extras().rich != null) {
+        if (d == null || d.body == null || d.extras().hasBoard() || d.extras().rich != null || d.extras().effect != 0) {
             if (d == null && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId)) {
                 noteUnknownKey(ownerUid, dialogId, update.message, update.date);
             }
@@ -841,6 +842,9 @@ public final class Spidergram {
 
     // ---- outgoing -------------------------------------------------------------------------------
 
+    /** In the requests that send a message. */
+    private static final int FLAG_EFFECT = 262144;
+
     private static <V> java.util.Map<Long, V> recent() {
         return java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<Long, V>() {
             @Override
@@ -859,6 +863,8 @@ public final class Spidergram {
     private static final java.util.Map<Long, SpiderExtras.ReplyFrom> replyFroms = recent();
     /** The album our messages belong to, by random_id (Telegram makes its own number for what it delivers). */
     private static final java.util.Map<Long, Long> groupIds = recent();
+    /** The effect our messages have, by random_id. */
+    private static final java.util.Map<Long, Long> effects = recent();
     /** The forum topic our outgoing messages belong to, by random_id (Telegram omits top_msg_id for General). */
     private static final java.util.Map<Long, Long> sentTopics = recent();
 
@@ -878,6 +884,27 @@ public final class Spidergram {
         put(replyRefs, randomId, ref);
         put(replyFroms, randomId, from);
         put(groupIds, randomId, groupId == 0 ? null : groupId);
+    }
+
+    /** What effect goes with the messages of this request: it is named inside the ciphertext. */
+    static void noteEffect(TLObject request) {
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            put(effects, r.random_id, r.effect == 0 ? null : r.effect);
+        } else if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
+            put(effects, r.random_id, r.effect == 0 ? null : r.effect);
+        } else if (request instanceof TLRPC.TL_messages_sendMultiMedia) {
+            TLRPC.TL_messages_sendMultiMedia r = (TLRPC.TL_messages_sendMultiMedia) request;
+            for (int i = 0; i < r.multi_media.size(); i++) { // it is played with the last one
+                put(effects, r.multi_media.get(i).random_id, r.effect == 0 || i != r.multi_media.size() - 1 ? null : r.effect);
+            }
+        }
+    }
+
+    /** Whether Telegram is not to hear of the effect: it is sold, or everybody here finds it inside the message. */
+    private static boolean hidesEffect(int account, long dialogId, long effect) {
+        return effect != 0 && (SpiderSold.isSoldEffect(account, effect) || SpiderCaps.everybodyHas(SpiderKeys.uidOf(account), dialogId, SpiderCaps.EFFECTS));
     }
 
     private static <V> void put(java.util.Map<Long, V> map, long randomId, V value) {
@@ -955,14 +982,35 @@ public final class Spidergram {
     }
 
     /**
-     * Encrypts the text fields of a request bound for an encrypted chat. Returns the action that
-     * puts the original values back after serialization, or null if the request is not ours.
+     * ConnectionsManager: the last moment before a request is written. Encrypts it if its chat is encrypted, and takes
+     * out of the others what Telegram sells ({@link SpiderSold}). Returns the action that puts the original values back
+     * after serialization, or null if nothing has been changed.
      */
     public static Runnable beforeWire(TLObject request, int account) throws Blocked {
+        SpiderFolders.check(request);
+        final Runnable tags = SpiderTags.beforeWire(account, request);
+        if (tags != null) {
+            return tags;
+        }
+        final Runnable sealed = seal(request, account);
+        final Runnable sold = SpiderSold.beforeWire(account, sealed instanceof Substitute ? ((Substitute) sealed).wire : request);
+        if (sold == null || sealed == null) {
+            return sold == null ? sealed : sold;
+        }
+        Runnable both = () -> {
+            sold.run();
+            sealed.run();
+        };
+        return sealed instanceof Substitute ? new Substitute(((Substitute) sealed).wire, both) : both;
+    }
+
+    /** Encrypts the text fields of a request bound for an encrypted chat. Null if the request is not ours. */
+    private static Runnable seal(TLObject request, int account) throws Blocked {
         if (request == null || !SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
             return null;
         }
         dropGhostReplies(account, request);
+        noteEffect(request);
         try {
             if (request instanceof TLRPC.TL_messages_sendMessage) {
                 return wireSendMessage((TLRPC.TL_messages_sendMessage) request, account);
@@ -1091,6 +1139,8 @@ public final class Spidergram {
         e.replyFrom = replyFroms.get(randomId);
         Long group = groupIds.get(randomId);
         e.groupId = group == null ? 0 : group;
+        Long effect = dialogId > 0 ? effects.get(randomId) : null;
+        e.effect = effect == null ? 0 : effect;
         if (s.here()) {
             e.noCopy = SpiderNoCopy.toSend(SpiderKeys.uidOf(account), dialogId);
         }
@@ -1171,6 +1221,15 @@ public final class Spidergram {
             SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to, r.random_id), replyToId(r.reply_to), wire);
         }
         Restore restore = new Restore();
+        if (hidesEffect(account, dialogId, r.effect)) {
+            final long effect = r.effect;
+            r.effect = 0;
+            r.flags &= ~FLAG_EFFECT;
+            restore.add(() -> {
+                r.effect = effect;
+                r.flags |= FLAG_EFFECT;
+            });
+        }
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final TL_iv.TL_inputRichMessage rich = r.rich_message;
@@ -1209,6 +1268,15 @@ public final class Spidergram {
                 sealCaption(r, sealing, sender, extras, maxCaptionChars(account), restore);
             }
             return restore;
+        }
+        if (hidesEffect(account, dialogId, r.effect)) {
+            final long effect = r.effect;
+            r.effect = 0;
+            r.flags &= ~FLAG_EFFECT;
+            restore.add(() -> {
+                r.effect = effect;
+                r.flags |= FLAG_EFFECT;
+            });
         }
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         if (isInlineMedia(r.media) || SpiderBoards.isBoard(r.media)) {
@@ -1270,6 +1338,15 @@ public final class Spidergram {
             return wirePlain(account, dialogId, r.reply_to);
         }
         Restore restore = new Restore();
+        if (hidesEffect(account, dialogId, r.effect)) {
+            final long effect = r.effect;
+            r.effect = 0;
+            r.flags &= ~FLAG_EFFECT;
+            restore.add(() -> {
+                r.effect = effect;
+                r.flags |= FLAG_EFFECT;
+            });
+        }
         long sender = outgoingSender(account, dialogId, r.send_as);
         for (final TLRPC.TL_inputSingleMedia single : r.multi_media) {
             final Sealing sealing = sealingFor(account, dialogId, r.reply_to, single.random_id);
@@ -1463,6 +1540,7 @@ public final class Spidergram {
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
         final TLRPC.InputMedia media = r.media;
         final TL_iv.TL_inputRichMessage rich = r.rich_message;
+        final long effect = r.effect;
         final int flags = r.flags;
         if (key == null) {
             r.message = ""; // no key yet: until it comes the draft is kept on this phone only
@@ -1475,12 +1553,14 @@ public final class Spidergram {
         r.entities = new ArrayList<>();
         r.media = null;
         r.rich_message = null;
-        r.flags &= ~32; // FLAG_5 (media) is not recomputed in TL_messages_saveDraft.serializeToStream
+        r.effect = 0;
+        r.flags &= ~(32 | 128); // FLAG_5 (media) and FLAG_7 (effect) are not recomputed in TL_messages_saveDraft.serializeToStream
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
             r.media = media;
             r.rich_message = rich;
+            r.effect = effect;
             r.flags = flags;
         });
         stripQuote(r.reply_to, restore);
@@ -1743,6 +1823,22 @@ public final class Spidergram {
             if (ghost != null) {
                 return ghost;
             }
+            TLObject tag = SpiderTags.answer(account, request);
+            if (tag != null) {
+                return tag;
+            }
+            TLObject folder = SpiderFolders.answer(account, request);
+            if (folder != null) {
+                return folder;
+            }
+            TLObject note = SpiderNotes.answer(account, request);
+            if (note != null) {
+                return note;
+            }
+            TLObject look = SpiderLook.answer(account, request);
+            if (look != null) {
+                return look;
+            }
             if (!SpiderKeys.hasAny()) {
                 return null;
             }
@@ -1846,9 +1942,19 @@ public final class Spidergram {
         }
     });
 
+    /** And their effects. */
+    private static final java.util.Map<String, Long> editEffects = java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, Long>() {
+        @Override
+        protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+            return size() > 64;
+        }
+    });
+
     private static SpiderExtras editExtras(int account, long dialogId, int messageId, Sealing s) {
         long uid = SpiderKeys.uidOf(account);
         SpiderExtras e = new SpiderExtras();
+        Long effect = dialogId > 0 ? editEffects.get(uid + ":" + dialogId + ":" + messageId) : null;
+        e.effect = effect == null ? 0 : effect;
         e.quote = editQuotes.get(uid + ":" + dialogId + ":" + messageId);
         e.noteReplyItem(editItems.get(uid + ":" + dialogId + ":" + messageId));
         if (!s.here()) {
@@ -1882,6 +1988,7 @@ public final class Spidergram {
         if (messageObject == null || messageObject.messageOwner == null) {
             return;
         }
+        SpiderSold.noteEdit(messageObject);
         long uid = SpiderKeys.uidOf(messageObject.currentAccount);
         long dialogId = messageObject.getDialogId();
         String key = uid + ":" + dialogId + ":" + messageObject.getId();
@@ -1896,6 +2003,7 @@ public final class Spidergram {
         } else {
             editItems.remove(key);
         }
+        editEffects.put(key, messageObject.getEffectId());
         if (!isSupportedDialog(uid, dialogId)) {
             return;
         }
@@ -2325,7 +2433,7 @@ public final class Spidergram {
 
     // ---- helpers --------------------------------------------------------------------------------
 
-    private static final class DialogIdOf {
+    static final class DialogIdOf {
         static long input(TLRPC.InputPeer peer) {
             if (peer == null) {
                 return 0;
@@ -2353,7 +2461,7 @@ public final class Spidergram {
         }
     }
 
-    private static final class Restore implements Runnable {
+    static final class Restore implements Runnable {
         private final ArrayList<Runnable> steps = new ArrayList<>();
 
         void add(Runnable step) {

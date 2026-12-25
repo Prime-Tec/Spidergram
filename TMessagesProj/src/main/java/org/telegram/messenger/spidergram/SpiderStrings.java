@@ -331,6 +331,27 @@ final class SpiderStrings {
     static final String POLL_NAMES = "Опрос и голоса зашифрованы, результаты считают телефоны участников. Поэтому и в анонимном опросе их телефоны технически знают, кто за что проголосовал.";
     static final String REPEATED = "⚠️ Spidergram: повтор, это сообщение уже приходило раньше";
     static final String CALL_NO_KEY = "🔒 Зашифровано, ключа к этому сообщению пока нет";
+    // ---- what Telegram gives only with Premium, passed on between Spidergram phones ----
+
+    static final String NOTES_FIRST = "Это видят те, у кого есть Spidergram. Telegram об этом не узнает";
+    static final String NOTES_ALONE = "У собеседника нет Spidergram, поэтому это видите только вы";
+    static final String NOTES_LATER = "Отложенные сообщения уходят без премиум-эмодзи и премиум-эффектов";
+    static final String WALL_ALONE = "У собеседника нет Spidergram. Он увидит сообщение об обоях и сможет поставить их сам";
+    static final String WALL_PLAIN_TITLE = "Картинку увидит Telegram";
+    static final String WALL_PLAIN = "Обои не шифруются: Telegram хранит их у себя, а в чате появится сообщение с этой картинкой.";
+    static final String WALL_PLAIN_YES = "Поставить";
+
+    static final String CIRCLE = "Премиум для своих";
+    static final String CIRCLE_INFO = "Премиум-реакции, эмодзи и эффекты в сообщениях, статус, цвета имени и обои для обоих без подписки Telegram Premium. Их видят только те, у кого есть Spidergram, а Telegram о них не узнаёт.\n\n"
+            + "Всё это передаёт сервер Spidergram. Он знает, что этот аккаунт пользуется Spidergram, и хранит его статус и цвета. Реакции и эмодзи к сообщению расшифрует только тот, у кого есть это сообщение.\n\n"
+            + "Если выключить, телефон ничего из этого не отправляет и не показывает.";
+    static final String CIRCLE_WAITING = "Подключение ещё не закончено: нужна связь с Telegram и с сервером Spidergram. Дальше всё произойдёт само.";
+    static final String CIRCLE_LOOK = "Как вас видят в Spidergram";
+    static final String CIRCLE_LOOK_INFO = "Статус и цвета видны рядом с вашим именем в чатах, списках и профиле. В других приложениях Telegram ничего не меняется.";
+    static final String LOOK_FIRST = "Статус и цвета видят те, у кого есть Spidergram. Telegram об этом не узнает";
+    static final String STATUS = "Статус рядом с именем";
+    static final String STATUS_OURS = "Такой статус видят только те, у кого есть Spidergram";
+
     static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 
@@ -379,6 +400,8 @@ final class SpiderStrings {
             return "Spidergram: ключ этого чата ещё не пришёл, поэтому сообщение не отправлено. Чтобы отправить его без шифрования, откройте чат и повторите отправку";
         } else if ("todo".equals(reason)) {
             return "Spidergram: этот список создан без шифрования, изменения ушли бы открытым текстом. Действие отменено";
+        } else if ("folder".equals(reason)) {
+            return "Spidergram: эта папка есть только на вашем телефоне, Telegram о ней не знает. Поделиться можно папкой из первых десяти";
         } else if ("too_long".equals(reason)) {
             return "Spidergram: в зашифрованном виде текст не помещается, сократите его или уберите часть форматирования";
         }

@@ -12,15 +12,17 @@ import java.util.ArrayList;
 
 /**
  * Features that Telegram's app keeps for Premium although nothing but the app itself checks: they
- * are open to everyone here. Whatever the server decides (file size, limits, download speed,
- * reactions, badges other people see...) still needs a real subscription, so
- * {@link UserConfig#isPremium()} keeps telling the truth and is not touched.
+ * are open to everyone here. Whatever Telegram's server decides (file size, limits, download speed...)
+ * still needs a real subscription, so {@link UserConfig#isPremium()} keeps telling the truth and is
+ * not touched. What other people see (reactions, animated emoji, effects, a status, colours) goes past
+ * Telegram to those who have Spidergram: {@link SpiderNotes}, {@link SpiderLook}.
  */
 public final class SpiderPremium {
 
     public static final boolean ON = true;
 
     private static final String PREF_ALL_CHATS = "spiderAllChatsPosition";
+    private static final String PREF_FOLDERS = "spiderFolderOrder";
     /** The id of the "All chats" tab in the folder order. */
     private static final Integer ALL_CHATS_ID = 0;
     private static final int FOLDER_COLORS = 7;
@@ -115,6 +117,12 @@ public final class SpiderPremium {
         if (!ON) {
             return;
         }
+        ArrayList<Integer> all = new ArrayList<>();
+        for (MessagesController.DialogFilter filter : filters) {
+            all.add(filter.id);
+        }
+        String folders = SpiderFolders.order(all);
+        MessagesController.getMainSettings(account).edit().putString(PREF_FOLDERS, folders).apply();
         int position = 0;
         for (int i = 0; i < filters.size(); i++) {
             if (filters.get(i).isDefault()) {
@@ -127,6 +135,9 @@ public final class SpiderPremium {
 
     /** The order that came from the server, with "All chats" put back to where it was moved here. */
     public static void restoreOrder(int account, ArrayList<Integer> order) {
+        if (ON) {
+            SpiderFolders.restore(MessagesController.getMainSettings(account).getString(PREF_FOLDERS, null), order);
+        }
         if (!ON || isPremium(account)) {
             return;
         }

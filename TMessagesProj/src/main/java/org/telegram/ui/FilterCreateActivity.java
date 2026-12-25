@@ -200,6 +200,7 @@ public class FilterCreateActivity extends BaseFragment {
             while (getMessagesController().dialogFiltersById.get(filter.id) != null) {
                 filter.id++;
             }
+            filter.id = org.telegram.messenger.spidergram.SpiderFolders.idFor(currentAccount, filter.id);
             filter.name = "";
             filter.color = (int) (Math.random() * 8);
             creatingNew = true;
@@ -2792,7 +2793,7 @@ public class FilterCreateActivity extends BaseFragment {
     }
 
     public static boolean processErrors(TLRPC.TL_error err, BaseFragment fragment, BulletinFactory factory) {
-        if (err == null || TextUtils.isEmpty(err.text)) {
+        if (err == null || TextUtils.isEmpty(err.text) || err.text.startsWith("SPIDERGRAM_BLOCKED")) {
             return true;
         }
         if ("INVITE_PEERS_TOO_MUCH".equals(err.text)) {

@@ -472,6 +472,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private ActionBarMenuSubItem editColorItem;
     private ActionBarMenuSubItem linkItem;
     private ActionBarMenuSubItem setUsernameItem;
+    private ActionBarMenuSubItem spiderStatusItem;
     private ImageView ttlIconView;
     private ActionBarMenuSubItem autoDeleteItem;
     AutoDeletePopupWrapper autoDeletePopupWrapper;
@@ -621,6 +622,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private final static int enable_no_forwards = 46;
     private final static int disable_no_forwards = 47;
     private final static int send_money = 48;
+    private final static int spider_status = 49;
 
     private Rect rect = new Rect();
 
@@ -3262,6 +3264,8 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
 //                        return;
 //                    }
                     presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));
+                } else if (id == spider_status) {
+                    showStatusSelect();
                 } else if (id == copy_link_profile) {
                     TLRPC.User user = getMessagesController().getUser(userId);
                     if (AndroidUtilities.addToClipboard(getMessagesController().linkPrefix + "/" + UserObject.getPublicUsername(user))) {
@@ -7172,6 +7176,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         }
         if (nameTextView.getRightDrawable() == null) {
             rect.set(nameTextView.getWidth() - 1, nameTextView.getHeight() / 2 - 1, nameTextView.getWidth() + 1, nameTextView.getHeight() / 2 + 1);
+            rect.offset((int) nameTextView.getX(), (int) nameTextView.getY()); // Spidergram: the first status is chosen here too
             return;
         }
         rect.set(nameTextView.getRightDrawable().getBounds());
@@ -7476,7 +7481,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 emojiStatusGiftId = gift != null ? gift.id : null;
                 getMessagesController().updateEmojiStatus(currentChat == null ? 0 : -currentChat.id, emojiStatus, gift);
                 if (emojiStatusDrawable != null) {
-                    if (documentId == null && currentChat == null) {
+                    if (documentId == null && currentChat == null && getUserConfig().isPremium()) {
                         emojiStatusDrawable.set(getPremiumCrossfadeDrawable(), true);
                     } else if (documentId != null) {
                         emojiStatusDrawable.set(documentId, true);
@@ -12484,7 +12489,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 if (user != null && !MessagesController.isSupportUser(user) && DialogObject.getEmojiStatusDocumentId(emojiStatus) != 0) {
                     rightIconIsStatus = true;
                     nameTextView.setRightDrawable(getEmojiStatusDrawable(emojiStatus, true, true));
-                    nameTextViewRightDrawableContentDescription = LocaleController.getString(R.string.AccDescrPremium);
+                    nameTextViewRightDrawableContentDescription = org.telegram.messenger.spidergram.SpiderLook.isOurs(emojiStatus) ? org.telegram.messenger.spidergram.SpidergramUi.statusTitle() : LocaleController.getString(R.string.AccDescrPremium);
                 } else if (getMessagesController().isPremiumUser(user)) {
                     rightIconIsPremium = true;
                     nameTextView.setRightDrawable(getEmojiStatusDrawable(null, true, true));
@@ -12503,10 +12508,14 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 if (rightIconIsStatus || rightIconIsPremium) {
                     nameTextView.setRightDrawableOutside(true);
                 }
-                if (user.self && getMessagesController().isPremiumUser(user)) {
+                updateSpiderStatusItem();
+                if (user.self && (getMessagesController().isPremiumUser(user) || org.telegram.messenger.spidergram.SpiderLook.hasStatus(user))) {
                     nameTextView.setRightDrawableOnClick(v -> {
                         showStatusSelect();
                     });
+                }
+                if (!user.self && org.telegram.messenger.spidergram.SpiderLook.hasStatus(user)) {
+                    nameTextView.setRightDrawableOnClick(v -> org.telegram.messenger.spidergram.SpidergramUi.explainStatus(ProfileActivity.this));
                 }
                 if (!user.self && getMessagesController().isPremiumUser(user)) {
                     final SimpleTextView textView = nameTextView;
@@ -13038,6 +13047,11 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                 }
                 editColorItem = otherItem.addSubItem(edit_color, R.drawable.menu_profile_colors, LocaleController.getString(R.string.ProfileColorEdit));
                 updateEditColorIcon();
+                spiderStatusItem = null;
+                if (org.telegram.messenger.spidergram.SpiderLook.isOpen(currentAccount)) { // Spidergram: with Premium there is always a star to tap
+                    spiderStatusItem = otherItem.addSubItem(spider_status, R.drawable.msg_smile_status, LocaleController.getString(R.string.SetEmojiStatus));
+                    updateSpiderStatusItem();
+                }
                 if (myProfile) {
                     setUsernameItem = otherItem.addSubItem(set_username, R.drawable.menu_username_change, getString(R.string.ProfileUsernameEdit));
                     linkItem = otherItem.addSubItem(copy_link_profile, R.drawable.msg_link2, getString(R.string.ProfileCopyLink));
@@ -17424,9 +17438,16 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
         linkItem.setVisibility(UserObject.getPublicUsername(user) != null ? View.VISIBLE : View.GONE);
     }
 
+    private void updateSpiderStatusItem() {
+        if (spiderStatusItem != null) {
+            final boolean any = UserObject.getEmojiStatusDocumentId(getMessagesController().getUser(userId)) != null;
+            spiderStatusItem.setText(getString(any ? R.string.ChangeEmojiStatus : R.string.SetEmojiStatus));
+        }
+    }
+
     private void updateEditColorIcon() {
         if (getContext() == null || editColorItem == null) return;
-        if (getUserConfig().isPremium()) {
+        if (org.telegram.messenger.spidergram.SpiderLook.canChoose(currentAccount)) {
             editColorItem.setIcon(R.drawable.menu_profile_colors);
         } else {
             Drawable icon = ContextCompat.getDrawable(getContext(), R.drawable.menu_profile_colors_locked);

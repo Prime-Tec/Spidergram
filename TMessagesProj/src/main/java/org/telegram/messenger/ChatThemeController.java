@@ -365,6 +365,10 @@ public class ChatThemeController extends BaseController {
     }
 
     public TLRPC.WallPaper getDialogWallpaper(long dialogId) {
+        final TLRPC.WallPaper spiderWall = org.telegram.messenger.spidergram.SpiderWalls.of(currentAccount, dialogId); // Spidergram: for both, without Premium
+        if (spiderWall != null) {
+            return spiderWall;
+        }
         if (dialogId >= 0) {
             TLRPC.UserFull userFull = getMessagesController().getUserFull(dialogId);
             if (userFull != null) {
@@ -460,6 +464,7 @@ public class ChatThemeController extends BaseController {
                     return;
                 }
                 final long dialogId = userFull.id;
+                org.telegram.messenger.spidergram.SpiderWalls.onTelegram(currentAccount, dialogId); // Spidergram: newer than ours
                 if ((update.flags & 1) != 0) {
                     userFull.wallpaper_overridden = update.wallpaper_overridden;
                     userFull.wallpaper = update.wallpaper;
@@ -534,6 +539,9 @@ public class ChatThemeController extends BaseController {
     }
 
     public void clearWallpaper(long dialogId, boolean notify, boolean onlyRevert) {
+        if (org.telegram.messenger.spidergram.SpiderWalls.takeOff(currentAccount, dialogId) && onlyRevert) {
+            return; // Spidergram: it was one Telegram does not know of
+        }
         TLRPC.TL_messages_setChatWallPaper req = new TLRPC.TL_messages_setChatWallPaper();
         if (dialogId >= 0) {
             TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(dialogId);

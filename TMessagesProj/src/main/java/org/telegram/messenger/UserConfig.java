@@ -378,6 +378,7 @@ public class UserConfig extends BaseController {
             }
             configLoaded = true;
         }
+        org.telegram.messenger.spidergram.SpiderLook.onUser(currentAccount, currentUser);
     }
 
     public boolean isConfigLoaded() {

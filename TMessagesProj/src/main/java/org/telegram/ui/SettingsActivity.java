@@ -834,6 +834,7 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
         if (items.get(items.size() - 1).viewType != UniversalAdapter.VIEW_TYPE_SHADOW)
             items.add(UItem.asShadow(null));
 
+        items.add(SettingCell.Factory.of(902, 0xFFB659FF, 0xFF617CFF, R.drawable.settings_premium, org.telegram.messenger.spidergram.SpidergramUi.circleTitle(), null, org.telegram.messenger.spidergram.SpidergramUi.circleValue()));
         items.add(SettingCell.Factory.of(901, IconBackgroundColors.PURPLE.top, IconBackgroundColors.PURPLE.bottom,
             R.drawable.settings_data, getString(R.string.SpiderPlaylists)));
         items.add(UItem.asShadow(null));
@@ -968,6 +969,9 @@ public class SettingsActivity extends BaseFragment implements NotificationCenter
                 break;
             case 19:
                 Browser.openUrl(getParentActivity(), LocaleController.getString(R.string.PrivacyPolicyUrl));
+                break;
+            case 902:
+                presentFragment(new org.telegram.messenger.spidergram.SpiderCircleActivity());
                 break;
             case 901:
                 presentFragment(org.telegram.ui.Components.SpiderPlaylistsActivity.create(currentAccount, null));

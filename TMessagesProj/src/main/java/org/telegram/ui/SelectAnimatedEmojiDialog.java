@@ -974,7 +974,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     } catch (Exception ignored) {}
                     ImageViewEmoji imageViewEmoji = (ImageViewEmoji) view;
-                    if (!imageViewEmoji.isDefaultReaction && !UserConfig.getInstance(currentAccount).isPremium()) {
+                    if (!imageViewEmoji.isDefaultReaction && !isUnlocked()) {
                         TLRPC.Document document = imageViewEmoji.span.document;
                         if (document == null) {
                             document = AnimatedEmojiDrawable.findDocument(currentAccount, imageViewEmoji.span.documentId);
@@ -2339,7 +2339,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     imageView.setDrawable(drawable);
                 }
 
-                if (!UserConfig.getInstance(currentAccount).isPremium() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
+                if (!isUnlocked() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
                     imageView.createPremiumLockView();
                     imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     imageView.setEmojicon(null);
@@ -2374,7 +2374,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     } else {
                         documentId = visibleReaction.documentId;
                     }
-                    if (type == TYPE_EFFECTS && visibleReaction != null && !UserConfig.getInstance(currentAccount).isPremium() && visibleReaction.isEffect && visibleReaction.premium) {
+                    if (type == TYPE_EFFECTS && visibleReaction != null && !isUnlocked() && visibleReaction.isEffect && visibleReaction.premium) {
                         imageView.createPremiumLockView();
                         imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     } else {
@@ -2655,7 +2655,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     }
                     boolean lock = false;
                     if (type != TYPE_SET_REPLY_ICON && type != TYPE_SET_REPLY_ICON_BOTTOM && type != TYPE_CHAT_REACTIONS) {
-                        lock = !pack.free && !UserConfig.getInstance(currentAccount).isPremium();
+                        lock = !pack.free && !isUnlocked();
                     }
                     header.setText(pack.set.title, lock);
                 } else {
@@ -2732,7 +2732,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                     imageView.setDrawable(drawable);
                 }
 
-                if (!UserConfig.getInstance(currentAccount).isPremium() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
+                if (!isUnlocked() && type == TYPE_EFFECTS && currentReaction.isEffect && currentReaction.premium) {
                     imageView.createPremiumLockView();
                     imageView.premiumLockIconView.setVisibility(View.VISIBLE);
                     imageView.setEmojicon(null);
@@ -2771,8 +2771,8 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                 if (packIndex >= 0 && packIndex < packs.size()) {
                     EmojiView.EmojiPack pack = packs.get(packIndex);
                     if (pack != null) {
-                        button.set(pack.set.title, !pack.free && !UserConfig.getInstance(currentAccount).isPremium(), pack.installed, e -> {
-                            if (!pack.free && !UserConfig.getInstance(currentAccount).isPremium()) {
+                        button.set(pack.set.title, !pack.free && !isUnlocked(), pack.installed, e -> {
+                            if (!pack.free && !isUnlocked()) {
                                 BaseFragment fragment = LaunchActivity.getLastFragment();
                                 if (fragment != null) {
                                     fragment.showDialog(new PremiumFeatureBottomSheet(baseFragment, getContext(), currentAccount, PremiumPreviewFragment.PREMIUM_FEATURE_ANIMATED_EMOJI, false));
@@ -3634,6 +3634,15 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
         }
     }
 
+    /** Spidergram: what is chosen here goes to those with Spidergram, so it does not need Premium. */
+    protected boolean isSpiderOpen() {
+        return (type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_SET_REPLY_ICON || type == TYPE_SET_REPLY_ICON_BOTTOM) && org.telegram.messenger.spidergram.SpiderLook.isOpen(currentAccount);
+    }
+
+    private boolean isUnlocked() {
+        return UserConfig.getInstance(currentAccount).isPremium() || isSpiderOpen();
+    }
+
     protected void onReactionClick(ImageViewEmoji emoji, ReactionsLayoutInBubble.VisibleReaction reaction) {
 
     }
@@ -3897,7 +3906,7 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
                 if (type == TYPE_EFFECTS) {
 
                 } else if (allRecentReactionsIsDefault) {
-                    if (UserConfig.getInstance(currentAccount).isPremium()) {
+                    if (isUnlocked()) {
                         popularSectionRow = totalCount++;
                         rowHashCodes.add(5L);
                     }
@@ -4017,7 +4026,8 @@ public class SelectAnimatedEmojiDialog extends FrameLayout implements Notificati
             }
         }
         gifts.clear();
-        if (type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_EMOJI_STATUS_CHANNEL || type == TYPE_EMOJI_STATUS_CHANNEL_TOP) {
+        // Spidergram: a gift can be worn with Telegram Premium only
+        if ((type == TYPE_EMOJI_STATUS || type == TYPE_EMOJI_STATUS_TOP || type == TYPE_EMOJI_STATUS_CHANNEL || type == TYPE_EMOJI_STATUS_CHANNEL_TOP) && !isSpiderOpen()) {
             final StarsController.GiftsList profileGifts = StarsController.getInstance(currentAccount).getProfileGiftsList(getDialogId());
             profileGifts.load();
             final ArrayList<TL_stars.TL_starGiftUnique> uniqueGifts = new ArrayList<>();

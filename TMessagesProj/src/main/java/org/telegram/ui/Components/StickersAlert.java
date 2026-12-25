@@ -1477,7 +1477,7 @@ public class StickersAlert extends BottomSheet implements NotificationCenter.Not
             }
             layoutManager.setSpanCount(adapter.stickersPerRow);
 
-            if (stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !UserConfig.getInstance(currentAccount).isPremium() && customButtonDelegate == null) {
+            if (stickerSet != null && stickerSet.set != null && stickerSet.set.emojis && !org.telegram.messenger.spidergram.SpiderSold.emojiPacks(currentAccount) && customButtonDelegate == null) {
                 boolean hasPremiumEmoji = false;
                 if (stickerSet.documents != null) {
                     for (int i = 0; i < stickerSet.documents.size(); ++i) {

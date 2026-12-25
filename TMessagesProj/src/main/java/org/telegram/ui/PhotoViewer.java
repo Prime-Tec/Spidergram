@@ -14471,6 +14471,9 @@ public class PhotoViewer implements NotificationCenter.NotificationCenterDelegat
                 allowCaption = cropItem.getVisibility() == View.VISIBLE;
             }
             needCaptionLayout = allowCaption && (placeProvider == null || placeProvider.allowCaption());
+            final boolean spiderEmoji = org.telegram.messenger.spidergram.SpiderSold.emojiIn(parentChatActivity);
+            captionEdit.editText.allowEmojisForNonPremium(spiderEmoji);
+            topCaptionEdit.editText.allowEmojisForNonPremium(spiderEmoji);
             if (parentChatActivity != null && captionEdit.mentionContainer != null) {
                 captionEdit.mentionContainer.getAdapter().setChatInfo(parentChatActivity.chatInfo);
                 captionEdit.mentionContainer.getAdapter().setNeedUsernames(parentChatActivity.currentChat != null);

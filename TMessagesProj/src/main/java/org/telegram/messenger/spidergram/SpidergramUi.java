@@ -31,6 +31,7 @@ import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ChatActivity;
+import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ChatActivityEnterView;
@@ -430,6 +431,7 @@ public final class SpidergramUi {
         long uid = SpiderKeys.uidOf(account);
         long dialogId = fragment.getDialogId();
         current = new WeakReference<>(fragment);
+        SpiderNotesUi.look();
         SpiderRelay.wake();
         SpiderKeys.prune();
         SpiderGhost.onChatOpened(account, dialogId, fragment.getTopicId());
@@ -479,6 +481,48 @@ public final class SpidergramUi {
         } catch (Exception e) {
             return null; // read from the backup channel's thread while the screens change
         }
+    }
+
+    /** SpiderCircle: this phone takes part now, or does not any more. */
+    static void onCircle() {
+        SpiderNotesUi.look();
+        SpiderCircleActivity.onChanged();
+    }
+
+    /** The row in the settings. */
+    public static String circleTitle() {
+        return SpiderStrings.CIRCLE;
+    }
+
+    public static String circleValue() {
+        return SpiderCircle.enabled() ? SpiderStrings.GHOST_VALUE_ON : SpiderStrings.GHOST_VALUE_OFF;
+    }
+
+    /** What a screen reader calls a status that has come from Spidergram. */
+    public static String statusTitle() {
+        return SpiderStrings.STATUS;
+    }
+
+    /** A status or a colour has been chosen that Telegram does not know of: who is going to see it. Once. */
+    static void explainLook() {
+        if (SpiderCircle.isLookExplained()) {
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            BaseFragment fragment = LaunchActivity.getSafeLastFragment();
+            if (fragment == null || fragment.isPaused() || SpiderCircle.isLookExplained()) {
+                return;
+            }
+            if (!(fragment instanceof SpiderCircleActivity)) { // it says so itself
+                bulletin(fragment, SpiderStrings.LOOK_FIRST);
+            }
+            SpiderCircle.setLookExplained();
+        }, 700);
+    }
+
+    /** Somebody's status has been tapped. For one of Telegram's own an offer of Telegram Premium comes up here. */
+    public static void explainStatus(BaseFragment fragment) {
+        bulletin(fragment, SpiderStrings.STATUS_OURS);
     }
 
     /** The backup channel came up or went down: while Telegram is not connected, the header of the chat depends on it. */

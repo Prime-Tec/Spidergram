@@ -231,6 +231,7 @@ public class ReactedHeaderView extends FrameLayout {
         getList.reaction = null;
         getList.offset = null;
         ConnectionsManager.getInstance(currentAccount).sendRequest(getList, (response, error) -> {
+            org.telegram.messenger.spidergram.SpiderNotes.addTo(currentAccount, getList, response); // those Telegram does not know of
             if (response instanceof TLRPC.TL_messages_messageReactionsList) {
                 TLRPC.TL_messages_messageReactionsList list = (TLRPC.TL_messages_messageReactionsList) response;
                 int c = list.count;

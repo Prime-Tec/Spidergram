@@ -197,6 +197,13 @@ public class AnimatedEmojiDrawable extends Drawable {
             this.uiDbCallback = uiDbCallback;
         }
 
+        /** Spidergram: for any thread, null if it has not been loaded. */
+        public TLRPC.Document getCached(long id) {
+            synchronized (this) {
+                return emojiDocumentsCache == null ? null : emojiDocumentsCache.get(id);
+            }
+        }
+
         public void fetchDocument(long id, ReceivedDocument onDone) {
             if (id == 0) return;
             synchronized (this) {

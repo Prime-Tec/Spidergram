@@ -319,8 +319,21 @@ public class EmojiView extends FrameLayout implements
         allowEmojisForNonPremium = allow;
         AndroidUtilities.runOnUIThread(() -> { // the locks on the packs: the lock of an encrypted chat was switched
             if (emojiAdapter != null) {
+                emojiAdapter.processEmoji(false);
+                emojiAdapter.updateRows();
                 emojiAdapter.notifyDataSetChanged();
             }
+        });
+    }
+
+    /** Spidergram: stickers Telegram sells are open in encrypted chats only. */
+    private boolean allowStickersForNonPremium;
+    public void allowStickersForNonPremium(boolean allow) {
+        if (allowStickersForNonPremium == allow) {
+            return;
+        }
+        allowStickersForNonPremium = allow;
+        AndroidUtilities.runOnUIThread(() -> {
             if (stickersGridAdapter != null) {
                 stickersGridAdapter.notifyDataSetChanged();
             }
@@ -663,7 +676,7 @@ public class EmojiView extends FrameLayout implements
 
         @Override
         public Boolean canSetAsStatus(TLRPC.Document document) {
-            if (!UserConfig.getInstance(UserConfig.selectedAccount).isPremium()) {
+            if (!org.telegram.messenger.spidergram.SpiderLook.canChoose(UserConfig.selectedAccount)) {
                 return null;
             }
             TLRPC.User user = UserConfig.getInstance(UserConfig.selectedAccount).getCurrentUser();
@@ -676,13 +689,13 @@ public class EmojiView extends FrameLayout implements
 
         @Override
         public boolean allowPremiumStickers() {
-            return allowEmojisForNonPremium;
+            return allowStickersForNonPremium;
         }
 
         @Override
         public boolean needSend(int contentType) {
             if (contentType == ContentPreviewViewer.CONTENT_TYPE_EMOJI) {
-                return fragment instanceof ChatActivity && ((ChatActivity) fragment).canSendMessage() && (UserConfig.getInstance(UserConfig.selectedAccount).isPremium() || org.telegram.messenger.spidergram.SpiderPremium.sealedChat(fragment) || ((ChatActivity) fragment).getCurrentUser() != null && UserObject.isUserSelf(((ChatActivity) fragment).getCurrentUser()));
+                return fragment instanceof ChatActivity && ((ChatActivity) fragment).canSendMessage() && (UserConfig.getInstance(UserConfig.selectedAccount).isPremium() || org.telegram.messenger.spidergram.SpiderSold.emojiIn(fragment) || ((ChatActivity) fragment).getCurrentUser() != null && UserObject.isUserSelf(((ChatActivity) fragment).getCurrentUser()));
             }
             return true;
         }
@@ -2364,7 +2377,7 @@ public class EmojiView extends FrameLayout implements
                     return;
                 }
                 StickerEmojiCell cell = (StickerEmojiCell) view;
-                if (cell.getSticker() != null && MessageObject.isPremiumSticker(cell.getSticker()) && !allowEmojisForNonPremium && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
+                if (cell.getSticker() != null && MessageObject.isPremiumSticker(cell.getSticker()) && !allowStickersForNonPremium && !AccountInstance.getInstance(currentAccount).getUserConfig().isPremium()) {
                     ContentPreviewViewer.getInstance().showMenuFor(cell);
                     return;
                 }
@@ -7113,9 +7126,9 @@ public class EmojiView extends FrameLayout implements
                 case 0: {
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
-                    cell.setSpiderFree(allowEmojisForNonPremium);
+                    cell.setSpiderFree(allowStickersForNonPremium);
                     cell.setSticker(sticker, cacheParents.get(position), false);
-                    if (allowEmojisForNonPremium) {
+                    if (allowStickersForNonPremium) {
                         org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParents.get(position));
                     }
                     cell.setRecent(recentStickers.contains(sticker));
@@ -7557,7 +7570,7 @@ public class EmojiView extends FrameLayout implements
                             count += size;
                         }
                         if (code == null) {
-                            final boolean isPremium = UserConfig.getInstance(currentAccount).isPremium();
+                            final boolean isPremium = UserConfig.getInstance(currentAccount).isPremium() || allowEmojisForNonPremium;
                             final int maxlen = emojiLayoutManager.getSpanCount() * 3;
                             for (int b = 0; b < packStartPosition.size(); ++b) {
                                 EmojiPack pack = emojipacksProcessed.get(b);
@@ -7666,7 +7679,7 @@ public class EmojiView extends FrameLayout implements
                     int a = section - emojiTitles.length;
                     EmojiPack pack2 = emojipacksProcessed.get(a);
                     EmojiPack before = a - 1 >= 0 ? emojipacksProcessed.get(a - 1) : null;
-                    boolean divider = pack2 != null && pack2.featured && !(before != null && !before.free && before.installed && !UserConfig.getInstance(currentAccount).isPremium());
+                    boolean divider = pack2 != null && pack2.featured && !(before != null && !before.free && before.installed && !UserConfig.getInstance(currentAccount).isPremium() && !allowEmojisForNonPremium);
                     if (pack2 != null && pack2.needLoadSet != null) {
                         MediaDataController.getInstance(currentAccount).getStickerSet(pack2.needLoadSet, false);
                         pack2.needLoadSet = null;
@@ -10040,9 +10053,9 @@ public class EmojiView extends FrameLayout implements
                 case 0: {
                     TLRPC.Document sticker = (TLRPC.Document) cache.get(position);
                     StickerEmojiCell cell = (StickerEmojiCell) holder.itemView;
-                    cell.setSpiderFree(allowEmojisForNonPremium);
+                    cell.setSpiderFree(allowStickersForNonPremium);
                     cell.setSticker(sticker, null, cacheParent.get(position), positionToEmoji.get(position), false);
-                    if (allowEmojisForNonPremium) {
+                    if (allowStickersForNonPremium) {
                         org.telegram.messenger.spidergram.SpiderStickers.onShown(currentAccount, sticker, cacheParent.get(position));
                     }
                     cell.setRecent(recentStickers.contains(sticker) || favouriteStickers.contains(sticker));

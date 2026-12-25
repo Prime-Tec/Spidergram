@@ -642,6 +642,8 @@ public class MessageObject {
     public boolean isCurrentWallpaper() {
         if (!isWallpaperAction() || messageOwner == null || messageOwner.action == null || messageOwner.action.wallpaper == null)
             return false;
+        if (org.telegram.messenger.spidergram.SpiderWalls.of(currentAccount, getDialogId()) != null) // Spidergram: for both, without Premium
+            return org.telegram.messenger.spidergram.SpiderWalls.isCurrent(this);
         TLRPC.UserFull userFull = MessagesController.getInstance(currentAccount).getUserFull(getDialogId());
         if (userFull == null || userFull.wallpaper == null || !userFull.wallpaper_overridden)
             return false;
@@ -2079,6 +2081,7 @@ public class MessageObject {
 
         currentAccount = accountNum;
         messageOwner = message;
+        org.telegram.messenger.spidergram.SpiderNotes.onShow(accountNum, message); // premium reactions and emoji Telegram does not know of
         replyMessageObject = replyToMessage;
         eventId = eid;
         wasUnread = !messageOwner.out && messageOwner.unread;
@@ -4167,14 +4170,14 @@ public class MessageObject {
                 for (int b = 0, N2 = reactions.results.size(); b < N2; b++) {
                     TLRPC.ReactionCount newReaction = reactions.results.get(b);
                     if (ReactionsLayoutInBubble.equalsTLReaction(reaction.reaction, newReaction.reaction)) {
-                        if (!chosenReactionfound && reactions.min && reaction.chosen) {
+                        if (!chosenReactionfound && reactions.min && reaction.chosen && !org.telegram.messenger.spidergram.SpiderNotes.isChosenByUs(reaction)) {
                             newReaction.chosen = true;
                             chosenReactionfound = true;
                         }
                         newReaction.lastDrawnPosition = reaction.lastDrawnPosition;
                     }
                 }
-                if (reaction.chosen) {
+                if (reaction.chosen && !org.telegram.messenger.spidergram.SpiderNotes.isChosenByUs(reaction)) {
                     chosenReactionfound = true;
                 }
             }
@@ -12787,6 +12790,8 @@ public class MessageObject {
     }
 
     public boolean selectReaction(ReactionsLayoutInBubble.VisibleReaction visibleReaction, boolean big, boolean fromDoubleTap) {
+        org.telegram.messenger.spidergram.SpiderNotes.beforeChoice(this);
+        org.telegram.messenger.spidergram.SpiderTags.beforeChoice(this);
         if (messageOwner.reactions == null) {
             messageOwner.reactions = new TLRPC.TL_messageReactions();
             messageOwner.reactions.reactions_as_tags = MessageObject.getDialogId(messageOwner) == UserConfig.getInstance(currentAccount).getClientUserId();
@@ -12826,7 +12831,7 @@ public class MessageObject {
         if (!choosenReactions.isEmpty() && choosenReactions.contains(newReaction) && big) {
             return true;
         }
-        int maxReactionsCount = MessagesController.getInstance(currentAccount).getMaxUserReactionsCount();
+        int maxReactionsCount = org.telegram.messenger.spidergram.SpiderNotes.maxReactions(this);
 
         if (!choosenReactions.isEmpty() && choosenReactions.contains(newReaction)) {
             if (newReaction != null) {

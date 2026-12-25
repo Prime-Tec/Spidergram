@@ -640,6 +640,7 @@ public final class SpiderRelay {
                 if (t == null) {
                     int replyTo = Spidergram.replyToId(r.reply_to);
                     noteReply(account, r.random_id, m, msgObj.replyMessageObject, replyTo);
+                    Spidergram.noteEffect(r);
                     if (!telegramDown(account)) {
                         return false; // Telegram is here: it sends, with a copy to the mailbox (see onSealed)
                     }
@@ -661,6 +662,7 @@ public final class SpiderRelay {
                 if (t == null) {
                     int replyTo = Spidergram.replyToId(r.reply_to);
                     noteReply(account, r.random_id, m, msgObj.replyMessageObject, replyTo);
+                    Spidergram.noteEffect(r);
                     Spidergram.RelayDraft draft = Spidergram.draftMediaForRelay(account, r.peer, r.reply_to, r.send_as, r.media, r.message, r.entities, r.random_id);
                     if (draft == null || !draft.mustRelay && !telegramDown(account)) {
                         return false;
@@ -694,6 +696,7 @@ public final class SpiderRelay {
                 return false;
             }
             ensureLoaded();
+            Spidergram.noteEffect(r);
             int replyTo = Spidergram.replyToId(r.reply_to);
             ArrayList<Taken> items = new ArrayList<>();
             boolean must = false;
@@ -2829,6 +2832,7 @@ public final class SpiderRelay {
             SpiderExtras.applyQuote(m.reply_to, extras.quote);
         }
         extras.applyReplyItem(m.reply_to);
+        extras.applyEffect(m, dialogId);
         if (fresh && attachment != null && (MessageObject.isVoiceMessage(m) || MessageObject.isRoundVideoMessage(m))) {
             m.media_unread = true; // not played yet
         }
@@ -3557,6 +3561,16 @@ public final class SpiderRelay {
     }
 
     private static JSONObject callServer(JSONObject request) throws Exception {
+        int[] status = new int[1];
+        JSONObject answer = exchange(request, status);
+        if (answer == null && status[0] != 200) {
+            lastError = "HTTP " + status[0];
+        }
+        return answer;
+    }
+
+    /** One question to our server, also of {@link SpiderCircle}. Null if there is no answer to it; status[0] says why. */
+    static JSONObject exchange(JSONObject request, int[] status) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(URL).openConnection();
         try {
             c.setConnectTimeout(8000);
@@ -3570,9 +3584,8 @@ public final class SpiderRelay {
             try (OutputStream out = c.getOutputStream()) {
                 out.write(body);
             }
-            int code = c.getResponseCode();
-            if (code != 200) {
-                lastError = "HTTP " + code;
+            status[0] = c.getResponseCode();
+            if (status[0] != 200) {
                 return null;
             }
             try (InputStream in = c.getInputStream()) {

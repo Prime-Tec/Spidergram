@@ -1358,6 +1358,8 @@ public class MessageSendPreview extends Dialog implements NotificationCenter.Not
                 setPivotY(getMeasuredHeight());
             }
         };
+        final boolean spiderOpen = org.telegram.messenger.spidergram.SpiderSold.effectsIn(fragment);
+        effectSelector.openSpiderEffects(spiderOpen);
         effectSelector.setClipChildren(false);
         effectSelector.setClipToPadding(false);
         effectSelector.setPadding(AndroidUtilities.dp(4), AndroidUtilities.dp(22), AndroidUtilities.dp(4), AndroidUtilities.dp(22));
@@ -1366,7 +1368,7 @@ public class MessageSendPreview extends Dialog implements NotificationCenter.Not
             public void onReactionClicked(View view, ReactionsLayoutInBubble.VisibleReaction visibleReaction, boolean longpress, boolean addToRecent) {
                 if (visibleReaction == null || effectSelector == null)
                     return;
-                final boolean premiumLocked = !UserConfig.getInstance(currentAccount).isPremium() && visibleReaction.premium;
+                final boolean premiumLocked = !UserConfig.getInstance(currentAccount).isPremium() && visibleReaction.premium && !spiderOpen;
                 if (mainMessageCell != null) {
                     MessageObject messageObject = mainMessageCell.getMessageObject();
                     if (messageObject == null)

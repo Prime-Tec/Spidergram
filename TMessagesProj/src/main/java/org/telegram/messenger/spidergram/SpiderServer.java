@@ -98,12 +98,22 @@ final class SpiderServer {
         if (id == null) {
             return null;
         }
-        ArrayList<SpiderRelayCodec.Reaction> list = SpiderChanges.fromTelegram(r.reaction);
         boolean telegram = r.msg_id > 0 && !SpiderRelay.telegramDown(account);
-        if (!SpiderRelay.postChange(me, dialogId, r.msg_id, SpiderRelayCodec.TYPE_REACTION, !telegram, SpiderRelayCodec.packReactions(list))) {
+        if (telegram && SpiderNotes.isDisguised(account, dialogId)) {
+            return null; // the mailbox would say who it is
+        }
+        ArrayList<SpiderRelayCodec.Reaction> list = SpiderChanges.fromTelegram(r.reaction);
+        ArrayList<TLRPC.Reaction> takes = new ArrayList<>();
+        ArrayList<TLRPC.Reaction> sells = new ArrayList<>();
+        SpiderNotes.split(account, dialogId, r.reaction, takes, sells);
+        boolean partly = telegram && !sells.isEmpty(); // the rest Telegram gives only to those who pay, so it does not hear of it
+        for (int i = 0; partly && i < list.size(); i++) {
+            list.get(i).told = r.reaction.get(i) == (takes.isEmpty() ? null : takes.get(0));
+        }
+        if (!SpiderRelay.postChange(me, dialogId, r.msg_id, SpiderRelayCodec.TYPE_REACTION, !telegram || partly, SpiderRelayCodec.packReactions(list))) {
             return null;
         }
-        if (telegram) {
+        if (telegram && !partly) {
             SpiderChanges.forgetReaction(me, id, me);
             return null; // the others got a copy, for those who cannot reach Telegram
         }
@@ -112,6 +122,12 @@ final class SpiderServer {
             SpiderChanges.rememberReaction(me, dialogId, id, me, list, now);
         }
         SpiderChanges.applyReaction(account, dialogId, r.msg_id, me, list, now);
+        if (partly) {
+            r.reaction.clear();
+            r.reaction.addAll(takes);
+            r.flags = takes.isEmpty() ? r.flags & ~1 : r.flags | 1;
+            return null;
+        }
         return done(account);
     }
 

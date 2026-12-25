@@ -1828,7 +1828,8 @@ public class PreviewView extends FrameLayout {
         TLRPC.WallPaper wallpaper = null;
         if (dialogId >= 0) {
             TLRPC.UserFull userFull = MessagesController.getInstance(currentAccount).getUserFull(dialogId);
-            if (userFull != null) {
+            wallpaper = org.telegram.messenger.spidergram.SpiderWalls.of(currentAccount, dialogId); // Spidergram: for both, without Premium
+            if (wallpaper == null && userFull != null) {
                 wallpaper = userFull.wallpaper;
             }
         } else {

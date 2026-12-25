@@ -578,13 +578,16 @@ public class ConnectionsManager extends BaseController {
                     final TLRPC.TL_error finalError = error;
                     org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, finalResponse, finalError);
                     Utilities.stageQueue.postRunnable(() -> {
+                        // Spidergram: a message gets back the emoji that Telegram has not been told of.
+                        final TLObject spiderResponse = org.telegram.messenger.spidergram.SpiderSold.onAnswered(currentAccount, object, finalResponse, finalError);
+                        final TLRPC.TL_error spiderError = spiderResponse == null ? finalError : null;
                         if (onComplete != null) {
-                            onComplete.run(finalResponse, finalError);
+                            onComplete.run(spiderResponse, spiderError);
                         } else if (onCompleteTimestamp != null) {
-                            onCompleteTimestamp.run(finalResponse, finalError, timestamp);
-                        } else if (finalResponse instanceof TLRPC.Updates) {
+                            onCompleteTimestamp.run(spiderResponse, spiderError, timestamp);
+                        } else if (spiderResponse instanceof TLRPC.Updates) {
                             KeepAliveJob.finishJob();
-                            AccountInstance.getInstance(currentAccount).getMessagesController().processUpdates((TLRPC.Updates) finalResponse, false);
+                            AccountInstance.getInstance(currentAccount).getMessagesController().processUpdates((TLRPC.Updates) spiderResponse, false);
                         }
                         if (finalResponse != null) {
                             finalResponse.freeResources();

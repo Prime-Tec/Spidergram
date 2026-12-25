@@ -2660,6 +2660,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 }
                 newMsg.dialog_id = peer;
                 newMsg.peer_id = peer_id;
+                org.telegram.messenger.spidergram.SpiderSold.onForwarding(currentAccount, newMsg);
                 if (MessageObject.isVoiceMessage(newMsg) || MessageObject.isRoundVideoMessage(newMsg)) {
                     if (inputPeer instanceof TLRPC.TL_inputPeerChannel && msgObj.getChannelId() != 0) {
                         newMsg.media_unread = msgObj.isContentUnread();
@@ -4020,6 +4021,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
         if (messageObject == null || parentFragment == null) {
             return;
         }
+        org.telegram.messenger.spidergram.SpiderTags.beforeSend(messageObject);
         TLRPC.TL_messages_sendReaction req = new TLRPC.TL_messages_sendReaction();
         if (messageObject.messageOwner.isThreadMessage && messageObject.messageOwner.fwd_from != null) {
             req.peer = getMessagesController().getInputPeer(messageObject.getFromChatId());
