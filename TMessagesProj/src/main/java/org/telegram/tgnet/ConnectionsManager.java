@@ -507,7 +507,9 @@ public class ConnectionsManager extends BaseController {
                     if (org.telegram.messenger.spidergram.SpiderE2E.cancelled.remove(requestToken)) {
                         return;
                     }
-                    final TLObject answer = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
+                    final TLObject served = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
+                    org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, served, null);
+                    final TLObject answer = org.telegram.messenger.spidergram.SpiderSold.onAnswered(currentAccount, object, served, null);
                     if (onComplete != null) {
                         onComplete.run(answer, null);
                     } else if (onCompleteTimestamp != null) {

@@ -313,6 +313,15 @@ public final class SpiderE2E {
         config.setCurrentUser(me);
         config.saveConfig(true);
         MessagesStorage storage = MessagesStorage.getInstance(0);
+        for (int i = 0; i < 2; i++) { // the first opening of the database reads the folders in a step of its own
+            java.util.concurrent.CountDownLatch opened = new java.util.concurrent.CountDownLatch(1);
+            storage.getStorageQueue().postRunnable(opened::countDown);
+            try {
+                opened.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Log.e(TAG, "storage", e);
+            }
+        }
         storage.cleanup(true);
 
         TLRPC.TL_messages_dialogs d = new TLRPC.TL_messages_dialogs();
@@ -3919,7 +3928,8 @@ public final class SpiderE2E {
 
     /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
     public static byte[] serve(TLObject request, int account) {
-        if (sells && account == 0) {
+        // The effects are asked for once, soon after the start: without an answer they would never be asked for again.
+        if ((sells || request instanceof TLRPC.TL_messages_getAvailableEffects) && account == 0) {
             try {
                 TLObject answer = sold(request);
                 if (answer != null) {
@@ -5156,6 +5166,7 @@ public final class SpiderE2E {
             TLRPC.TL_updates all = new TLRPC.TL_updates();
             all.date = now();
             all.updates.add(news(wall(ME, ++plainId, 0x3355aa)));
+            plainPts--; // the app does not count this one, Telegram's would then ask for the difference
             return all;
         }
         if (request instanceof TL_account.updateEmojiStatus || request instanceof TL_account.updateColor) {
@@ -5350,7 +5361,16 @@ public final class SpiderE2E {
             check("on the screen: " + o.messageText, false, null);
             return;
         }
-        fingerAt(cell, (cell.getBackgroundDrawableLeft() + cell.getBackgroundDrawableRight()) / 2f, cell.getMeasuredHeight() / 2f, 60);
+        ui(() -> {
+            org.telegram.ui.Components.Bulletin b = org.telegram.ui.Components.Bulletin.getVisibleBulletin();
+            if (b != null) { // it lies over the last message
+                log("a word at the bottom");
+                b.hide();
+            }
+        });
+        sleep(700);
+        // on the text, above the reactions that are there already
+        fingerAt(cell, (cell.getBackgroundDrawableLeft() + cell.getBackgroundDrawableRight()) / 2f, Math.min(cell.getMeasuredHeight() / 2f, AndroidUtilities.dp(20)), 60);
         ArrayList<String> names = new ArrayList<>();
         await("the row of reactions has " + emoji, 10000, () -> {
             names.clear();
@@ -5412,7 +5432,7 @@ public final class SpiderE2E {
                 .put("sig", b64(other.sign("spidergram/look/1", person, SpiderControl.longBytes(other.device), d))));
         SpiderCircle.wake(100);
         await("the status and the colours of the other one are seen here", 90000, () -> lookOf(PLAIN).equals("status 7 name 5 profile 3"), () -> lookOf(PLAIN));
-        sleep(2500);
+        sleep(7000);
         shot("70-status-in-list");
 
         reactionsAndEmoji();
@@ -5480,7 +5500,8 @@ public final class SpiderE2E {
         await("the effects Telegram knows", 20000, () -> MessagesController.getInstance(0).getAvailableEffects() != null, () -> soldAsked);
         type("С огнём", false);
         sleep(1000);
-        finger("the button to send, for long", chat().getChatActivityEnterView().getSendButton(), 900);
+        View send = chat().getChatActivityEnterView().getSendButton(); // wider than what is seen of it
+        fingerAt(send, send.getWidth() - AndroidUtilities.dp(24), send.getHeight() / 2f, 900);
         ArrayList<String> names = new ArrayList<>();
         await("effects are offered", 10000, () -> {
             names.clear();
@@ -5523,15 +5544,6 @@ public final class SpiderE2E {
 
     /** The status and the colours of this account. */
     private static void looks() throws Exception {
-        ui(() -> {
-            if (LaunchActivity.getLastFragment() instanceof org.telegram.ui.DialogsActivity) {
-                ((org.telegram.ui.DialogsActivity) LaunchActivity.getLastFragment()).showSelectStatusDialog();
-            }
-        });
-        sleep(2500);
-        shot("77-status-popup");
-        ui(() -> LaunchActivity.instance.onBackPressed());
-        sleep(1500);
         TLRPC.TL_emojiStatus s = new TLRPC.TL_emojiStatus();
         s.document_id = EMOJI + 10;
         ui(() -> MessagesController.getInstance(0).updateEmojiStatus(s));
@@ -5556,6 +5568,23 @@ public final class SpiderE2E {
         check("Telegram has not heard of it", !soldAsked.contains("updateEmojiStatus") && !soldAsked.contains("updateColor"), soldAsked);
         sleep(1500);
         shot("77-my-status");
+        ui(() -> {
+            if (LaunchActivity.getLastFragment() instanceof org.telegram.ui.DialogsActivity) {
+                ((org.telegram.ui.DialogsActivity) LaunchActivity.getLastFragment()).showSelectStatusDialog();
+            }
+        });
+        sleep(2500);
+        shot("77-status-popup");
+        ui(() -> {
+            List<View> windows = android.view.inspector.WindowInspector.getGlobalWindowViews();
+            check("a tap on it opens the choice", windows.size() > 1, windows);
+            if (windows.size() > 1) { // the key goes to the window on top; the last one would leave the app
+                View top = windows.get(windows.size() - 1);
+                top.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK));
+                top.dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK));
+            }
+        });
+        sleep(1500);
         android.os.Bundle args = new android.os.Bundle();
         args.putLong("user_id", PLAIN);
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.ProfileActivity(args)));
