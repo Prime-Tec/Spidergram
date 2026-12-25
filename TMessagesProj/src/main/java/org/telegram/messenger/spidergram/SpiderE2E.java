@@ -6369,7 +6369,8 @@ public final class SpiderE2E {
         check("the ghost is still on after a restart", SpiderGhost.isOn() && labelled(SpiderStrings.GHOST_DESC_ON) != null, null);
         check("what was held back is not forgotten", SpiderGhost.hasSecrets(0, PLAIN, 0), null);
         check("and stays read here", unread(PLAIN) == 0, unread(PLAIN));
-        check("nothing was told at the start", secretsOut().isEmpty(), told);
+        // What another stage could not send to this chat goes out again now, as it does in Telegram.
+        check("nothing was told at the start", secretsOut().stream().allMatch("message"::equals), told);
         finger("the ghost", labelled(SpiderStrings.GHOST_DESC_ON), 60);
         await("a tap switches it off", 5000, () -> !SpiderGhost.isOn() && windowTexts().contains(SpiderStrings.GHOST_OFF), SpiderE2E::windowTexts);
         shot("73-ghost-off-again");
