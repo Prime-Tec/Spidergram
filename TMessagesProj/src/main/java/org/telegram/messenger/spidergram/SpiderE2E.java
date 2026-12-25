@@ -5156,7 +5156,7 @@ public final class SpiderE2E {
             soldAsked.add("wallpaper " + (q.for_both ? "for both" : "for me"));
             TLRPC.TL_updates all = new TLRPC.TL_updates();
             all.date = now();
-            all.updates.add(news(wall(ME, ++plainId, 0x3355aa)));
+            all.updates.add(news(lastWall = wall(ME, ++plainId, 0x3355aa)));
             plainPts--; // the app does not count this one, Telegram's would then ask for the difference
             return all;
         }
@@ -5235,6 +5235,8 @@ public final class SpiderE2E {
     }
 
     /** The line about a new wallpaper of the chat with {@link #PLAIN}. */
+    private static volatile TLRPC.TL_messageService lastWall;
+
     private static TLRPC.TL_messageService wall(long from, int id, int color) {
         TLRPC.TL_messageService m = new TLRPC.TL_messageService();
         m.id = id;
@@ -5520,7 +5522,11 @@ public final class SpiderE2E {
                 }
             }
         });
-        finger("send", button[0], 60);
+        if (button[0] == null) {
+            check("the button to send is there", false, windowTexts());
+        } else {
+            fingerAt(button[0], button[0].getWidth() - AndroidUtilities.dp(24), button[0].getHeight() / 2f, 60);
+        }
         await("a message with an effect is sent", 20000, () -> shown("С огнём") != null && shown("С огнём").isSent() && shown("С огнём").getId() > 0, SpiderE2E::windowTexts);
         await("it has the effect here", 10000, () -> shown("С огнём").messageOwner.effect == 501 || shown("С огнём").messageOwner.effect == 502, () -> shown("С огнём").messageOwner.effect);
         check("Telegram got it without", soldAsked.contains("message С огнём"), soldAsked);
@@ -5560,8 +5566,14 @@ public final class SpiderE2E {
         sleep(1500);
         shot("77-my-status");
         ui(() -> {
-            if (LaunchActivity.getLastFragment() instanceof org.telegram.ui.DialogsActivity) {
-                ((org.telegram.ui.DialogsActivity) LaunchActivity.getLastFragment()).showSelectStatusDialog();
+            org.telegram.ui.ActionBar.BaseFragment list = LaunchActivity.getLastFragment();
+            if (list instanceof org.telegram.ui.MainTabsActivity) {
+                list = ((org.telegram.ui.MainTabsActivity) list).getDialogsActivity();
+            }
+            if (list instanceof org.telegram.ui.DialogsActivity) {
+                ((org.telegram.ui.DialogsActivity) list).showSelectStatusDialog();
+            } else {
+                check("the list of chats is on the screen", false, list);
             }
         });
         sleep(2500);
@@ -5613,17 +5625,7 @@ public final class SpiderE2E {
         });
         await("mine goes to Telegram as one for me", 15000, () -> soldAsked.contains("wallpaper for me") && !soldAsked.contains("wallpaper for both"), () -> soldAsked);
         byte[][] seen = new byte[1][];
-        final int id = plainId;
-        await("and the other phone hears that it is for both", 20000, () -> {
-            TLRPC.TL_messageService mine = wall(ME, id, 0x3355aa);
-            for (int back = 0; back < 40; back++) { // the second in which it was set
-                mine.date = now() - back;
-                if (reads(mine, seen).equals("4")) {
-                    return seen[0][0] == SpiderWalls.FOR_BOTH;
-                }
-            }
-            return false;
-        }, null);
+        await("and the other phone hears that it is for both", 20000, () -> reads(lastWall, seen).equals("4") && seen[0][0] == SpiderWalls.FOR_BOTH, () -> reads(lastWall, seen));
         await("theirs is gone", 10000, () -> SpiderWalls.of(0, PLAIN) == null, null);
         sleep(1500);
         shot("78-my-wallpaper");
@@ -5643,12 +5645,17 @@ public final class SpiderE2E {
         all.updates.add(news(message(onWireOnly(), MOVING, MOVING, ++plainId, "У меня живая аватарка", now())));
         filesAsked.clear();
         soldAsked.clear();
+        final int saved = org.telegram.messenger.LiteMode.getValue(true);
+        // This phone counts as a slow one, on which videos do not play by themselves.
+        ui(() -> org.telegram.messenger.LiteMode.toggleFlag(org.telegram.messenger.LiteMode.FLAG_AUTOPLAY_VIDEOS, true));
         arrives(all);
         await("somebody with a moving picture is in the list", 15000, () -> find(MOVING, "У меня живая аватарка") != null, () -> dump(MOVING));
         await("where the video is gets asked", 40000, () -> soldAsked.contains("about " + MOVING), () -> soldAsked);
         await("and the video is loaded", 30000, () -> String.valueOf(filesAsked).contains("9000010 p"), () -> filesAsked);
         sleep(5000);
         check("asked for once", soldAsked.indexOf("about " + MOVING) == soldAsked.lastIndexOf("about " + MOVING), soldAsked);
+        shot("78-moving-avatar");
+        ui(() -> org.telegram.messenger.LiteMode.setAllFlags(saved));
     }
 
     private static void circleAfterRestart() throws Exception {
