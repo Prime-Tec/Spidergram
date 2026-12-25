@@ -1592,24 +1592,18 @@ public final class SpiderE2E {
     }
 
     /** What the phone has comes first, the rest in answers after that. */
-    private static String wholeTab(long dialogId, int type) throws Exception {
-        int guid = ConnectionsManager.generateClassGuid();
-        StringBuffer sb = new StringBuffer();
-        NotificationCenter.NotificationCenterDelegate d = (id, account, args) -> {
-            if (id == NotificationCenter.mediaDidLoad && (Integer) args[3] == guid && (Integer) args[4] == type) {
-                sb.append(" | ").append(((ArrayList<?>) args[2]).size()).append((Boolean) args[5] ? " end" : " more");
-                for (Object o : (ArrayList<?>) args[2]) {
-                    String words = SpiderRich.textOf(((MessageObject) o).messageOwner);
-                    sb.append(" «").append(words != null ? words.split("\n")[0] : ((MessageObject) o).messageOwner.message).append("»");
-                }
-            }
-        };
+    /** The first lines of the messages in the tab with links: it asks for them bit by bit. */
+    private static String linksOnScreen() {
+        StringBuilder sb = new StringBuilder();
         ui(() -> {
-            NotificationCenter.getInstance(0).addObserver(d, NotificationCenter.mediaDidLoad);
-            MediaDataController.getInstance(0).loadMedia(dialogId, 50, 0, 0, type, 0, 1, guid, 0, null, null);
+            ArrayList<org.telegram.ui.Cells.SharedLinkCell> cells = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), org.telegram.ui.Cells.SharedLinkCell.class, cells);
+            for (org.telegram.ui.Cells.SharedLinkCell c : cells) {
+                TLRPC.Message m = c.getMessage() == null ? null : c.getMessage().messageOwner;
+                String words = m == null ? null : SpiderRich.textOf(m);
+                sb.append(" «").append(words != null ? words.split("\n")[0] : m == null ? null : m.message).append("»");
+            }
         });
-        sleep(2500);
-        ui(() -> NotificationCenter.getInstance(0).removeObserver(d, NotificationCenter.mediaDidLoad));
         return sb.toString();
     }
 
@@ -4708,15 +4702,12 @@ public final class SpiderE2E {
         }
         TLRPC.messages_Messages found = ask(searchIn(PEER, "физика", 0));
         check("a search finds a word in its table", found != null && found.messages.size() == 1 && found.messages.get(0).id == 782, texts(found));
-        await("the tab with links has both", 10000, () -> { // what the phone has comes first, the rest after it
-            String links = wholeTab(PEER, MediaDataController.MEDIA_URL);
-            return links.contains("«План на неделю»") && links.contains("«Покупки на завтра»");
-        }, () -> wholeTab(PEER, MediaDataController.MEDIA_URL));
         Bundle where = new Bundle();
         where.putLong("dialog_id", PEER);
         where.putInt("start_from", org.telegram.ui.Components.SharedMediaLayout.TAB_LINKS);
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.Components.MediaActivity(where, null)));
-        sleep(3500);
+        await("the tab with links has both", 15000, () -> linksOnScreen().contains("«План на неделю»") && linksOnScreen().contains("«Покупки на завтра»"), SpiderE2E::linksOnScreen);
+        sleep(1500);
         shot("d7-rich-links");
         closeScreen();
         await("the chat is back", 5000, () -> chat() != null, () -> LaunchActivity.getLastFragment());
