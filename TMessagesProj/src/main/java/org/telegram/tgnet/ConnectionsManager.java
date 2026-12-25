@@ -452,7 +452,7 @@ public class ConnectionsManager extends BaseController {
                         } else if (onCompleteTimestamp != null) {
                             onCompleteTimestamp.run(e2eError == null ? e2eAnswer : null, e2eError, 0);
                         }
-                    }, org.telegram.messenger.spidergram.SpiderE2E.serverDelay);
+                    }, org.telegram.messenger.spidergram.SpiderE2E.delayOf(object));
                     return;
                 }
             }
@@ -513,7 +513,7 @@ public class ConnectionsManager extends BaseController {
                     } else if (onCompleteTimestamp != null) {
                         onCompleteTimestamp.run(answer, null, 0);
                     }
-                }, org.telegram.messenger.spidergram.SpiderE2E.serverDelay);
+                }, org.telegram.messenger.spidergram.SpiderE2E.delayOf(object));
                 return;
             }
 

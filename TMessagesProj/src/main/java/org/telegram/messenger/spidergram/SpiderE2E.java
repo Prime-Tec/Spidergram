@@ -1024,6 +1024,7 @@ public final class SpiderE2E {
                 connected = false;
                 telegramUp = false;
                 serverDelay = 0;
+                quickFile = 0;
                 canary = null;
                 SpiderParts.limitForTests = 0;
             }
@@ -1579,6 +1580,28 @@ public final class SpiderE2E {
         done.await(30, TimeUnit.SECONDS);
         ui(() -> NotificationCenter.getInstance(0).removeObserver(d, event));
         return got[0];
+    }
+
+    /** What the phone has comes first, the rest in answers after that. */
+    private static String wholeTab(long dialogId, int type) throws Exception {
+        int guid = ConnectionsManager.generateClassGuid();
+        StringBuffer sb = new StringBuffer();
+        NotificationCenter.NotificationCenterDelegate d = (id, account, args) -> {
+            if (id == NotificationCenter.mediaDidLoad && (Integer) args[3] == guid && (Integer) args[4] == type) {
+                sb.append(" | ").append(((ArrayList<?>) args[2]).size()).append((Boolean) args[5] ? " end" : " more");
+                for (Object o : (ArrayList<?>) args[2]) {
+                    String words = SpiderRich.textOf(((MessageObject) o).messageOwner);
+                    sb.append(" «").append(words != null ? words.split("\n")[0] : ((MessageObject) o).messageOwner.message).append("»");
+                }
+            }
+        };
+        ui(() -> {
+            NotificationCenter.getInstance(0).addObserver(d, NotificationCenter.mediaDidLoad);
+            MediaDataController.getInstance(0).loadMedia(dialogId, 50, 0, 0, type, 0, 1, guid, 0, null, null);
+        });
+        sleep(2500);
+        ui(() -> NotificationCenter.getInstance(0).removeObserver(d, NotificationCenter.mediaDidLoad));
+        return sb.toString();
     }
 
     private static String tab(long dialogId, int type) throws Exception {
@@ -3862,6 +3885,12 @@ public final class SpiderE2E {
     private static volatile boolean server;
     /** How long this Telegram thinks about each of its answers. */
     public static volatile long serverDelay;
+    /** This file comes at once, however slow Telegram is. */
+    private static volatile long quickFile;
+
+    public static long delayOf(TLObject request) {
+        return request instanceof TLRPC.TL_upload_getFile && quickFile != 0 && ((TLRPC.TL_upload_getFile) request).location.id == quickFile ? 0 : serverDelay;
+    }
     /** Requests the app does not want an answer to any more. */
     public static final java.util.Set<Integer> cancelled = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static final java.util.concurrent.ConcurrentHashMap<Long, java.util.TreeMap<Integer, byte[]>> uploads = new java.util.concurrent.ConcurrentHashMap<>();
@@ -4128,6 +4157,13 @@ public final class SpiderE2E {
         return org.telegram.messenger.FileLoader.getInstance(0).isLoadingFile(org.telegram.messenger.FileLoader.getAttachFileName(o.getDocument()));
     }
 
+    private static int iconOf(MessageObject o) {
+        int[] icon = {-1};
+        org.telegram.ui.Cells.ChatMessageCell c = cellOf(o);
+        ui(() -> icon[0] = c == null ? -1 : c.getRadialProgress().getIcon());
+        return icon[0];
+    }
+
     /** A finger on the round button of a file. */
     private static void pressButton(MessageObject o) {
         org.telegram.ui.Cells.ChatMessageCell c = cellOf(o);
@@ -4335,22 +4371,28 @@ public final class SpiderE2E {
         check("nothing is downloaded unasked", filesAsked.isEmpty() && got.stream().noneMatch(o -> o.mediaExists || isLoading(o)), describe(got));
         check("its rows are in order, too", inOrder(got) && got.get(2).getDocumentName().equals("Лекция.mkv") && shown("А это тебе") != null, describe(got));
         shot("c4-parts-got");
+        quickFile = got.get(2).getDocument().id;
         pressButton(got.get(1));
-        await("one tap brings all pieces", 5000, () -> got.stream().allMatch(SpiderE2E::isLoading), () -> describe(got));
-        sleep(1500);
+        await("one tap brings all pieces", 5000, () -> isLoading(got.get(0)) && isLoading(got.get(1)) && (isLoading(got.get(2)) || got.get(2).mediaExists), () -> describe(got));
+        await("the last one is here first", 10000, () -> got.get(2).mediaExists && !isLoading(got.get(2)), () -> describe(got));
+        sleep(500);
         shot("c5-parts-loading");
         pressButton(got.get(0));
-        await("one more stops all of them", 5000, () -> got.stream().noneMatch(o -> isLoading(o) || o.mediaExists), () -> describe(got));
+        await("one more stops the others", 5000, () -> got.stream().noneMatch(SpiderE2E::isLoading), () -> describe(got));
         sleep(1500);
+        shot("c5a-parts-stopped");
+        check("and all their rows show the arrow again", iconOf(got.get(0)) == org.telegram.ui.Components.MediaActionDrawable.ICON_DOWNLOAD && iconOf(got.get(1)) == org.telegram.ui.Components.MediaActionDrawable.ICON_DOWNLOAD,
+                iconOf(got.get(0)) + " " + iconOf(got.get(1)) + " " + iconOf(got.get(2)));
         int asked = filesAsked.size();
         sleep(2500);
         check("really", filesAsked.size() == asked && asked > 0, asked + " -> " + filesAsked.size());
-        check("no piece has arrived so soon", got.stream().noneMatch(o -> o.mediaExists), describe(got));
+        check("no other piece has arrived so soon", !got.get(0).mediaExists && !got.get(1).mediaExists, describe(got));
         toasts.clear();
         pressName(got.get(2));
-        await("a tap on a name asks for all of them again", 5000, () -> got.stream().allMatch(o -> isLoading(o) || o.mediaExists), () -> describe(got));
-        check("and says what is missing", toasts.size() == 1 && toasts.get(0).equals(String.format(SpiderStrings.PARTS_WAITING, 0, 3)), toasts);
+        await("a tap on the name of the one that is here asks for the others", 5000, () -> got.stream().allMatch(o -> isLoading(o) || o.mediaExists), () -> describe(got));
+        check("and says what is missing", toasts.size() == 1 && toasts.get(0).equals(String.format(SpiderStrings.PARTS_WAITING, 1, 3)), toasts);
         serverDelay = 0;
+        quickFile = 0;
         await("all pieces are here", 60000, () -> got.stream().allMatch(o -> o.mediaExists && !isLoading(o)), () -> describe(got));
         File whole = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.get(0).messageOwner);
         check("and they are the file, byte by byte", whole.isFile() && java.util.Arrays.equals(lecture, read(whole)), whole + " " + whole.length());
@@ -4657,9 +4699,9 @@ public final class SpiderE2E {
         TLRPC.messages_Messages found = ask(searchIn(PEER, "физика", 0));
         check("a search finds a word in its table", found != null && found.messages.size() == 1 && found.messages.get(0).id == 782, texts(found));
         await("the tab with links has both", 10000, () -> { // what the phone has comes first, the rest after it
-            String links = tab(PEER, MediaDataController.MEDIA_URL);
+            String links = wholeTab(PEER, MediaDataController.MEDIA_URL);
             return links.contains("«План на неделю»") && links.contains("«Покупки на завтра»");
-        }, () -> tab(PEER, MediaDataController.MEDIA_URL));
+        }, () -> wholeTab(PEER, MediaDataController.MEDIA_URL));
         Bundle where = new Bundle();
         where.putLong("dialog_id", PEER);
         where.putInt("start_from", org.telegram.ui.Components.SharedMediaLayout.TAB_LINKS);
@@ -4908,7 +4950,14 @@ public final class SpiderE2E {
         SpiderNoCopy.Rule mine = SpiderNoCopy.toSend(ME, PEER);
         check("the switch is remembered", mine != null && !mine.on && forbidden().equals("- -"), forbidden());
         open(PEER);
-        await("and its lines are still lines", 10000, () -> switchLines().size() >= 2, () -> switchLines() + " " + dump(PEER));
+        await("and its lines are still lines", 15000, () -> {
+            if (switchLines().size() >= 2) {
+                return true;
+            }
+            ui(() -> chat().getChatListView().scrollBy(0, -AndroidUtilities.dp(250))); // longer messages may stand below them
+            sleep(300);
+            return false;
+        }, () -> switchLines() + " " + dump(PEER));
         shot("a8-lines-restarted");
         back();
     }
