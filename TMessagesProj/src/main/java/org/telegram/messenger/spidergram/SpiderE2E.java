@@ -7854,9 +7854,15 @@ public final class SpiderE2E {
             log("END");
             return;
         }
+        // The walk up to here was done by the version before this one: it does not know the newer stages.
+        final boolean upgraded = "1".equals(property("debug.spider.upgrade"));
         counts("after the restart");
-        ghostAfterRestart();
-        gifsAfterRestart();
+        if (upgraded) {
+            log("== the app was updated over its older version");
+        } else {
+            ghostAfterRestart();
+            gifsAfterRestart();
+        }
         check("unread counts survive a restart", SpiderRelay.unreadCount(0, GROUP, 0) == 1 && SpiderRelay.unreadCount(0, PEER, 0) == 0, SpiderRelay.unreadCount(0, GROUP, 0) + " " + SpiderRelay.unreadCount(0, PEER, 0));
         TLRPC.Message m = find(PEER, "Ответ из приложения, исправленный");
         check("the edited message survives a restart", m != null && m.reactions != null, dump(PEER));
@@ -7887,8 +7893,8 @@ public final class SpiderE2E {
             }
         }
         check("the backup channel does not get them a second time", posted > 0 && again == 0, posted + " key messages, repeated: " + again);
-        int read = prefs().getInt("read", 0);
-        check("and the read position survives", read >= 761 && Integer.valueOf(read).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), read + " " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
+        int read = prefs().getInt("read", upgraded ? 704 : 0);
+        check("and the read position survives", read >= (upgraded ? 704 : 761) && Integer.valueOf(read).equals(MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER)), read + " " + MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER));
         shot("10-restarted");
         open(PEER);
         await("the header is as usual after a restart", 30000, () -> !header().contains("onnect") && !header().equals("null"), SpiderE2E::header);
@@ -7900,14 +7906,27 @@ public final class SpiderE2E {
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
         await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
-        stickersAfterRestart();
-        noCopyAfterRestart();
-        partsAfterRestart();
-        circleAfterRestart();
-        tagsAfterRestart();
-        foldersAfterRestart();
-        richAfterRestart();
-        boardsAfterRestart(peer);
+        if (upgraded) {
+            peer.skip(PEER);
+            peer.say(PEER, "Письмо после обновления");
+            SpiderRelay.wake();
+            await("the old key opens what comes after the update", 40000, () -> find(PEER, "Письмо после обновления") != null, () -> dump(PEER));
+            open(PEER);
+            type("Ответ после обновления", true);
+            SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "an answer goes out");
+            check("and the other phone can read it", item != null && "Ответ после обновления".equals(peer.open(PEER, item).text), item);
+            shot("12-updated");
+            back();
+        } else {
+            stickersAfterRestart();
+            noCopyAfterRestart();
+            partsAfterRestart();
+            circleAfterRestart();
+            tagsAfterRestart();
+            foldersAfterRestart();
+            richAfterRestart();
+            boardsAfterRestart(peer);
+        }
         pinsAfterRestart();
         multiAccountBeforeLogout();
         musicAfterRestart();

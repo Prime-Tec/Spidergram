@@ -1,5 +1,5 @@
 # Starts the app, follows its test log, takes the pictures it asks for, restarts it once.
-import base64, io, re, subprocess, sys, threading, time
+import base64, io, os, re, subprocess, sys, threading, time
 from PIL import Image
 
 PKG = "app.spidergram"
@@ -68,7 +68,8 @@ def follow():
 
 threading.Thread(target=follow, daemon=True).start()
 launch()
-limit = time.time() + 27 * 60
+UPDATE = os.environ.get("UPDATE")   # an APK that is put over the first one instead of a mere restart
+limit = time.time() + (36 if UPDATE else 27) * 60
 second = False
 while time.time() < limit and not state["crash"]:
     time.sleep(1)
@@ -80,6 +81,9 @@ while time.time() < limit and not state["crash"]:
         time.sleep(3)
         adb("shell", "am", "force-stop", PKG)
         time.sleep(2)
+        if UPDATE:
+            print("== updating:", adb("install", "-r", "-g", UPDATE, timeout=300).stdout.decode().strip()[-200:], flush=True)
+            adb("shell", "setprop", "debug.spider.upgrade", "1")
         launch()
     elif state["done"] >= 2:
         break
