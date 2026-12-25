@@ -8725,7 +8725,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     // [AI-SEND-MENU] shared by the AI button (3+ lines) and the send long-press menu (any length)
     private boolean canOpenAiEditor() {
-        if (parentFragment == null || parentFragment.isSecretChat() || isStories) return false;
+        if (parentFragment == null || parentFragment.isSecretChat() || isStories || org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) return false;
         if (dictation != null && dictation.isActive()) return false;
         if (richDraftActive) return richDraftMessage != null;
         if (audioToSend != null || messageEditText == null) return false;
@@ -9141,7 +9141,7 @@ public class ChatActivityEnterView extends FrameLayout implements
 
     // [AI-REWRITE-MENU] where the per-chat Auto-Rewrite exists at all (AIEditorAlert offers "Always use" only there)
     private boolean canAutoRewrite() {
-        return parentFragment != null && !parentFragment.isSecretChat() && !isStories && aiDialogId() != 0;
+        return parentFragment != null && !parentFragment.isSecretChat() && !isStories && aiDialogId() != 0 && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment);
     }
 
     // [AI-REWRITE-MENU] the two-line tooltip over the send button (bold state, regular how-to), its tail on the button
