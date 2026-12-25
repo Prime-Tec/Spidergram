@@ -789,6 +789,7 @@ public final class SpiderCircle {
         }
         SpiderLook.onSwitched();
         SpiderWalls.onSwitched();
+        SpiderNotesUi.onSwitched();
         wake(100);
         AndroidUtilities.runOnUIThread(SpidergramUi::onCircle);
     }
@@ -830,6 +831,7 @@ public final class SpiderCircle {
         wake(100);
         SpiderLook.onSwitched();
         SpiderWalls.onSwitched();
+        SpiderNotesUi.onSwitched();
         AndroidUtilities.runOnUIThread(SpidergramUi::onCircle);
     }
 

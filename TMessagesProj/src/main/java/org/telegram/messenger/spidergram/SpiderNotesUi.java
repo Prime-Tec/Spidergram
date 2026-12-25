@@ -54,9 +54,18 @@ public final class SpiderNotesUi {
 
     /** Something is known now about messages with these names. */
     static void refresh(final Set<Long> names) {
-        if (names.isEmpty()) {
-            return;
+        if (!names.isEmpty()) {
+            renew(names);
         }
+    }
+
+    /** SpiderCircle: this phone takes part from now on, or not any more. */
+    static void onSwitched() {
+        renew(null);
+    }
+
+    /** null = at all messages. */
+    private static void renew(final Set<Long> names) {
         AndroidUtilities.runOnUIThread(() -> {
             final ArrayList<Shown> shown = new ArrayList<>();
             for (ChatActivity chat : new ArrayList<>(chats.keySet())) {
@@ -76,8 +85,8 @@ public final class SpiderNotesUi {
                 final ArrayList<Shown> found = new ArrayList<>();
                 for (Shown s : shown) {
                     try {
-                        SpiderNotes.About about = SpiderNotes.of(s.account, s.message);
-                        if (about != null && names.contains(about.name())) {
+                        SpiderNotes.About about = names == null ? null : SpiderNotes.of(s.account, s.message);
+                        if (names == null || about != null && names.contains(about.name())) {
                             found.add(s);
                         }
                     } catch (Throwable e) {
