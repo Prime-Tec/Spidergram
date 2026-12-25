@@ -713,6 +713,9 @@ public class MessagesController extends BaseController implements NotificationCe
     }
 
     public void lockFiltersInternal() {
+        if (org.telegram.messenger.spidergram.SpiderPremium.unlocked(currentAccount)) {
+            return; // Spidergram: what does not fit on the server is kept on this phone
+        }
         boolean changed = false;
         if (!getUserConfig().isPremium() && dialogFilters.size() - 1 > config.dialogFiltersLimitDefault.get()) {
             int n = dialogFilters.size() - 1 - config.dialogFiltersLimitDefault.get();
@@ -17937,6 +17940,7 @@ public class MessagesController extends BaseController implements NotificationCe
                 // Spidergram: reactions of people who cannot reach Telegram right now.
                 org.telegram.messenger.spidergram.SpiderChanges.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
                 org.telegram.messenger.spidergram.SpiderNotes.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
+                org.telegram.messenger.spidergram.SpiderTags.mergeReactions(currentAccount, dialogId, update.msg_id, update.reactions);
                 getMessagesStorage().updateMessageReactions(dialogId, update.msg_id, update.reactions);
 
                 if (update.updateUnreadState) {
@@ -18717,6 +18721,14 @@ public class MessagesController extends BaseController implements NotificationCe
                         getMediaDataController().loadSavedReactions(true);
                     } else if (baseUpdate instanceof TL_update.TL_updateSavedReactionTags) {
                         getSavedReactionTags(0, true);
+                        if (!getUserConfig().isPremium() && loadingReactionTags != null) {
+                            // Spidergram: ours are counted on this phone, for every chat inside Saved Messages.
+                            for (long topicId : new ArrayList<>(loadingReactionTags)) {
+                                if (topicId != 0) {
+                                    getSavedReactionTags(topicId, true);
+                                }
+                            }
+                        }
                     } else if (baseUpdate instanceof TL_update.TL_updateSentWalletTransaction) {
                         GramWallet.getInstance(currentAccount).onUpdate((TL_update.TL_updateSentWalletTransaction) baseUpdate);
                     } else if (baseUpdate instanceof TL_update.TL_updateWalletGaslessInfo) {

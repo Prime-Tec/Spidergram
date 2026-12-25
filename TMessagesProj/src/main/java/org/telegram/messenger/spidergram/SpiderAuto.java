@@ -758,6 +758,8 @@ public final class SpiderAuto {
         SpiderParts.forgetAccount(userId);
         SpiderCircle.forgetAccount(userId);
         SpiderAvatars.forgetAccount(userId);
+        SpiderTags.forgetAccount(userId);
+        SpiderFolders.forgetAccount(userId);
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */

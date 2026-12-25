@@ -1179,9 +1179,9 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             }
         }
         hasStar = false;
-        spiderOpen = type == TYPE_DEFAULT && org.telegram.messenger.spidergram.SpiderNotes.isOpen(message);
+        spiderOpen = type == TYPE_DEFAULT && org.telegram.messenger.spidergram.SpiderNotes.isOpen(message) || type == TYPE_TAGS && org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount);
         if (type == TYPE_TAGS) {
-            allReactionsAvailable = UserConfig.getInstance(currentAccount).isPremium();
+            allReactionsAvailable = org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount);
             fillRecentReactionsList(visibleReactions);
         } else if (type == TYPE_MESSAGE_EFFECTS) {
             allReactionsAvailable = true;
@@ -1231,7 +1231,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
         }
         filterReactions(visibleReactions);
         showExpandableReactions = !hitLimit && (!allReactionsAvailable && visibleReactions.size() > 16 || allReactionsAvailable && !spiderOpen && !UserConfig.getInstance(currentAccount).isPremium() && MessagesController.getInstance(currentAccount).premiumFeaturesBlocked());
-        if (type == TYPE_TAGS && !UserConfig.getInstance(currentAccount).isPremium()) {
+        if (type == TYPE_TAGS && !org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount)) {
             showExpandableReactions = false;
         }
         if (type == TYPE_STICKER_SET_EMOJI) {
@@ -1501,7 +1501,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             }
         }
 
-        if (type != TYPE_TAGS || UserConfig.getInstance(currentAccount).isPremium()) {
+        if (type != TYPE_TAGS || org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount)) {
             ArrayList<TLRPC.Reaction> recentReactions = MediaDataController.getInstance(currentAccount).getRecentReactions();
             for (int i = 0; i < recentReactions.size(); i++) {
                 ReactionsLayoutInBubble.VisibleReaction visibleReaction = ReactionsLayoutInBubble.VisibleReaction.fromTL(recentReactions.get(i));
@@ -2075,7 +2075,7 @@ public class ReactionsContainerLayout extends FrameLayout implements Notificatio
             }
 
             final boolean userIsPremium = UserConfig.getInstance(currentAccount).isPremium();
-            isLocked = type == TYPE_TAGS && !userIsPremium || type == TYPE_MESSAGE_EFFECTS && react.premium && !userIsPremium && !spiderEffects;
+            isLocked = type == TYPE_TAGS && !org.telegram.messenger.spidergram.SpiderTags.isOpen(currentAccount) || type == TYPE_MESSAGE_EFFECTS && react.premium && !userIsPremium && !spiderEffects;
             if (isLocked && lockIconView == null) {
                 lockIconView = new PremiumLockIconView(getContext(), PremiumLockIconView.TYPE_STICKERS_PREMIUM_LOCKED);
                 lockIconView.setScaleType(ImageView.ScaleType.CENTER_INSIDE);

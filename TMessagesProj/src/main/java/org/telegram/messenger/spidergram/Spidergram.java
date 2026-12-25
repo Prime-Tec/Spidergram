@@ -987,6 +987,11 @@ public final class Spidergram {
      * after serialization, or null if nothing has been changed.
      */
     public static Runnable beforeWire(TLObject request, int account) throws Blocked {
+        SpiderFolders.check(request);
+        final Runnable tags = SpiderTags.beforeWire(account, request);
+        if (tags != null) {
+            return tags;
+        }
         final Runnable sealed = seal(request, account);
         final Runnable sold = SpiderSold.beforeWire(account, sealed instanceof Substitute ? ((Substitute) sealed).wire : request);
         if (sold == null || sealed == null) {
@@ -1817,6 +1822,14 @@ public final class Spidergram {
             TLObject ghost = SpiderGhost.answer(account, request);
             if (ghost != null) {
                 return ghost;
+            }
+            TLObject tag = SpiderTags.answer(account, request);
+            if (tag != null) {
+                return tag;
+            }
+            TLObject folder = SpiderFolders.answer(account, request);
+            if (folder != null) {
+                return folder;
             }
             TLObject note = SpiderNotes.answer(account, request);
             if (note != null) {

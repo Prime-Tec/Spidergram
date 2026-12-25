@@ -12791,6 +12791,7 @@ public class MessageObject {
 
     public boolean selectReaction(ReactionsLayoutInBubble.VisibleReaction visibleReaction, boolean big, boolean fromDoubleTap) {
         org.telegram.messenger.spidergram.SpiderNotes.beforeChoice(this);
+        org.telegram.messenger.spidergram.SpiderTags.beforeChoice(this);
         if (messageOwner.reactions == null) {
             messageOwner.reactions = new TLRPC.TL_messageReactions();
             messageOwner.reactions.reactions_as_tags = MessageObject.getDialogId(messageOwner) == UserConfig.getInstance(currentAccount).getClientUserId();

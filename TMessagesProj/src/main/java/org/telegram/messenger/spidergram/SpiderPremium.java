@@ -22,6 +22,7 @@ public final class SpiderPremium {
     public static final boolean ON = true;
 
     private static final String PREF_ALL_CHATS = "spiderAllChatsPosition";
+    private static final String PREF_FOLDERS = "spiderFolderOrder";
     /** The id of the "All chats" tab in the folder order. */
     private static final Integer ALL_CHATS_ID = 0;
     private static final int FOLDER_COLORS = 7;
@@ -116,6 +117,12 @@ public final class SpiderPremium {
         if (!ON) {
             return;
         }
+        ArrayList<Integer> all = new ArrayList<>();
+        for (MessagesController.DialogFilter filter : filters) {
+            all.add(filter.id);
+        }
+        String folders = SpiderFolders.order(all);
+        MessagesController.getMainSettings(account).edit().putString(PREF_FOLDERS, folders).apply();
         int position = 0;
         for (int i = 0; i < filters.size(); i++) {
             if (filters.get(i).isDefault()) {
@@ -128,6 +135,9 @@ public final class SpiderPremium {
 
     /** The order that came from the server, with "All chats" put back to where it was moved here. */
     public static void restoreOrder(int account, ArrayList<Integer> order) {
+        if (ON) {
+            SpiderFolders.restore(MessagesController.getMainSettings(account).getString(PREF_FOLDERS, null), order);
+        }
         if (!ON || isPremium(account)) {
             return;
         }

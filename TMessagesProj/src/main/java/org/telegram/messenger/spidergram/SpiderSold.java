@@ -429,6 +429,12 @@ public final class SpiderSold {
      */
     public static TLObject onAnswered(int account, TLObject request, TLObject response, TLRPC.TL_error error) {
         try {
+            if (request instanceof TLRPC.TL_messages_getDialogFilters) {
+                return SpiderFolders.onAnswered(account, response);
+            }
+            if (request instanceof TLRPC.TL_messages_search) {
+                return SpiderTags.onAnswered(account, request, response);
+            }
             List<Taken> list = taken.isEmpty() ? null : taken.remove(request);
             if (request instanceof TLRPC.TL_messages_setChatWallPaper) {
                 SpiderWalls.onAnswered(account, (TLRPC.TL_messages_setChatWallPaper) request, response, list != null);

@@ -60082,6 +60082,7 @@ public class TLRPC {
             }
             org.telegram.messenger.spidergram.Spidergram.onMessage(result);
             org.telegram.messenger.spidergram.SpiderGhost.correct(result);
+            org.telegram.messenger.spidergram.SpiderTags.onMessage(result);
             return result;
         }
 

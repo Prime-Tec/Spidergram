@@ -1085,7 +1085,7 @@ public final class SpiderNotes {
     /** MessageObject.selectReaction: how many reactions one person may put on it. */
     public static int maxReactions(MessageObject object) {
         int telegram = MessagesController.getInstance(object.currentAccount).getMaxUserReactionsCount();
-        return telegram < MAX_REACTIONS && isOpen(object) ? MAX_REACTIONS : telegram;
+        return telegram < MAX_REACTIONS && (isOpen(object) || SpiderTags.isTagged(object)) ? MAX_REACTIONS : telegram;
     }
 
     /** Whoever acts in a group in the name of the group or of a channel does not want to be named in a note. */
