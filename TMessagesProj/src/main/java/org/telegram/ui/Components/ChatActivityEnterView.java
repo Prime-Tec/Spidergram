@@ -4221,7 +4221,7 @@ public class ChatActivityEnterView extends FrameLayout implements
                 attachLayout.addView(spiderButton, LayoutHelper.createLinear(DEFAULT_HEIGHT, DEFAULT_HEIGHT));
                 spiderButton.setOnClickListener(v -> org.telegram.messenger.spidergram.SpidergramUi.onLockClick(parentFragment));
                 spiderButton.setOnLongClickListener(v -> {
-                    org.telegram.messenger.spidergram.SpidergramUi.showLockInfo(parentFragment);
+                    org.telegram.messenger.spidergram.SpidergramUi.openChatSecurity(parentFragment);
                     return true;
                 });
             }
@@ -8431,7 +8431,10 @@ public class ChatActivityEnterView extends FrameLayout implements
         TLRPC.EncryptedChat encryptedChat = parentFragment != null ? parentFragment.getCurrentEncryptedChat() : null;
         messageEditText.setAllowTextEntitiesIntersection(supportsSendingNewEntities());
         int flags = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
-        if (isKeyboardSupportIncognitoMode() && encryptedChat != null) {
+        boolean spiderNoLearn = parentFragment != null
+                && org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, parentFragment.getDialogId())
+                && org.telegram.messenger.spidergram.SpiderSecurityPrefs.isNoKeyboardLearning(currentAccount, parentFragment.getDialogId());
+        if (isKeyboardSupportIncognitoMode() && (encryptedChat != null || spiderNoLearn)) {
             flags |= EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING;
         }
         messageEditText.setIncludeFontPadding(false);
@@ -11308,6 +11311,19 @@ public class ChatActivityEnterView extends FrameLayout implements
         updateSpiderButton();
         if (messageEditText == null) {
             return;
+        }
+        if (isKeyboardSupportIncognitoMode()) {
+            TLRPC.EncryptedChat enc = parentFragment != null ? parentFragment.getCurrentEncryptedChat() : null;
+            boolean spiderNoLearn = parentFragment != null
+                    && org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, parentFragment.getDialogId())
+                    && org.telegram.messenger.spidergram.SpiderSecurityPrefs.isNoKeyboardLearning(currentAccount, parentFragment.getDialogId());
+            int curIme = messageEditText.getImeOptions();
+            int nextIme = (enc != null || spiderNoLearn)
+                    ? (curIme | EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING)
+                    : (curIme & ~EditorInfoCompat.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            if (nextIme != curIme) {
+                messageEditText.setImeOptions(nextIme);
+            }
         }
         if (overrideHint != null) {
             messageEditText.setHintText(overrideHint, animated);

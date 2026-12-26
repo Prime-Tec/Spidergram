@@ -122,6 +122,19 @@ public final class SpidergramUi {
             return;
         }
         boolean plainNow = !Spidergram.isEncrypted(account, dialogId, topic);
+        if (!plainNow && SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)) {
+            // A5 "Always encrypt": refuse unlocking and offer direct jump to "Защита чата".
+            try {
+                BulletinFactory.of(fragment).createSimpleBulletin(
+                        R.raw.contact_check,
+                        SpiderStrings.SECURITY_ALWAYS_ENCRYPT_BANNER,
+                        SpiderStrings.LOCK_SETTINGS,
+                        () -> fragment.presentFragment(new SpiderEncryptionActivity(dialogId))
+                ).show();
+            } catch (Exception ignore) {
+            }
+            return;
+        }
         SpiderKeys.setTopicPlain(account, dialogId, topic, !plainNow);
         refresh(fragment);
         boolean forum = Spidergram.isForum(account, dialogId);
@@ -139,6 +152,91 @@ public final class SpidergramUi {
             }).show();
         } catch (Exception ignore) {
         }
+    }
+
+    /** Long press on the lock (A6): opens unified "Защита чата" directly. */
+    public static void openChatSecurity(ChatActivity fragment) {
+        if (fragment == null || fragment.getParentActivity() == null) {
+            return;
+        }
+        fragment.presentFragment(new SpiderEncryptionActivity(fragment.getDialogId()));
+    }
+
+    /** Settings top-level row title and quiet status subtitle ("Защита и копия"). */
+    public static String securityTitle() {
+        return SpiderStrings.SECURITY_TITLE;
+    }
+
+    public static String securitySubtitle(int account) {
+        long uid = SpiderKeys.uidOf(account);
+        if (uid == 0) {
+            return SpiderStrings.SECURITY_STATUS_OK;
+        }
+        int pending = SpiderAuto.totalPendingDecisions(account);
+        if (pending > 0) {
+            return String.format(SpiderStrings.SECURITY_STATUS_PENDING, pending);
+        }
+        SpiderBackup.Settings s = SpiderBackup.loadSettings(uid);
+        if (!SpiderBackup.hasRecoveryCode(uid) || !s.recoveryCodeConfirmed || s.lastBackupAt == 0) {
+            return SpiderStrings.SECURITY_STATUS_NO_BACKUP;
+        }
+        if (s.lastError != null && !s.lastError.isEmpty()) {
+            return SpiderStrings.SECURITY_STATUS_BACKUP_FAIL;
+        }
+        if (SpiderBackup.needsQuietAttention(uid)) {
+            return SpiderStrings.SECURITY_STATUS_BACKUP_OLD;
+        }
+        return SpiderStrings.SECURITY_STATUS_OK;
+    }
+
+    /**
+     * A5: Biometric / screen-lock confirmation before turning OFF Max Protection (or showing backup recovery code).
+     * If the phone has no screen lock configured, suggests setting one and lets the user confirm so nobody is locked out.
+     */
+    static void authenticateToDisableMaxProtection(BaseFragment fragment, Runnable onConfirmed) {
+        if (fragment == null || onConfirmed == null) {
+            return;
+        }
+        android.app.Activity activity = fragment.getParentActivity();
+        if (activity == null) {
+            return;
+        }
+        android.app.KeyguardManager km = (android.app.KeyguardManager) activity.getSystemService(Context.KEYGUARD_SERVICE);
+        boolean secure = km != null && km.isDeviceSecure();
+        if (!secure) {
+            AlertDialog.Builder b = new AlertDialog.Builder(activity, fragment.getResourceProvider());
+            b.setTitle(SpiderStrings.SECURITY_MAX_OFF_TITLE);
+            b.setMessage(SpiderStrings.SECURITY_MAX_OFF_NO_LOCK);
+            b.setPositiveButton(SpiderStrings.SECURITY_MAX_OFF_ANYWAY, (d, w) -> onConfirmed.run());
+            b.setNegativeButton(SpiderStrings.CANCEL, null);
+            fragment.showDialog(b.create());
+            return;
+        }
+        if (activity instanceof androidx.fragment.app.FragmentActivity) {
+            try {
+                java.util.concurrent.Executor executor = androidx.core.content.ContextCompat.getMainExecutor(activity);
+                androidx.biometric.BiometricPrompt prompt = new androidx.biometric.BiometricPrompt(
+                        (androidx.fragment.app.FragmentActivity) activity,
+                        executor,
+                        new androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(androidx.biometric.BiometricPrompt.AuthenticationResult result) {
+                                onConfirmed.run();
+                            }
+                        }
+                );
+                androidx.biometric.BiometricPrompt.PromptInfo info = new androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(SpiderStrings.SECURITY_MAX_OFF_TITLE)
+                        .setAllowedAuthenticators(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+                                | androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                        .build();
+                prompt.authenticate(info);
+                return;
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        }
+        confirm(fragment, SpiderStrings.SECURITY_MAX_OFF_TITLE, "Подтвердите ослабление защиты.", onConfirmed);
     }
 
     /** Long press on the lock: this device's code and where it stands. */
@@ -379,9 +477,13 @@ public final class SpidergramUi {
 
     // ---- admins' menu ---------------------------------------------------------------------------
 
-    /** The admins' encryption screen of this chat. */
+    /** The unified "Защита чата" screen of this chat (available to all participants in encrypted chats). */
     public static void show(final ChatActivity fragment, final long dialogId) {
-        if (fragment == null || fragment.getParentActivity() == null || !canManage(fragment.getCurrentAccount(), dialogId)) {
+        if (fragment == null || fragment.getParentActivity() == null) {
+            return;
+        }
+        int account = fragment.getCurrentAccount();
+        if (!canManage(account, dialogId) && !showsLock(account, dialogId)) {
             return;
         }
         fragment.presentFragment(new SpiderEncryptionActivity(dialogId));
@@ -449,6 +551,32 @@ public final class SpidergramUi {
         }
         if (dialogId > 0 && SpiderAuto.isAuto(account, dialogId)) {
             AndroidUtilities.runOnUIThread(() -> showDeviceNotices(uid, dialogId), 700);
+            AndroidUtilities.runOnUIThread(() -> showHistoryOfferBanner(uid, dialogId), 1100);
+        }
+    }
+
+    private static void showHistoryOfferBanner(long ownerUid, long dialogId) {
+        final ChatActivity fragment = current.get();
+        if (!matchesOpen(fragment, ownerUid, dialogId) || fragment.isPaused() || fragment != chatOnScreen()) {
+            return;
+        }
+        final int account = fragment.getCurrentAccount();
+        List<SpiderAuto.Device> offers = SpiderAuto.pendingHistoryOffers(account, dialogId);
+        if (offers.isEmpty()) {
+            return;
+        }
+        final SpiderAuto.Device d = offers.get(0);
+        try {
+            BulletinFactory.of(fragment).createSimpleBulletin(
+                    R.raw.contact_check,
+                    String.format(SpiderStrings.SECURITY_HISTORY_OFFER_TEXT, d.code),
+                    SpiderStrings.SECURITY_HISTORY_OFFER_BTN,
+                    () -> Utilities.globalQueue.postRunnable(() -> {
+                        boolean ok = SpiderAuto.sendOwnHistoryToDevice(account, dialogId, d.key);
+                        AndroidUtilities.runOnUIThread(() -> bulletin(fragment, ok ? SpiderStrings.SECURITY_HISTORY_SENT : SpiderStrings.SECURITY_HISTORY_FAILED));
+                    })
+            ).show();
+        } catch (Exception ignore) {
         }
     }
 
@@ -1005,6 +1133,7 @@ public final class SpidergramUi {
                 enterView.updateFieldHint(false);
             }
             chat.updateSpiderBadge();
+            NotificationCenter.getInstance(chat.getCurrentAccount()).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT);
             NotificationCenter.getInstance(chat.getCurrentAccount()).postNotificationName(NotificationCenter.dialogsNeedReload); // the lock in the chat list
             SpiderEncryptionActivity.onStateChanged(SpiderKeys.uidOf(chat.getCurrentAccount()), chat.getDialogId());
         }

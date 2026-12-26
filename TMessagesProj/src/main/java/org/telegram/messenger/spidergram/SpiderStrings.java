@@ -11,8 +11,8 @@ final class SpiderStrings {
     private SpiderStrings() {
     }
 
-    static final String MENU_OFF = "Шифрование Spidergram";
-    static final String TITLE = "Шифрование Spidergram";
+    static final String MENU_OFF = "Защита чата";
+    static final String TITLE = "Защита чата";
     static final String INPUT_HINT = "Зашифрованное сообщение";
     static final String INPUT_HINT_WAIT = "Ждём ключ шифрования";
 
@@ -56,7 +56,7 @@ final class SpiderStrings {
 
     // ---- admins' screen
 
-    static final String SCREEN_TITLE = "Шифрование";
+    static final String SCREEN_TITLE = "Защита чата";
     static final String SCREEN_ON = "Шифрование включено";
     static final String SCREEN_ON_SUB = "ключ сменится через %d дн. · %d %s";
     static final String SCREEN_WAIT = "Ждём ключ чата";
@@ -310,6 +310,102 @@ final class SpiderStrings {
     static final String NOTIFY_TEXT = "🔒 Шифрованное сообщение";
     static final String NOTIFY_TEXT_TAG = "🔒 Отметил(а) вас в шифрованном сообщении";
     static final String NOTIFY_TEXT_REPLY = "🔒 Ответил(а) вам шифрованным сообщением";
+    static final String NOTIFY_NOTHING_TEXT = "Новое сообщение";
+
+    // ---- A5 + A6 security & backup screens
+
+    static final String SECURITY_TITLE = "Защита и копия";
+    static final String SECURITY_STATUS_OK = "Всё в порядке";
+    static final String SECURITY_STATUS_NO_BACKUP = "Сделайте первую копию";
+    static final String SECURITY_STATUS_BACKUP_OLD = "Копия старше 30 дней";
+    static final String SECURITY_STATUS_BACKUP_FAIL = "Последняя копия не сохранилась";
+    static final String SECURITY_STATUS_PENDING = "Ждут подтверждения: %d";
+    static final String SECURITY_BACKUP_HEADER = "Резервная копия";
+    static final String SECURITY_BACKUP_CREATE = "Создать копию сейчас";
+    static final String SECURITY_BACKUP_SETUP = "Настроить копию и восстановление";
+    static final String SECURITY_BACKUP_NEVER = "Копия ещё не создавалась";
+    static final String SECURITY_BACKUP_LAST = "Последняя копия: %s";
+    static final String SECURITY_CHATS_SECTION = "В шифрованных чатах";
+    static final String SECURITY_CHAT_SECTION = "Защита в этом чате";
+    static final String SECURITY_MAX_TITLE = "Максимальная защита";
+    static final String SECURITY_MAX_SUB = "Включает всё ниже и скрывает уведомления";
+    static final String SECURITY_MAX_FORCED_SUB = "Включено максимальной защитой";
+    static final String SECURITY_MAX_OFF_TITLE = "Выключить максимальную защиту?";
+    static final String SECURITY_MAX_OFF_NO_LOCK = "На телефоне не задан пароль или отпечаток. Лучше включить блокировку экрана в настройках телефона, чтобы никто другой не мог ослабить защиту.";
+    static final String SECURITY_MAX_OFF_ANYWAY = "Выключить";
+    static final String SECURITY_ALWAYS_ENCRYPT = "Всегда шифровать";
+    static final String SECURITY_ALWAYS_ENCRYPT_SUB = "Не даст случайно отправить обычным текстом";
+    static final String SECURITY_ALWAYS_ENCRYPT_BANNER = "Этот чат всегда шифруется";
+    static final String SECURITY_ALWAYS_ENCRYPT_WAIT = "Этот чат всегда шифруется: сообщение не отправлено, пока не придёт ключ.";
+    static final String SECURITY_NO_SCREENSHOTS = "Запретить снимки экрана";
+    static final String SECURITY_NO_SCREENSHOTS_SUB = "Скрывает чат от скриншотов и записи экрана";
+    static final String SECURITY_NO_KB_LEARN = "Клавиатура не запоминает слова";
+    static final String SECURITY_NO_KB_LEARN_SUB = "Просит клавиатуру не сохранять набранное";
+    static final String SECURITY_NOTIFY = "Уведомления";
+    static final String SECURITY_NOTIFY_NAME_TEXT = "Имя и текст";
+    static final String SECURITY_NOTIFY_NAME_ONLY = "Только имя";
+    static final String SECURITY_NOTIFY_NOTHING = "Ничего";
+    static final String SECURITY_CONFIRM_DEVICES = "Подтверждать новые устройства";
+    static final String SECURITY_CONFIRM_DEVICES_SUB = "Новые устройства в личке ждут вашего нажатия";
+    static final String SECURITY_CONFIRM_BY_PEER = "Включено собеседником — новые устройства ждут подтверждения";
+    static final String SECURITY_PEER_OLD_CONFIRM = "⚠️ Собеседник на старой версии Spidergram — попросите обновиться, чтобы новые устройства ждали подтверждения.";
+    static final String SECURITY_NOCOPY_LIST = "Запретить копирование";
+    static final String SECURITY_NOCOPY_LIST_SUB = "Включено в личных чатах: %d";
+    static final String SECURITY_NOCOPY_LIST_NOTE = "Запрет копирования и пересылки действует у обоих и включается отдельно для каждого личного чата.";
+    static final String SECURITY_NOCOPY_EMPTY = "Пока нет шифрованных личных чатов.";
+    static final String SECURITY_MY_DEVICES = "Мои устройства";
+    static final String SECURITY_CHATS_LIST = "Шифрованные чаты";
+    static final String SECURITY_CHATS_EMPTY = "Пока нет чатов с шифрованием Spidergram.";
+    static final String SECURITY_TRI_INHERIT = "Как в общих настройках";
+    static final String SECURITY_TRI_ON = "Включено";
+    static final String SECURITY_TRI_OFF = "Выключено";
+    static final String SECURITY_HISTORY_OFFER_HEADER = "Новое ваше устройство";
+    static final String SECURITY_HISTORY_OFFER_TEXT = "Открыть старые сообщения на вашем новом устройстве? (код %s)";
+    static final String SECURITY_HISTORY_OFFER_BTN = "Открыть старые сообщения";
+    static final String SECURITY_HISTORY_SENT = "История зашифрована и отправлена в «Избранное» для нового устройства";
+    static final String SECURITY_HISTORY_FAILED = "Не удалось подготовить перенос истории";
+
+    // ---- backup wizard & settings (A4/A6)
+
+    static final String BACKUP_TITLE = "Резервная копия";
+    static final String BACKUP_STEP1_TITLE = "Шаг 1 из 3 — Как работает копия";
+    static final String BACKUP_STEP1_BODY = "Копия сохраняет ваши переписки и ключи в зашифрованном файле. Без 30-значного кода от копии её не откроет никто — даже Telegram.\n\n"
+            + "Важно знать:\n"
+            + "• Если потерять код от копии, восстановить её невозможно.\n"
+            + "• Кто получит и файл, и код, сможет прочитать переписку.\n"
+            + "• Удалённые сообщения остаются в старых копиях, пока их не заменят две новые.";
+    static final String BACKUP_STEP2_TITLE = "Шаг 2 из 3 — Код от копии";
+    static final String BACKUP_STEP2_SUB = "Запишите этот код на бумаге или сохраните в менеджере паролей. Он нужен для открытия копии на новом телефоне.";
+    static final String BACKUP_STEP2_COPY = "Скопировать код";
+    static final String BACKUP_STEP2_SAVED = "Я сохранил код";
+    static final String BACKUP_STEP2_VERIFY_TITLE = "Проверка кода от копии";
+    static final String BACKUP_STEP2_VERIFY_MSG = "Введите группы №%1$d и №%2$d вашего кода (по 5 цифр), чтобы убедиться, что он сохранён:";
+    static final String BACKUP_STEP2_VERIFY_ERR = "Группы не совпадают — проверьте записанный код.";
+    static final String BACKUP_STEP3_TITLE = "Шаг 3 из 3 — Где и что сохранять";
+    static final String BACKUP_DEST = "Куда сохранять";
+    static final String BACKUP_DEST_SAVED = "В «Избранное» Telegram";
+    static final String BACKUP_DEST_FOLDER = "В папку на телефоне";
+    static final String BACKUP_SCHED = "Расписание";
+    static final String BACKUP_SCHED_DAILY = "Каждый день";
+    static final String BACKUP_SCHED_WEEKLY = "Раз в неделю";
+    static final String BACKUP_SCHED_MONTHLY = "Раз в месяц";
+    static final String BACKUP_SCHED_OFF = "Вручную";
+    static final String BACKUP_WIFI_ONLY = "Только по Wi-Fi";
+    static final String BACKUP_CHARGING_ONLY = "Только на зарядке";
+    static final String BACKUP_MEDIA_HEADER = "Медиафайлы в копии";
+    static final String BACKUP_POLICY_EMBED = "Сохранять файл";
+    static final String BACKUP_POLICY_LINK = "Только ссылка";
+    static final String BACKUP_POLICY_SKIP = "Не сохранять";
+    static final String BACKUP_SHOW_CODE = "Показать код от копии";
+    static final String BACKUP_ROTATE_CODE = "Сменить код от копии";
+    static final String BACKUP_RESTORE = "Восстановить из копии";
+    static final String BACKUP_CREATE_FIRST = "Создать первую копию";
+    static final String BACKUP_DONE = "Копия создана (%d сообщ.)";
+    static final String BACKUP_ERR_WRONG_CODE = "Код от копии не подходит. Проверьте 30 цифр.";
+    static final String BACKUP_ERR_CORRUPTED = "Файл копии повреждён или скачан не полностью.";
+    static final String BACKUP_ERR_WRONG_ACCOUNT = "Эта копия создана для другого аккаунта Telegram.";
+    static final String BACKUP_ERR_INCOMPLETE = "Не хватает частей многотомной копии.";
+    static final String BACKUP_ERR_UNSUPPORTED = "Копия создана более новой версией Spidergram — обновите приложение.";
 
     // ---- updates (Telegram settings)
 

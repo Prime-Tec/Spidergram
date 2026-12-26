@@ -1302,6 +1302,12 @@ public class PopupNotificationActivity extends Activity implements NotificationC
         currentChat = null;
         currentUser = null;
         long dialogId = currentMessageObject.getDialogId();
+        if (org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentMessageObject.currentAccount, dialogId)
+                && org.telegram.messenger.spidergram.SpiderSecurityPrefs.isNoScreenshots(currentMessageObject.currentAccount, dialogId)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else if (!SharedConfig.isWaitingForPasscodeEnter && SharedConfig.allowScreenCapture) {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
         chatActivityEnterView.setDialogId(dialogId, currentMessageObject.currentAccount);
         if (DialogObject.isEncryptedDialog(dialogId)) {
             TLRPC.EncryptedChat encryptedChat = MessagesController.getInstance(currentMessageObject.currentAccount).getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));

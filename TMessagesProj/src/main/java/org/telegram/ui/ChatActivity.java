@@ -4661,8 +4661,10 @@ public class ChatActivity extends BaseFragment implements
                 spiderGhostTellItem = org.telegram.messenger.spidergram.SpidergramUi.addGhostTell(headerItem, spider_ghost_tell);
                 spiderGhostOpenItem = org.telegram.messenger.spidergram.SpidergramUi.addGhostOpen(headerItem, spider_ghost_open);
             }
-            if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
-                // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
+            if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT
+                    && (org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)
+                    || org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, dialog_id))) {
+                // Spidergram: everyone can open Защита чата in encrypted chats; admins can also turn encryption on.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
@@ -9057,7 +9059,9 @@ public class ChatActivity extends BaseFragment implements
 
         flagSecure = new FlagSecureReason(getParentActivity().getWindow(), () ->
             currentEncryptedChat != null ||
-            isPeerNoForwards()
+            isPeerNoForwards() ||
+            (org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, dialog_id)
+                && org.telegram.messenger.spidergram.SpiderSecurityPrefs.isNoScreenshots(currentAccount, dialog_id))
         );
 
         if (oldMessage != null) {

@@ -1431,7 +1431,15 @@ public final class Spidergram {
      */
     private static boolean waits(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
         long uid = SpiderKeys.uidOf(account);
-        return SpiderAuto.waitsForKey(uid, dialogId) && isSupportedDialog(uid, dialogId) && !goesPlain(account, dialogId, replyTo, randomId);
+        if (!isSupportedDialog(uid, dialogId)) {
+            return false;
+        }
+        // A5 "Always encrypt": fail-closed whenever encryption is configured on this chat and no sendable key is active.
+        if (SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)
+                && (SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId))) {
+            return true;
+        }
+        return SpiderAuto.waitsForKey(uid, dialogId) && !goesPlain(account, dialogId, replyTo, randomId);
     }
 
     private static void stopWithoutKey(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) throws Blocked {

@@ -49,6 +49,12 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     private static final int ID_DISABLE = 4;
     private static final int ID_DELETE = 5;
     private static final int ID_NO_COPY = 6;
+    private static final int ID_CHAT_MAX = 10;
+    private static final int ID_CHAT_ALWAYS_ENC = 11;
+    private static final int ID_CHAT_NO_SHOTS = 12;
+    private static final int ID_CHAT_NO_KB = 13;
+    private static final int ID_CHAT_NOTIFY = 14;
+    private static final int ID_CHAT_CONFIRM_DEV = 15;
 
     /** The screen that is open now, refreshed when key-exchange messages arrive. */
     private static WeakReference<SpiderEncryptionActivity> open = new WeakReference<>(null);
@@ -129,18 +135,21 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             return;
         }
         final int account = currentAccount;
+        final long uid = SpiderKeys.uidOf(account);
         final boolean dm = SpiderAuto.isPrivateChat(dialogId);
+        final boolean canManage = SpidergramUi.canManage(account, dialogId);
         final SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
         final List<SpiderKeys.Key> keys = SpiderKeys.keysForAccount(account, dialogId);
 
-        // status card
+        // 1. Top status card (status + device code + backup channel state)
         String title;
         String subtitle;
         int lock;
         if (status.auto && !keys.isEmpty()) {
             long left = Math.max(0, (status.keyCreated + SpiderAuto.ROTATE_AFTER - SpiderKeys.now() + 86399) / 86400);
             title = SpiderStrings.SCREEN_ON;
-            subtitle = String.format(SpiderStrings.SCREEN_ON_SUB, left, status.devices, plural(status.devices, "устройство", "устройства", "устройств"));
+            subtitle = String.format(SpiderStrings.SCREEN_ON_SUB, left, status.devices, plural(status.devices, "устройство", "устройства", "устройств"))
+                    + "\n" + SpiderRelay.stateLine();
             lock = SpiderLockDrawable.CLOSED;
         } else if (status.auto) {
             title = dm ? SpiderStrings.SCREEN_WAIT_DM : SpiderStrings.SCREEN_WAIT;
@@ -155,11 +164,13 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             subtitle = SpiderStrings.SCREEN_OFF_SUB;
             lock = SpiderLockDrawable.OPEN;
         }
-        items.add(UItem.asCustom(statusCard(context, title, subtitle, lock), 186));
+        items.add(UItem.asCustom(statusCard(context, title, subtitle, lock), 204));
 
         if (!status.auto) {
             items.add(UItem.asShadow(null));
-            items.add(UItem.asButton(ID_ENABLE, SpiderStrings.ENABLE_AUTO).accent());
+            if (canManage) {
+                items.add(UItem.asButton(ID_ENABLE, SpiderStrings.ENABLE_AUTO).accent());
+            }
             items.add(UItem.asShadow(keys.isEmpty() ? (dm ? SpiderStrings.SCREEN_OFF_INFO_DM : SpiderStrings.SCREEN_OFF_INFO) : SpiderStrings.STATUS_LEGACY));
             if (!keys.isEmpty()) {
                 items.add(UItem.asButton(ID_DELETE, SpiderStrings.DELETE).red());
@@ -167,8 +178,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             }
             return;
         }
-        items.add(UItem.asShadow(null));
+        items.add(UItem.asShadow(status.peerOutdatedConfirmWarning ? SpiderStrings.SECURITY_PEER_OLD_CONFIRM : null));
 
+        // 2. Pending 1-tap confirmations and own-device history transfer offers
         List<SpiderAuto.Device> devices = SpiderAuto.devices(account, dialogId);
         List<SpiderAuto.Device> pending = SpiderAuto.needsDecision(account, dialogId);
         java.util.HashSet<String> pendingKeys = new java.util.HashSet<>();
@@ -183,10 +195,69 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             items.add(UItem.asShadow(SpiderStrings.SCREEN_PENDING_INFO));
         }
 
+        List<SpiderAuto.Device> histOffers = SpiderAuto.pendingHistoryOffers(account, dialogId);
+        if (!histOffers.isEmpty()) {
+            items.add(UItem.asHeader(SpiderStrings.SECURITY_HISTORY_OFFER_HEADER));
+            for (SpiderAuto.Device d : histOffers) {
+                items.add(UItem.asCustom(historyOfferRow(context, d), 116));
+            }
+            items.add(UItem.asShadow("Старые сообщения передаются зашифрованными напрямую на ваше новое устройство."));
+        }
+
+        // 3. Per-chat A5 security toggles (available to ALL participants!)
+        SpiderSecurityPrefs.ChatOverride co = SpiderSecurityPrefs.getChatOverride(uid, dialogId);
+        SpiderSecurityPrefs.Effective eff = SpiderSecurityPrefs.effective(uid, dialogId);
+        items.add(UItem.asHeader(SpiderStrings.SECURITY_CHAT_SECTION));
+        items.add(UItem.asButton(ID_CHAT_MAX, SpiderStrings.SECURITY_MAX_TITLE, triLabel(co.maxProtection, eff.maxProtection)));
+        boolean maxOn = eff.maxProtection;
+        UItem aeRow = UItem.asButton(ID_CHAT_ALWAYS_ENC, SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.alwaysEncrypt, eff.alwaysEncrypt));
+        aeRow.enabled = !maxOn;
+        items.add(aeRow);
+
+        UItem nsRow = UItem.asButton(ID_CHAT_NO_SHOTS, SpiderStrings.SECURITY_NO_SCREENSHOTS,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noScreenshots, eff.noScreenshots));
+        nsRow.enabled = !maxOn;
+        items.add(nsRow);
+
+        UItem kbRow = UItem.asButton(ID_CHAT_NO_KB, SpiderStrings.SECURITY_NO_KB_LEARN,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noKeyboardLearning, eff.noKeyboardLearning));
+        kbRow.enabled = !maxOn;
+        items.add(kbRow);
+
+        String ntVal = maxOn ? SpiderStrings.SECURITY_NOTIFY_NOTHING
+                : (co.notifyMode == SpiderSecurityPrefs.NOTIFY_INHERIT
+                ? SpiderStrings.SECURITY_TRI_INHERIT + " (" + SpiderSecurityActivity.notifyModeLabel(eff.notifyMode) + ")"
+                : SpiderSecurityActivity.notifyModeLabel(co.notifyMode));
+        UItem ntRow = UItem.asButton(ID_CHAT_NOTIFY, SpiderStrings.SECURITY_NOTIFY, ntVal);
+        ntRow.enabled = !maxOn;
+        items.add(ntRow);
+
+        if (dm) {
+            UItem cdRow = UItem.asButton(ID_CHAT_CONFIRM_DEV, SpiderStrings.SECURITY_CONFIRM_DEVICES,
+                    maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.confirmNewDevices, eff.confirmNewDevices));
+            cdRow.enabled = !maxOn;
+            items.add(cdRow);
+        }
+        items.add(UItem.asShadow(status.confirmByPeer ? SpiderStrings.SECURITY_CONFIRM_BY_PEER
+                : (maxOn ? SpiderStrings.SECURITY_MAX_FORCED_SUB : null)));
+
+        // 4. Forbid copying (DM only, applies to both sides)
+        if (dm && (!keys.isEmpty() || SpiderNoCopy.byMe(account, dialogId))) {
+            items.add(UItem.asCheck(ID_NO_COPY, SpiderStrings.NO_COPY).setChecked(SpiderNoCopy.byMe(account, dialogId)));
+            items.add(UItem.asShadow(SpiderNoCopy.byThem(account, dialogId) ? SpiderStrings.NO_COPY_THEIRS + ".\n\n" + SpiderNoCopy.note(account, dialogId) : SpiderNoCopy.note(account, dialogId)));
+        }
+
+        // 5. Devices in chat
         items.add(UItem.asHeader(SpiderStrings.SCREEN_DEVICES));
         TLRPC.User self = MessagesController.getInstance(account).getUser(UserConfig.getInstance(account).getClientUserId());
         items.add(UItem.asCustom(deviceRow(context, self, SpiderStrings.SCREEN_THIS_PHONE,
-                String.format(SpiderStrings.SCREEN_MY_CODE, status.myCode == null ? "—" : status.myCode), false, null), 64));
+                String.format(SpiderStrings.SCREEN_MY_CODE, status.myCode == null ? "—" : status.myCode), false, v -> {
+                    if (status.myCode != null) {
+                        AndroidUtilities.addToClipboard(status.myCode);
+                        SpidergramUi.bulletin(this, "Код устройства скопирован");
+                    }
+                }), 64));
         int shownDevices = 0;
         for (SpiderAuto.Device d : devices) {
             if (pendingKeys.contains(d.key)) {
@@ -220,18 +291,16 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         }
         items.add(UItem.asShadow(shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null)));
 
-        if (dm && (!keys.isEmpty() || SpiderNoCopy.byMe(account, dialogId))) {
-            items.add(UItem.asCheck(ID_NO_COPY, SpiderStrings.NO_COPY).setChecked(SpiderNoCopy.byMe(account, dialogId)));
-            items.add(UItem.asShadow(SpiderNoCopy.byThem(account, dialogId) ? SpiderStrings.NO_COPY_THEIRS + ".\n\n" + SpiderNoCopy.note(account, dialogId) : SpiderNoCopy.note(account, dialogId)));
-        }
-
+        // 6. Rare actions at bottom
         items.add(UItem.asHeader(SpiderStrings.SCREEN_MORE));
-        if (keys.isEmpty()) {
-            items.add(UItem.asButton(ID_CREATE_KEY, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY));
-        } else {
-            items.add(UItem.asButton(ID_ROTATE, SpiderStrings.ROTATE_NOW));
+        if (canManage) {
+            if (keys.isEmpty()) {
+                items.add(UItem.asButton(ID_CREATE_KEY, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY));
+            } else {
+                items.add(UItem.asButton(ID_ROTATE, SpiderStrings.ROTATE_NOW));
+            }
+            items.add(UItem.asButton(ID_DISABLE, SpiderStrings.DISABLE_AUTO));
         }
-        items.add(UItem.asButton(ID_DISABLE, SpiderStrings.DISABLE_AUTO));
         if (!keys.isEmpty()) {
             items.add(UItem.asButton(ID_DELETE, SpiderStrings.DELETE).red());
         }
@@ -241,6 +310,11 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     @Override
     protected void onClick(UItem item, View view, int position, float x, float y) {
         final int account = currentAccount;
+        final long uid = SpiderKeys.uidOf(account);
+        if (item.id >= ID_CHAT_MAX && item.id <= ID_CHAT_CONFIRM_DEV) {
+            handleChatSecurityClick(account, uid, item.id);
+            return;
+        }
         if (item.id != ID_DELETE && !SpidergramUi.canManage(account, dialogId)) {
             return;
         }
@@ -280,7 +354,6 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             case ID_DELETE:
                 SpidergramUi.confirm(this, SpiderStrings.DELETE,
                         SpiderAuto.isPrivateChat(dialogId) ? SpiderStrings.DELETE_CONFIRM_DM : SpiderStrings.DELETE_CONFIRM, () -> {
-                    long uid = SpiderKeys.uidOf(account);
                     SpiderAuto.disable(uid, dialogId);
                     SpiderKeys.removeAll(uid, dialogId);
                     SpiderMarks.forget(uid, dialogId);
@@ -288,6 +361,130 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 });
                 break;
         }
+    }
+
+    private void handleChatSecurityClick(int account, long uid, int id) {
+        Context ctx = getParentActivity();
+        if (ctx == null || uid == 0) return;
+        SpiderSecurityPrefs.ChatOverride co = SpiderSecurityPrefs.getChatOverride(uid, dialogId);
+        SpiderSecurityPrefs.Effective eff = SpiderSecurityPrefs.effective(uid, dialogId);
+        if (id != ID_CHAT_MAX && eff.maxProtection) {
+            return;
+        }
+        if (id == ID_CHAT_NOTIFY) {
+            CharSequence[] opts = new CharSequence[]{
+                    SpiderStrings.SECURITY_TRI_INHERIT,
+                    SpiderStrings.SECURITY_NOTIFY_NAME_TEXT,
+                    SpiderStrings.SECURITY_NOTIFY_NAME_ONLY,
+                    SpiderStrings.SECURITY_NOTIFY_NOTHING
+            };
+            org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(ctx, getResourceProvider());
+            b.setTitle(SpiderStrings.SECURITY_NOTIFY);
+            b.setItems(opts, (d, w) -> {
+                co.notifyMode = w == 0 ? SpiderSecurityPrefs.NOTIFY_INHERIT
+                        : w == 1 ? SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT
+                        : w == 2 ? SpiderSecurityPrefs.NOTIFY_NAME_ONLY
+                        : SpiderSecurityPrefs.NOTIFY_NOTHING;
+                SpiderSecurityPrefs.setChatOverride(uid, dialogId, co);
+                update();
+            });
+            b.setNegativeButton(SpiderStrings.CANCEL, null);
+            showDialog(b.create());
+            return;
+        }
+        String title = id == ID_CHAT_MAX ? SpiderStrings.SECURITY_MAX_TITLE
+                : id == ID_CHAT_ALWAYS_ENC ? SpiderStrings.SECURITY_ALWAYS_ENCRYPT
+                : id == ID_CHAT_NO_SHOTS ? SpiderStrings.SECURITY_NO_SCREENSHOTS
+                : id == ID_CHAT_NO_KB ? SpiderStrings.SECURITY_NO_KB_LEARN
+                : SpiderStrings.SECURITY_CONFIRM_DEVICES;
+        CharSequence[] opts = new CharSequence[]{
+                SpiderStrings.SECURITY_TRI_INHERIT,
+                SpiderStrings.SECURITY_TRI_ON,
+                SpiderStrings.SECURITY_TRI_OFF
+        };
+        org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(ctx, getResourceProvider());
+        b.setTitle(title);
+        b.setItems(opts, (d, w) -> {
+            final int val = w == 1 ? SpiderSecurityPrefs.OVERRIDE_ON
+                    : w == 2 ? SpiderSecurityPrefs.OVERRIDE_OFF
+                    : SpiderSecurityPrefs.OVERRIDE_INHERIT;
+            Runnable apply = () -> {
+                if (id == ID_CHAT_MAX) co.maxProtection = val;
+                else if (id == ID_CHAT_ALWAYS_ENC) co.alwaysEncrypt = val;
+                else if (id == ID_CHAT_NO_SHOTS) co.noScreenshots = val;
+                else if (id == ID_CHAT_NO_KB) co.noKeyboardLearning = val;
+                else if (id == ID_CHAT_CONFIRM_DEV) co.confirmNewDevices = val;
+                SpiderSecurityPrefs.setChatOverride(uid, dialogId, co);
+                if (id == ID_CHAT_MAX || id == ID_CHAT_CONFIRM_DEV) {
+                    SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, dialogId);
+                    SpiderAuto.onConfirmDevicesSettingChanged(uid, dialogId);
+                }
+                SpidergramUi.refresh(this);
+                org.telegram.messenger.NotificationCenter.getInstance(account)
+                        .postNotificationName(org.telegram.messenger.NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_CHAT);
+                update();
+            };
+            boolean disablingMax = id == ID_CHAT_MAX && eff.maxProtection && (val == SpiderSecurityPrefs.OVERRIDE_OFF
+                    || (val == SpiderSecurityPrefs.OVERRIDE_INHERIT && !SpiderSecurityPrefs.getGlobal(uid).maxProtection));
+            if (disablingMax) {
+                SpidergramUi.authenticateToDisableMaxProtection(this, apply);
+            } else {
+                apply.run();
+            }
+        });
+        b.setNegativeButton(SpiderStrings.CANCEL, null);
+        showDialog(b.create());
+    }
+
+    private static String triLabel(int ov, boolean eff) {
+        if (ov == SpiderSecurityPrefs.OVERRIDE_ON) return SpiderStrings.SECURITY_TRI_ON;
+        if (ov == SpiderSecurityPrefs.OVERRIDE_OFF) return SpiderStrings.SECURITY_TRI_OFF;
+        return SpiderStrings.SECURITY_TRI_INHERIT + " (" + (eff ? "вкл." : "выкл.") + ")";
+    }
+
+    private View historyOfferRow(Context context, SpiderAuto.Device d) {
+        final int account = currentAccount;
+        FrameLayout row = new FrameLayout(context);
+        row.addView(text(context, String.format(SpiderStrings.SECURITY_HISTORY_OFFER_TEXT, d.code), 14, Theme.key_windowBackgroundWhiteBlackText, true),
+                LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 16, 14, 16, 0));
+        LinearLayout buttons = new LinearLayout(context);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView sendBtn = new TextView(context);
+        sendBtn.setText(SpiderStrings.SECURITY_HISTORY_OFFER_BTN);
+        sendBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        sendBtn.setTypeface(AndroidUtilities.bold());
+        sendBtn.setGravity(Gravity.CENTER);
+        sendBtn.setTextColor(getThemedColor(Theme.key_featuredStickers_buttonText));
+        sendBtn.setPadding(AndroidUtilities.dp(16), 0, AndroidUtilities.dp(16), 0);
+        sendBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(8),
+                getThemedColor(Theme.key_featuredStickers_addButton), getThemedColor(Theme.key_featuredStickers_addButtonPressed)));
+        sendBtn.setOnClickListener(v -> {
+            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
+                boolean ok = SpiderAuto.sendOwnHistoryToDevice(account, dialogId, d.key);
+                AndroidUtilities.runOnUIThread(() -> {
+                    SpidergramUi.bulletin(this, ok ? SpiderStrings.SECURITY_HISTORY_SENT : SpiderStrings.SECURITY_HISTORY_FAILED);
+                    update();
+                });
+            });
+        });
+        buttons.addView(sendBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36));
+
+        TextView laterBtn = new TextView(context);
+        laterBtn.setText(SpiderStrings.LATER);
+        laterBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        laterBtn.setTypeface(AndroidUtilities.bold());
+        laterBtn.setGravity(Gravity.CENTER);
+        laterBtn.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteGrayText));
+        laterBtn.setPadding(AndroidUtilities.dp(14), 0, AndroidUtilities.dp(14), 0);
+        laterBtn.setOnClickListener(v -> {
+            SpiderAuto.dismissHistoryOffer(account, dialogId, d.key);
+            update();
+        });
+        buttons.addView(laterBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 8, 0, 0, 0));
+        row.addView(buttons, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 16, 62, 16, 0));
+        return row;
     }
 
     @Override

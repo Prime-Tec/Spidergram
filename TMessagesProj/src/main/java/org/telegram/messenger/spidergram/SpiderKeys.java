@@ -315,7 +315,11 @@ public final class SpiderKeys {
         }
         AccountKeys ak = of(ownerUid);
         Chat chat = ak.chats.get(dialogId);
-        if (chat == null || !chat.send || chat.keys.isEmpty()) {
+        if (chat == null || chat.keys.isEmpty()) {
+            return null;
+        }
+        boolean alwaysEnc = SpiderSecurityPrefs.effective(ownerUid, dialogId).alwaysEncrypt;
+        if (!chat.send && !alwaysEnc) {
             return null;
         }
         for (Key k : chat.keys) {
@@ -350,7 +354,13 @@ public final class SpiderKeys {
     /** The sending key for one forum topic (0 = a chat without topics), or null if that topic sends plain. */
     public static Key currentForSending(long ownerUid, long dialogId, long topicId) {
         Key key = currentForSending(ownerUid, dialogId);
-        return key != null && !isTopicPlain(ownerUid, dialogId, topicId) ? key : null;
+        if (key == null) {
+            return null;
+        }
+        if (SpiderSecurityPrefs.effective(ownerUid, dialogId).alwaysEncrypt) {
+            return key;
+        }
+        return !isTopicPlain(ownerUid, dialogId, topicId) ? key : null;
     }
 
     public static boolean isTopicPlain(long ownerUid, long dialogId, long topicId) {
