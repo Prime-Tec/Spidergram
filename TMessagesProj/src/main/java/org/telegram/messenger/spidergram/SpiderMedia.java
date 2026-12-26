@@ -60,6 +60,7 @@ public final class SpiderMedia {
     public static final String CONTAINER_NAME = "spidergram";
     public static final String CONTAINER_MIME = "application/octet-stream";
     static final String MARKER_PREFIX = "spdr1:";
+    static final String MARKER_ARCHIVE_PREFIX = "spdr2:";
     /** access_hash of decrypted geo points: no map preview is requested from Telegram for them. */
     public static final long GEO_HASH = 0x5350445247454f31L;
     /** access_hash of an attachment that lives in the backup channel's storage (file_reference = object id). */
@@ -334,22 +335,76 @@ public final class SpiderMedia {
     private static final ConcurrentHashMap<Long, String> markers = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, FileKey> openedKeys = new ConcurrentHashMap<>();
 
-    private static String makeMarker(SpiderKeys.Key key, long id, Descriptor d) {
+    private static String makeMarker(long ownerUid, SpiderKeys.Key key, long id, Descriptor d) {
         ByteBuffer b = ByteBuffer.allocate(8 + 8 + 8 + SpiderFile.KEY_BYTES + (d.realSize >= 0 ? 8 : 0)).putLong(id).putLong(d.plainSize).putLong(d.cipherSize).put(d.fileKey);
         if (d.realSize >= 0) {
             b.putLong(d.realSize);
         }
         byte[] body = b.array();
+        long uid = ownerUid != 0 ? ownerUid : (key == null ? 0 : key.ownerUid);
+        if (uid != 0) {
+            byte[] sealed = SpiderArchive.sealFileMarker(uid, id, body);
+            if (sealed != null) {
+                return MARKER_ARCHIVE_PREFIX + android.util.Base64.encodeToString(sealed, android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+            }
+        }
+        if (key == null) {
+            return null;
+        }
         return MARKER_PREFIX + SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.ownerUid, key.dialogId), 0, body);
     }
 
+    private static FileKey parseFileKeyPayload(byte[] body, long id) {
+        if (body == null || (body.length != 24 + SpiderFile.KEY_BYTES && body.length != 32 + SpiderFile.KEY_BYTES)) {
+            return null;
+        }
+        ByteBuffer b = ByteBuffer.wrap(body);
+        long markedId = b.getLong();
+        long plain = b.getLong();
+        long cipher = b.getLong();
+        byte[] fileKey = new byte[SpiderFile.KEY_BYTES];
+        b.get(fileKey);
+        if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
+            return null;
+        }
+        return new FileKey(fileKey, plain, cipher, b.remaining() == 8 ? b.getLong() : -1);
+    }
+
     private static FileKey openMarker(String marker, long id) {
-        if (marker == null || !marker.startsWith(MARKER_PREFIX)) {
+        if (marker == null || (!marker.startsWith(MARKER_PREFIX) && !marker.startsWith(MARKER_ARCHIVE_PREFIX))) {
             return null;
         }
         FileKey cached = openedKeys.get(id);
         if (cached != null) {
             return cached;
+        }
+        if (marker.startsWith(MARKER_ARCHIVE_PREFIX)) {
+            try {
+                byte[] blob = android.util.Base64.decode(marker.substring(MARKER_ARCHIVE_PREFIX.length()), android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+                long preferredUid = SpiderKeys.uidOf(Spidergram.deserializingAccount());
+                if (preferredUid != 0) {
+                    byte[] body = SpiderArchive.openFileMarker(preferredUid, id, blob);
+                    FileKey res = parseFileKeyPayload(body, id);
+                    if (res != null) {
+                        openedKeys.put(id, res);
+                        return res;
+                    }
+                }
+                for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+                    long uid = SpiderKeys.uidOf(a);
+                    if (uid == 0 || uid == preferredUid) {
+                        continue;
+                    }
+                    byte[] body = SpiderArchive.openFileMarker(uid, id, blob);
+                    FileKey res = parseFileKeyPayload(body, id);
+                    if (res != null) {
+                        openedKeys.put(id, res);
+                        return res;
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
+            return NO_KEY;
         }
         SpiderCodec.Envelope envelope = SpiderCodec.parse(marker.substring(MARKER_PREFIX.length()));
         if (envelope == null) {
@@ -372,21 +427,11 @@ public final class SpiderMedia {
         for (SpiderKeys.Key key : candidates) {
             try {
                 byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_FILE, Spidergram.wireChatId(key.ownerUid, key.dialogId), 0);
-                if (body.length != 24 + SpiderFile.KEY_BYTES && body.length != 32 + SpiderFile.KEY_BYTES) {
-                    continue;
+                FileKey result = parseFileKeyPayload(body, id);
+                if (result != null) {
+                    openedKeys.put(id, result);
+                    return result;
                 }
-                ByteBuffer b = ByteBuffer.wrap(body);
-                long markedId = b.getLong();
-                long plain = b.getLong();
-                long cipher = b.getLong();
-                byte[] fileKey = new byte[SpiderFile.KEY_BYTES];
-                b.get(fileKey);
-                if (markedId != id || cipher != SpiderFile.encryptedLength(plain)) {
-                    continue;
-                }
-                FileKey result = new FileKey(fileKey, plain, cipher, b.remaining() == 8 ? b.getLong() : -1);
-                openedKeys.put(id, result);
-                return result;
             } catch (Throwable ignore) {
             }
         }
@@ -399,7 +444,8 @@ public final class SpiderMedia {
         }
         for (int i = sizes.size() - 1; i >= 0; i--) {
             TLRPC.PhotoSize s = sizes.get(i);
-            if (s instanceof TLRPC.TL_photoSizeEmpty && s.type != null && s.type.startsWith(MARKER_PREFIX)) {
+            if (s instanceof TLRPC.TL_photoSizeEmpty && s.type != null
+                    && (s.type.startsWith(MARKER_PREFIX) || s.type.startsWith(MARKER_ARCHIVE_PREFIX))) {
                 return s.type;
             }
         }
@@ -466,6 +512,10 @@ public final class SpiderMedia {
      * it as such and file_reference holds the object id, so FileLoadOperation fetches it from there.
      */
     static TLRPC.MessageMedia relayMedia(Descriptor d, SpiderKeys.Key key, byte[] objectId, int date) {
+        return relayMedia(key == null ? 0 : key.ownerUid, d, key, objectId, date);
+    }
+
+    static TLRPC.MessageMedia relayMedia(long ownerUid, Descriptor d, SpiderKeys.Key key, byte[] objectId, int date) {
         TLRPC.TL_document container = new TLRPC.TL_document();
         container.id = java.nio.ByteBuffer.wrap(objectId).getLong() & Long.MAX_VALUE | 1L << 62;
         container.access_hash = RELAY_HASH;
@@ -473,7 +523,10 @@ public final class SpiderMedia {
         container.date = date;
         container.dc_id = 2;
         container.size = d.cipherSize;
-        String marker = makeMarker(key, container.id, d);
+        String marker = makeMarker(ownerUid, key, container.id, d);
+        if (marker == null) {
+            return null;
+        }
         TLRPC.MessageMedia media = d.kind == KIND_PHOTO ? fakePhoto(container, d, marker) : fakeDocument(container, d, marker);
         markers.put(container.id, marker);
         openedKeys.put(container.id, new FileKey(d.fileKey, d.plainSize, d.cipherSize, d.realSize));
@@ -489,7 +542,7 @@ public final class SpiderMedia {
     static TLRPC.MessageMedia inlineMedia(Descriptor d) {
         TLRPC.TL_message m = new TLRPC.TL_message();
         m.media = new TLRPC.TL_messageMediaEmpty();
-        return applyIncoming(m, d, null, 0) ? m.media : null;
+        return applyIncoming(m, d, 0, null, 0) ? m.media : null;
     }
 
     /** Null if this is not an encrypted attachment; {@link #NO_KEY} if it is one without a usable key. */
@@ -582,7 +635,7 @@ public final class SpiderMedia {
      * Turns a received attachment message into the media it describes. Returns false if the
      * message does not match its descriptor (then it is left alone).
      */
-    static boolean applyIncoming(TLRPC.Message message, Descriptor d, SpiderKeys.Key key, long dialogId) {
+    static boolean applyIncoming(TLRPC.Message message, Descriptor d, long ownerUid, SpiderKeys.Key key, long dialogId) {
         TLRPC.MessageMedia media;
         if (d.hasFile()) {
             TLRPC.Document container = message.media == null ? null : message.media.document;
@@ -590,7 +643,10 @@ public final class SpiderMedia {
                     || container.size != d.cipherSize || container.id == 0) {
                 return false;
             }
-            String marker = makeMarker(key, container.id, d);
+            String marker = makeMarker(ownerUid, key, container.id, d);
+            if (marker == null) {
+                return false;
+            }
             if (d.kind == KIND_PHOTO) {
                 media = fakePhoto(container, d, marker);
             } else {
@@ -646,7 +702,7 @@ public final class SpiderMedia {
         } else {
             message.flags |= TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
         }
-        rememberMessage(key == null ? 0 : key.ownerUid, dialogId, message);
+        rememberMessage(ownerUid != 0 ? ownerUid : (key == null ? 0 : key.ownerUid), dialogId, message);
         return true;
     }
 

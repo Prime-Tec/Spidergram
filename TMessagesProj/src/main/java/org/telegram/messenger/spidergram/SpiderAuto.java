@@ -760,6 +760,7 @@ public final class SpiderAuto {
         SpiderAvatars.forgetAccount(userId);
         SpiderTags.forgetAccount(userId);
         SpiderFolders.forgetAccount(userId);
+        SpiderArchive.forgetAccount(userId);
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */
@@ -1038,6 +1039,9 @@ public final class SpiderAuto {
     /** Called when a chat is opened: check held admin keys, serve unserved devices, see whether to ask for a key or to change it. */
     public static void onChatOpened(int account, long dialogId) {
         long uid = SpiderKeys.uidOf(account);
+        if (uid != 0 && SpiderKeys.hasAny(uid)) {
+            SpiderArchive.scheduleBackfill(account);
+        }
         if (uid == 0 || !isAuto(uid, dialogId)) {
             return;
         }

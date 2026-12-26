@@ -40,6 +40,7 @@ final class SpiderStrings {
     static final String LOCK_SETTINGS = "Настройки";
     static final String DEVICES_SHORT = "Устройства";
     static final String AUTO_JOINED = "Spidergram подключился к шифрованию этого чата";
+    static final String BACKUP_FILE_NOT_SAVED = "📎 Файл не сохранялся в копии";
 
     // ---- the first message in a chat that has no key yet
 
