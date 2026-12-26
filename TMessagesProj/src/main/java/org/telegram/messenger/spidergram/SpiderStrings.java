@@ -322,7 +322,7 @@ final class SpiderStrings {
     static final String SECURITY_STATUS_PENDING = "Ждут подтверждения: %d";
     static final String SECURITY_BACKUP_HEADER = "Резервная копия";
     static final String SECURITY_BACKUP_CREATE = "Создать копию сейчас";
-    static final String SECURITY_BACKUP_SETUP = "Настроить копию и восстановление";
+    static final String SECURITY_BACKUP_SETUP = "Настроить и восстановить";
     static final String SECURITY_BACKUP_NEVER = "Копия ещё не создавалась";
     static final String SECURITY_BACKUP_LAST = "Последняя копия: %s";
     static final String SECURITY_CHATS_SECTION = "В шифрованных чатах";
@@ -369,7 +369,7 @@ final class SpiderStrings {
 
     static final String BACKUP_TITLE = "Резервная копия";
     static final String BACKUP_STEP1_TITLE = "Шаг 1 из 3 — Как работает копия";
-    static final String BACKUP_STEP1_BODY = "Копия сохраняет ваши переписки и ключи в зашифрованном файле. Без 30-значного кода от копии её не откроет никто — даже Telegram.\n\n"
+    static final String BACKUP_STEP1_BODY = "Копия сохраняет ваши шифрованные переписки и настройки в зашифрованном файле. Ключи чатов и устройства внутрь не попадают. Без 30-значного кода от копии её не откроет никто — даже Telegram.\n\n"
             + "Важно знать:\n"
             + "• Если потерять код от копии, восстановить её невозможно.\n"
             + "• Кто получит и файл, и код, сможет прочитать переписку.\n"

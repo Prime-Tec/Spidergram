@@ -211,23 +211,23 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         items.add(UItem.asButton(ID_CHAT_MAX, SpiderStrings.SECURITY_MAX_TITLE, triLabel(co.maxProtection, eff.maxProtection)));
         boolean maxOn = eff.maxProtection;
         UItem aeRow = UItem.asButton(ID_CHAT_ALWAYS_ENC, SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
-                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.alwaysEncrypt, eff.alwaysEncrypt));
+                maxOn ? "Вкл." : triLabel(co.alwaysEncrypt, eff.alwaysEncrypt));
         aeRow.enabled = !maxOn;
         items.add(aeRow);
 
         UItem nsRow = UItem.asButton(ID_CHAT_NO_SHOTS, SpiderStrings.SECURITY_NO_SCREENSHOTS,
-                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noScreenshots, eff.noScreenshots));
+                maxOn ? "Вкл." : triLabel(co.noScreenshots, eff.noScreenshots));
         nsRow.enabled = !maxOn;
         items.add(nsRow);
 
         UItem kbRow = UItem.asButton(ID_CHAT_NO_KB, SpiderStrings.SECURITY_NO_KB_LEARN,
-                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noKeyboardLearning, eff.noKeyboardLearning));
+                maxOn ? "Вкл." : triLabel(co.noKeyboardLearning, eff.noKeyboardLearning));
         kbRow.enabled = !maxOn;
         items.add(kbRow);
 
         String ntVal = maxOn ? SpiderStrings.SECURITY_NOTIFY_NOTHING
                 : (co.notifyMode == SpiderSecurityPrefs.NOTIFY_INHERIT
-                ? SpiderStrings.SECURITY_TRI_INHERIT + " (" + SpiderSecurityActivity.notifyModeLabel(eff.notifyMode) + ")"
+                ? "Общие"
                 : SpiderSecurityActivity.notifyModeLabel(co.notifyMode));
         UItem ntRow = UItem.asButton(ID_CHAT_NOTIFY, SpiderStrings.SECURITY_NOTIFY, ntVal);
         ntRow.enabled = !maxOn;
@@ -235,7 +235,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
 
         if (dm) {
             UItem cdRow = UItem.asButton(ID_CHAT_CONFIRM_DEV, SpiderStrings.SECURITY_CONFIRM_DEVICES,
-                    maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.confirmNewDevices, eff.confirmNewDevices));
+                    maxOn ? "Вкл." : triLabel(co.confirmNewDevices, eff.confirmNewDevices));
             cdRow.enabled = !maxOn;
             items.add(cdRow);
         }
@@ -437,9 +437,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     }
 
     private static String triLabel(int ov, boolean eff) {
-        if (ov == SpiderSecurityPrefs.OVERRIDE_ON) return SpiderStrings.SECURITY_TRI_ON;
-        if (ov == SpiderSecurityPrefs.OVERRIDE_OFF) return SpiderStrings.SECURITY_TRI_OFF;
-        return SpiderStrings.SECURITY_TRI_INHERIT + " (" + (eff ? "вкл." : "выкл.") + ")";
+        if (ov == SpiderSecurityPrefs.OVERRIDE_ON) return "Вкл.";
+        if (ov == SpiderSecurityPrefs.OVERRIDE_OFF) return "Выкл.";
+        return "Общие";
     }
 
     private View historyOfferRow(Context context, SpiderAuto.Device d) {

@@ -169,13 +169,13 @@ public class SpiderBackupActivity extends UniversalFragment {
         }
 
         items.add(UItem.asButton(ID_DEST, SpiderStrings.BACKUP_DEST,
-                s.destination == SpiderBackup.DEST_FOLDER ? SpiderStrings.BACKUP_DEST_FOLDER : SpiderStrings.BACKUP_DEST_SAVED));
+                s.destination == SpiderBackup.DEST_FOLDER ? "Папка" : "Избранное"));
         items.add(UItem.asButton(ID_SCHEDULE, SpiderStrings.BACKUP_SCHED, scheduleLabel(s.schedule)));
         if (s.schedule != SpiderBackup.SCHEDULE_OFF) {
             items.add(UItem.asCheck(ID_WIFI_ONLY, SpiderStrings.BACKUP_WIFI_ONLY).setChecked(s.wifiOnly));
             items.add(UItem.asCheck(ID_CHARGING_ONLY, SpiderStrings.BACKUP_CHARGING_ONLY).setChecked(s.chargingOnly));
         }
-        items.add(UItem.asButton(ID_MAX_FILE_SIZE, "Максимальный размер файла", maxFileSizeLabel(s.maxFileSizeBytes)));
+        items.add(UItem.asButton(ID_MAX_FILE_SIZE, "Макс. размер файла", maxFileSizeLabel(s.maxFileSizeBytes)));
         items.add(UItem.asButton(ID_EXCLUDED_CHATS, "Исключённые чаты", String.valueOf(s.excludedDialogs.size())));
 
         String estLine = cachedEstimate == null
@@ -545,9 +545,9 @@ public class SpiderBackupActivity extends UniversalFragment {
     }
 
     private static String policyLabel(int p) {
-        if (p == SpiderBackupCodec.FILE_POLICY_ALL) return "Сохранять все";
+        if (p == SpiderBackupCodec.FILE_POLICY_ALL) return "Все файлы";
         if (p == SpiderBackupCodec.FILE_POLICY_NONE) return "Не сохранять";
-        return "Только без Telegram";
+        return "Без Telegram";
     }
 
     private static String maxFileSizeLabel(long bytes) {
