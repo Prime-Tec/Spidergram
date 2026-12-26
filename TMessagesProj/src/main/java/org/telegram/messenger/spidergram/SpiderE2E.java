@@ -8067,7 +8067,45 @@ public final class SpiderE2E {
         SpiderArchiveCodec.Record loaded = SpiderArchive.get(ME, testWireId);
         check("A3 archive stores and decrypts under Keystore", saved && loaded != null && java.util.Arrays.equals(expectedBody, loaded.body), loaded == null ? "null" : new String(loaded.body, StandardCharsets.UTF_8));
 
-        // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + round-trip
+        // 2b. A3 Benchmark (Item 15): 100 encrypted messages putSync vs putBatched + flush on Android SQLite
+        final long benchUid = 999888777L;
+        SpiderArchive.forgetAccount(benchUid);
+        byte[] sampleBody = Spidergram.Body.pack(benchUid, "Бенчмарк архива 100 сообщений", new ArrayList<>(), null, null);
+        long tSync0 = System.currentTimeMillis();
+        for (int i = 0; i < 100; i++) {
+            SpiderArchiveCodec.Record br = new SpiderArchiveCodec.Record();
+            br.wireId = SpiderRelayCodec.wireIdBytes("bench-sync-" + i);
+            br.dialogId = 70001L;
+            br.msgId = 1000 + i;
+            br.senderId = 70001L;
+            br.date = 1735500000 + i;
+            br.flags = SpiderArchiveCodec.FLAG_CHANNEL_KNOWN;
+            br.body = sampleBody;
+            SpiderArchive.putSync(benchUid, br);
+        }
+        long sync100Ms = System.currentTimeMillis() - tSync0;
+        SpiderArchive.forgetAccount(benchUid);
+
+        long tBatch0 = System.currentTimeMillis();
+        for (int i = 0; i < 100; i++) {
+            SpiderArchiveCodec.Record br = new SpiderArchiveCodec.Record();
+            br.wireId = SpiderRelayCodec.wireIdBytes("bench-batch-" + i);
+            br.dialogId = 70001L;
+            br.msgId = 2000 + i;
+            br.senderId = 70001L;
+            br.date = 1735500000 + i;
+            br.flags = SpiderArchiveCodec.FLAG_CHANNEL_KNOWN;
+            br.body = sampleBody;
+            SpiderArchive.putBatched(benchUid, br);
+        }
+        long batchEnqueueMs = System.currentTimeMillis() - tBatch0;
+        SpiderArchive.flushBatchSync(benchUid);
+        long batchTotalMs = System.currentTimeMillis() - tBatch0;
+        log("== A3 Benchmark 100 encrypted msgs: putSync=" + sync100Ms + "ms putBatched_enqueue=" + batchEnqueueMs + "ms putBatched_total=" + batchTotalMs + "ms");
+        check("A3 batched 100 writes stored all 100 records", SpiderArchive.count(benchUid) == 100, SpiderArchive.count(benchUid));
+        SpiderArchive.forgetAccount(benchUid);
+
+        // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + full E2E streaming backup/restore
         String code30 = SpiderBackupCodec.generateRecoveryCode();
         SpiderBackupCodec.Payload bp = new SpiderBackupCodec.Payload();
         bp.ownerUid = ME;
@@ -8080,6 +8118,139 @@ public final class SpiderE2E {
         long openMs = System.currentTimeMillis() - t0 - sealMs;
         log("== A4 Argon2id 64MiB t=3 on Android emulator: seal=" + sealMs + "ms open=" + openMs + "ms size=" + bkBytes.length);
         check("A4 backup round-trip on Android", opened != null && opened.records.size() == 1 && java.util.Arrays.equals(expectedBody, opened.records.get(0).body), null);
+
+        // 3b. Full Android E2E: photo + voice + relay-only doc + strict A5 -> stream backup -> wipe -> restore -> verify files & 0 duplicates
+        java.io.File e2eBkDir = new java.io.File(ApplicationLoader.applicationContext.getCacheDir(), "spider_e2e_bk");
+        e2eBkDir.mkdirs();
+        try {
+            byte[] photoData = "ANDROID-E2E-JPEG-BYTES-12345".getBytes(StandardCharsets.UTF_8);
+            byte[] voiceData = "ANDROID-E2E-OGG-VOICE-67890".getBytes(StandardCharsets.UTF_8);
+            byte[] relayDocData = "%PDF-1.7 ANDROID-RELAY-ONLY-DOC".getBytes(StandardCharsets.UTF_8);
+            java.io.File fPhoto = new java.io.File(e2eBkDir, "src_photo.jpg");
+            java.io.File fVoice = new java.io.File(e2eBkDir, "src_voice.ogg");
+            java.io.File fRelay = new java.io.File(e2eBkDir, "src_relay.pdf");
+            try (java.io.FileOutputStream o1 = new java.io.FileOutputStream(fPhoto)) { o1.write(photoData); }
+            try (java.io.FileOutputStream o2 = new java.io.FileOutputStream(fVoice)) { o2.write(voiceData); }
+            try (java.io.FileOutputStream o3 = new java.io.FileOutputStream(fRelay)) { o3.write(relayDocData); }
+
+            // Strict A5 global + per-chat settings
+            SpiderSecurityPrefs.GlobalConfig bgc = new SpiderSecurityPrefs.GlobalConfig();
+            bgc.noScreenshots = true;
+            bgc.notifyMode = SpiderSecurityPrefs.NOTIFY_NAME_ONLY;
+            SpiderSecurityPrefs.setGlobal(benchUid, bgc);
+            SpiderSecurityPrefs.ChatOverride bco = new SpiderSecurityPrefs.ChatOverride();
+            bco.alwaysEncrypt = SpiderSecurityPrefs.OVERRIDE_ON;
+            bco.confirmNewDevices = SpiderSecurityPrefs.OVERRIDE_ON;
+            bco.notifyMode = SpiderSecurityPrefs.NOTIFY_NOTHING;
+            SpiderSecurityPrefs.setChatOverride(benchUid, 70002L, bco);
+
+            // Photo record
+            SpiderMedia.Descriptor dPhoto = new SpiderMedia.Descriptor();
+            dPhoto.kind = SpiderMedia.KIND_PHOTO;
+            dPhoto.fileKey = SpiderCrypto.randomBytes(32);
+            dPhoto.plainSize = photoData.length;
+            dPhoto.cipherSize = SpiderFile.encryptedLength(photoData.length);
+            dPhoto.w = 640; dPhoto.h = 480; dPhoto.sizeType = "y"; dPhoto.mime = "image/jpeg"; dPhoto.caption = "Фото";
+            SpiderArchiveCodec.Record rPhoto = new SpiderArchiveCodec.Record();
+            rPhoto.wireId = SpiderRelayCodec.wireIdBytes("e2e-photo");
+            rPhoto.dialogId = 70002L; rPhoto.msgId = 10; rPhoto.senderId = 70002L; rPhoto.date = 1735500100;
+            rPhoto.flags = SpiderArchiveCodec.FLAG_IS_MEDIA | SpiderArchiveCodec.FLAG_CHANNEL_KNOWN;
+            rPhoto.body = dPhoto.pack();
+            SpiderArchive.putSync(benchUid, rPhoto);
+            SpiderArchive.rememberMediaPath(benchUid, rPhoto.wireId, fPhoto.getAbsolutePath());
+
+            // Voice record
+            SpiderMedia.Descriptor dVoice = new SpiderMedia.Descriptor();
+            dVoice.kind = SpiderMedia.KIND_DOCUMENT;
+            dVoice.fileKey = SpiderCrypto.randomBytes(32);
+            dVoice.plainSize = voiceData.length;
+            dVoice.cipherSize = SpiderFile.encryptedLength(voiceData.length);
+            dVoice.mime = "audio/ogg";
+            TLRPC.TL_documentAttributeAudio voiceAttr = new TLRPC.TL_documentAttributeAudio();
+            voiceAttr.voice = true; voiceAttr.duration = 7;
+            dVoice.attributes.add(voiceAttr);
+            SpiderArchiveCodec.Record rVoice = new SpiderArchiveCodec.Record();
+            rVoice.wireId = SpiderRelayCodec.wireIdBytes("e2e-voice");
+            rVoice.dialogId = 70002L; rVoice.msgId = 11; rVoice.senderId = benchUid; rVoice.date = 1735500200;
+            rVoice.flags = SpiderArchiveCodec.FLAG_OUT | SpiderArchiveCodec.FLAG_IS_MEDIA | SpiderArchiveCodec.FLAG_CHANNEL_KNOWN;
+            rVoice.body = dVoice.pack();
+            SpiderArchive.putSync(benchUid, rVoice);
+            SpiderArchive.rememberMediaPath(benchUid, rVoice.wireId, fVoice.getAbsolutePath());
+
+            // Relay-only PDF record
+            SpiderMedia.Descriptor dRelay = new SpiderMedia.Descriptor();
+            dRelay.kind = SpiderMedia.KIND_DOCUMENT;
+            dRelay.fileKey = SpiderCrypto.randomBytes(32);
+            dRelay.plainSize = relayDocData.length;
+            dRelay.cipherSize = SpiderFile.encryptedLength(relayDocData.length);
+            dRelay.mime = "application/pdf";
+            TLRPC.TL_documentAttributeFilename fnAttr = new TLRPC.TL_documentAttributeFilename();
+            fnAttr.file_name = "yandex_doc.pdf";
+            dRelay.attributes.add(fnAttr);
+            SpiderArchiveCodec.Record rRelay = new SpiderArchiveCodec.Record();
+            rRelay.wireId = SpiderRelayCodec.wireIdBytes("e2e-relay");
+            rRelay.dialogId = 70002L; rRelay.msgId = 0; rRelay.senderId = 70002L; rRelay.date = 1735500300;
+            rRelay.lockKind = SpiderArchiveCodec.LOCK_RELAY_ONLY;
+            rRelay.flags = SpiderArchiveCodec.FLAG_RELAY_ONLY | SpiderArchiveCodec.FLAG_IS_MEDIA | SpiderArchiveCodec.FLAG_CHANNEL_KNOWN;
+            rRelay.body = dRelay.pack();
+            SpiderArchive.putSync(benchUid, rRelay);
+            SpiderArchive.rememberMediaPath(benchUid, rRelay.wireId, fRelay.getAbsolutePath());
+
+            String e2eCode = SpiderBackup.createOrRotateRecoveryCode(benchUid);
+            SpiderBackup.markRecoveryCodeConfirmed(benchUid);
+            SpiderBackup.Settings e2eCfg = SpiderBackup.loadSettings(benchUid);
+            e2eCfg.schedule = SpiderBackup.SCHEDULE_DAILY;
+            e2eCfg.scheduleHour = 0;
+            e2eCfg.mediaPolicies[SpiderBackupCodec.MEDIA_PHOTOS] = SpiderBackupCodec.FILE_POLICY_ALL;
+            e2eCfg.mediaPolicies[SpiderBackupCodec.MEDIA_VOICES] = SpiderBackupCodec.FILE_POLICY_ALL;
+            e2eCfg.mediaPolicies[SpiderBackupCodec.MEDIA_DOCUMENTS] = SpiderBackupCodec.FILE_POLICY_RELAY_ONLY;
+            SpiderBackup.saveSettings(benchUid, e2eCfg);
+            check("A4 scheduled due check honors scheduleHour", SpiderBackup.isDueForScheduledBackup(benchUid, SpiderKeys.now()), null);
+
+            SpiderBackupCodec.KdfParams fastKdf = new SpiderBackupCodec.KdfParams(1024, 1, 1);
+            SpiderBackup.BackupResult bRes = SpiderBackup.createBackupSync(0, benchUid, false, fastKdf, e2eBkDir);
+            check("A4 E2E streaming backup captured all 3 files", bRes.ok && bRes.recordsCount == 3 && bRes.filesCount == 3 && bRes.writtenFiles.size() == 1, bRes.error + " r=" + bRes.recordsCount + " f=" + bRes.filesCount);
+
+            // Simulate clean install / logout wipe & check Item 14 directories removed
+            SpiderArchive.forgetAccount(benchUid);
+            SpiderBackup.forgetAccount(benchUid);
+            SpiderSecurityPrefs.forgetAccount(benchUid);
+            java.io.File wipedRestored = new java.io.File(ApplicationLoader.applicationContext.getFilesDir(), "spider_restored_" + benchUid);
+            java.io.File wipedBackups = new java.io.File(ApplicationLoader.applicationContext.getFilesDir(), "spider_backups_" + benchUid);
+            check("A3/A4 logout wipes backup and restored media dirs", !wipedRestored.exists() && !wipedBackups.exists(), null);
+
+            // First restore
+            SpiderBackup.RestoreResult r1 = SpiderBackup.restoreFromFileListSync(0, benchUid, bRes.writtenFiles, e2eCode);
+            check("A4 E2E restore imports 3 records, 3 files, 1 relay msg", r1.ok && r1.recordsImported == 3 && r1.filesRestored == 3 && r1.relayMessagesPlaced == 1, r1.errorMessage + " r=" + r1.recordsImported + " f=" + r1.filesRestored + " rel=" + r1.relayMessagesPlaced);
+
+            // Verify strict A5 settings restored (Item 8)
+            SpiderSecurityPrefs.GlobalConfig rg = SpiderSecurityPrefs.getGlobal(benchUid);
+            SpiderSecurityPrefs.ChatOverride rc = SpiderSecurityPrefs.getChatOverride(benchUid, 70002L);
+            check("A4 E2E restores global and per-chat strict A5 settings",
+                    rg.noScreenshots && rg.notifyMode == SpiderSecurityPrefs.NOTIFY_NAME_ONLY
+                            && rc.alwaysEncrypt == SpiderSecurityPrefs.OVERRIDE_ON
+                            && rc.confirmNewDevices == SpiderSecurityPrefs.OVERRIDE_ON
+                            && rc.notifyMode == SpiderSecurityPrefs.NOTIFY_NOTHING, null);
+
+            // Verify restored files exist on disk and buildMessageFromArchiveRecord binds real media + attachPath
+            java.io.File restRelay = SpiderBackup.restoredMediaFile(benchUid, rRelay.wireIdHex());
+            TLRPC.Message builtRelay = Spidergram.buildMessageFromArchiveRecord(0, benchUid, rRelay);
+            check("A4 E2E restored relay PDF opens with real TLRPC media and attachPath",
+                    restRelay != null && restRelay.length() == relayDocData.length
+                            && builtRelay != null && builtRelay.media instanceof TLRPC.TL_messageMediaDocument
+                            && restRelay.getAbsolutePath().equals(builtRelay.attachPath), null);
+
+            // Repeat restore: 0 duplicates! (Item 9)
+            SpiderBackup.RestoreResult r2 = SpiderBackup.restoreFromFileListSync(0, benchUid, bRes.writtenFiles, e2eCode);
+            check("A4 E2E repeat restore creates zero duplicates", r2.ok && r2.recordsImported == 0 && r2.relayMessagesPlaced == 0, "r=" + r2.recordsImported + " rel=" + r2.relayMessagesPlaced);
+        } finally {
+            SpiderArchive.forgetAccount(benchUid);
+            SpiderBackup.forgetAccount(benchUid);
+            SpiderSecurityPrefs.forgetAccount(benchUid);
+            java.io.File[] fs = e2eBkDir.listFiles();
+            if (fs != null) for (java.io.File f : fs) f.delete();
+            e2eBkDir.delete();
+        }
 
         // 4. A5 Switches: Max Protection overlay preserves & restores personal prefs + 3 notify modes
         SpiderSecurityPrefs.GlobalConfig gc = new SpiderSecurityPrefs.GlobalConfig();
@@ -8120,10 +8291,19 @@ public final class SpiderE2E {
         ui(() -> LaunchActivity.getLastFragment().finishFragment());
         sleep(800);
 
-        // 5b. SpiderSecurityActivity ("Защита и копия") — top & scrolled bottom
+        // 5b. SpiderSecurityActivity ("Защита и копия") — top, switches middle, & scrolled bottom
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderSecurityActivity()));
         sleep(2200);
         shot("a6-02-security-top");
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+            if (!lists.isEmpty() && lists.get(0).getAdapter() != null) {
+                lists.get(0).scrollToPosition(Math.min(11, Math.max(0, lists.get(0).getAdapter().getItemCount() - 1)));
+            }
+        });
+        sleep(1200);
+        shot("a6-02b-security-switches");
         ui(() -> {
             ArrayList<RecyclerListView> lists = new ArrayList<>();
             collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
