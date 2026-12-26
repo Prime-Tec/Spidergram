@@ -1036,24 +1036,6 @@ public final class SpiderArchive {
         return false;
     }
 
-    /** True only when the archive is healthy and every currently encrypted chat of this account completed backfill. */
-    public static boolean isBackfillComplete(long ownerUid) {
-        if (ownerUid == 0 || hasKeyError(ownerUid)) {
-            return false;
-        }
-        AccountDb adb = open(ownerUid);
-        if (adb == null) {
-            return false;
-        }
-        List<SpiderKeys.ChatRef> refs = SpiderKeys.dialogsWithKeys();
-        for (SpiderKeys.ChatRef ref : refs) {
-            if (ref.ownerUid == ownerUid && !isDialogBackfillComplete(ownerUid, ref.dialogId)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /** Schedules paced 90-day archive collection for all encrypted chats of this account not yet complete. */
     public static void scheduleBackfill(final int account) {
         final long ownerUid = SpiderKeys.uidOf(account);
