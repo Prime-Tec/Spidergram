@@ -6,6 +6,7 @@
 package org.telegram.messenger.spidergram;
 
 import android.content.Context;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.util.TypedValue;
@@ -26,6 +27,7 @@ import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
+import org.telegram.ui.Components.Switch;
 import org.telegram.ui.Components.UItem;
 import org.telegram.ui.Components.UniversalAdapter;
 import org.telegram.ui.Components.UniversalFragment;
@@ -171,39 +173,69 @@ public class SpiderSecurityActivity extends UniversalFragment {
         items.add(UItem.asButton(ID_BACKUP_OPEN, SpiderStrings.SECURITY_BACKUP_SETUP));
         items.add(UItem.asShadow(lastLine + (bSettings.lastError != null && !bSettings.lastError.isEmpty() ? "\n" + bSettings.lastError : "")));
 
-        // 3. In encrypted chats (A5 switches)
+        // 3. In encrypted chats (A5 switches — full multiline titles & explanations, zero truncation)
         items.add(UItem.asHeader(SpiderStrings.SECURITY_CHATS_SECTION));
-        items.add(UItem.asButtonCheck(ID_MAX_PROTECTION, SpiderStrings.SECURITY_MAX_TITLE, SpiderStrings.SECURITY_MAX_SUB)
-                .setChecked(gc.maxProtection));
+        items.add(wrapCustomItem(ID_MAX_PROTECTION, multilineSwitchRow(
+                context,
+                SpiderStrings.SECURITY_MAX_TITLE,
+                SpiderStrings.SECURITY_MAX_SUB,
+                gc.maxProtection,
+                true,
+                true,
+                () -> toggleMaxProtection(account, uid)
+        )));
         boolean lockedByMax = gc.maxProtection;
-        UItem ae = UItem.asButtonCheck(ID_ALWAYS_ENCRYPT, SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
-                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_ALWAYS_ENCRYPT_SUB)
-                .setChecked(lockedByMax || gc.alwaysEncrypt);
-        ae.enabled = !lockedByMax;
-        items.add(ae);
-
-        UItem ns = UItem.asButtonCheck(ID_NO_SCREENSHOTS, SpiderStrings.SECURITY_NO_SCREENSHOTS,
-                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_NO_SCREENSHOTS_SUB)
-                .setChecked(lockedByMax || gc.noScreenshots);
-        ns.enabled = !lockedByMax;
-        items.add(ns);
-
-        UItem kb = UItem.asButtonCheck(ID_NO_KB_LEARN, SpiderStrings.SECURITY_NO_KB_LEARN,
-                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_NO_KB_LEARN_SUB)
-                .setChecked(lockedByMax || gc.noKeyboardLearning);
-        kb.enabled = !lockedByMax;
-        items.add(kb);
-
+        items.add(wrapCustomItem(ID_ALWAYS_ENCRYPT, multilineSwitchRow(
+                context,
+                SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
+                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_ALWAYS_ENCRYPT_SUB,
+                lockedByMax || gc.alwaysEncrypt,
+                !lockedByMax,
+                true,
+                () -> toggleAlwaysEncrypt(account, uid)
+        )));
+        items.add(wrapCustomItem(ID_NO_SCREENSHOTS, multilineSwitchRow(
+                context,
+                SpiderStrings.SECURITY_NO_SCREENSHOTS,
+                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_NO_SCREENSHOTS_SUB,
+                lockedByMax || gc.noScreenshots,
+                !lockedByMax,
+                true,
+                () -> toggleNoScreenshots(account, uid)
+        )));
+        items.add(wrapCustomItem(ID_NO_KB_LEARN, multilineSwitchRow(
+                context,
+                SpiderStrings.SECURITY_NO_KB_LEARN,
+                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_NO_KB_LEARN_SUB,
+                lockedByMax || gc.noKeyboardLearning,
+                !lockedByMax,
+                true,
+                () -> toggleNoKbLearn(account, uid)
+        )));
         int effNotify = lockedByMax ? SpiderSecurityPrefs.NOTIFY_NOTHING : gc.notifyMode;
-        UItem nt = UItem.asButton(ID_NOTIFY_MODE, SpiderStrings.SECURITY_NOTIFY, notifyModeLabel(effNotify));
-        nt.enabled = !lockedByMax;
-        items.add(nt);
-
-        UItem cd = UItem.asButtonCheck(ID_CONFIRM_DEVICES, SpiderStrings.SECURITY_CONFIRM_DEVICES,
-                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_CONFIRM_DEVICES_SUB)
-                .setChecked(lockedByMax || gc.confirmNewDevices);
-        cd.enabled = !lockedByMax;
-        items.add(cd);
+        items.add(wrapCustomItem(ID_NOTIFY_MODE, multilineValueRow(
+                context,
+                SpiderStrings.SECURITY_NOTIFY,
+                notifyModeLabel(effNotify),
+                !lockedByMax,
+                false,
+                true,
+                () -> {
+                    SpiderSecurityPrefs.GlobalConfig cur = SpiderSecurityPrefs.getGlobal(uid);
+                    if (!cur.maxProtection) {
+                        pickNotifyMode(uid, cur);
+                    }
+                }
+        )));
+        items.add(wrapCustomItem(ID_CONFIRM_DEVICES, multilineSwitchRow(
+                context,
+                SpiderStrings.SECURITY_CONFIRM_DEVICES,
+                lockedByMax ? SpiderStrings.SECURITY_MAX_FORCED_SUB : SpiderStrings.SECURITY_CONFIRM_DEVICES_SUB,
+                lockedByMax || gc.confirmNewDevices,
+                !lockedByMax,
+                false,
+                () -> toggleConfirmDevices(uid)
+        )));
         items.add(UItem.asShadow(null));
 
         // 4. Forbid copying (per-chat DM list only — NO global toggle!)
@@ -220,10 +252,18 @@ public class SpiderSecurityActivity extends UniversalFragment {
         items.add(UItem.asButton(ID_GHOST, SpiderStrings.GHOST, SpidergramUi.ghostValue()));
         items.add(UItem.asShadow(null));
 
-        // 6. My devices
+        // 6. My devices (2-line row so the full 24-digit code is never truncated)
         items.add(UItem.asHeader(SpiderStrings.SECURITY_MY_DEVICES));
         String myCode = SpiderAuto.myDeviceCode(account);
-        items.add(UItem.asButton(ID_MY_CODE, SpiderStrings.SCREEN_THIS_PHONE, myCode == null ? "—" : myCode));
+        items.add(wrapCustomItem(ID_MY_CODE, multilineValueRow(
+                context,
+                SpiderStrings.SCREEN_THIS_PHONE,
+                myCode == null ? "—" : myCode,
+                true,
+                true,
+                false,
+                () -> handleMyCodeClick(account)
+        )));
         items.add(UItem.asShadow("Нажмите, чтобы скопировать код этого телефона."));
 
         // 7. Encrypted chats
@@ -269,94 +309,36 @@ public class SpiderSecurityActivity extends UniversalFragment {
             case ID_BACKUP_OPEN:
                 presentFragment(new SpiderBackupActivity());
                 break;
-            case ID_MAX_PROTECTION: {
-                SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
-                if (!gc.maxProtection) {
-                    // Turning ON is immediate, no confirmation dialog; underlying personal values stay preserved.
-                    gc.maxProtection = true;
-                    SpiderSecurityPrefs.setGlobal(uid, gc);
-                    SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
-                    SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
-                    notifySecurityChanged(account);
-                    update();
-                } else {
-                    // Turning OFF requires biometric / screen-lock confirmation (A5) and restores prior personal values.
-                    SpidergramUi.authenticateToDisableMaxProtection(this, () -> {
-                        SpiderSecurityPrefs.GlobalConfig cur = SpiderSecurityPrefs.getGlobal(uid);
-                        cur.maxProtection = false;
-                        SpiderSecurityPrefs.setGlobal(uid, cur);
-                        SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
-                        SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
-                        notifySecurityChanged(account);
-                        update();
-                    });
-                }
+            case ID_MAX_PROTECTION:
+                toggleMaxProtection(account, uid);
                 break;
-            }
-            case ID_ALWAYS_ENCRYPT: {
-                SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
-                if (gc.maxProtection) return;
-                gc.alwaysEncrypt = !gc.alwaysEncrypt;
-                SpiderSecurityPrefs.setGlobal(uid, gc);
-                notifySecurityChanged(account);
-                update();
+            case ID_ALWAYS_ENCRYPT:
+                toggleAlwaysEncrypt(account, uid);
                 break;
-            }
-            case ID_NO_SCREENSHOTS: {
-                SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
-                if (gc.maxProtection) return;
-                gc.noScreenshots = !gc.noScreenshots;
-                SpiderSecurityPrefs.setGlobal(uid, gc);
-                notifySecurityChanged(account);
-                update();
+            case ID_NO_SCREENSHOTS:
+                toggleNoScreenshots(account, uid);
                 break;
-            }
-            case ID_NO_KB_LEARN: {
-                SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
-                if (gc.maxProtection) return;
-                gc.noKeyboardLearning = !gc.noKeyboardLearning;
-                SpiderSecurityPrefs.setGlobal(uid, gc);
-                notifySecurityChanged(account);
-                update();
+            case ID_NO_KB_LEARN:
+                toggleNoKbLearn(account, uid);
                 break;
-            }
             case ID_NOTIFY_MODE: {
                 SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
                 if (gc.maxProtection) return;
                 pickNotifyMode(uid, gc);
                 break;
             }
-            case ID_CONFIRM_DEVICES: {
-                SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
-                if (gc.maxProtection) return;
-                gc.confirmNewDevices = !gc.confirmNewDevices;
-                SpiderSecurityPrefs.setGlobal(uid, gc);
-                SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
-                SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
-                update();
+            case ID_CONFIRM_DEVICES:
+                toggleConfirmDevices(uid);
                 break;
-            }
             case ID_NO_COPY_LIST:
                 presentFragment(new NoCopyChatsActivity());
                 break;
             case ID_GHOST:
                 presentFragment(new SpiderGhostActivity());
                 break;
-            case ID_MY_CODE: {
-                String code = SpiderAuto.myDeviceCode(account);
-                if (code != null) {
-                    AndroidUtilities.addToClipboard(code);
-                    SpidergramUi.bulletin(this, "Код устройства скопирован");
-                }
-                if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
-                    myCodeTapCount++;
-                    if (myCodeTapCount >= 7) {
-                        myCodeTapCount = 0;
-                        presentFragment(new SpiderUpdateSignerActivity());
-                    }
-                }
+            case ID_MY_CODE:
+                handleMyCodeClick(account);
                 break;
-            }
             case ID_RELEASE_SIGNER:
                 if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
                     presentFragment(new SpiderUpdateSignerActivity());
@@ -372,6 +354,197 @@ public class SpiderSecurityActivity extends UniversalFragment {
     @Override
     protected boolean onLongClick(UItem item, View view, int position, float x, float y) {
         return false;
+    }
+
+    private void toggleMaxProtection(int account, long uid) {
+        SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
+        if (!gc.maxProtection) {
+            gc.maxProtection = true;
+            SpiderSecurityPrefs.setGlobal(uid, gc);
+            SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
+            SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
+            notifySecurityChanged(account);
+            update();
+        } else {
+            SpidergramUi.authenticateToDisableMaxProtection(this, () -> {
+                SpiderSecurityPrefs.GlobalConfig cur = SpiderSecurityPrefs.getGlobal(uid);
+                cur.maxProtection = false;
+                SpiderSecurityPrefs.setGlobal(uid, cur);
+                SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
+                SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
+                notifySecurityChanged(account);
+                update();
+            });
+        }
+    }
+
+    private void toggleAlwaysEncrypt(int account, long uid) {
+        SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
+        if (gc.maxProtection) return;
+        gc.alwaysEncrypt = !gc.alwaysEncrypt;
+        SpiderSecurityPrefs.setGlobal(uid, gc);
+        notifySecurityChanged(account);
+        update();
+    }
+
+    private void toggleNoScreenshots(int account, long uid) {
+        SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
+        if (gc.maxProtection) return;
+        gc.noScreenshots = !gc.noScreenshots;
+        SpiderSecurityPrefs.setGlobal(uid, gc);
+        notifySecurityChanged(account);
+        update();
+    }
+
+    private void toggleNoKbLearn(int account, long uid) {
+        SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
+        if (gc.maxProtection) return;
+        gc.noKeyboardLearning = !gc.noKeyboardLearning;
+        SpiderSecurityPrefs.setGlobal(uid, gc);
+        notifySecurityChanged(account);
+        update();
+    }
+
+    private void toggleConfirmDevices(long uid) {
+        SpiderSecurityPrefs.GlobalConfig gc = SpiderSecurityPrefs.getGlobal(uid);
+        if (gc.maxProtection) return;
+        gc.confirmNewDevices = !gc.confirmNewDevices;
+        SpiderSecurityPrefs.setGlobal(uid, gc);
+        SpiderSecurityPrefs.touchMyConfirmTimestamp(uid, 0);
+        SpiderAuto.onConfirmDevicesSettingChanged(uid, 0);
+        update();
+    }
+
+    private void handleMyCodeClick(int account) {
+        String code = SpiderAuto.myDeviceCode(account);
+        if (code != null) {
+            AndroidUtilities.addToClipboard(code);
+            SpidergramUi.bulletin(this, "Код устройства скопирован");
+        }
+        if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
+            myCodeTapCount++;
+            if (myCodeTapCount >= 7) {
+                myCodeTapCount = 0;
+                presentFragment(new SpiderUpdateSignerActivity());
+            }
+        }
+    }
+
+    private static UItem wrapCustomItem(int id, View view) {
+        UItem item = UItem.asCustom(id, view);
+        item.intValue = LayoutHelper.WRAP_CONTENT;
+        return item;
+    }
+
+    private View multilineSwitchRow(
+            Context context,
+            String title,
+            String subtitle,
+            boolean checked,
+            boolean enabled,
+            boolean divider,
+            Runnable onClick
+    ) {
+        LinearLayout outer = new LinearLayout(context);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(AndroidUtilities.dp(20), AndroidUtilities.dp(12), AndroidUtilities.dp(18), AndroidUtilities.dp(12));
+        row.setAlpha(enabled ? 1.0f : 0.52f);
+        if (enabled && onClick != null) {
+            row.setBackground(Theme.getSelectorDrawable(false));
+            row.setOnClickListener(v -> onClick.run());
+        }
+
+        LinearLayout textCol = new LinearLayout(context);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleView = new TextView(context);
+        titleView.setText(title);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        titleView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+        titleView.setSingleLine(false);
+        titleView.setMaxLines(2);
+        textCol.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        if (!TextUtils.isEmpty(subtitle)) {
+            TextView subView = new TextView(context);
+            subView.setText(subtitle);
+            subView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            subView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteGrayText2));
+            subView.setSingleLine(false);
+            subView.setMaxLines(3);
+            subView.setLineSpacing(AndroidUtilities.dp(2), 1.0f);
+            textCol.addView(subView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 3, 0, 0));
+        }
+
+        row.addView(textCol, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.0f, Gravity.CENTER_VERTICAL, 0, 0, 14, 0));
+
+        Switch sw = new Switch(context, getResourceProvider());
+        sw.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked, Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
+        sw.setChecked(checked, false);
+        sw.setClickable(false);
+        sw.setFocusable(false);
+        row.addView(sw, LayoutHelper.createLinear(37, 20, Gravity.CENTER_VERTICAL));
+
+        outer.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        if (divider) {
+            View div = new View(context);
+            div.setBackgroundColor(getThemedColor(Theme.key_divider));
+            outer.addView(div, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 20, 0, 0, 0));
+        }
+        return outer;
+    }
+
+    private View multilineValueRow(
+            Context context,
+            String title,
+            String value,
+            boolean enabled,
+            boolean monospaceValue,
+            boolean divider,
+            Runnable onClick
+    ) {
+        LinearLayout outer = new LinearLayout(context);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout col = new LinearLayout(context);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(AndroidUtilities.dp(20), AndroidUtilities.dp(12), AndroidUtilities.dp(20), AndroidUtilities.dp(12));
+        col.setAlpha(enabled ? 1.0f : 0.52f);
+        if (enabled && onClick != null) {
+            col.setBackground(Theme.getSelectorDrawable(false));
+            col.setOnClickListener(v -> onClick.run());
+        }
+
+        TextView titleView = new TextView(context);
+        titleView.setText(title);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        titleView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+        titleView.setSingleLine(false);
+        titleView.setMaxLines(2);
+        col.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView valView = new TextView(context);
+        valView.setText(value);
+        valView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, monospaceValue ? 14 : 13.5f);
+        valView.setTextColor(getThemedColor(enabled ? Theme.key_windowBackgroundWhiteBlueText4 : Theme.key_windowBackgroundWhiteGrayText2));
+        if (monospaceValue) {
+            valView.setTypeface(Typeface.MONOSPACE);
+        }
+        valView.setSingleLine(false);
+        valView.setMaxLines(2);
+        col.addView(valView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 3, 0, 0));
+
+        outer.addView(col, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        if (divider) {
+            View div = new View(context);
+            div.setBackgroundColor(getThemedColor(Theme.key_divider));
+            outer.addView(div, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 20, 0, 0, 0));
+        }
+        return outer;
     }
 
     private void pickNotifyMode(long uid, SpiderSecurityPrefs.GlobalConfig gc) {

@@ -356,7 +356,7 @@ final class SpiderStrings {
     static final String SECURITY_MY_DEVICES = "Мои устройства";
     static final String SECURITY_CHATS_LIST = "Шифрованные чаты";
     static final String SECURITY_CHATS_EMPTY = "Пока нет чатов с шифрованием Spidergram.";
-    static final String SECURITY_TRI_INHERIT = "Как в общих настройках";
+    static final String SECURITY_TRI_INHERIT = "Как в настройках";
     static final String SECURITY_TRI_ON = "Включено";
     static final String SECURITY_TRI_OFF = "Выключено";
     static final String SECURITY_HISTORY_OFFER_HEADER = "Новое ваше устройство";

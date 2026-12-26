@@ -204,40 +204,64 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             items.add(UItem.asShadow("Старые сообщения передаются зашифрованными напрямую на ваше новое устройство."));
         }
 
-        // 3. Per-chat A5 security toggles (available to ALL participants!)
+        // 3. Per-chat A5 security toggles (available to ALL participants; 2-line rows -> zero truncation!)
         SpiderSecurityPrefs.ChatOverride co = SpiderSecurityPrefs.getChatOverride(uid, dialogId);
         SpiderSecurityPrefs.Effective eff = SpiderSecurityPrefs.effective(uid, dialogId);
         items.add(UItem.asHeader(SpiderStrings.SECURITY_CHAT_SECTION));
-        items.add(UItem.asButton(ID_CHAT_MAX, SpiderStrings.SECURITY_MAX_TITLE, triLabel(co.maxProtection, eff.maxProtection)));
         boolean maxOn = eff.maxProtection;
-        UItem aeRow = UItem.asButton(ID_CHAT_ALWAYS_ENC, SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
-                maxOn ? "Вкл." : triLabel(co.alwaysEncrypt, eff.alwaysEncrypt));
-        aeRow.enabled = !maxOn;
-        items.add(aeRow);
-
-        UItem nsRow = UItem.asButton(ID_CHAT_NO_SHOTS, SpiderStrings.SECURITY_NO_SCREENSHOTS,
-                maxOn ? "Вкл." : triLabel(co.noScreenshots, eff.noScreenshots));
-        nsRow.enabled = !maxOn;
-        items.add(nsRow);
-
-        UItem kbRow = UItem.asButton(ID_CHAT_NO_KB, SpiderStrings.SECURITY_NO_KB_LEARN,
-                maxOn ? "Вкл." : triLabel(co.noKeyboardLearning, eff.noKeyboardLearning));
-        kbRow.enabled = !maxOn;
-        items.add(kbRow);
-
+        items.add(wrapCustomItem(ID_CHAT_MAX, chatSettingRow(
+                context,
+                SpiderStrings.SECURITY_MAX_TITLE,
+                triLabel(co.maxProtection, eff.maxProtection),
+                true,
+                true,
+                () -> handleChatSecurityClick(account, uid, ID_CHAT_MAX)
+        )));
+        items.add(wrapCustomItem(ID_CHAT_ALWAYS_ENC, chatSettingRow(
+                context,
+                SpiderStrings.SECURITY_ALWAYS_ENCRYPT,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.alwaysEncrypt, eff.alwaysEncrypt),
+                !maxOn,
+                true,
+                () -> handleChatSecurityClick(account, uid, ID_CHAT_ALWAYS_ENC)
+        )));
+        items.add(wrapCustomItem(ID_CHAT_NO_SHOTS, chatSettingRow(
+                context,
+                SpiderStrings.SECURITY_NO_SCREENSHOTS,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noScreenshots, eff.noScreenshots),
+                !maxOn,
+                true,
+                () -> handleChatSecurityClick(account, uid, ID_CHAT_NO_SHOTS)
+        )));
+        items.add(wrapCustomItem(ID_CHAT_NO_KB, chatSettingRow(
+                context,
+                SpiderStrings.SECURITY_NO_KB_LEARN,
+                maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.noKeyboardLearning, eff.noKeyboardLearning),
+                !maxOn,
+                true,
+                () -> handleChatSecurityClick(account, uid, ID_CHAT_NO_KB)
+        )));
         String ntVal = maxOn ? SpiderStrings.SECURITY_NOTIFY_NOTHING
                 : (co.notifyMode == SpiderSecurityPrefs.NOTIFY_INHERIT
-                ? "Общие"
+                ? SpiderStrings.SECURITY_TRI_INHERIT
                 : SpiderSecurityActivity.notifyModeLabel(co.notifyMode));
-        UItem ntRow = UItem.asButton(ID_CHAT_NOTIFY, SpiderStrings.SECURITY_NOTIFY, ntVal);
-        ntRow.enabled = !maxOn;
-        items.add(ntRow);
-
+        items.add(wrapCustomItem(ID_CHAT_NOTIFY, chatSettingRow(
+                context,
+                SpiderStrings.SECURITY_NOTIFY,
+                ntVal,
+                !maxOn,
+                dm,
+                () -> handleChatSecurityClick(account, uid, ID_CHAT_NOTIFY)
+        )));
         if (dm) {
-            UItem cdRow = UItem.asButton(ID_CHAT_CONFIRM_DEV, SpiderStrings.SECURITY_CONFIRM_DEVICES,
-                    maxOn ? "Вкл." : triLabel(co.confirmNewDevices, eff.confirmNewDevices));
-            cdRow.enabled = !maxOn;
-            items.add(cdRow);
+            items.add(wrapCustomItem(ID_CHAT_CONFIRM_DEV, chatSettingRow(
+                    context,
+                    SpiderStrings.SECURITY_CONFIRM_DEVICES,
+                    maxOn ? SpiderStrings.SECURITY_TRI_ON : triLabel(co.confirmNewDevices, eff.confirmNewDevices),
+                    !maxOn,
+                    false,
+                    () -> handleChatSecurityClick(account, uid, ID_CHAT_CONFIRM_DEV)
+            )));
         }
         items.add(UItem.asShadow(status.confirmByPeer ? SpiderStrings.SECURITY_CONFIRM_BY_PEER
                 : (maxOn ? SpiderStrings.SECURITY_MAX_FORCED_SUB : null)));
@@ -248,16 +272,16 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             items.add(UItem.asShadow(SpiderNoCopy.byThem(account, dialogId) ? SpiderStrings.NO_COPY_THEIRS + ".\n\n" + SpiderNoCopy.note(account, dialogId) : SpiderNoCopy.note(account, dialogId)));
         }
 
-        // 5. Devices in chat
+        // 5. Devices in chat (auto-height rows so the full device code is never truncated)
         items.add(UItem.asHeader(SpiderStrings.SCREEN_DEVICES));
         TLRPC.User self = MessagesController.getInstance(account).getUser(UserConfig.getInstance(account).getClientUserId());
-        items.add(UItem.asCustom(deviceRow(context, self, SpiderStrings.SCREEN_THIS_PHONE,
+        items.add(wrapCustomItem(0, deviceRow(context, self, SpiderStrings.SCREEN_THIS_PHONE,
                 String.format(SpiderStrings.SCREEN_MY_CODE, status.myCode == null ? "—" : status.myCode), false, v -> {
                     if (status.myCode != null) {
                         AndroidUtilities.addToClipboard(status.myCode);
                         SpidergramUi.bulletin(this, "Код устройства скопирован");
                     }
-                }), 64));
+                })));
         int shownDevices = 0;
         for (SpiderAuto.Device d : devices) {
             if (pendingKeys.contains(d.key)) {
@@ -286,8 +310,8 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             if (d.left) {
                 sub += SpiderStrings.DEVICE_LEFT;
             }
-            items.add(UItem.asCustom(deviceRow(context, user, name, sub, showCheck,
-                    v -> SpidergramUi.showDevice(this, account, dialogId, d)), 64));
+            items.add(wrapCustomItem(0, deviceRow(context, user, name, sub, showCheck,
+                    v -> SpidergramUi.showDevice(this, account, dialogId, d))));
         }
         items.add(UItem.asShadow(shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null)));
 
@@ -437,9 +461,60 @@ public class SpiderEncryptionActivity extends UniversalFragment {
     }
 
     private static String triLabel(int ov, boolean eff) {
-        if (ov == SpiderSecurityPrefs.OVERRIDE_ON) return "Вкл.";
-        if (ov == SpiderSecurityPrefs.OVERRIDE_OFF) return "Выкл.";
-        return "Общие";
+        if (ov == SpiderSecurityPrefs.OVERRIDE_ON) return SpiderStrings.SECURITY_TRI_ON;
+        if (ov == SpiderSecurityPrefs.OVERRIDE_OFF) return SpiderStrings.SECURITY_TRI_OFF;
+        return SpiderStrings.SECURITY_TRI_INHERIT;
+    }
+
+    private static UItem wrapCustomItem(int id, View view) {
+        UItem item = id != 0 ? UItem.asCustom(id, view) : UItem.asCustom(view);
+        item.intValue = LayoutHelper.WRAP_CONTENT;
+        return item;
+    }
+
+    private View chatSettingRow(
+            Context context,
+            String title,
+            String value,
+            boolean enabled,
+            boolean divider,
+            Runnable onClick
+    ) {
+        LinearLayout outer = new LinearLayout(context);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout col = new LinearLayout(context);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(AndroidUtilities.dp(20), AndroidUtilities.dp(11), AndroidUtilities.dp(20), AndroidUtilities.dp(11));
+        col.setAlpha(enabled ? 1.0f : 0.52f);
+        if (enabled && onClick != null) {
+            col.setBackground(Theme.getSelectorDrawable(false));
+            col.setOnClickListener(v -> onClick.run());
+        }
+
+        TextView titleView = new TextView(context);
+        titleView.setText(title);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        titleView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+        titleView.setSingleLine(false);
+        titleView.setMaxLines(2);
+        col.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView valView = new TextView(context);
+        valView.setText(value);
+        valView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+        valView.setTextColor(getThemedColor(enabled ? Theme.key_windowBackgroundWhiteBlueText4 : Theme.key_windowBackgroundWhiteGrayText2));
+        valView.setSingleLine(false);
+        valView.setMaxLines(2);
+        col.addView(valView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+        outer.addView(col, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        if (divider) {
+            View div = new View(context);
+            div.setBackgroundColor(getThemedColor(Theme.key_divider));
+            outer.addView(div, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 20, 0, 0, 0));
+        }
+        return outer;
     }
 
     private View historyOfferRow(Context context, SpiderAuto.Device d) {
@@ -537,16 +612,21 @@ public class SpiderEncryptionActivity extends UniversalFragment {
 
     private View deviceRow(Context context, TLRPC.User user, String name, String sub, boolean trusted, View.OnClickListener onClick) {
         FrameLayout row = new FrameLayout(context);
+        row.setMinimumHeight(AndroidUtilities.dp(64));
         if (onClick != null) {
             row.setBackground(Theme.getSelectorDrawable(false));
             row.setOnClickListener(onClick);
         }
-        row.addView(avatar(context, user), LayoutHelper.createFrame(42, 42, Gravity.LEFT | Gravity.CENTER_VERTICAL, 16, 0, 0, 0));
+        row.addView(avatar(context, user), LayoutHelper.createFrame(42, 42, Gravity.LEFT | Gravity.CENTER_VERTICAL, 16, 10, 0, 10));
         LinearLayout texts = new LinearLayout(context);
         texts.setOrientation(LinearLayout.VERTICAL);
         texts.addView(text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, false), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-        texts.addView(text(context, sub, 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
-        row.addView(texts, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL, 72, 0, trusted ? 52 : 16, 0));
+        TextView subView = text(context, sub, 13.5f, Theme.key_windowBackgroundWhiteGrayText, false);
+        subView.setSingleLine(false);
+        subView.setMaxLines(2);
+        subView.setEllipsize(null);
+        texts.addView(subView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+        row.addView(texts, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.CENTER_VERTICAL, 72, 10, trusted ? 52 : 16, 10));
         if (trusted) {
             row.addView(new CheckView(context, getThemedColor(Theme.key_windowBackgroundWhiteGreenText)), LayoutHelper.createFrame(24, 24, Gravity.RIGHT | Gravity.CENTER_VERTICAL, 0, 0, 18, 0));
         }
@@ -607,7 +687,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         return image;
     }
 
-    private TextView text(Context context, String value, int sizeDp, int colorKey, boolean bold) {
+    private TextView text(Context context, String value, float sizeDp, int colorKey, boolean bold) {
         TextView view = new TextView(context);
         view.setText(value);
         view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp);
