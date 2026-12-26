@@ -8054,17 +8054,18 @@ public final class SpiderE2E {
         // 2. A3 Archive: store record under real Android Keystore + SQLite and read back
         byte[] testWireId = new byte[16];
         for (int i = 0; i < 16; i++) testWireId[i] = (byte) (0x40 + i);
+        byte[] expectedBody = "Архивная запись выпуска А".getBytes(StandardCharsets.UTF_8);
         SpiderArchiveCodec.Record rec = new SpiderArchiveCodec.Record();
         rec.wireId = testWireId;
         rec.dialogId = PEER;
         rec.msgId = 5001;
         rec.senderId = PEER;
         rec.date = (int) (System.currentTimeMillis() / 1000L);
-        rec.text = "Архивная запись выпуска А";
-        rec.relayOnly = false;
+        rec.body = expectedBody;
+        rec.flags = 0;
         boolean saved = SpiderArchive.putSync(ME, rec);
         SpiderArchiveCodec.Record loaded = SpiderArchive.get(ME, testWireId);
-        check("A3 archive stores and decrypts under Keystore", saved && loaded != null && "Архивная запись выпуска А".equals(loaded.text), loaded == null ? "null" : loaded.text);
+        check("A3 archive stores and decrypts under Keystore", saved && loaded != null && java.util.Arrays.equals(expectedBody, loaded.body), loaded == null ? "null" : new String(loaded.body, StandardCharsets.UTF_8));
 
         // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + round-trip
         String code30 = SpiderBackupCodec.generateRecoveryCode();
@@ -8078,7 +8079,7 @@ public final class SpiderE2E {
         SpiderBackupCodec.Payload opened = SpiderBackupCodec.openSinglePart(bkBytes, code30, ME);
         long openMs = System.currentTimeMillis() - t0 - sealMs;
         log("== A4 Argon2id 64MiB t=3 on Android emulator: seal=" + sealMs + "ms open=" + openMs + "ms size=" + bkBytes.length);
-        check("A4 backup round-trip on Android", opened != null && opened.records.size() == 1 && "Архивная запись выпуска А".equals(opened.records.get(0).text), null);
+        check("A4 backup round-trip on Android", opened != null && opened.records.size() == 1 && java.util.Arrays.equals(expectedBody, opened.records.get(0).body), null);
 
         // 4. A5 Switches: Max Protection overlay preserves & restores personal prefs + 3 notify modes
         SpiderSecurityPrefs.GlobalConfig gc = new SpiderSecurityPrefs.GlobalConfig();
@@ -8191,7 +8192,8 @@ public final class SpiderE2E {
     private static void releaseAAfterRestart() {
         byte[] testWireId = new byte[16];
         for (int i = 0; i < 16; i++) testWireId[i] = (byte) (0x40 + i);
+        byte[] expectedBody = "Архивная запись выпуска А".getBytes(StandardCharsets.UTF_8);
         SpiderArchiveCodec.Record loaded = SpiderArchive.get(ME, testWireId);
-        check("A3 archive record survives app restart", loaded != null && "Архивная запись выпуска А".equals(loaded.text), loaded == null ? "null" : loaded.text);
+        check("A3 archive record survives app restart", loaded != null && java.util.Arrays.equals(expectedBody, loaded.body), loaded == null ? "null" : new String(loaded.body, StandardCharsets.UTF_8));
     }
 }
