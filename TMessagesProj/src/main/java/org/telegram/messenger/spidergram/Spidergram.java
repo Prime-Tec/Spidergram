@@ -1714,23 +1714,41 @@ public final class Spidergram {
             return;
         }
         try {
+            SpiderArchiveCodec.Record prev = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
             SpiderArchiveCodec.Record rec = new SpiderArchiveCodec.Record();
             rec.wireId = SpiderRelayCodec.wireIdBytes(wire);
             rec.dialogId = dialogId;
             rec.msgId = msgId;
-            rec.senderId = sender != 0 ? sender : ownerUid;
+            rec.senderId = sender != 0 ? sender : (prev != null && prev.senderId != 0 ? prev.senderId : ownerUid);
             int now = (int) SpiderKeys.now();
-            rec.date = now;
+            rec.date = prev != null && prev.date > 0 ? prev.date : now;
             rec.editDate = now;
+            if (prev != null) {
+                rec.topicId = prev.topicId;
+                rec.replyToMsgId = prev.replyToMsgId;
+                rec.replyWire = prev.replyWire;
+                rec.groupedId = prev.groupedId;
+                rec.relayObjectId = prev.relayObjectId;
+                rec.relayObjectSize = prev.relayObjectSize;
+            }
             int flags = SpiderArchiveCodec.FLAG_OUT;
             if (isMedia) {
                 flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
             }
-            flags = SpiderArchive.applyChannelFlags(flags, SpiderArchive.channelStateOf(account, dialogId, null));
+            if (prev != null && prev.isForwarded()) {
+                flags |= SpiderArchiveCodec.FLAG_FORWARDED;
+            }
+            int chState = SpiderArchive.channelStateOf(account, dialogId, null);
+            if (chState == -1 && prev != null) {
+                chState = prev.channelState();
+            }
+            flags = SpiderArchive.applyChannelFlags(flags, chState);
             rec.flags = flags;
             rec.lockKind = SpiderArchiveCodec.LOCK_TELEGRAM;
             rec.body = rawBody;
-            SpiderArchive.putSync(ownerUid, rec);
+            if (!SpiderArchive.putSync(ownerUid, rec)) {
+                FileLog.e("Spidergram: archiveEdited putSync failed for dialog=" + dialogId + " msg=" + msgId);
+            }
         } catch (Throwable e) {
             FileLog.e(e);
         }

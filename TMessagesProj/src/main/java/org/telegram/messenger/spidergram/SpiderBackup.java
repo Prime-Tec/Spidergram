@@ -786,7 +786,12 @@ public final class SpiderBackup {
             }
 
             // Flush any batched archive writes before snapshotting
-            SpiderArchive.flushBatchSync(ownerUid);
+            if (!SpiderArchive.flushBatchSync(ownerUid)) {
+                res.error = "Не удалось сохранить ожидающие сообщения в архив. Проверьте свободное место.";
+                s.lastError = res.error;
+                saveSettings(ownerUid, s);
+                return res;
+            }
 
             int latestDate = SpiderArchive.latestMessageDate(ownerUid);
             if (!manual && latestDate > 0 && latestDate <= s.lastArchivedMsgDate && s.lastBackupAt > 0) {
@@ -1349,7 +1354,7 @@ public final class SpiderBackup {
         ArrayList<String> placedWires = new ArrayList<>();
         UserConfig uc = UserConfig.getInstance(account);
         for (SpiderArchiveCodec.Record r : records) {
-            if (!r.relayOnly() && r.msgId > 0) {
+            if (!r.relayOnly() || r.msgId > 0) {
                 continue;
             }
             String wireHex = r.wireIdHex();

@@ -2506,6 +2506,60 @@ public final class SpiderRelay {
         } else {
             SpiderChanges.forgetEdit(ownerUid, id);
         }
+        try {
+            byte[] oldWireBytes = fromHex(id);
+            SpiderArchiveCodec.Record prev = oldWireBytes != null ? SpiderArchive.get(ownerUid, oldWireBytes) : null;
+            if (prev == null && msgId > 0) {
+                prev = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
+            }
+            SpiderArchiveCodec.Record ar = new SpiderArchiveCodec.Record();
+            ar.wireId = SpiderRelayCodec.wireIdBytes(wire);
+            ar.dialogId = dialogId;
+            ar.msgId = msgId > 0 ? msgId : 0;
+            ar.senderId = item.userId != 0 ? item.userId : (prev != null ? prev.senderId : 0);
+            ar.date = prev != null && prev.date > 0 ? prev.date : (int) item.date;
+            ar.editDate = (int) item.date;
+            if (prev != null) {
+                ar.topicId = prev.topicId;
+                ar.replyToMsgId = prev.replyToMsgId;
+                ar.replyWire = prev.replyWire;
+                ar.groupedId = prev.groupedId;
+                ar.relayObjectId = prev.relayObjectId;
+                ar.relayObjectSize = prev.relayObjectSize;
+            }
+            int aFlags = 0;
+            if (relayOnly && msgId <= 0) {
+                aFlags |= SpiderArchiveCodec.FLAG_RELAY_ONLY;
+            }
+            if (item.userId == ownerUid || (prev != null && prev.isOut())) {
+                aFlags |= SpiderArchiveCodec.FLAG_OUT;
+            }
+            if (prev != null && prev.isForwarded()) {
+                aFlags |= SpiderArchiveCodec.FLAG_FORWARDED;
+            }
+            if (media != null) {
+                aFlags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
+                ar.body = media.pack();
+            } else {
+                ar.body = Spidergram.Body.pack(ownerUid, body.text, body.entities, body.ref, body.extras);
+            }
+            int chState = SpiderArchive.channelStateOf(account, dialogId, null);
+            if (chState == -1 && prev != null) {
+                chState = prev.channelState();
+            }
+            ar.flags = SpiderArchive.applyChannelFlags(aFlags, chState);
+            ar.lockKind = (aFlags & SpiderArchiveCodec.FLAG_RELAY_ONLY) != 0
+                    ? SpiderArchiveCodec.LOCK_RELAY_ONLY
+                    : SpiderArchiveCodec.LOCK_TELEGRAM;
+            String replaceHex = (aFlags & SpiderArchiveCodec.FLAG_RELAY_ONLY) != 0
+                    ? (prev != null ? prev.wireIdHex() : id)
+                    : null;
+            if (SpiderArchive.putSyncReplacing(ownerUid, ar, replaceHex) && (aFlags & SpiderArchiveCodec.FLAG_RELAY_ONLY) != 0) {
+                SpiderArchive.markRelayPlaced(ownerUid, ar.wireIdHex(), msgId);
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
         if (!byTelegram) {
             SpiderChanges.applyEdit(account, dialogId, msgId, item.userId, body != null ? body.text : media.caption, body != null ? body.entities : media.entities, body != null ? body.extras.rich : null, item.date);
         }
