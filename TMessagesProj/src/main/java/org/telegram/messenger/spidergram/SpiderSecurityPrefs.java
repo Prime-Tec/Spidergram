@@ -13,8 +13,10 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.FileLog;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Stores all A5 security switches per Telegram account ({@code ownerUid}), both global defaults
@@ -261,6 +263,30 @@ public final class SpiderSecurityPrefs {
             overrides.put(ck(ownerUid, dialogId), copy);
             saveLocked();
         }
+    }
+
+    /** Returns all dialogIds that have explicit per-chat A5 overrides for this account (for A4 backup). */
+    public static Set<Long> listOverriddenDialogs(long ownerUid) {
+        Set<Long> out = new HashSet<>();
+        if (ownerUid == 0) {
+            return out;
+        }
+        String prefix = ownerUid + ":";
+        synchronized (LOCK) {
+            ensureLoadedLocked();
+            for (String k : overrides.keySet()) {
+                if (k.startsWith(prefix)) {
+                    try {
+                        long did = Long.parseLong(k.substring(prefix.length()));
+                        if (did != 0) {
+                            out.add(did);
+                        }
+                    } catch (NumberFormatException ignore) {
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     private static boolean resolveBool(boolean globalVal, int overrideVal) {

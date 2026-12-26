@@ -374,6 +374,12 @@ public final class SpiderKeys {
         return topics != null && !topics.isEmpty();
     }
 
+    /** Returns all plain-sending topic IDs for a chat (for A4 backup). */
+    public static List<Long> plainTopicsOf(long ownerUid, long dialogId) {
+        Set<Long> topics = of(ownerUid).plainTopics.get(dialogId);
+        return topics == null || topics.isEmpty() ? Collections.<Long>emptyList() : new ArrayList<>(topics);
+    }
+
     public static List<Key> keys(long ownerUid, long dialogId) {
         Chat chat = of(ownerUid).chats.get(dialogId);
         return chat == null ? Collections.<Key>emptyList() : chat.keys;

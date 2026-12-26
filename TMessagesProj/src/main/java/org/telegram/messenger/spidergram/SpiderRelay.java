@@ -2876,6 +2876,10 @@ public final class SpiderRelay {
                 ar.flags = aFlags;
                 ar.lockKind = SpiderArchiveCodec.LOCK_RELAY_ONLY;
                 SpiderArchive.putSync(ownerUid, ar);
+                SpiderArchive.markRelayPlaced(ownerUid, ar.wireIdHex(), m.id);
+                if (attachment != null) {
+                    SpiderMedia.rememberWireForMessage(account, ownerUid, m, ar.wireIdHex());
+                }
             }
         } catch (Throwable ignore) {
         }

@@ -10,7 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.provider.DocumentsContract;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -30,12 +32,10 @@ import org.telegram.ui.Components.UniversalAdapter;
 import org.telegram.ui.Components.UniversalFragment;
 import org.telegram.ui.UsersSelectActivity;
 
-import java.io.ByteArrayOutputStream;
-import java.io.InputStream;
 import java.security.SecureRandom;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Backup configuration, 3-step first-backup wizard, and restore screen ("Резервная копия").
@@ -55,9 +55,11 @@ public class SpiderBackupActivity extends UniversalFragment {
     private static final int ID_EXCLUDED_CHATS = 11;
     private static final int ID_SHOW_CODE = 12;
     private static final int ID_ROTATE_CODE = 13;
+    private static final int ID_SCHEDULE_HOUR = 14;
     private static final int ID_MEDIA_BASE = 100;
 
     private static final int REQ_PICK_BACKUP_FILE = 41901;
+    private static final int REQ_PICK_BACKUP_FOLDER = 41902;
 
     private static final String[] MEDIA_LABELS = new String[]{
             "Фотографии",
@@ -168,10 +170,23 @@ public class SpiderBackupActivity extends UniversalFragment {
             items.add(UItem.asShadow(lastLine + (s.lastError != null && !s.lastError.isEmpty() ? "\n" + s.lastError : "")));
         }
 
-        items.add(UItem.asButton(ID_DEST, SpiderStrings.BACKUP_DEST,
-                s.destination == SpiderBackup.DEST_FOLDER ? "Папка" : "Избранное"));
+        String destValue;
+        if (s.destination == SpiderBackup.DEST_FOLDER) {
+            if (!TextUtils.isEmpty(s.folderLabel)) {
+                destValue = "Папка: " + s.folderLabel;
+            } else if (!TextUtils.isEmpty(s.folderUri)) {
+                destValue = "Выбранная папка";
+            } else {
+                destValue = "Папка не выбрана";
+            }
+        } else {
+            destValue = "Избранное";
+        }
+        items.add(UItem.asButton(ID_DEST, SpiderStrings.BACKUP_DEST, destValue));
         items.add(UItem.asButton(ID_SCHEDULE, SpiderStrings.BACKUP_SCHED, scheduleLabel(s.schedule)));
         if (s.schedule != SpiderBackup.SCHEDULE_OFF) {
+            items.add(UItem.asButton(ID_SCHEDULE_HOUR, "Время копии",
+                    String.format(Locale.US, "%02d:00", Math.max(0, Math.min(23, s.scheduleHour)))));
             items.add(UItem.asCheck(ID_WIFI_ONLY, SpiderStrings.BACKUP_WIFI_ONLY).setChecked(s.wifiOnly));
             items.add(UItem.asCheck(ID_CHARGING_ONLY, SpiderStrings.BACKUP_CHARGING_ONLY).setChecked(s.chargingOnly));
         }
@@ -236,6 +251,9 @@ public class SpiderBackupActivity extends UniversalFragment {
                 break;
             case ID_SCHEDULE:
                 pickSchedule(uid, s);
+                break;
+            case ID_SCHEDULE_HOUR:
+                pickScheduleHour(uid, s);
                 break;
             case ID_WIFI_ONLY:
                 s.wifiOnly = !s.wifiOnly;
@@ -368,7 +386,36 @@ public class SpiderBackupActivity extends UniversalFragment {
     @Override
     public void onActivityResultFragment(int requestCode, int resultCode, Intent data) {
         super.onActivityResultFragment(requestCode, resultCode, data);
-        if (requestCode != REQ_PICK_BACKUP_FILE || resultCode != Activity.RESULT_OK || data == null) {
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            return;
+        }
+        if (requestCode == REQ_PICK_BACKUP_FOLDER) {
+            Uri treeUri = data.getData();
+            Activity act = getParentActivity();
+            if (treeUri != null && act != null) {
+                try {
+                    int flags = data.getFlags()
+                            & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                    if (flags == 0) {
+                        flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                    }
+                    act.getContentResolver().takePersistableUriPermission(treeUri, flags);
+                    long uid = SpiderKeys.uidOf(currentAccount);
+                    SpiderBackup.Settings s = SpiderBackup.loadSettings(uid);
+                    s.destination = SpiderBackup.DEST_FOLDER;
+                    s.folderUri = treeUri.toString();
+                    s.folderLabel = shortFolderLabel(treeUri);
+                    s.lastError = "";
+                    SpiderBackup.saveSettings(uid, s);
+                    SpidergramUi.bulletin(this, "Папка для копий выбрана");
+                    update();
+                } catch (Throwable e) {
+                    SpidergramUi.bulletin(this, "Не удалось получить постоянный доступ к папке");
+                }
+            }
+            return;
+        }
+        if (requestCode != REQ_PICK_BACKUP_FILE) {
             return;
         }
         List<Uri> uris = new ArrayList<>();
@@ -401,32 +448,14 @@ public class SpiderBackupActivity extends UniversalFragment {
         b.setView(wrap);
         b.setPositiveButton("Восстановить", (d, w) -> {
             final String code = input.getText() == null ? "" : input.getText().toString().trim();
-            Utilities.globalQueue.postRunnable(() -> {
-                List<byte[]> parts = new ArrayList<>();
-                try {
-                    for (Uri u : uris) {
-                        try (InputStream is = ctx.getContentResolver().openInputStream(u);
-                             ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
-                            if (is == null) continue;
-                            byte[] buf = new byte[16384];
-                            int n;
-                            while ((n = is.read(buf)) >= 0) bos.write(buf, 0, n);
-                            parts.add(bos.toByteArray());
-                        }
-                    }
-                } catch (Throwable e) {
-                    AndroidUtilities.runOnUIThread(() -> SpidergramUi.bulletin(this, SpiderStrings.BACKUP_ERR_CORRUPTED));
-                    return;
+            SpiderBackup.restoreFromUrisAsync(currentAccount, uris, code, res -> {
+                if (res.ok) {
+                    SpidergramUi.bulletin(this, String.format("Восстановлено сообщений: %d, файлов: %d", res.recordsImported, res.filesRestored));
+                    refreshEstimateAsync();
+                } else {
+                    String msg = res.errorCode != null ? SpiderBackup.friendlyError(res.errorCode) : res.errorMessage;
+                    SpidergramUi.bulletin(this, msg == null || msg.isEmpty() ? SpiderStrings.BACKUP_ERR_CORRUPTED : msg);
                 }
-                SpiderBackup.restoreFromFilesAsync(currentAccount, parts, code, res -> {
-                    if (res.ok) {
-                        SpidergramUi.bulletin(this, String.format("Восстановлено сообщений: %d", res.recordsImported));
-                        refreshEstimateAsync();
-                    } else {
-                        String msg = res.errorCode != null ? SpiderBackup.friendlyError(res.errorCode) : res.errorMessage;
-                        SpidergramUi.bulletin(this, msg == null || msg.isEmpty() ? SpiderStrings.BACKUP_ERR_CORRUPTED : msg);
-                    }
-                });
             });
         });
         b.setNegativeButton(SpiderStrings.CANCEL, null);
@@ -439,7 +468,60 @@ public class SpiderBackupActivity extends UniversalFragment {
         AlertDialog.Builder b = new AlertDialog.Builder(ctx, getResourceProvider());
         b.setTitle(SpiderStrings.BACKUP_DEST);
         b.setItems(new CharSequence[]{SpiderStrings.BACKUP_DEST_SAVED, SpiderStrings.BACKUP_DEST_FOLDER}, (d, w) -> {
-            s.destination = w == 1 ? SpiderBackup.DEST_FOLDER : SpiderBackup.DEST_SAVED_MESSAGES;
+            if (w == 1) {
+                openFolderPicker();
+            } else {
+                s.destination = SpiderBackup.DEST_SAVED_MESSAGES;
+                SpiderBackup.saveSettings(uid, s);
+                update();
+            }
+        });
+        b.setNegativeButton(SpiderStrings.CANCEL, null);
+        showDialog(b.create());
+    }
+
+    private void openFolderPicker() {
+        Activity act = getParentActivity();
+        if (act == null) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(intent, REQ_PICK_BACKUP_FOLDER);
+        } catch (Throwable e) {
+            SpidergramUi.bulletin(this, "Не удалось открыть выбор папки");
+        }
+    }
+
+    private static String shortFolderLabel(Uri treeUri) {
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            if (!TextUtils.isEmpty(docId)) {
+                int slash = docId.lastIndexOf('/');
+                int colon = docId.lastIndexOf(':');
+                int cut = Math.max(slash, colon);
+                if (cut >= 0 && cut + 1 < docId.length()) {
+                    return docId.substring(cut + 1);
+                }
+                return docId;
+            }
+        } catch (Throwable ignore) {
+        }
+        return "Папка";
+    }
+
+    private void pickScheduleHour(long uid, SpiderBackup.Settings s) {
+        Context ctx = getParentActivity();
+        if (ctx == null) return;
+        CharSequence[] hours = new CharSequence[24];
+        for (int h = 0; h < 24; h++) {
+            hours[h] = String.format(Locale.US, "%02d:00", h);
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(ctx, getResourceProvider());
+        b.setTitle("Время автоматической копии");
+        b.setItems(hours, (d, w) -> {
+            s.scheduleHour = w;
             SpiderBackup.saveSettings(uid, s);
             update();
         });

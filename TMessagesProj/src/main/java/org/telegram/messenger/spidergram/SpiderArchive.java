@@ -879,6 +879,13 @@ public final class SpiderArchive {
     }
 
     /** Remembers the local decrypted media file path for an archived encrypted media message (Item 1). */
+    public static void rememberMediaPath(long ownerUid, String wireHex, String localPath) {
+        if (wireHex == null || wireHex.isEmpty()) {
+            return;
+        }
+        rememberMediaPath(ownerUid, SpiderArchiveCodec.fromHex(wireHex), localPath);
+    }
+
     public static void rememberMediaPath(long ownerUid, byte[] wireId, String localPath) {
         if (ownerUid == 0 || wireId == null || wireId.length != SpiderArchiveCodec.WIRE_ID_BYTES || localPath == null || localPath.isEmpty()) {
             return;

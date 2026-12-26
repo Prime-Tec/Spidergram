@@ -57,6 +57,7 @@ public class SpiderSecurityActivity extends UniversalFragment {
     private static final int ID_GHOST = 10;
     private static final int ID_MY_CODE = 11;
     private static final int ID_RELEASE_SIGNER = 12;
+    private static final int ID_DISMISS_RESTORE_PROMPT = 13;
     private static final int ID_CHAT_BASE = 1000;
 
     private boolean backupRunning;
@@ -89,6 +90,7 @@ public class SpiderSecurityActivity extends UniversalFragment {
     @Override
     public void onResume() {
         super.onResume();
+        SpiderBackup.maybeProbeSavedMessagesForBackup(currentAccount);
         update();
     }
 
@@ -135,6 +137,10 @@ public class SpiderSecurityActivity extends UniversalFragment {
                 final long targetDid = firstPendingDialog;
                 statusActionRun = () -> presentFragment(new SpiderEncryptionActivity(targetDid));
             }
+        } else if (bSettings.backupFoundInSavedMessages && !SpiderArchive.hasAnyRecords(uid)) {
+            statusTitle = "В Избранном найдена резервная копия";
+            statusAction = SpiderStrings.BACKUP_RESTORE;
+            statusActionRun = () -> presentFragment(new SpiderBackupActivity());
         } else if (!hasCode || !hasBackup) {
             statusTitle = SpiderStrings.SECURITY_STATUS_NO_BACKUP;
             statusAction = hasCode ? SpiderStrings.SECURITY_BACKUP_CREATE : "Настроить копию";
@@ -151,6 +157,9 @@ public class SpiderSecurityActivity extends UniversalFragment {
             statusTitle = SpiderStrings.SECURITY_STATUS_OK;
         }
         items.add(UItem.asCustom(statusCard(context, statusTitle, statusAction, statusActionRun, lockState), statusAction != null ? 196 : 160));
+        if (bSettings.backupFoundInSavedMessages && !SpiderArchive.hasAnyRecords(uid)) {
+            items.add(UItem.asButton(ID_DISMISS_RESTORE_PROMPT, "Не сейчас"));
+        }
         items.add(UItem.asShadow(null));
 
         // 2. Backup section
@@ -352,6 +361,10 @@ public class SpiderSecurityActivity extends UniversalFragment {
                 if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
                     presentFragment(new SpiderUpdateSignerActivity());
                 }
+                break;
+            case ID_DISMISS_RESTORE_PROMPT:
+                SpiderBackup.dismissRestorePrompt(uid);
+                update();
                 break;
         }
     }

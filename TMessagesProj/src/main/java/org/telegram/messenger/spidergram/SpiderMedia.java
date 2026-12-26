@@ -862,6 +862,8 @@ public final class SpiderMedia {
     /** Encrypted attachments by message ("ownerUid:dialog:id"), so a caption edit re-seals the whole descriptor. */
     private static final ConcurrentHashMap<String, TLRPC.Message> messages = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Long, TLRPC.MessageMedia> mediaById = new ConcurrentHashMap<>();
+    /** Maps "ownerUid:docOrPhotoId" -> archive wireIdHex so decrypted cache files are indexed for A4 backup. */
+    private static final ConcurrentHashMap<String, String> docToWireHex = new ConcurrentHashMap<>();
     private static final int MAX_REMEMBERED = 20000;
 
     static void forgetAccount(long ownerUid) {
@@ -877,6 +879,161 @@ public final class SpiderMedia {
                 messages.remove(k);
             }
         }
+        for (String k : docToWireHex.keySet()) {
+            if (k.startsWith(prefix)) {
+                docToWireHex.remove(k);
+            }
+        }
+    }
+
+    /** Associates a message's document/photo id with its archive wireHex and records any already-present local file. */
+    static void rememberWireForMessage(int account, long ownerUid, TLRPC.Message message, String wireHex) {
+        if (ownerUid == 0 || message == null || TextUtils.isEmpty(wireHex)) {
+            return;
+        }
+        if (message.media != null) {
+            long id = message.media.photo != null ? message.media.photo.id
+                    : (message.media.document != null ? message.media.document.id : 0);
+            if (id != 0) {
+                if (docToWireHex.size() > MAX_REMEMBERED) {
+                    docToWireHex.clear();
+                }
+                docToWireHex.put(ownerUid + ":" + id, wireHex);
+            }
+        }
+        if (!TextUtils.isEmpty(message.attachPath)) {
+            File f = new File(message.attachPath);
+            if (f.isFile() && f.length() > 0) {
+                SpiderArchive.rememberMediaPath(ownerUid, wireHex, f.getAbsolutePath());
+                return;
+            }
+        }
+        try {
+            File cached = FileLoader.getInstance(account).getPathToMessage(message);
+            if (cached != null && cached.isFile() && cached.length() > 0) {
+                SpiderArchive.rememberMediaPath(ownerUid, wireHex, cached.getAbsolutePath());
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    /** FileLoadOperation hook: after decrypting an encrypted attachment to disk, index it for A4 backup. */
+    public static void onDecryptedFile(int account, long documentId, File finalFile) {
+        if (documentId == 0 || finalFile == null) {
+            return;
+        }
+        long ownerUid = SpiderKeys.uidOf(account);
+        if (ownerUid == 0) {
+            return;
+        }
+        String wireHex = docToWireHex.get(ownerUid + ":" + documentId);
+        if (wireHex != null && finalFile.isFile() && finalFile.length() > 0) {
+            SpiderArchive.rememberMediaPath(ownerUid, wireHex, finalFile.getAbsolutePath());
+        }
+    }
+
+    /** Looks up an already-decrypted cached file for a remembered encrypted message. */
+    static File findCachedMediaForMessage(int account, long ownerUid, long dialogId, int msgId) {
+        if (ownerUid == 0 || dialogId == 0 || msgId <= 0) {
+            return null;
+        }
+        TLRPC.Message msg = messages.get(ownerUid + ":" + dialogId + ":" + msgId);
+        if (msg == null) {
+            msg = messages.get(dialogId + ":" + msgId);
+        }
+        if (msg == null) {
+            return null;
+        }
+        if (!TextUtils.isEmpty(msg.attachPath)) {
+            File ap = new File(msg.attachPath);
+            if (ap.isFile() && ap.length() > 0) {
+                return ap;
+            }
+        }
+        try {
+            File cached = FileLoader.getInstance(account).getPathToMessage(msg);
+            if (cached != null && cached.isFile() && cached.length() > 0) {
+                return cached;
+            }
+        } catch (Throwable ignore) {
+        }
+        return null;
+    }
+
+    /** Builds a local-file TLRPC.MessageMedia (id=0, paired with message.attachPath) for a backup-restored file. */
+    static TLRPC.MessageMedia restoredLocalMedia(Descriptor d, File localFile, int date) {
+        if (d == null || localFile == null || !localFile.isFile()) {
+            return null;
+        }
+        if (d.kind == KIND_PHOTO) {
+            TLRPC.TL_photo photo = new TLRPC.TL_photo();
+            photo.id = 0;
+            photo.access_hash = 0;
+            photo.file_reference = new byte[0];
+            photo.date = date;
+            photo.dc_id = 0;
+            if (d.preview != null) {
+                TLRPC.TL_photoStrippedSize stripped = new TLRPC.TL_photoStrippedSize();
+                stripped.type = "i";
+                stripped.bytes = d.preview;
+                stripped.w = stripped.h = 50;
+                stripped.location = new TLRPC.TL_fileLocationUnavailable();
+                photo.sizes.add(stripped);
+            }
+            TLRPC.TL_photoSize full = new TLRPC.TL_photoSize();
+            full.type = TextUtils.isEmpty(d.sizeType) ? "y" : d.sizeType;
+            full.w = d.w > 0 ? d.w : 1280;
+            full.h = d.h > 0 ? d.h : 1280;
+            full.size = (int) Math.min(Integer.MAX_VALUE, localFile.length());
+            full.location = new TLRPC.TL_fileLocationUnavailable();
+            photo.sizes.add(full);
+
+            TLRPC.TL_messageMediaPhoto media = new TLRPC.TL_messageMediaPhoto();
+            media.photo = photo;
+            media.flags |= 1;
+            media.spoiler = (d.flags & FLAG_SPOILER) != 0;
+            return media;
+        }
+        TLRPC.TL_document doc = new TLRPC.TL_document();
+        doc.id = 0;
+        doc.access_hash = 0;
+        doc.file_reference = new byte[0];
+        doc.date = date;
+        doc.dc_id = 0;
+        doc.size = localFile.length();
+        doc.mime_type = TextUtils.isEmpty(d.mime) ? "application/octet-stream" : d.mime;
+        doc.attributes = d.attributes == null ? new ArrayList<>() : new ArrayList<>(d.attributes);
+        if (d.preview != null && !SpiderStickers.isOutline(d.preview)) {
+            TLRPC.TL_photoStrippedSize stripped = new TLRPC.TL_photoStrippedSize();
+            stripped.type = "i";
+            stripped.bytes = d.preview;
+            stripped.w = stripped.h = 50;
+            stripped.location = new TLRPC.TL_fileLocationUnavailable();
+            doc.thumbs.add(stripped);
+            doc.flags |= 1;
+        }
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = doc;
+        media.flags |= 1;
+        media.spoiler = (d.flags & FLAG_SPOILER) != 0;
+        boolean round = false;
+        boolean video = false;
+        boolean voice = false;
+        boolean animated = false;
+        for (TLRPC.DocumentAttribute a : doc.attributes) {
+            if (a instanceof TLRPC.TL_documentAttributeVideo) {
+                video = true;
+                round = a.round_message;
+            } else if (a instanceof TLRPC.TL_documentAttributeAudio) {
+                voice = a.voice;
+            } else if (a instanceof TLRPC.TL_documentAttributeAnimated) {
+                animated = true;
+            }
+        }
+        media.round = round;
+        media.voice = voice;
+        media.video = video && !round && !animated;
+        return media;
     }
 
     static void rememberMessage(long ownerUid, long dialogId, TLRPC.Message message) {
