@@ -62,6 +62,8 @@ public final class SpiderArchiveCodec {
     public static final int FLAG_FORWARDED = 1 << 2;
     public static final int FLAG_IS_MEDIA = 1 << 3;
     public static final int FLAG_IS_CHANNEL = 1 << 4;
+    /** Set when whether the dialog is a channel/supergroup vs DM/basic group was known for certain at write time. */
+    public static final int FLAG_CHANNEL_KNOWN = 1 << 5;
 
     public static final byte LOCK_TELEGRAM = 1;
     public static final byte LOCK_RELAY_ONLY = 2;
@@ -138,6 +140,22 @@ public final class SpiderArchiveCodec {
 
         public boolean isChannel() {
             return (flags & FLAG_IS_CHANNEL) != 0;
+        }
+
+        /**
+         * Tri-state channel classification:
+         *  1 = channel/supergroup,
+         *  0 = confirmed non-channel (DM or basic group),
+         * -1 = unknown (never affected by dialogId == 0 DM/basic-group deletion updates).
+         */
+        public int channelState() {
+            if ((flags & FLAG_CHANNEL_KNOWN) != 0) {
+                return (flags & FLAG_IS_CHANNEL) != 0 ? 1 : 0;
+            }
+            if ((flags & FLAG_IS_CHANNEL) != 0) {
+                return 1;
+            }
+            return dialogId > 0 ? 0 : -1;
         }
 
         public String wireIdHex() {

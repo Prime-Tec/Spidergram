@@ -562,7 +562,12 @@ public final class SpiderKeys {
             Map<Long, Chat> nextChats = null;
             List<Integer> gone = new ArrayList<>();
             for (Map.Entry<Long, Chat> e : ak.chats.entrySet()) {
+                long dialogId = e.getKey();
                 Chat chat = e.getValue();
+                // Item 11: Never prune old keys for a chat until its local archive backfill is complete and healthy.
+                if (!SpiderArchive.isDialogBackfillComplete(uid, dialogId)) {
+                    continue;
+                }
                 List<Key> kept = new ArrayList<>();
                 boolean keptSendable = false;
                 for (int i = 0; i < chat.keys.size(); i++) {

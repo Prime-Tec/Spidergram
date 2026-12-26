@@ -17,6 +17,7 @@ import android.util.Base64;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ChatObject;
+import org.telegram.messenger.DispatchQueue;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.UserConfig;
@@ -31,10 +32,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -71,12 +75,18 @@ public final class SpiderArchive {
     private static final int BACKFILL_PAGE_LIMIT = 50;
     private static final long BACKFILL_STEP_DELAY_MS = 1200L;
     private static final long BACKFILL_WINDOW_SECONDS = SpiderKeys.KEEP_SECONDS; // 90 days
+    private static final int BATCH_FLUSH_THRESHOLD = 64;
+    private static final long BATCH_FLUSH_DELAY_MS = 40L;
 
     private static final class AccountDb {
         final long ownerUid;
         final SQLiteDatabase db;
         final byte[] archiveKey;
         final Set<String> knownWireIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        final Set<Long> completedDialogs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        final Object batchLock = new Object();
+        final LinkedHashMap<String, SpiderArchiveCodec.Record> pendingBatch = new LinkedHashMap<>();
+        boolean flushScheduled;
 
         AccountDb(long ownerUid, SQLiteDatabase db, byte[] archiveKey) {
             this.ownerUid = ownerUid;
@@ -87,9 +97,19 @@ public final class SpiderArchive {
 
     private static final Map<Long, AccountDb> openDbs = new HashMap<>();
     private static final Set<Long> backfillRunning = Collections.synchronizedSet(new HashSet<>());
-    private static final Set<Long> backfillCompleteCache = Collections.synchronizedSet(new HashSet<>());
+    private static final ConcurrentHashMap<Long, String> keyErrors = new ConcurrentHashMap<>();
+    private static final DispatchQueue archiveWriteQueue = new DispatchQueue("spiderArchiveWrite");
 
     private SpiderArchive() {
+    }
+
+    /** True if the archive Keystore key or database failed to open for this account. */
+    public static boolean hasKeyError(long ownerUid) {
+        return ownerUid != 0 && keyErrors.containsKey(ownerUid);
+    }
+
+    public static String keyErrorMessage(long ownerUid) {
+        return ownerUid == 0 ? null : keyErrors.get(ownerUid);
     }
 
     // ---- Keystore per-account archive key -------------------------------------------------------
@@ -167,13 +187,20 @@ public final class SpiderArchive {
         if (stored != null) {
             byte[] key = unwrapKey(ownerUid, stored);
             if (key != null) {
+                keyErrors.remove(ownerUid);
                 return key;
             }
-            // Keystore entry was lost or corrupted; do not silently rotate over readable records without resetting.
+            // Keystore entry was lost or corrupted; surface error and refuse silent reset/key pruning.
+            keyErrors.put(ownerUid, "Не удалось открыть ключ архива в хранилище телефона.");
             return null;
         }
         byte[] fresh = SpiderCrypto.randomBytes(SpiderArchiveCodec.KEY_BYTES);
-        p.edit().putString(prefKey, wrapKey(ownerUid, fresh)).commit();
+        String wrapped = wrapKey(ownerUid, fresh);
+        if (!p.edit().putString(prefKey, wrapped).commit()) {
+            keyErrors.put(ownerUid, "Не удалось сохранить ключ архива.");
+            return null;
+        }
+        keyErrors.remove(ownerUid);
         return fresh;
     }
 
@@ -199,7 +226,8 @@ public final class SpiderArchive {
             File f = dbFile(ownerUid);
             SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(f, null);
             db.enableWriteAheadLogging();
-            db.execSQL("PRAGMA synchronous=FULL");
+            // WAL + NORMAL is crash-safe across SIGKILL while avoiding per-message fsync stalls on history loads.
+            db.execSQL("PRAGMA synchronous=NORMAL");
             db.execSQL("CREATE TABLE IF NOT EXISTS records ("
                     + "wire_hex TEXT PRIMARY KEY, "
                     + "dialog_id INTEGER NOT NULL, "
@@ -222,6 +250,12 @@ public final class SpiderArchive {
             db.execSQL("CREATE TABLE IF NOT EXISTS meta ("
                     + "k TEXT PRIMARY KEY, "
                     + "v TEXT NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS placed_relay ("
+                    + "wire_hex TEXT PRIMARY KEY, "
+                    + "local_mid INTEGER NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS media_paths ("
+                    + "wire_hex TEXT PRIMARY KEY, "
+                    + "local_path TEXT NOT NULL)");
 
             AccountDb adb = new AccountDb(ownerUid, db, key);
             // Warm wire_hex set up to 10k newest entries for fast duplicate checks
@@ -233,17 +267,56 @@ public final class SpiderArchive {
                     }
                 }
             }
+            try (Cursor c = db.rawQuery("SELECT dialog_id FROM backfill_state WHERE done = 1", null)) {
+                while (c.moveToNext()) {
+                    adb.completedDialogs.add(c.getLong(0));
+                }
+            }
+            keyErrors.remove(ownerUid);
             openDbs.put(ownerUid, adb);
             return adb;
         } catch (Throwable e) {
             FileLog.e(e);
+            keyErrors.put(ownerUid, "Не удалось открыть базу архива.");
             return null;
         }
     }
 
     // ---- Core read / write / delete API ---------------------------------------------------------
 
-    /** Saves a decrypted encrypted-chat message durably into the archive. */
+    private static void writeRecordInTx(AccountDb adb, SpiderArchiveCodec.Record record) {
+        String wireHex = record.wireIdHex();
+        byte[] blob = SpiderArchiveCodec.sealRecord(adb.archiveKey, adb.ownerUid, record);
+        ContentValues cv = new ContentValues();
+        cv.put("wire_hex", wireHex);
+        cv.put("dialog_id", record.dialogId);
+        cv.put("is_channel", record.channelState());
+        cv.put("topic_id", record.topicId);
+        cv.put("msg_id", record.msgId);
+        cv.put("sender_id", record.senderId);
+        cv.put("date", record.date);
+        cv.put("flags", record.flags);
+        cv.put("blob", blob);
+
+        // If an existing Telegram message was edited, replace the previous version's row.
+        if (record.msgId > 0) {
+            try (Cursor c = adb.db.rawQuery(
+                    "SELECT wire_hex FROM records WHERE dialog_id = ? AND msg_id = ?",
+                    new String[]{Long.toString(record.dialogId), Integer.toString(record.msgId)})) {
+                while (c.moveToNext()) {
+                    String oldHex = c.getString(0);
+                    if (oldHex != null && !oldHex.equals(wireHex)) {
+                        adb.db.delete("records", "wire_hex = ?", new String[]{oldHex});
+                        adb.knownWireIds.remove(oldHex);
+                    }
+                }
+            }
+        }
+        adb.db.insertWithOnConflict("records", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        adb.knownWireIds.add(wireHex);
+    }
+
+    /** Saves a single decrypted encrypted-chat message immediately in a durable SQLite transaction. */
     public static boolean putSync(long ownerUid, SpiderArchiveCodec.Record record) {
         if (ownerUid == 0 || record == null || record.wireId == null || record.wireId.length != SpiderArchiveCodec.WIRE_ID_BYTES) {
             return false;
@@ -252,46 +325,115 @@ public final class SpiderArchive {
         if (adb == null) {
             return false;
         }
+        String wireHex = record.wireIdHex();
+        synchronized (adb.batchLock) {
+            adb.pendingBatch.remove(wireHex);
+        }
         try {
-            String wireHex = record.wireIdHex();
-            byte[] blob = SpiderArchiveCodec.sealRecord(adb.archiveKey, ownerUid, record);
-            ContentValues cv = new ContentValues();
-            cv.put("wire_hex", wireHex);
-            cv.put("dialog_id", record.dialogId);
-            cv.put("is_channel", record.isChannel() ? 1 : 0);
-            cv.put("topic_id", record.topicId);
-            cv.put("msg_id", record.msgId);
-            cv.put("sender_id", record.senderId);
-            cv.put("date", record.date);
-            cv.put("flags", record.flags);
-            cv.put("blob", blob);
-
             adb.db.beginTransactionNonExclusive();
             try {
-                // If an existing Telegram message was edited, replace the previous version's row.
-                if (record.msgId > 0) {
-                    try (Cursor c = adb.db.rawQuery(
-                            "SELECT wire_hex FROM records WHERE dialog_id = ? AND msg_id = ?",
-                            new String[]{Long.toString(record.dialogId), Integer.toString(record.msgId)})) {
-                        while (c.moveToNext()) {
-                            String oldHex = c.getString(0);
-                            if (oldHex != null && !oldHex.equals(wireHex)) {
-                                adb.db.delete("records", "wire_hex = ?", new String[]{oldHex});
-                                adb.knownWireIds.remove(oldHex);
-                            }
-                        }
-                    }
-                }
-                adb.db.insertWithOnConflict("records", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                writeRecordInTx(adb, record);
                 adb.db.setTransactionSuccessful();
             } finally {
                 adb.db.endTransaction();
             }
-            adb.knownWireIds.add(wireHex);
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
             return false;
+        }
+    }
+
+    /**
+     * Queues a decrypted history message into a short batched SQLite transaction (flushed within 40ms
+     * or at 64 records), keeping reads consistent in memory while avoiding per-message commit stalls
+     * when opening large chats.
+     */
+    public static void putBatched(long ownerUid, SpiderArchiveCodec.Record record) {
+        if (ownerUid == 0 || record == null || record.wireId == null || record.wireId.length != SpiderArchiveCodec.WIRE_ID_BYTES) {
+            return;
+        }
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return;
+        }
+        String wireHex = record.wireIdHex();
+        boolean flushNow;
+        boolean schedule;
+        synchronized (adb.batchLock) {
+            adb.pendingBatch.put(wireHex, record.copy());
+            adb.knownWireIds.add(wireHex);
+            flushNow = adb.pendingBatch.size() >= BATCH_FLUSH_THRESHOLD;
+            schedule = !adb.flushScheduled;
+            if (schedule) {
+                adb.flushScheduled = true;
+            }
+        }
+        if (flushNow) {
+            archiveWriteQueue.postRunnable(() -> flushAccountBatch(adb));
+        } else if (schedule) {
+            archiveWriteQueue.postRunnable(() -> flushAccountBatch(adb), BATCH_FLUSH_DELAY_MS);
+        }
+    }
+
+    /** Flushes any pending batched archive writes synchronously to disk. */
+    public static void flushBatchSync(long ownerUid) {
+        if (ownerUid == 0) {
+            return;
+        }
+        AccountDb adb;
+        synchronized (SpiderArchive.class) {
+            adb = openDbs.get(ownerUid);
+        }
+        if (adb == null) {
+            return;
+        }
+        boolean hasPending;
+        synchronized (adb.batchLock) {
+            hasPending = !adb.pendingBatch.isEmpty();
+        }
+        if (!hasPending) {
+            return;
+        }
+        CountDownLatch latch = new CountDownLatch(1);
+        archiveWriteQueue.postRunnable(() -> {
+            try {
+                flushAccountBatch(adb);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+    }
+
+    private static void flushAccountBatch(AccountDb adb) {
+        List<SpiderArchiveCodec.Record> batch;
+        synchronized (adb.batchLock) {
+            adb.flushScheduled = false;
+            if (adb.pendingBatch.isEmpty()) {
+                return;
+            }
+            batch = new ArrayList<>(adb.pendingBatch.values());
+            adb.pendingBatch.clear();
+        }
+        if (!adb.db.isOpen()) {
+            return;
+        }
+        try {
+            adb.db.beginTransactionNonExclusive();
+            try {
+                for (SpiderArchiveCodec.Record r : batch) {
+                    writeRecordInTx(adb, r);
+                }
+                adb.db.setTransactionSuccessful();
+            } finally {
+                adb.db.endTransaction();
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
         }
     }
 
@@ -304,7 +446,14 @@ public final class SpiderArchive {
         if (adb == null) {
             return null;
         }
-        return getByWireHex(adb, SpiderControl.toHex(wireId), wireId);
+        String wireHex = SpiderControl.toHex(wireId);
+        synchronized (adb.batchLock) {
+            SpiderArchiveCodec.Record pending = adb.pendingBatch.get(wireHex);
+            if (pending != null) {
+                return pending.copy();
+            }
+        }
+        return getByWireHex(adb, wireHex, wireId);
     }
 
     private static SpiderArchiveCodec.Record getByWireHex(AccountDb adb, String wireHex, byte[] wireId) {
@@ -377,6 +526,7 @@ public final class SpiderArchive {
         if (ownerUid == 0 || msgIds == null || msgIds.isEmpty()) {
             return;
         }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return;
@@ -400,6 +550,8 @@ public final class SpiderArchive {
                             String hex = c.getString(0);
                             if (hex != null) {
                                 adb.knownWireIds.remove(hex);
+                                adb.db.delete("placed_relay", "wire_hex = ?", new String[]{hex});
+                                adb.db.delete("media_paths", "wire_hex = ?", new String[]{hex});
                             }
                         }
                     }
@@ -420,6 +572,7 @@ public final class SpiderArchive {
         if (ownerUid == 0 || dialogId == 0 || maxMsgId <= 0) {
             return;
         }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return;
@@ -433,6 +586,8 @@ public final class SpiderArchive {
                         String hex = c.getString(0);
                         if (hex != null) {
                             adb.knownWireIds.remove(hex);
+                            adb.db.delete("placed_relay", "wire_hex = ?", new String[]{hex});
+                            adb.db.delete("media_paths", "wire_hex = ?", new String[]{hex});
                         }
                     }
                 }
@@ -452,6 +607,7 @@ public final class SpiderArchive {
         if (ownerUid == 0 || dialogId == 0) {
             return;
         }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return;
@@ -465,6 +621,8 @@ public final class SpiderArchive {
                         String hex = c.getString(0);
                         if (hex != null) {
                             adb.knownWireIds.remove(hex);
+                            adb.db.delete("placed_relay", "wire_hex = ?", new String[]{hex});
+                            adb.db.delete("media_paths", "wire_hex = ?", new String[]{hex});
                         }
                     }
                 }
@@ -484,6 +642,7 @@ public final class SpiderArchive {
         if (ownerUid == 0 || dialogId == 0 || topicId == 0) {
             return;
         }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return;
@@ -497,6 +656,8 @@ public final class SpiderArchive {
                         String hex = c.getString(0);
                         if (hex != null) {
                             adb.knownWireIds.remove(hex);
+                            adb.db.delete("placed_relay", "wire_hex = ?", new String[]{hex});
+                            adb.db.delete("media_paths", "wire_hex = ?", new String[]{hex});
                         }
                     }
                 }
@@ -515,6 +676,7 @@ public final class SpiderArchive {
         if (ownerUid == 0 || wireIds == null || wireIds.isEmpty()) {
             return;
         }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return;
@@ -529,6 +691,8 @@ public final class SpiderArchive {
                     String hex = SpiderControl.toHex(wid);
                     adb.knownWireIds.remove(hex);
                     adb.db.delete("records", "wire_hex = ?", new String[]{hex});
+                    adb.db.delete("placed_relay", "wire_hex = ?", new String[]{hex});
+                    adb.db.delete("media_paths", "wire_hex = ?", new String[]{hex});
                 }
                 adb.db.setTransactionSuccessful();
             } finally {
@@ -549,7 +713,42 @@ public final class SpiderArchive {
         return exportFiltered(ownerUid, dialogId, sinceUnix, null);
     }
 
+    public interface RecordConsumer {
+        void accept(SpiderArchiveCodec.Record rec) throws java.io.IOException;
+    }
+
+    /** Streams archived records directly from SQLite without loading the whole archive into memory. */
+    public static void forEachRecord(long ownerUid, Set<Long> excludedDialogs, RecordConsumer consumer) throws java.io.IOException {
+        if (ownerUid == 0 || consumer == null) {
+            return;
+        }
+        flushBatchSync(ownerUid);
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            throw new java.io.IOException("archive database unavailable");
+        }
+        try (Cursor c = adb.db.rawQuery("SELECT wire_hex, dialog_id, blob FROM records ORDER BY date ASC, msg_id ASC", null)) {
+            while (c.moveToNext()) {
+                long did = c.getLong(1);
+                if (excludedDialogs != null && excludedDialogs.contains(did)) {
+                    continue;
+                }
+                String hex = c.getString(0);
+                byte[] wid = hex == null ? null : SpiderArchiveCodec.fromHex(hex);
+                byte[] blob = c.getBlob(2);
+                if (wid == null || wid.length != SpiderArchiveCodec.WIRE_ID_BYTES) {
+                    continue;
+                }
+                SpiderArchiveCodec.Record rec = SpiderArchiveCodec.openRecord(adb.archiveKey, ownerUid, wid, blob);
+                if (rec != null) {
+                    consumer.accept(rec);
+                }
+            }
+        }
+    }
+
     private static List<SpiderArchiveCodec.Record> exportFiltered(long ownerUid, long onlyDialogId, int sinceUnix, Set<Long> excludedDialogs) {
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return Collections.emptyList();
@@ -590,14 +789,20 @@ public final class SpiderArchive {
     /**
      * Imports records in a single SQLite transaction without overwriting existing records.
      * Re-running restore is idempotent and never destroys newer or local entries.
+     *
+     * @return number of newly inserted records ({@code >= 0}), or {@code -1} on storage/Keystore failure.
      */
     public static int importRecordsAtomic(long ownerUid, List<SpiderArchiveCodec.Record> records) {
-        if (ownerUid == 0 || records == null || records.isEmpty()) {
-            return 0;
+        if (ownerUid == 0) {
+            return -1;
         }
+        if (records == null || records.isEmpty()) {
+            return hasKeyError(ownerUid) ? -1 : 0;
+        }
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
-            return 0;
+            return -1;
         }
         int inserted = 0;
         List<String> insertedHexes = new ArrayList<>();
@@ -613,7 +818,7 @@ public final class SpiderArchive {
                     ContentValues cv = new ContentValues();
                     cv.put("wire_hex", wireHex);
                     cv.put("dialog_id", r.dialogId);
-                    cv.put("is_channel", r.isChannel() ? 1 : 0);
+                    cv.put("is_channel", r.channelState());
                     cv.put("topic_id", r.topicId);
                     cv.put("msg_id", r.msgId);
                     cv.put("sender_id", r.senderId);
@@ -633,12 +838,81 @@ public final class SpiderArchive {
             adb.knownWireIds.addAll(insertedHexes);
         } catch (Throwable e) {
             FileLog.e(e);
-            return 0;
+            return -1;
         }
         return inserted;
     }
 
+    /** True if this relay-only wireId has already been placed into Telegram's local MessagesStorage. */
+    public static boolean isRelayPlaced(long ownerUid, String wireHex) {
+        if (ownerUid == 0 || wireHex == null || wireHex.isEmpty()) {
+            return false;
+        }
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return false;
+        }
+        try (Cursor c = adb.db.rawQuery("SELECT 1 FROM placed_relay WHERE wire_hex = ? LIMIT 1", new String[]{wireHex})) {
+            return c.moveToFirst();
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /** Marks a relay-only wireId as already placed in MessagesStorage so repeated restores never duplicate it. */
+    public static void markRelayPlaced(long ownerUid, String wireHex, int localMid) {
+        if (ownerUid == 0 || wireHex == null || wireHex.isEmpty()) {
+            return;
+        }
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return;
+        }
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("wire_hex", wireHex);
+            cv.put("local_mid", localMid);
+            adb.db.insertWithOnConflict("placed_relay", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** Remembers the local decrypted media file path for an archived encrypted media message (Item 1). */
+    public static void rememberMediaPath(long ownerUid, byte[] wireId, String localPath) {
+        if (ownerUid == 0 || wireId == null || wireId.length != SpiderArchiveCodec.WIRE_ID_BYTES || localPath == null || localPath.isEmpty()) {
+            return;
+        }
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return;
+        }
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("wire_hex", SpiderControl.toHex(wireId));
+            cv.put("local_path", localPath);
+            adb.db.insertWithOnConflict("media_paths", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    public static String getMediaPath(long ownerUid, String wireHex) {
+        if (ownerUid == 0 || wireHex == null || wireHex.isEmpty()) {
+            return null;
+        }
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return null;
+        }
+        try (Cursor c = adb.db.rawQuery("SELECT local_path FROM media_paths WHERE wire_hex = ? LIMIT 1", new String[]{wireHex})) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
     public static int count(long ownerUid) {
+        flushBatchSync(ownerUid);
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return 0;
@@ -691,15 +965,20 @@ public final class SpiderArchive {
             return;
         }
         backfillRunning.remove(ownerUid);
-        backfillCompleteCache.remove(ownerUid);
+        keyErrors.remove(ownerUid);
         AccountDb adb = openDbs.remove(ownerUid);
         if (adb != null) {
+            synchronized (adb.batchLock) {
+                adb.pendingBatch.clear();
+                adb.flushScheduled = false;
+            }
             try {
                 adb.db.close();
             } catch (Throwable ignore) {
             }
             Arrays.fill(adb.archiveKey, (byte) 0);
             adb.knownWireIds.clear();
+            adb.completedDialogs.clear();
         }
         if (ApplicationLoader.applicationContext != null) {
             File f = dbFile(ownerUid);
@@ -724,40 +1003,62 @@ public final class SpiderArchive {
         }
     }
 
-    // ---- 90-day background backfill (resumable, paced) ------------------------------------------
+    // ---- 90-day background backfill (strictly per-chat, resumable, paced) -----------------------
 
-    public static boolean isBackfillComplete(long ownerUid) {
-        if (ownerUid == 0) {
+    /**
+     * True only if the archive is healthy (no Keystore error) AND the given dialog has genuinely
+     * completed its 90-day backfill on disk. Used by {@link SpiderKeys#prune} and Release B before
+     * erasing old chat keys.
+     */
+    public static boolean isDialogBackfillComplete(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0 || hasKeyError(ownerUid)) {
             return false;
-        }
-        if (backfillCompleteCache.contains(ownerUid)) {
-            return true;
         }
         AccountDb adb = open(ownerUid);
         if (adb == null) {
             return false;
         }
-        try (Cursor c = adb.db.rawQuery("SELECT v FROM meta WHERE k = 'backfill_complete' LIMIT 1", null)) {
-            if (c.moveToFirst() && "1".equals(c.getString(0))) {
-                backfillCompleteCache.add(ownerUid);
-                return true;
-            }
-        } catch (Throwable ignore) {
+        if (adb.completedDialogs.contains(dialogId)) {
+            return true;
+        }
+        int[] st = readBackfillDialog(adb, dialogId);
+        if (st[1] == 1) {
+            adb.completedDialogs.add(dialogId);
+            return true;
         }
         return false;
     }
 
-    /** Schedules paced 90-day archive collection for all encrypted chats of this account. */
-    public static void scheduleBackfill(final int account) {
-        final long ownerUid = SpiderKeys.uidOf(account);
-        if (ownerUid == 0 || isBackfillComplete(ownerUid) || !backfillRunning.add(ownerUid)) {
-            return;
+    /** True only when the archive is healthy and every currently encrypted chat of this account completed backfill. */
+    public static boolean isBackfillComplete(long ownerUid) {
+        if (ownerUid == 0 || hasKeyError(ownerUid)) {
+            return false;
         }
-        Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid), 5000L);
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return false;
+        }
+        List<SpiderKeys.ChatRef> refs = SpiderKeys.dialogsWithKeys();
+        for (SpiderKeys.ChatRef ref : refs) {
+            if (ref.ownerUid == ownerUid && !isDialogBackfillComplete(ownerUid, ref.dialogId)) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    private static void runBackfillNext(final int account, final long ownerUid) {
-        if (SpiderKeys.uidOf(account) != ownerUid) {
+    /** Schedules paced 90-day archive collection for all encrypted chats of this account not yet complete. */
+    public static void scheduleBackfill(final int account) {
+        final long ownerUid = SpiderKeys.uidOf(account);
+        if (ownerUid == 0 || hasKeyError(ownerUid) || !backfillRunning.add(ownerUid)) {
+            return;
+        }
+        final Set<Long> skippedUnloaded = Collections.synchronizedSet(new HashSet<>());
+        Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid, skippedUnloaded), 3000L);
+    }
+
+    private static void runBackfillNext(final int account, final long ownerUid, final Set<Long> skippedUnloaded) {
+        if (SpiderKeys.uidOf(account) != ownerUid || hasKeyError(ownerUid)) {
             backfillRunning.remove(ownerUid);
             return;
         }
@@ -770,7 +1071,10 @@ public final class SpiderArchive {
         long targetDialog = 0;
         int offsetId = 0;
         for (SpiderKeys.ChatRef ref : refs) {
-            if (ref.ownerUid != ownerUid) {
+            if (ref.ownerUid != ownerUid || skippedUnloaded.contains(ref.dialogId)) {
+                continue;
+            }
+            if (adb.completedDialogs.contains(ref.dialogId)) {
                 continue;
             }
             int[] st = readBackfillDialog(adb, ref.dialogId);
@@ -778,10 +1082,11 @@ public final class SpiderArchive {
                 targetDialog = ref.dialogId;
                 offsetId = st[0];
                 break;
+            } else {
+                adb.completedDialogs.add(ref.dialogId);
             }
         }
         if (targetDialog == 0) {
-            markBackfillComplete(adb, ownerUid);
             backfillRunning.remove(ownerUid);
             return;
         }
@@ -790,9 +1095,9 @@ public final class SpiderArchive {
         MessagesController mc = MessagesController.getInstance(account);
         TLRPC.InputPeer peer = mc.getInputPeer(dialogId);
         if (peer == null || peer instanceof TLRPC.TL_inputPeerEmpty) {
-            // Peer not loaded yet: skip for this cycle and mark done only if chat has no keys anymore.
-            writeBackfillDialog(adb, dialogId, curOffset, true);
-            Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid), BACKFILL_STEP_DELAY_MS);
+            // Peer not loaded yet: skip for this pass ONLY, NEVER mark done.
+            skippedUnloaded.add(dialogId);
+            Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid, skippedUnloaded), 200L);
             return;
         }
         TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();
@@ -802,19 +1107,19 @@ public final class SpiderArchive {
         final int cutoff = (int) Math.max(0, SpiderKeys.now() - BACKFILL_WINDOW_SECONDS);
         ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
             if (error != null || !(response instanceof TLRPC.messages_Messages)) {
-                // Retry later after restart or network recovery; do not lose progress.
                 backfillRunning.remove(ownerUid);
                 return;
             }
             TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
             int minMid = curOffset;
-            boolean reachedCutoff = res.messages == null || res.messages.size() < BACKFILL_PAGE_LIMIT;
+            boolean emptyPage = res.messages == null || res.messages.isEmpty();
+            boolean reachedCutoff = emptyPage;
             if (res.messages != null) {
                 for (TLRPC.Message m : res.messages) {
                     if (m == null) {
                         continue;
                     }
-                    if (minMid == 0 || (m.id > 0 && m.id < minMid)) {
+                    if (m.id > 0 && (minMid == 0 || m.id < minMid)) {
                         minMid = m.id;
                     }
                     if (m.date > 0 && m.date < cutoff) {
@@ -822,10 +1127,19 @@ public final class SpiderArchive {
                     }
                 }
             }
-            // Note: every encrypted TLRPC.Message in res.messages already passed through
-            // TLRPC.Message.TLdeserialize -> Spidergram.onMessage -> SpiderArchive.putSync!
-            writeBackfillDialog(adb, dialogId, minMid, reachedCutoff || minMid == curOffset);
-            Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid), BACKFILL_STEP_DELAY_MS);
+            // Commit all decrypted messages from this page to disk BEFORE updating backfill_state!
+            flushBatchSync(ownerUid);
+            if (hasKeyError(ownerUid)) {
+                backfillRunning.remove(ownerUid);
+                return;
+            }
+            // Never assume msgs.size() < 50 means end of history; only empty page, 90d cutoff, or stalled cursor.
+            boolean done = reachedCutoff || (!emptyPage && minMid == curOffset);
+            writeBackfillDialog(adb, dialogId, minMid, done);
+            if (done) {
+                adb.completedDialogs.add(dialogId);
+            }
+            Utilities.globalQueue.postRunnable(() -> runBackfillNext(account, ownerUid, skippedUnloaded), BACKFILL_STEP_DELAY_MS);
         });
     }
 
@@ -853,28 +1167,44 @@ public final class SpiderArchive {
         }
     }
 
-    private static void markBackfillComplete(AccountDb adb, long ownerUid) {
-        try {
-            ContentValues cv = new ContentValues();
-            cv.put("k", "backfill_complete");
-            cv.put("v", "1");
-            adb.db.insertWithOnConflict("meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-            backfillCompleteCache.add(ownerUid);
-        } catch (Throwable e) {
-            FileLog.e(e);
+    /**
+     * Tri-state channel classification (Item 12):
+     *  1 = channel/supergroup (from message.peer_id or loaded ChatObject),
+     *  0 = confirmed non-channel (DM dialogId > 0, TL_peerUser/TL_peerChat, or loaded basic group),
+     * -1 = unknown (negative dialogId without peer_id and chat not loaded yet; NEVER guessed as 0).
+     */
+    static int channelStateOf(int account, long dialogId, TLRPC.Message message) {
+        if (dialogId > 0) {
+            return 0;
         }
+        if (message != null && message.peer_id != null) {
+            if (message.peer_id instanceof TLRPC.TL_peerChannel) {
+                return 1;
+            }
+            if (message.peer_id instanceof TLRPC.TL_peerChat || message.peer_id instanceof TLRPC.TL_peerUser) {
+                return 0;
+            }
+        }
+        if (dialogId < 0) {
+            try {
+                TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-dialogId);
+                if (chat != null) {
+                    return ChatObject.isChannel(chat) ? 1 : 0;
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        return -1;
     }
 
-    /** Helper to determine whether a dialog is a channel/supergroup on Android. */
-    static boolean isChannelDialog(int account, long dialogId) {
-        if (dialogId >= 0) {
-            return false;
+    /** Applies tri-state channelState flags (FLAG_CHANNEL_KNOWN / FLAG_IS_CHANNEL) to an archive flags mask. */
+    static int applyChannelFlags(int flags, int channelState) {
+        if (channelState == 1) {
+            return flags | SpiderArchiveCodec.FLAG_CHANNEL_KNOWN | SpiderArchiveCodec.FLAG_IS_CHANNEL;
         }
-        try {
-            TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-dialogId);
-            return chat != null && ChatObject.isChannel(chat);
-        } catch (Throwable ignore) {
-            return false;
+        if (channelState == 0) {
+            return (flags | SpiderArchiveCodec.FLAG_CHANNEL_KNOWN) & ~SpiderArchiveCodec.FLAG_IS_CHANNEL;
         }
+        return flags & ~(SpiderArchiveCodec.FLAG_CHANNEL_KNOWN | SpiderArchiveCodec.FLAG_IS_CHANNEL);
     }
 }

@@ -803,13 +803,11 @@ public final class Spidergram {
             if (d.media != null) {
                 flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
             }
-            if (SpiderArchive.isChannelDialog(acc, dialogId)) {
-                flags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
-            }
+            flags = SpiderArchive.applyChannelFlags(flags, SpiderArchive.channelStateOf(acc, dialogId, message));
             rec.flags = flags;
             rec.lockKind = forwarded ? SpiderArchiveCodec.LOCK_FORWARDED : SpiderArchiveCodec.LOCK_TELEGRAM;
             rec.body = d.rawBody;
-            SpiderArchive.putSync(ownerUid, rec);
+            SpiderArchive.putBatched(ownerUid, rec);
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -1708,9 +1706,7 @@ public final class Spidergram {
             if (isMedia) {
                 flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
             }
-            if (SpiderArchive.isChannelDialog(account, dialogId)) {
-                flags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
-            }
+            flags = SpiderArchive.applyChannelFlags(flags, SpiderArchive.channelStateOf(account, dialogId, null));
             rec.flags = flags;
             rec.lockKind = SpiderArchiveCodec.LOCK_TELEGRAM;
             rec.body = rawBody;

@@ -840,6 +840,11 @@ public final class SpiderBackup {
             prefs().edit().remove("code_" + ownerUid).remove("cfg_" + ownerUid).commit();
         } catch (Throwable ignore) {
         }
+        if (ApplicationLoader.applicationContext != null) {
+            File base = ApplicationLoader.applicationContext.getFilesDir();
+            deleteDirRecursive(new File(base, "spider_backups_" + ownerUid));
+            deleteDirRecursive(new File(base, "spider_restored_" + ownerUid));
+        }
         try {
             KeyStore ks = KeyStore.getInstance(KEYSTORE);
             ks.load(null);
@@ -847,6 +852,22 @@ public final class SpiderBackup {
             if (ks.containsAlias(alias)) {
                 ks.deleteEntry(alias);
             }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void deleteDirRecursive(File dir) {
+        if (dir == null || !dir.exists()) {
+            return;
+        }
+        File[] children = dir.listFiles();
+        if (children != null) {
+            for (File c : children) {
+                deleteDirRecursive(c);
+            }
+        }
+        try {
+            dir.delete();
         } catch (Throwable ignore) {
         }
     }

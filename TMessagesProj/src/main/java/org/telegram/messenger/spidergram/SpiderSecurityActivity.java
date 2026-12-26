@@ -123,7 +123,10 @@ public class SpiderSecurityActivity extends UniversalFragment {
         String statusAction = null;
         Runnable statusActionRun = null;
         int lockState = SpiderLockDrawable.CLOSED;
-        if (pendingTotal > 0) {
+        if (SpiderArchive.hasKeyError(uid)) {
+            statusTitle = "Ошибка архива: сообщения не сохраняются, старые ключи не удаляются";
+            lockState = SpiderLockDrawable.WAITING;
+        } else if (pendingTotal > 0) {
             statusTitle = String.format(SpiderStrings.SECURITY_STATUS_PENDING, pendingTotal);
             lockState = SpiderLockDrawable.WAITING;
             long firstPendingDialog = findFirstPendingDialog(account, enabledDialogs);
