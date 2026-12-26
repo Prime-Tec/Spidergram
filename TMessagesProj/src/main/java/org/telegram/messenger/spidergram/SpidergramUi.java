@@ -172,6 +172,9 @@ public final class SpidergramUi {
         if (uid == 0) {
             return SpiderStrings.SECURITY_STATUS_OK;
         }
+        if (SpiderArchive.hasKeyError(uid)) {
+            return "Ошибка архива — ключи сохранены";
+        }
         int pending = SpiderAuto.totalPendingDecisions(account);
         if (pending > 0) {
             return String.format(SpiderStrings.SECURITY_STATUS_PENDING, pending);

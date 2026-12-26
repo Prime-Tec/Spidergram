@@ -7264,6 +7264,7 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         ApplicationLoader.mainInterfacePaused = false;
         org.telegram.messenger.spidergram.SpiderRelay.onAppResumed();
         org.telegram.messenger.spidergram.SpiderCircle.onAppResumed();
+        org.telegram.messenger.spidergram.SpiderBackup.onAppResumed();
         org.telegram.messenger.spidergram.theme.SpiderThemes.preload();
         MessagesController.getInstance(currentAccount).sortDialogs(null);
         showLanguageAlert(false);

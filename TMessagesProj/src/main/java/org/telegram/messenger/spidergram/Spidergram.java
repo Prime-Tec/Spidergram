@@ -307,6 +307,9 @@ public final class Spidergram {
                 if (dialogId != 0) {
                     // An attachment decrypted earlier and read back from the database: keep it editable.
                     SpiderMedia.onMessageRead(ownerUid, dialogId, message);
+                    if (dialogId == ownerUid && message.media instanceof TLRPC.TL_messageMediaDocument && message.media.document != null) {
+                        SpiderBackup.onSavedMessagesDocument(deserializingAccount(), ownerUid, message);
+                    }
                 }
             }
             return;
@@ -770,11 +773,20 @@ public final class Spidergram {
                 if (message.id > 0) {
                     SpiderArchive.updateMsgId(ownerUid, wireId, dialogId, message.id);
                 }
+                if (d.media != null && TextUtils.isEmpty(message.attachPath)) {
+                    java.io.File restored = SpiderBackup.restoredMediaFile(ownerUid, SpiderControl.toHex(wireId));
+                    if (restored != null) {
+                        message.attachPath = restored.getAbsolutePath();
+                    }
+                }
                 return;
             }
             if (SpiderArchive.has(ownerUid, wireId)) {
                 if (message.id > 0) {
                     SpiderArchive.updateMsgId(ownerUid, wireId, dialogId, message.id);
+                }
+                if (d.media != null) {
+                    SpiderMedia.rememberWireForMessage(deserializingAccount(), ownerUid, message, SpiderControl.toHex(wireId));
                 }
                 return;
             }
@@ -803,13 +815,14 @@ public final class Spidergram {
             if (d.media != null) {
                 flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
             }
-            if (SpiderArchive.isChannelDialog(acc, dialogId)) {
-                flags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
-            }
+            flags = SpiderArchive.applyChannelFlags(flags, SpiderArchive.channelStateOf(acc, dialogId, message));
             rec.flags = flags;
             rec.lockKind = forwarded ? SpiderArchiveCodec.LOCK_FORWARDED : SpiderArchiveCodec.LOCK_TELEGRAM;
             rec.body = d.rawBody;
-            SpiderArchive.putSync(ownerUid, rec);
+            SpiderArchive.putBatched(ownerUid, rec);
+            if (d.media != null) {
+                SpiderMedia.rememberWireForMessage(acc, ownerUid, message, SpiderControl.toHex(wireId));
+            }
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -879,7 +892,12 @@ public final class Spidergram {
                 m.message = desc.caption;
                 m.entities = desc.entities;
                 if (desc.hasFile()) {
-                    if (rec.relayObjectId != null && rec.relayObjectId.length == SpiderArchiveCodec.OBJECT_ID_BYTES) {
+                    java.io.File restored = SpiderBackup.restoredMediaFile(ownerUid, rec.wireIdHex());
+                    if (restored != null && restored.isFile() && restored.length() > 0) {
+                        m.media = SpiderMedia.restoredLocalMedia(desc, restored, rec.date);
+                        m.attachPath = restored.getAbsolutePath();
+                    }
+                    if (m.media == null && rec.relayObjectId != null && rec.relayObjectId.length == SpiderArchiveCodec.OBJECT_ID_BYTES) {
                         m.media = SpiderMedia.relayMedia(ownerUid, desc, null, rec.relayObjectId, rec.date);
                     }
                     if (m.media == null) {
@@ -1708,9 +1726,7 @@ public final class Spidergram {
             if (isMedia) {
                 flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
             }
-            if (SpiderArchive.isChannelDialog(account, dialogId)) {
-                flags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
-            }
+            flags = SpiderArchive.applyChannelFlags(flags, SpiderArchive.channelStateOf(account, dialogId, null));
             rec.flags = flags;
             rec.lockKind = SpiderArchiveCodec.LOCK_TELEGRAM;
             rec.body = rawBody;

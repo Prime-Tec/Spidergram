@@ -2875,12 +2875,14 @@ public final class SpiderRelay {
                 } else {
                     ar.body = Spidergram.Body.pack(ownerUid, body.text, body.entities, body.ref, body.extras);
                 }
-                if (SpiderArchive.isChannelDialog(account, dialogId)) {
-                    aFlags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
-                }
+                aFlags = SpiderArchive.applyChannelFlags(aFlags, SpiderArchive.channelStateOf(account, dialogId, m));
                 ar.flags = aFlags;
                 ar.lockKind = SpiderArchiveCodec.LOCK_RELAY_ONLY;
                 SpiderArchive.putSync(ownerUid, ar);
+                SpiderArchive.markRelayPlaced(ownerUid, ar.wireIdHex(), m.id);
+                if (attachment != null) {
+                    SpiderMedia.rememberWireForMessage(account, ownerUid, m, ar.wireIdHex());
+                }
             }
         } catch (Throwable ignore) {
         }

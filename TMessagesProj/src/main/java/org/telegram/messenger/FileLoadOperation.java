@@ -1912,6 +1912,7 @@ public class FileLoadOperation {
                     cacheFileTemp = whole != null ? null : plain;
                     spiderDecrypted = true;
                     onFinishLoadingFile(increment, finishCode, preload);
+                    org.telegram.messenger.spidergram.SpiderMedia.onDecryptedFile(currentAccount, documentId, cacheFileFinal);
                 } else {
                     cacheFileParts = null;
                     cacheIvTemp = null;

@@ -374,6 +374,12 @@ public final class SpiderKeys {
         return topics != null && !topics.isEmpty();
     }
 
+    /** Returns all plain-sending topic IDs for a chat (for A4 backup). */
+    public static List<Long> plainTopicsOf(long ownerUid, long dialogId) {
+        Set<Long> topics = of(ownerUid).plainTopics.get(dialogId);
+        return topics == null || topics.isEmpty() ? Collections.<Long>emptyList() : new ArrayList<>(topics);
+    }
+
     public static List<Key> keys(long ownerUid, long dialogId) {
         Chat chat = of(ownerUid).chats.get(dialogId);
         return chat == null ? Collections.<Key>emptyList() : chat.keys;
@@ -562,7 +568,12 @@ public final class SpiderKeys {
             Map<Long, Chat> nextChats = null;
             List<Integer> gone = new ArrayList<>();
             for (Map.Entry<Long, Chat> e : ak.chats.entrySet()) {
+                long dialogId = e.getKey();
                 Chat chat = e.getValue();
+                // Item 11: Never prune old keys for a chat until its local archive backfill is complete and healthy.
+                if (!SpiderArchive.isDialogBackfillComplete(uid, dialogId)) {
+                    continue;
+                }
                 List<Key> kept = new ArrayList<>();
                 boolean keptSendable = false;
                 for (int i = 0; i < chat.keys.size(); i++) {
