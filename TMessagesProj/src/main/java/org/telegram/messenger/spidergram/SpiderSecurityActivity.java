@@ -56,9 +56,11 @@ public class SpiderSecurityActivity extends UniversalFragment {
     private static final int ID_NO_COPY_LIST = 9;
     private static final int ID_GHOST = 10;
     private static final int ID_MY_CODE = 11;
+    private static final int ID_RELEASE_SIGNER = 12;
     private static final int ID_CHAT_BASE = 1000;
 
     private boolean backupRunning;
+    private int myCodeTapCount;
 
     @Override
     protected boolean useSimpleActionBar() {
@@ -227,6 +229,13 @@ public class SpiderSecurityActivity extends UniversalFragment {
             }
             items.add(UItem.asShadow(null));
         }
+
+        // Owner-only release update signing screen (A1): hidden for all other accounts.
+        if (SpiderUpdateSignerActivity.isVisibleForAccount(account)) {
+            items.add(UItem.asHeader("Выпуск обновлений"));
+            items.add(UItem.asButton(ID_RELEASE_SIGNER, "Подпись обновлений"));
+            items.add(UItem.asShadow("Видно только владельцу."));
+        }
     }
 
     @Override
@@ -327,8 +336,20 @@ public class SpiderSecurityActivity extends UniversalFragment {
                     AndroidUtilities.addToClipboard(code);
                     SpidergramUi.bulletin(this, "Код устройства скопирован");
                 }
+                if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
+                    myCodeTapCount++;
+                    if (myCodeTapCount >= 7) {
+                        myCodeTapCount = 0;
+                        presentFragment(new SpiderUpdateSignerActivity());
+                    }
+                }
                 break;
             }
+            case ID_RELEASE_SIGNER:
+                if (SpiderUpdateSignerActivity.canOpenForAccount(account)) {
+                    presentFragment(new SpiderUpdateSignerActivity());
+                }
+                break;
         }
     }
 

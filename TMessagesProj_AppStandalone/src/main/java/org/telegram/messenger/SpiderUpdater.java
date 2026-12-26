@@ -17,6 +17,7 @@ import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.telegram.messenger.spidergram.SpiderUpdateVerify;
 import org.telegram.messenger.spidergram.Spidergram;
 import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.web.HttpGetFileTask;
@@ -51,6 +52,7 @@ public class SpiderUpdater {
 
     private static final String REPO = "https://github.com/Prime-Tec/Spidergram/releases/";
     private static final String INFO_URL = REPO + "latest/download/update.json";
+    private static final String SIG_URL = REPO + "latest/download/update.json.sig";
     private static final String FILE_PREFIX = REPO + "download/";
 
     private static final long CHECK_INTERVAL = 6L * 60 * 60 * 1000;
@@ -183,10 +185,11 @@ public class SpiderUpdater {
         checking = true;
         firstCheck = false;
         Utilities.globalQueue.postRunnable(() -> {
-            String body = fetch(INFO_URL);
+            byte[] jsonBytes = fetchBytes(INFO_URL, 64 * 1024, "application/json");
+            byte[] sigBytes = jsonBytes == null ? null : fetchBytes(SIG_URL, 512, null);
             AndroidUtilities.runOnUIThread(() -> {
                 checking = false;
-                onInfo(body);
+                onInfo(jsonBytes, sigBytes);
                 AndroidUtilities.cancelRunOnUIThread(scheduledCheck);
                 AndroidUtilities.runOnUIThread(scheduledCheck, CHECK_INTERVAL);
                 if (whenDone != null) {
@@ -196,12 +199,16 @@ public class SpiderUpdater {
         });
     }
 
-    private void onInfo(String body) {
+    private void onInfo(byte[] jsonBytes, byte[] sigBytes) {
         int oldCode = versionCode;
         try {
-            if (body == null) {
+            if (jsonBytes == null) {
                 throw new IllegalStateException("no response");
             }
+            if (sigBytes == null || !SpiderUpdateVerify.verify(jsonBytes, sigBytes, SpiderUpdateVerify.PLATFORM_ANDROID)) {
+                throw new IllegalStateException("update.json signature missing or invalid");
+            }
+            String body = new String(jsonBytes, StandardCharsets.UTF_8);
             JSONObject json = new JSONObject(body);
             String newVersion = json.getString("version");
             int newCode = json.getInt("version_code");
@@ -252,14 +259,16 @@ public class SpiderUpdater {
         }
     }
 
-    private static String fetch(String address) {
+    private static byte[] fetchBytes(String address, int maxBytes, String accept) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(address).openConnection();
             c.setConnectTimeout(15000);
             c.setReadTimeout(15000);
             c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("Accept", "application/json");
+            if (accept != null) {
+                c.setRequestProperty("Accept", accept);
+            }
             if (c.getResponseCode() != 200) {
                 return null;
             }
@@ -269,11 +278,11 @@ public class SpiderUpdater {
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     out.write(buf, 0, n);
-                    if (out.size() > 64 * 1024) {
+                    if (out.size() > maxBytes) {
                         return null;
                     }
                 }
-                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                return out.toByteArray();
             }
         } catch (Exception e) {
             FileLog.e(e);
