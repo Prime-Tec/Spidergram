@@ -1114,6 +1114,7 @@ public final class SpiderE2E {
         stage("folders", SpiderE2E::folders);
         stage("ghost", () -> ghost(peer));
         stage("rich", SpiderE2E::richDraft);
+        stage("release_a", () -> releaseA(peer));
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
@@ -7948,6 +7949,7 @@ public final class SpiderE2E {
             stage("tags", SpiderE2E::tagsAfterRestart);
             stage("folders", SpiderE2E::foldersAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
+            stage("release_a", SpiderE2E::releaseAAfterRestart);
             log("END");
             return;
         }
@@ -8029,5 +8031,167 @@ public final class SpiderE2E {
         musicAfterRestart();
         multiAccountAfterLogout();
         log("END");
+    }
+
+    private static void releaseA(Peer peer) throws Exception {
+        log("== Release A: A1-A6 functional checks & screenshots");
+
+        // 1. A1 Update verification (Ed25519 primary, backup, cross-platform & zero-key fail-closed)
+        byte[] sampleManifest = "{\"version\":\"13.4.6\",\"version_code\":999999999}".getBytes(StandardCharsets.UTF_8);
+        SpiderPq.KeyPair pKey = SpiderPq.ed25519Generate();
+        SpiderPq.KeyPair bKey = SpiderPq.ed25519Generate();
+        SpiderPq.KeyPair fKey = SpiderPq.ed25519Generate();
+        byte[] sigPrimary = SpiderUpdateVerify.signPayload(pKey.privateKey, SpiderUpdateVerify.PLATFORM_ANDROID, sampleManifest);
+        byte[] sigBackup = SpiderUpdateVerify.signPayload(bKey.privateKey, SpiderUpdateVerify.PLATFORM_ANDROID, sampleManifest);
+        byte[] sigDesktop = SpiderUpdateVerify.signPayload(pKey.privateKey, SpiderUpdateVerify.PLATFORM_DESKTOP, sampleManifest);
+        byte[] sigForeign = SpiderUpdateVerify.signPayload(fKey.privateKey, SpiderUpdateVerify.PLATFORM_ANDROID, sampleManifest);
+        check("A1 primary key verifies", SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigPrimary, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
+        check("A1 backup key verifies", SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigBackup, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
+        check("A1 desktop sig rejected on android", !SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigDesktop, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
+        check("A1 foreign sig rejected", !SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigForeign, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
+        check("A1 placeholder zero keys fail closed", !SpiderUpdateVerify.verify(sampleManifest, sigPrimary, SpiderUpdateVerify.PLATFORM_ANDROID), null);
+
+        // 2. A3 Archive: store record under real Android Keystore + SQLite and read back
+        byte[] testWireId = new byte[16];
+        for (int i = 0; i < 16; i++) testWireId[i] = (byte) (0x40 + i);
+        SpiderArchiveCodec.Record rec = new SpiderArchiveCodec.Record();
+        rec.wireId = testWireId;
+        rec.dialogId = PEER;
+        rec.msgId = 5001;
+        rec.senderId = PEER;
+        rec.date = (int) (System.currentTimeMillis() / 1000L);
+        rec.text = "Архивная запись выпуска А";
+        rec.relayOnly = false;
+        boolean saved = SpiderArchive.putSync(ME, rec);
+        SpiderArchiveCodec.Record loaded = SpiderArchive.get(ME, testWireId);
+        check("A3 archive stores and decrypts under Keystore", saved && loaded != null && "Архивная запись выпуска А".equals(loaded.text), loaded == null ? "null" : loaded.text);
+
+        // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + round-trip
+        String code30 = SpiderBackupCodec.generateRecoveryCode();
+        SpiderBackupCodec.Payload bp = new SpiderBackupCodec.Payload();
+        bp.ownerUid = ME;
+        bp.createdAt = System.currentTimeMillis() / 1000L;
+        bp.records.add(rec);
+        long t0 = System.currentTimeMillis();
+        byte[] bkBytes = SpiderBackupCodec.sealSinglePart(bp, code30, SpiderBackupCodec.KdfParams.defaults());
+        long sealMs = System.currentTimeMillis() - t0;
+        SpiderBackupCodec.Payload opened = SpiderBackupCodec.openSinglePart(bkBytes, code30, ME);
+        long openMs = System.currentTimeMillis() - t0 - sealMs;
+        log("== A4 Argon2id 64MiB t=3 on Android emulator: seal=" + sealMs + "ms open=" + openMs + "ms size=" + bkBytes.length);
+        check("A4 backup round-trip on Android", opened != null && opened.records.size() == 1 && "Архивная запись выпуска А".equals(opened.records.get(0).text), null);
+
+        // 4. A5 Switches: Max Protection overlay preserves & restores personal prefs + 3 notify modes
+        SpiderSecurityPrefs.GlobalConfig gc = new SpiderSecurityPrefs.GlobalConfig();
+        gc.alwaysEncrypt = false;
+        gc.noScreenshots = true;
+        gc.noKeyboardLearning = false;
+        gc.notifyMode = SpiderSecurityPrefs.NOTIFY_NAME_ONLY;
+        gc.confirmNewDevices = false;
+        gc.maxProtection = false;
+        SpiderSecurityPrefs.setGlobal(ME, gc);
+        gc.maxProtection = true;
+        SpiderSecurityPrefs.setGlobal(ME, gc);
+        check("A5 max protection enforces all toggles",
+                SpiderSecurityPrefs.isAlwaysEncrypt(0, PEER)
+                        && SpiderSecurityPrefs.isNoScreenshots(0, PEER)
+                        && SpiderSecurityPrefs.isNoKeyboardLearning(0, PEER)
+                        && SpiderSecurityPrefs.notifyMode(0, PEER) == SpiderSecurityPrefs.NOTIFY_NOTHING
+                        && SpiderSecurityPrefs.effectiveConfirmNewDevices(ME, PEER),
+                null);
+        gc.maxProtection = false;
+        SpiderSecurityPrefs.setGlobal(ME, gc);
+        check("A5 disabling max protection restores prior personal settings",
+                !SpiderSecurityPrefs.isAlwaysEncrypt(0, PEER)
+                        && SpiderSecurityPrefs.isNoScreenshots(0, PEER)
+                        && !SpiderSecurityPrefs.isNoKeyboardLearning(0, PEER)
+                        && SpiderSecurityPrefs.notifyMode(0, PEER) == SpiderSecurityPrefs.NOTIFY_NAME_ONLY
+                        && !SpiderSecurityPrefs.effectiveConfirmNewDevices(ME, PEER),
+                null);
+        // Reset global prefs so screenshots aren't blocked by FLAG_SECURE
+        SpiderSecurityPrefs.setGlobal(ME, new SpiderSecurityPrefs.GlobalConfig());
+
+        // 5. A6 Screenshots on real Android UI (Light + Dark)
+        // 5a. Main SettingsActivity showing top-level "Защита и копия"
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new org.telegram.ui.SettingsActivity()));
+        sleep(2200);
+        check("A6 SettingsActivity contains Защита и копия", windowTexts().toString().contains("Защита и копия"), windowTexts());
+        shot("a6-01-settings");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5b. SpiderSecurityActivity ("Защита и копия") — top & scrolled bottom
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderSecurityActivity()));
+        sleep(2200);
+        shot("a6-02-security-top");
+        ui(() -> {
+            ArrayList<RecyclerListView> lists = new ArrayList<>();
+            collect(LaunchActivity.getLastFragment().getFragmentView(), RecyclerListView.class, lists);
+            if (!lists.isEmpty() && lists.get(0).getAdapter() != null) {
+                lists.get(0).scrollToPosition(Math.max(0, lists.get(0).getAdapter().getItemCount() - 1));
+            }
+        });
+        sleep(1200);
+        shot("a6-03-security-bottom");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5c. SpiderBackupActivity — Step 1 of 3-step first-backup wizard
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderBackupActivity()));
+        sleep(2000);
+        shot("a6-04-backup-wizard");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5d. SpiderBackupActivity — Configured backup settings screen
+        SpiderBackup.createOrRotateRecoveryCode(ME);
+        SpiderBackup.markRecoveryCodeConfirmed(ME);
+        SpiderBackup.Settings bs = SpiderBackup.loadSettings(ME);
+        bs.lastBackupAt = SpiderKeys.now();
+        SpiderBackup.saveSettings(ME, bs);
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderBackupActivity()));
+        sleep(2000);
+        shot("a6-05-backup-settings");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5e. SpiderEncryptionActivity ("Защита чата") — unified chat security screen
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderEncryptionActivity(PEER)));
+        sleep(2200);
+        shot("a6-06-chat-security");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5f. Dark theme check of "Защита и копия"
+        ui(() -> {
+            org.telegram.ui.ActionBar.Theme.ThemeInfo dark = org.telegram.ui.ActionBar.Theme.getTheme("Night");
+            if (dark != null) {
+                org.telegram.ui.ActionBar.Theme.applyTheme(dark, true);
+            }
+            LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderSecurityActivity());
+        });
+        sleep(2200);
+        shot("a6-07-security-dark");
+        ui(() -> LaunchActivity.getLastFragment().finishFragment());
+        sleep(800);
+
+        // 5g. Verify owner-only SpiderUpdateSignerActivity sets FLAG_SECURE on window
+        final boolean[] signerFlagSecure = new boolean[1];
+        ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderUpdateSignerActivity()));
+        sleep(1500);
+        ui(() -> {
+            if (LaunchActivity.instance != null && LaunchActivity.instance.getWindow() != null) {
+                signerFlagSecure[0] = (LaunchActivity.instance.getWindow().getAttributes().flags & android.view.WindowManager.LayoutParams.FLAG_SECURE) != 0;
+            }
+            LaunchActivity.getLastFragment().finishFragment();
+        });
+        check("A1 signer screen enforces FLAG_SECURE", signerFlagSecure[0], null);
+        sleep(800);
+    }
+
+    private static void releaseAAfterRestart() {
+        byte[] testWireId = new byte[16];
+        for (int i = 0; i < 16; i++) testWireId[i] = (byte) (0x40 + i);
+        SpiderArchiveCodec.Record loaded = SpiderArchive.get(ME, testWireId);
+        check("A3 archive record survives app restart", loaded != null && "Архивная запись выпуска А".equals(loaded.text), loaded == null ? "null" : loaded.text);
     }
 }
