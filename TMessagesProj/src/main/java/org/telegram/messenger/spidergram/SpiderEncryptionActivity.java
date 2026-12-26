@@ -164,7 +164,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             subtitle = SpiderStrings.SCREEN_OFF_SUB;
             lock = SpiderLockDrawable.OPEN;
         }
-        items.add(UItem.asCustom(statusCard(context, title, subtitle, lock), 204));
+        items.add(wrapCustomItem(0, statusCard(context, title, subtitle, lock)));
 
         if (!status.auto) {
             items.add(UItem.asShadow(null));
@@ -190,7 +190,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         if (!pending.isEmpty()) {
             items.add(UItem.asHeader(SpiderStrings.SCREEN_PENDING));
             for (SpiderAuto.Device d : pending) {
-                items.add(UItem.asCustom(pendingRow(context, d), 118));
+                items.add(wrapCustomItem(0, pendingRow(context, d)));
             }
             items.add(UItem.asShadow(SpiderStrings.SCREEN_PENDING_INFO));
         }
@@ -199,7 +199,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         if (!histOffers.isEmpty()) {
             items.add(UItem.asHeader(SpiderStrings.SECURITY_HISTORY_OFFER_HEADER));
             for (SpiderAuto.Device d : histOffers) {
-                items.add(UItem.asCustom(historyOfferRow(context, d), 116));
+                items.add(wrapCustomItem(0, historyOfferRow(context, d)));
             }
             items.add(UItem.asShadow("Старые сообщения передаются зашифрованными напрямую на ваше новое устройство."));
         }
@@ -519,9 +519,14 @@ public class SpiderEncryptionActivity extends UniversalFragment {
 
     private View historyOfferRow(Context context, SpiderAuto.Device d) {
         final int account = currentAccount;
-        FrameLayout row = new FrameLayout(context);
-        row.addView(text(context, String.format(SpiderStrings.SECURITY_HISTORY_OFFER_TEXT, d.code), 14, Theme.key_windowBackgroundWhiteBlackText, true),
-                LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 16, 14, 16, 0));
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(12), AndroidUtilities.dp(16), AndroidUtilities.dp(12));
+        TextView titleView = text(context, String.format(SpiderStrings.SECURITY_HISTORY_OFFER_TEXT, d.code), 14, Theme.key_windowBackgroundWhiteBlackText, true);
+        titleView.setSingleLine(false);
+        titleView.setMaxLines(3);
+        titleView.setEllipsize(null);
+        row.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.CENTER_VERTICAL);
@@ -558,7 +563,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             update();
         });
         buttons.addView(laterBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 8, 0, 0, 0));
-        row.addView(buttons, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 16, 62, 16, 0));
+        row.addView(buttons, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 0, 10, 0, 0));
         return row;
     }
 
@@ -635,14 +640,28 @@ public class SpiderEncryptionActivity extends UniversalFragment {
 
     private View pendingRow(Context context, SpiderAuto.Device d) {
         final int account = currentAccount;
-        FrameLayout row = new FrameLayout(context);
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(12), AndroidUtilities.dp(16), AndroidUtilities.dp(12));
         TLRPC.User user = MessagesController.getInstance(account).getUser(d.userId);
         String name = d.myAccount
                 ? (d.historical ? SpiderStrings.SCREEN_MY_OLD_DEVICE : SpiderStrings.SCREEN_MY_NEW_DEVICE)
                 : SpiderAuto.name(account, d.userId) + (d.historical ? SpiderStrings.SCREEN_OLD_DEVICE : SpiderStrings.SCREEN_NEW_DEVICE);
-        row.addView(avatar(context, user), LayoutHelper.createFrame(42, 42, Gravity.LEFT | Gravity.TOP, 16, 12, 0, 0));
-        row.addView(text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, true), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 12, 16, 0));
-        row.addView(text(context, String.format(SpiderStrings.SCREEN_CODE, d.fullCode), 14, Theme.key_windowBackgroundWhiteGrayText, false), LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.LEFT | Gravity.TOP, 72, 36, 16, 0));
+        row.addView(avatar(context, user), LayoutHelper.createLinear(42, 42, Gravity.LEFT | Gravity.TOP, 0, 0, 14, 0));
+
+        LinearLayout content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+        TextView nameView = text(context, name, 16, Theme.key_windowBackgroundWhiteBlackText, true);
+        nameView.setSingleLine(false);
+        nameView.setMaxLines(2);
+        nameView.setEllipsize(null);
+        content.addView(nameView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView codeView = text(context, String.format(SpiderStrings.SCREEN_CODE, d.fullCode), 14, Theme.key_windowBackgroundWhiteGrayText, false);
+        codeView.setSingleLine(false);
+        codeView.setMaxLines(2);
+        codeView.setEllipsize(null);
+        content.addView(codeView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
 
         LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
@@ -670,7 +689,8 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         reject.setOnClickListener(v -> SpidergramUi.askReject(this, account, dialogId, d));
         buttons.addView(reject, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 8, 0, 0, 0));
 
-        row.addView(buttons, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 36, Gravity.LEFT | Gravity.TOP, 72, 66, 16, 0));
+        content.addView(buttons, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 36, 0, 10, 0, 0));
+        row.addView(content, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.0f));
         return row;
     }
 
