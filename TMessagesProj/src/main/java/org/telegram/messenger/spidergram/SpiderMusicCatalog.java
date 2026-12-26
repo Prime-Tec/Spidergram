@@ -32,6 +32,7 @@ import java.util.Set;
 /** Resolves chat links locally against a single opt-in Telegram audio catalogue per account. */
 public final class SpiderMusicCatalog {
     private static final String CATALOG_PREF = "link_catalog_channel";
+    private static final String CLEARED_PREF = "link_catalog_cleared_v1";
     private static final String PLAYLIST_ID = "spider-link-library";
     private static final int PAGE_SIZE = 50;
     private static final int MAX_PAGES = 4;
@@ -100,8 +101,20 @@ public final class SpiderMusicCatalog {
         });
     }
 
+    private static void clearLegacyOnce(SharedPreferences p) {
+        if (p == null || p.getBoolean(CLEARED_PREF, false)) return;
+        SharedPreferences.Editor editor = p.edit().putBoolean(CLEARED_PREF, true).remove(CATALOG_PREF);
+        for (String key : p.getAll().keySet()) {
+            if (key != null && key.startsWith("link_catalog_in:")) {
+                editor.remove(key);
+            }
+        }
+        editor.apply();
+    }
+
     public static long source(int account) {
         SharedPreferences p = SpiderMusic.prefs(account);
+        clearLegacyOnce(p);
         return p == null ? 0 : p.getLong(CATALOG_PREF, 0);
     }
 
@@ -120,6 +133,7 @@ public final class SpiderMusicCatalog {
 
     public static boolean enabled(int account, long dialogId) {
         SharedPreferences p = SpiderMusic.prefs(account);
+        clearLegacyOnce(p);
         return p != null && p.getBoolean("link_catalog_in:" + dialogId, false);
     }
 

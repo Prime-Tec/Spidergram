@@ -1791,8 +1791,6 @@ public class ChatActivity extends BaseFragment implements
     private final static int chat_menu_topic_create = 73;
     private final static int chat_menu_topics_panel = 75;
     private final static int spider_encryption = 90;
-    private final static int spider_theme = 91;
-    private final static int spider_music_catalog = 92;
     private final static int spider_ghost_tell = 93;
     private final static int spider_ghost_open = 94;
     private ActionBarMenuItem.Item spiderGhostTellItem;
@@ -4242,14 +4240,10 @@ public class ChatActivity extends BaseFragment implements
                     getSendMessagesHelper().sendMessage(SendMessagesHelper.SendMessageParams.of("/settings", dialog_id, null, null, null, false, null, null, null, true, 0, 0, null, false));
                 } else if (id == search) {
                     openSearchWithText(isSupportedTags() ? "" : null);
-                } else if (id == spider_music_catalog) {
-                    org.telegram.ui.Components.SpiderMusicCatalogUi.show(ChatActivity.this, currentAccount, dialog_id);
                 } else if (id == spider_ghost_tell) {
                     org.telegram.messenger.spidergram.SpidergramUi.onGhostTell(ChatActivity.this);
                 } else if (id == spider_ghost_open) {
                     org.telegram.messenger.spidergram.SpidergramUi.onGhostOpen(ChatActivity.this);
-                } else if (id == spider_theme) {
-                    presentFragment(new org.telegram.messenger.spidergram.theme.SpiderThemesActivity(dialog_id));
                 } else if (id == spider_encryption) {
                     org.telegram.messenger.spidergram.SpidergramUi.show(ChatActivity.this, dialog_id);
                 } else if (id == translate) {
@@ -4670,14 +4664,6 @@ public class ChatActivity extends BaseFragment implements
             if ((currentChat != null || currentUser != null) && currentEncryptedChat == null && chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.SpidergramUi.canManage(currentAccount, dialog_id)) {
                 // Spidergram: only admins manage encryption; members have the lock next to the paperclip.
                 headerItem.lazilyAddSubItem(spider_encryption, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
-            }
-            if (chatMode == MODE_DEFAULT && currentEncryptedChat == null && (currentChat != null || currentUser != null)) {
-                headerItem.lazilyAddSubItem(spider_music_catalog, R.drawable.menu_download_round,
-                    LocaleController.getString(R.string.SpiderCatalogMenu));
-            }
-            if (chatMode == MODE_DEFAULT && org.telegram.messenger.spidergram.theme.SpiderThemes.hasInstalled()) {
-                // Spidergram: only for those who have custom themes
-                headerItem.lazilyAddSubItem(spider_theme, R.drawable.msg_colors, org.telegram.messenger.spidergram.theme.SpiderThemesActivity.MENU);
             }
             if (ChatObject.isBoostSupported(currentChat) && (getUserConfig().isPremium() || ChatObject.isBoosted(chatInfo) || ChatObject.hasAdminRights(currentChat))) {
                 RLottieDrawable drawable = new RLottieDrawable(R.raw.boosts, dp(24), dp(24));

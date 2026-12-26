@@ -102,11 +102,12 @@ public final class SpiderThemes {
                 JSONObject o = new JSONObject(json);
                 c.all = o.optString("all", "");
                 JSONObject chats = o.optJSONObject("chats");
-                if (chats != null) {
-                    for (Iterator<String> it = chats.keys(); it.hasNext(); ) {
-                        String id = it.next();
-                        c.chats.put(Long.parseLong(id), chats.getString(id));
-                    }
+                if (chats != null && chats.length() > 0) {
+                    // Per-chat Spidergram theme entry was removed from the chat menu:
+                    // reset any previously saved per-chat themes on upgrade while keeping the global theme.
+                    save(c);
+                    known = true;
+                    return;
                 }
             }
         } catch (Exception e) {
