@@ -761,6 +761,39 @@ public final class SpiderAuto {
         SpiderTags.forgetAccount(userId);
         SpiderFolders.forgetAccount(userId);
         SpiderArchive.forgetAccount(userId);
+        SpiderBackup.forgetAccount(userId);
+    }
+
+    /** Public Ed25519 key of a known device (for A4 backup; never returns private keys). */
+    static byte[] publicEd25519Of(long ownerUid, long dialogId, long userId, long deviceId) {
+        ensureLoaded();
+        String dk = userId + ":" + deviceId;
+        synchronized (lock) {
+            SpiderControl.Bundle b = devices.get(dk);
+            return b == null || b.ed25519 == null ? null : b.ed25519.clone();
+        }
+    }
+
+    /** Restores a locally verified device mark (public key only) from an authenticated backup. */
+    static void restoreVerifiedDevice(long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Public) {
+        if (ownerUid == 0 || dialogId == 0 || userId == 0 || deviceId == 0 || ed25519Public == null || ed25519Public.length == 0) {
+            return;
+        }
+        ensureLoaded();
+        String dk = userId + ":" + deviceId;
+        synchronized (lock) {
+            SpiderControl.Bundle existing = devices.get(dk);
+            if (existing != null && existing.ed25519 != null && !SpiderCrypto.constantTimeEquals(existing.ed25519, ed25519Public)) {
+                return; // key mismatch: never verify a different public key
+            }
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (st == null) {
+                st = new ChatState(ownerUid, dialogId);
+                chats.put(SpiderKeys.chatKey(ownerUid, dialogId), st);
+            }
+            st.verified.add(dk);
+            save();
+        }
     }
 
     /** A Spidergram message from this person was seen in this chat for this account (any thread). */
