@@ -1063,6 +1063,11 @@ public final class Spidergram {
         Decrypted d = tryOpen(envelope, key, context, senderId);
         if (d != null && context == SpiderCodec.CONTEXT_MESSAGE && dialogId > 0 && (senderId == ownerUid || senderId == dialogId)) {
             SpiderNoCopy.onMessage(ownerUid, dialogId, senderId == ownerUid, d.extras().noCopy);
+            if (d.extras().confirmDevices != null && senderId != ownerUid) {
+                if (SpiderSecurityPrefs.onIncomingConfirmRule(ownerUid, dialogId, false, d.extras().confirmDevices)) {
+                    SpiderAuto.onConfirmDevicesSettingChanged(ownerUid, dialogId);
+                }
+            }
         }
         return d;
     }
@@ -1403,7 +1408,11 @@ public final class Spidergram {
         Long effect = dialogId > 0 ? effects.get(randomId) : null;
         e.effect = effect == null ? 0 : effect;
         if (s.here()) {
-            e.noCopy = SpiderNoCopy.toSend(SpiderKeys.uidOf(account), dialogId);
+            long uid = SpiderKeys.uidOf(account);
+            e.noCopy = SpiderNoCopy.toSend(uid, dialogId);
+            if (dialogId > 0) {
+                e.confirmDevices = SpiderSecurityPrefs.outgoingConfirmRule(uid, dialogId);
+            }
         }
         if (s.forward != null) {
             SpiderExtras.Forward f = s.forward.header;
