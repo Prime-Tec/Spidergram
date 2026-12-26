@@ -125,7 +125,15 @@ public final class SpiderGuard {
 
     static boolean waits(int account, long dialogId, long topicId) {
         long uid = SpiderKeys.uidOf(account);
-        return SpiderAuto.waitsForKey(uid, dialogId) && Spidergram.isSupportedDialog(uid, dialogId)
+        if (!Spidergram.isSupportedDialog(uid, dialogId)) {
+            return false;
+        }
+        boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)
+                && (SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId));
+        if (alwaysEnc && SpiderKeys.currentForSending(uid, dialogId, Spidergram.normalizeTopic(account, dialogId, topicId)) == null) {
+            return true;
+        }
+        return SpiderAuto.waitsForKey(uid, dialogId)
                 && !SpiderKeys.isTopicPlain(uid, dialogId, Spidergram.normalizeTopic(account, dialogId, topicId));
     }
 
@@ -166,17 +174,30 @@ public final class SpiderGuard {
             BaseFragment last = LaunchActivity.getSafeLastFragment();
             Theme.ResourcesProvider colors = PhotoViewer.getInstance().isVisible() ? new DarkThemeResourceProvider() : last != null ? last.getResourceProvider() : null;
             AlertDialog.Builder builder = new AlertDialog.Builder(activity, colors);
-            builder.setTitle(SpiderStrings.ASK_PLAIN_TITLE);
-            builder.setMessage(question(account, dialogIds.size(), waiting));
-            builder.setPositiveButton(SpiderStrings.ASK_PLAIN_SEND, (dialog, which) -> {
-                long uid = SpiderKeys.uidOf(account);
-                for (long dialogId : waiting) {
-                    SpiderAuto.agreePlain(uid, dialogId);
+            boolean anyAlwaysEnc = false;
+            for (long did : waiting) {
+                if (SpiderSecurityPrefs.isAlwaysEncrypt(account, did)) {
+                    anyAlwaysEnc = true;
+                    break;
                 }
-                SpidergramUi.refresh(null);
-                send.run();
-            });
-            builder.setNegativeButton(SpiderStrings.CANCEL, null);
+            }
+            if (anyAlwaysEnc) {
+                builder.setTitle(SpiderStrings.SECURITY_ALWAYS_ENCRYPT_BANNER);
+                builder.setMessage(SpiderStrings.SECURITY_ALWAYS_ENCRYPT_WAIT);
+                builder.setPositiveButton(SpiderStrings.OK, null);
+            } else {
+                builder.setTitle(SpiderStrings.ASK_PLAIN_TITLE);
+                builder.setMessage(question(account, dialogIds.size(), waiting));
+                builder.setPositiveButton(SpiderStrings.ASK_PLAIN_SEND, (dialog, which) -> {
+                    long uid = SpiderKeys.uidOf(account);
+                    for (long dialogId : waiting) {
+                        SpiderAuto.agreePlain(uid, dialogId);
+                    }
+                    SpidergramUi.refresh(null);
+                    send.run();
+                });
+                builder.setNegativeButton(SpiderStrings.CANCEL, null);
+            }
             AlertDialog dialog = builder.create();
             question = new WeakReference<>(dialog);
             dialog.show();

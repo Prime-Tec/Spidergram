@@ -2963,6 +2963,7 @@ public class MessagesStorage extends BaseController {
                             ")",
                     dialogId, dialogId, topicId)).stepThis().dispose();
                 database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND topic_id = %d", dialogId, topicId)).stepThis().dispose();
+                org.telegram.messenger.spidergram.SpiderArchive.onTopicRemoved(currentAccount, dialogId, topicId);
             } catch (SQLiteException e) {
                 e.printStackTrace();
             }
@@ -2984,6 +2985,11 @@ public class MessagesStorage extends BaseController {
                     e.printStackTrace();
                 }
                 database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND topic_id IN (%s)", dialogId, topics)).stepThis().dispose();
+                for (Long tid : topicIds) {
+                    if (tid != null) {
+                        org.telegram.messenger.spidergram.SpiderArchive.onTopicRemoved(currentAccount, dialogId, tid);
+                    }
+                }
             } catch (SQLiteException e) {
                 e.printStackTrace();
             }
@@ -5316,6 +5322,9 @@ public class MessagesStorage extends BaseController {
                 }
 
                 database.executeFast("UPDATE dialogs SET unread_count = 0, unread_count_i = 0 WHERE did = " + did).stepThis().dispose();
+                if (messagesOnly == 0 || messagesOnly == 1) {
+                    org.telegram.messenger.spidergram.SpiderArchive.onDialogCleared(currentAccount, did);
+                }
                 database.executeFast("DELETE FROM messages_v2 WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM widget_state WHERE uid = " + did).stepThis().dispose();
                 database.executeFast("DELETE FROM widget_heights WHERE uid = " + did).stepThis().dispose();
@@ -15729,6 +15738,7 @@ public class MessagesStorage extends BaseController {
         try {
             if (mode == 0) {
                 org.telegram.messenger.spidergram.SpiderTags.onDeleted(currentAccount, dialogId, messages);
+                org.telegram.messenger.spidergram.SpiderArchive.onDeletedMessages(currentAccount, dialogId, messages);
             }
             if (getUserConfig().getClientUserId() == dialogId) {
                 database.executeFast(String.format(Locale.US, "DELETE FROM tag_message_id WHERE mid IN(%s)", TextUtils.join(",", messages))).stepThis().dispose();
@@ -16644,6 +16654,7 @@ public class MessagesStorage extends BaseController {
             }
 
             database.executeFast(String.format(Locale.US, "DELETE FROM messages_v2 WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
+            org.telegram.messenger.spidergram.SpiderArchive.onDeletedUpTo(currentAccount, -channelId, mid);
             database.executeFast(String.format(Locale.US, "DELETE FROM widget_state WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
             database.executeFast(String.format(Locale.US, "DELETE FROM widget_heights WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();
             database.executeFast(String.format(Locale.US, "DELETE FROM messages_topics WHERE uid = %d AND mid <= %d", -channelId, mid)).stepThis().dispose();

@@ -1910,9 +1910,13 @@ public class NotificationsController extends BaseController implements Notificat
         }
         final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject);
         if (spiderText != null) {
-            // Spidergram: what an encrypted message says stays in the app while the lock is closed.
+            // Spidergram: honor A5 notification privacy mode (name only / nothing).
             if (preview != null) {
                 preview[0] = false;
+            }
+            if (org.telegram.messenger.spidergram.SpiderPush.hidesIdentity(messageObject)) {
+                userName[0] = null;
+                return spiderText;
             }
             long spiderFrom = messageObject.getSenderId();
             if (spiderFrom == 0) {
@@ -2626,11 +2630,14 @@ public class NotificationsController extends BaseController implements Notificat
         }
         final String spiderText = org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject);
         if (spiderText != null) {
-            // Spidergram: what an encrypted message says stays in the app.
+            // Spidergram: honor A5 notification privacy mode.
             if (preview != null) {
                 preview[0] = false;
             }
             text[0] = true;
+            if (org.telegram.messenger.spidergram.SpiderPush.hidesIdentity(messageObject)) {
+                return spiderText;
+            }
             long spiderFrom = messageObject.getSenderId();
             if (spiderFrom == 0) {
                 spiderFrom = messageObject.getDialogId();
@@ -5249,8 +5256,11 @@ public class NotificationsController extends BaseController implements Notificat
                 photoPath = null;
             }
 
-            if (waitingForPasscode) {
-                if (DialogObject.isChatDialog(dialogId)) {
+            final boolean spiderHideIdentity = lastMessageObject != null && org.telegram.messenger.spidergram.SpiderPush.hidesIdentity(lastMessageObject);
+            if (waitingForPasscode || spiderHideIdentity) {
+                if (spiderHideIdentity) {
+                    name = "Spidergram";
+                } else if (DialogObject.isChatDialog(dialogId)) {
                     name = LocaleController.getString(R.string.NotificationHiddenChatName);
                 } else {
                     name = LocaleController.getString(R.string.NotificationHiddenName);
@@ -5469,7 +5479,9 @@ public class NotificationsController extends BaseController implements Notificat
                     Person person = personCache.get(uid + ((long) topicId << 16));
                     CharSequence personName = "";
                     if (senderName[0] == null) {
-                        if (waitingForPasscode) {
+                        if (spiderHideIdentity) {
+                            personName = "Spidergram";
+                        } else if (waitingForPasscode) {
                             if (DialogObject.isChatDialog(dialogId)) {
                                 if (isChannel) {
                                     if (Build.VERSION.SDK_INT > Build.VERSION_CODES.O_MR1) {
@@ -5488,9 +5500,9 @@ public class NotificationsController extends BaseController implements Notificat
 
                     if (person == null || !TextUtils.equals(person.getName(), personName)) {
                         Person.Builder personBuilder = new Person.Builder().setName(personName);
-                        boolean spiderAvatar = preview[0] || org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null
+                        boolean spiderAvatar = !spiderHideIdentity && (preview[0] || org.telegram.messenger.spidergram.SpiderPush.textOf(messageObject) != null
                                 && preferences.getBoolean("content_preview_" + dialogId, true)
-                                && (DialogObject.isChatDialog(dialogId) ? preferences.getBoolean("EnablePreviewGroup", true) : preferences.getBoolean("EnablePreviewAll", true));
+                                && (DialogObject.isChatDialog(dialogId) ? preferences.getBoolean("EnablePreviewGroup", true) : preferences.getBoolean("EnablePreviewAll", true)));
                         if (spiderAvatar && !DialogObject.isEncryptedDialog(dialogId) && Build.VERSION.SDK_INT >= 28) {
                             File avatar = null;
                             if (DialogObject.isUserDialog(dialogId) || isChannel) {

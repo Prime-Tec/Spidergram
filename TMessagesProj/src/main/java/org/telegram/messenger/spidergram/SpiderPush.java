@@ -256,9 +256,21 @@ public final class SpiderPush {
         return isControl(messageObject) || SpiderRelay.cameBefore(uid, messageObject.getDialogId(), messageObject.getId());
     }
 
+    /** True when notifications for this encrypted message must hide sender name, chat title, avatar, and preview (including watches). */
+    public static boolean hidesIdentity(MessageObject messageObject) {
+        if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
+            return false;
+        }
+        int account = messageObject.currentAccount;
+        long dialogId = messageObject.getDialogId();
+        return SpiderSecurityPrefs.notifyMode(account, dialogId) == SpiderSecurityPrefs.NOTIFY_NOTHING;
+    }
+
     /**
-     * What a notification says instead of an encrypted message when the lock is closed (or the message
-     * could not be decrypted); null when the notification should show the message as usual.
+     * What a notification says instead of an encrypted message according to A5 settings:
+     * - NOTIFY_NAME_AND_TEXT (default): null (shows sender name + decrypted text, unless unread/ciphertext or passcode lock)
+     * - NOTIFY_NAME_ONLY: "🔒 Шифрованное сообщение" (with sender/chat name)
+     * - NOTIFY_NOTHING: "Новое сообщение" (with name, chat title, avatar and preview hidden)
      */
     public static String textOf(MessageObject messageObject) {
         if (messageObject == null || messageObject.messageOwner == null || !arrivedEncrypted(messageObject)) {
@@ -267,15 +279,25 @@ public final class SpiderPush {
         long dialogId = messageObject.getDialogId();
         int account = messageObject.currentAccount;
         long me = UserConfig.getInstance(account).getClientUserId();
-        boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message);
-        if (!unreadable) {
-            boolean forum = MessagesController.getInstance(account).isForum(messageObject);
-            long topicId = MessageObject.getTopicId(account, messageObject.messageOwner, forum);
-            long source = SpiderForward.sourceOf(me, dialogId, messageObject.getId());
-            boolean locked = source != dialogId ? Spidergram.isEncrypted(account, source) : Spidergram.isEncrypted(account, dialogId, topicId);
-            if (!locked) {
-                return null;
-            }
+        int mode = SpiderSecurityPrefs.notifyMode(account, dialogId);
+        if (mode == SpiderSecurityPrefs.NOTIFY_NOTHING) {
+            return SpiderStrings.NOTIFY_NOTHING_TEXT;
+        }
+        boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message) || isControl(messageObject);
+        if (unreadable) {
+            return SpiderStrings.NOTIFY_TEXT;
+        }
+        if (mode == SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT) {
+            // App passcode lock is already enforced by NotificationsController before textOf() is called.
+            return null;
+        }
+        // NOTIFY_NAME_ONLY: hide text when chat/topic is encrypted
+        boolean forum = MessagesController.getInstance(account).isForum(messageObject);
+        long topicId = MessageObject.getTopicId(account, messageObject.messageOwner, forum);
+        long source = SpiderForward.sourceOf(me, dialogId, messageObject.getId());
+        boolean locked = source != dialogId ? Spidergram.isEncrypted(account, source) : Spidergram.isEncrypted(account, dialogId, topicId);
+        if (!locked) {
+            return null;
         }
         if (!messageObject.messageOwner.mentioned) {
             return SpiderStrings.NOTIFY_TEXT;

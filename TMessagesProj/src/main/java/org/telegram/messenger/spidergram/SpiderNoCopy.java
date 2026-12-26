@@ -139,13 +139,35 @@ public final class SpiderNoCopy {
     }
 
     public static boolean byMe(int account, long dialogId) {
-        Rule rule = rule(SpiderKeys.uidOf(account), dialogId, true);
+        return byMe(SpiderKeys.uidOf(account), dialogId);
+    }
+
+    public static boolean byMe(long ownerUid, long dialogId) {
+        Rule rule = rule(ownerUid, dialogId, true);
         return rule != null && rule.on;
     }
 
     public static boolean byThem(int account, long dialogId) {
-        Rule rule = rule(SpiderKeys.uidOf(account), dialogId, false);
+        return byThem(SpiderKeys.uidOf(account), dialogId);
+    }
+
+    public static boolean byThem(long ownerUid, long dialogId) {
+        Rule rule = rule(ownerUid, dialogId, false);
         return rule != null && rule.on;
+    }
+
+    /** Restores private-chat no-copy rules from an authenticated backup without sending messages. */
+    static void restoreFromBackup(long ownerUid, long dialogId, boolean me, boolean them) {
+        if (ownerUid == 0 || dialogId <= 0) {
+            return;
+        }
+        int now = (int) Math.max(1, SpiderKeys.now());
+        if (me && !byMe(ownerUid, dialogId)) {
+            put(ownerUid, dialogId, true, new Rule(true, now));
+        }
+        if (them && !byThem(ownerUid, dialogId)) {
+            put(ownerUid, dialogId, false, new Rule(true, now));
+        }
     }
 
     /** SendMessagesHelper: of the messages to be forwarded, those that may be. The buttons are gone from the chat; this is for all other ways. */

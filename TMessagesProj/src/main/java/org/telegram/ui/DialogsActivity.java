@@ -3143,10 +3143,6 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         ActionBarMenu menu = actionBar.createMenu();
         menu.setTranslationX(-dp(5));
         spiderGhostItem = null;
-        if (!onlySelect && searchString == null && folderId == 0 && communityId == 0) {
-            spiderGhostItem = menu.addItem(spider_ghost, new org.telegram.messenger.spidergram.SpiderGhostDrawable());
-            org.telegram.messenger.spidergram.SpidergramUi.setUpGhost(this, spiderGhostItem);
-        }
         searchItem = menu.addItem(0, R.drawable.outline_header_search).setIsSearchField(true, false);
         searchItem.setOnClickListener(v -> {
             showSearch(true, false, true);
@@ -3206,6 +3202,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             downloadsItem.addView(downloadProgressIcon = new DownloadProgressIcon(currentAccount, context));
             downloadsItem.setContentDescription(getString(R.string.DownloadsTabs));
             downloadsItem.setVisibility(View.GONE);
+
+            spiderGhostItem = menu.addItem(spider_ghost, new org.telegram.messenger.spidergram.SpiderGhostDrawable());
+            org.telegram.messenger.spidergram.SpidergramUi.setUpGhost(this, spiderGhostItem);
 
             updateProxyButton(false, false);
         }

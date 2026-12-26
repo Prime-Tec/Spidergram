@@ -48,6 +48,7 @@ final class SpiderExtras {
     private static final int TAG_PART = 10;
     private static final int TAG_RICH = 11;
     private static final int TAG_EFFECT = 12;
+    private static final int TAG_CONFIRM_DEVICES = 13;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -73,6 +74,8 @@ final class SpiderExtras {
     TL_iv.RichMessage rich;
     /** Private chats: the animation that is played when the message comes, 0 = none. */
     long effect;
+    /** Private chats: whether the sender requires confirmation for new devices (A5), null if never touched. */
+    SpiderNoCopy.Rule confirmDevices;
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -110,7 +113,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && part == null && rich == null && effect == 0 && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && confirmDevices == null && part == null && rich == null && effect == 0 && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -186,6 +189,10 @@ final class SpiderExtras {
                 out.writeInt32(TAG_NO_COPY);
                 out.writeByteArray(noCopy.pack());
             }
+            if (confirmDevices != null) {
+                out.writeInt32(TAG_CONFIRM_DEVICES);
+                out.writeByteArray(confirmDevices.pack());
+            }
             if (part != null) {
                 out.writeInt32(TAG_PART);
                 out.writeByteArray(part.pack());
@@ -253,6 +260,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_NO_COPY) {
             noCopy = SpiderNoCopy.Rule.unpack(value);
+            return;
+        } else if (tag == TAG_CONFIRM_DEVICES) {
+            confirmDevices = SpiderNoCopy.Rule.unpack(value);
             return;
         } else if (tag == TAG_PART) {
             part = SpiderParts.Part.unpack(value);

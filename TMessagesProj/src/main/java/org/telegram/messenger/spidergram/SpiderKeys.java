@@ -130,8 +130,14 @@ public final class SpiderKeys {
         final Map<Integer, Key> byId;
         final Set<Integer> pruned;
         final Map<Long, Set<Long>> plainTopics;
+        /** Keys readable for decryption but never used to encrypt outgoing messages (e.g. epochs shared with unconfirmed devices). */
+        final Set<Integer> readOnly;
 
         AccountKeys(Map<Long, Chat> chats, Set<Integer> pruned, Map<Long, Set<Long>> plainTopics) {
+            this(chats, pruned, plainTopics, Collections.<Integer>emptySet());
+        }
+
+        AccountKeys(Map<Long, Chat> chats, Set<Integer> pruned, Map<Long, Set<Long>> plainTopics, Set<Integer> readOnly) {
             Map<Integer, Key> ids = new HashMap<>();
             for (Chat chat : chats.values()) {
                 for (Key k : chat.keys) {
@@ -142,10 +148,11 @@ public final class SpiderKeys {
             this.byId = Collections.unmodifiableMap(ids);
             this.pruned = Collections.unmodifiableSet(pruned);
             this.plainTopics = Collections.unmodifiableMap(plainTopics);
+            this.readOnly = Collections.unmodifiableSet(readOnly == null ? Collections.<Integer>emptySet() : readOnly);
         }
 
         boolean isEmpty() {
-            return chats.isEmpty() && pruned.isEmpty() && plainTopics.isEmpty();
+            return chats.isEmpty() && pruned.isEmpty() && plainTopics.isEmpty() && readOnly.isEmpty();
         }
     }
 
@@ -301,19 +308,59 @@ public final class SpiderKeys {
         return chat != null && chat.send && !chat.keys.isEmpty();
     }
 
-    /** The key outgoing messages of this chat are encrypted with, or null if sending is plain. */
+    /** The key outgoing messages of this chat are encrypted with, or null if sending is plain or only read-only epochs exist. */
     public static Key currentForSending(long ownerUid, long dialogId) {
         if (ownerUid == 0 || dialogId == 0) {
             return null;
         }
-        Chat chat = of(ownerUid).chats.get(dialogId);
-        return chat != null && chat.send && !chat.keys.isEmpty() ? chat.keys.get(0) : null;
+        AccountKeys ak = of(ownerUid);
+        Chat chat = ak.chats.get(dialogId);
+        if (chat == null || chat.keys.isEmpty()) {
+            return null;
+        }
+        boolean alwaysEnc = SpiderSecurityPrefs.effective(ownerUid, dialogId).alwaysEncrypt;
+        if (!chat.send && !alwaysEnc) {
+            return null;
+        }
+        for (Key k : chat.keys) {
+            if (!ak.readOnly.contains(k.keyId)) {
+                return k;
+            }
+        }
+        return null;
+    }
+
+    /** Marks a key as read-only: still decrypts incoming messages, never used for sending. */
+    public static synchronized void markReadOnlyForSending(long ownerUid, int keyId) {
+        if (ownerUid == 0) {
+            return;
+        }
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        if (ak == null || ak.readOnly.contains(keyId)) {
+            return;
+        }
+        Set<Integer> nextRo = new HashSet<>(ak.readOnly);
+        nextRo.add(keyId);
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(ak.chats, ak.pruned, ak.plainTopics, nextRo));
+        publish(nextAccounts);
+    }
+
+    public static boolean isReadOnlyForSending(long ownerUid, int keyId) {
+        return of(ownerUid).readOnly.contains(keyId);
     }
 
     /** The sending key for one forum topic (0 = a chat without topics), or null if that topic sends plain. */
     public static Key currentForSending(long ownerUid, long dialogId, long topicId) {
         Key key = currentForSending(ownerUid, dialogId);
-        return key != null && !isTopicPlain(ownerUid, dialogId, topicId) ? key : null;
+        if (key == null) {
+            return null;
+        }
+        if (SpiderSecurityPrefs.effective(ownerUid, dialogId).alwaysEncrypt) {
+            return key;
+        }
+        return !isTopicPlain(ownerUid, dialogId, topicId) ? key : null;
     }
 
     public static boolean isTopicPlain(long ownerUid, long dialogId, long topicId) {
@@ -412,7 +459,7 @@ public final class SpiderKeys {
         Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
         nextChats.put(dialogId, new Chat(chat.send, list));
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
     }
 
@@ -456,7 +503,7 @@ public final class SpiderKeys {
             nextPlain.put(to, ak.plainTopics.get(from)); // an open lock stays open
         }
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, nextPlain));
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, nextPlain, ak.readOnly));
         publish(nextAccounts);
         return ids;
     }
@@ -517,12 +564,18 @@ public final class SpiderKeys {
             for (Map.Entry<Long, Chat> e : ak.chats.entrySet()) {
                 Chat chat = e.getValue();
                 List<Key> kept = new ArrayList<>();
+                boolean keptSendable = false;
                 for (int i = 0; i < chat.keys.size(); i++) {
                     Key k = chat.keys.get(i);
-                    if (i > 0 && k.created > 0 && k.created < cutoff) {
+                    boolean isSendable = !ak.readOnly.contains(k.keyId);
+                    boolean keepNewestSendable = isSendable && !keptSendable;
+                    if (i > 0 && !keepNewestSendable && k.created > 0 && k.created < cutoff) {
                         gone.add(k.keyId);
                     } else {
                         kept.add(k);
+                        if (isSendable) {
+                            keptSendable = true;
+                        }
                     }
                 }
                 if (kept.size() != chat.keys.size()) {
@@ -542,10 +595,12 @@ public final class SpiderKeys {
                 it.next();
                 it.remove();
             }
+            Set<Integer> nextRo = new HashSet<>(ak.readOnly);
+            nextRo.removeAll(gone);
             if (nextAccounts == null) {
                 nextAccounts = new HashMap<>(accounts);
             }
-            nextAccounts.put(uid, new AccountKeys(nextChats, ids, ak.plainTopics));
+            nextAccounts.put(uid, new AccountKeys(nextChats, ids, ak.plainTopics, nextRo));
             totalGone += gone.size();
         }
         if (nextAccounts == null) {
@@ -588,7 +643,7 @@ public final class SpiderKeys {
         Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
         nextChats.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
     }
 
@@ -629,7 +684,7 @@ public final class SpiderKeys {
             nextChats.put(dialogId, new Chat(true, new ArrayList<>(chat.keys)));
         }
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain);
+        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain, ak.readOnly);
         if (updated.isEmpty()) {
             nextAccounts.remove(ownerUid);
         } else {
@@ -668,7 +723,15 @@ public final class SpiderKeys {
             return;
         }
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain);
+        Set<Integer> nextRo = ak.readOnly;
+        Chat removedChat = ak.chats.get(dialogId);
+        if (removedChat != null && !ak.readOnly.isEmpty()) {
+            nextRo = new HashSet<>(ak.readOnly);
+            for (Key k : removedChat.keys) {
+                nextRo.remove(k.keyId);
+            }
+        }
+        AccountKeys updated = new AccountKeys(nextChats, ak.pruned, nextPlain, nextRo);
         if (updated.isEmpty()) {
             nextAccounts.remove(ownerUid);
         } else {
@@ -763,7 +826,7 @@ public final class SpiderKeys {
         Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
         nextChats.put(dialogId, new Chat(enableSending || chat == null || chat.send, list));
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
-        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics));
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
     }
 
@@ -807,7 +870,8 @@ public final class SpiderKeys {
                         Map<Long, Chat> chats = readChats(ownerUid, accObj.optJSONObject("chats"));
                         Set<Integer> pruned = readPruned(accObj.optJSONArray("pruned"));
                         Map<Long, Set<Long>> plain = readPlainTopics(accObj.optJSONObject("plainTopics"));
-                        AccountKeys ak = new AccountKeys(chats, pruned, plain);
+                        Set<Integer> readOnly = readPruned(accObj.optJSONArray("readOnly"));
+                        AccountKeys ak = new AccountKeys(chats, pruned, plain, readOnly);
                         if (!ak.isEmpty()) {
                             map.put(ownerUid, ak);
                         }
@@ -1073,6 +1137,9 @@ public final class SpiderKeys {
                 accObj.put("chats", chatsObj);
                 if (!ak.pruned.isEmpty()) {
                     accObj.put("pruned", new JSONArray(ak.pruned));
+                }
+                if (!ak.readOnly.isEmpty()) {
+                    accObj.put("readOnly", new JSONArray(ak.readOnly));
                 }
                 if (!ak.plainTopics.isEmpty()) {
                     JSONObject plainObj = new JSONObject();

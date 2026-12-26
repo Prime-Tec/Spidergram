@@ -623,6 +623,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
     private final static int disable_no_forwards = 47;
     private final static int send_money = 48;
     private final static int spider_status = 49;
+    private final static int spider_security = 50;
 
     private Rect rect = new Rect();
 
@@ -2967,7 +2968,8 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
             flagSecure = null;
         }
         if (layout != null && layout.getParentActivity() != null) {
-            flagSecure = new FlagSecureReason(layout.getParentActivity().getWindow(), () -> currentEncryptedChat != null || isPeerNoForwards());
+            flagSecure = new FlagSecureReason(layout.getParentActivity().getWindow(), () -> currentEncryptedChat != null || isPeerNoForwards()
+                    || (org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, getDialogId()) && org.telegram.messenger.spidergram.SpiderSecurityPrefs.isNoScreenshots(currentAccount, getDialogId())));
         }
     }
 
@@ -3266,6 +3268,8 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     presentFragment(new PeerColorActivity(0).startOnProfile().setOnApplied(ProfileActivity.this));
                 } else if (id == spider_status) {
                     showStatusSelect();
+                } else if (id == spider_security) {
+                    presentFragment(new org.telegram.messenger.spidergram.SpiderEncryptionActivity(getDialogId()));
                 } else if (id == copy_link_profile) {
                     TLRPC.User user = getMessagesController().getUser(userId);
                     if (AndroidUtilities.addToClipboard(getMessagesController().linkPrefix + "/" + UserObject.getPublicUsername(user))) {
@@ -13127,7 +13131,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                     otherItem.addSubItem(start_secret_chat, R.drawable.msg_secret, LocaleController.getString(R.string.StartEncryptedChat));
                     otherItem.setSubItemShown(start_secret_chat, DialogObject.isEmpty(getMessagesController().isUserContactBlocked(userId)));
 
-                    if (userInfo != null || org.telegram.messenger.spidergram.SpiderNoCopy.ours(currentAccount, userId)) {
+                    if (org.telegram.messenger.spidergram.SpidergramUi.showsLock(currentAccount, userId)) {
+                        // A6: in encrypted chats, replace the separate NoCopy item with unified "Защита чата".
+                        otherItem.addSubItem(spider_security, R.drawable.msg_secret, org.telegram.messenger.spidergram.SpidergramUi.menuTitle());
+                    } else if (userInfo != null || org.telegram.messenger.spidergram.SpiderNoCopy.ours(currentAccount, userId)) {
                         otherItem.addSubItem(enable_no_forwards, R.drawable.menu_share_off_24, getString(R.string.DisableSharing));
                         otherItem.addSubItem(disable_no_forwards, R.drawable.menu_share_on_24, getString(R.string.EnableSharing));
 

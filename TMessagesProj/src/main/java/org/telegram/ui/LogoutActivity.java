@@ -219,15 +219,31 @@ public class LogoutActivity extends BaseFragment {
     }
 
     public void showLogOutDialog(long grams) {
-        new AlertDialog.Builder(getContext())
+        final long uid = org.telegram.messenger.spidergram.SpiderKeys.uidOf(currentAccount);
+        final boolean hasSpiderArchive = uid != 0 && (org.telegram.messenger.spidergram.SpiderArchive.hasAnyRecords(uid)
+                || org.telegram.messenger.spidergram.SpiderKeys.hasAny());
+        AlertDialog.Builder builder = new AlertDialog.Builder(getContext())
             .setTitle(getString(R.string.LogOut))
-            .setMessage(AndroidUtilities.replaceTags(grams > 0 ? formatString(R.string.AreYouSureLogoutGrams, GramWallet.formatGramsWithUnit(grams)) : getString(R.string.AreYouSureLogout)))
+            .setMessage(AndroidUtilities.replaceTags(
+                (grams > 0 ? formatString(R.string.AreYouSureLogoutGrams, GramWallet.formatGramsWithUnit(grams)) : getString(R.string.AreYouSureLogout))
+                + (hasSpiderArchive ? "\n\nЗашифрованные сообщения и ключи Spidergram будут удалены с этого устройства. Рекомендуем сначала сделать резервную копию." : "")
+            ))
             .setPositiveButton(getString(R.string.LogOut), (dialogInterface, i) -> {
                 MessagesController.getInstance(currentAccount).performLogout(1);
             })
-            .setNegativeButton(getString(R.string.Cancel), null)
-            .makeRed(DialogInterface.BUTTON_POSITIVE)
-            .show();
+            .setNegativeButton(getString(R.string.Cancel), null);
+        if (hasSpiderArchive) {
+            builder.setNeutralButton("Создать копию", (d, w) -> {
+                org.telegram.messenger.spidergram.SpiderBackup.createBackupAsync(currentAccount, true, res -> {
+                    if (res != null && res.ok) {
+                        android.widget.Toast.makeText(getContext(), "Резервная копия создана", android.widget.Toast.LENGTH_LONG).show();
+                    } else if (res != null && res.error != null) {
+                        android.widget.Toast.makeText(getContext(), res.error, android.widget.Toast.LENGTH_LONG).show();
+                    }
+                });
+            });
+        }
+        builder.makeRed(DialogInterface.BUTTON_POSITIVE).show();
     }
 
     @Override

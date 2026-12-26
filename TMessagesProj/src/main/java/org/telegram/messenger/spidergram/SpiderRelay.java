@@ -2584,6 +2584,14 @@ public final class SpiderRelay {
             if (changed) {
                 scheduleSave();
             }
+            if (n > 0) {
+                byte[] flatWires = wires.toByteArray();
+                ArrayList<byte[]> delList = new ArrayList<>(n);
+                for (int i = 0; i + SpiderRelayCodec.WIRE_ID_BYTES <= flatWires.length; i += SpiderRelayCodec.WIRE_ID_BYTES) {
+                    delList.add(SpiderCodec.slice(flatWires, i, SpiderRelayCodec.WIRE_ID_BYTES));
+                }
+                SpiderArchive.onDeletedWireIds(ownerUid, delList);
+            }
             List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
             if (n == 0 || keys.isEmpty()) {
                 return;
@@ -2642,6 +2650,7 @@ public final class SpiderRelay {
                     unreadChanged(account);
                 }
             }
+            SpiderArchive.onDeletedWireIds(ownerUid, Collections.singletonList(fromHex(id)));
             scheduleSave();
             AndroidUtilities.runOnUIThread(() -> removeLocal(local));
         }
@@ -2842,6 +2851,39 @@ public final class SpiderRelay {
         }
 
         SpiderMarks.mark(ownerUid, dialogId, m.id);
+        try {
+            if (m.media == null || m.media.ttl_seconds == 0) {
+                SpiderArchiveCodec.Record ar = new SpiderArchiveCodec.Record();
+                ar.wireId = SpiderRelayCodec.wireIdBytes(wire);
+                ar.dialogId = dialogId;
+                ar.topicId = topic;
+                ar.msgId = 0;
+                ar.senderId = item.userId;
+                ar.date = m.date;
+                ar.replyToMsgId = replyTo > 0 ? replyTo : 0;
+                ar.replyWire = item.replyWire;
+                ar.groupedId = m.grouped_id;
+                ar.relayObjectId = item.objectId;
+                ar.relayObjectSize = item.objectSize;
+                int aFlags = SpiderArchiveCodec.FLAG_RELAY_ONLY;
+                if (mine) {
+                    aFlags |= SpiderArchiveCodec.FLAG_OUT;
+                }
+                if (attachment != null) {
+                    aFlags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
+                    ar.body = attachment.pack();
+                } else {
+                    ar.body = Spidergram.Body.pack(ownerUid, body.text, body.entities, body.ref, body.extras);
+                }
+                if (SpiderArchive.isChannelDialog(account, dialogId)) {
+                    aFlags |= SpiderArchiveCodec.FLAG_IS_CHANNEL;
+                }
+                ar.flags = aFlags;
+                ar.lockKind = SpiderArchiveCodec.LOCK_RELAY_ONLY;
+                SpiderArchive.putSync(ownerUid, ar);
+            }
+        } catch (Throwable ignore) {
+        }
         Local local = new Local(ownerUid, account, dialogId, m.id, relayOnly, topic, mine, fresh);
         SpiderKeys.Key sealedWith = Spidergram.keyOfWire(ownerUid, wire);
         local.date = m.date;
@@ -2940,6 +2982,9 @@ public final class SpiderRelay {
         }
         if (deleted != null) {
             dropTwin(ownerUid, id, dialogId, msgId, deleted);
+        }
+        if (msgId > 0) {
+            SpiderArchive.updateMsgId(ownerUid, fromHex(id), dialogId, msgId);
         }
         if (!sealed.isEmpty()) {
             for (Iterator<Map.Entry<Long, Sealed>> it = sealed.entrySet().iterator(); it.hasNext(); ) {
