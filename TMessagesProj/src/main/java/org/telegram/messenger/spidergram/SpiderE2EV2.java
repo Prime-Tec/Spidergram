@@ -2374,8 +2374,8 @@ final class SpiderE2EV2 {
                 carolExcluded = cr.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH;
             }
 
-            // No rotation loop check: make server fail KEYS_V2, expire again (+31d), poke open/connect/send 3x -> strictly +1 pending epoch!
-            int pendingBeforeLoop = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_CRASH_REJ).size();
+            // No rotation loop check: make Telegram fail KEYS_V2, expire again (+31d), poke open/connect/send 3x -> strictly +1 epoch!
+            int epochsBeforeLoop = SpiderV2Manager.epochCountForTest(SpiderE2E.ME, GROUP_CRASH_REJ);
             mockSendFailAllControls = true;
             SpiderV2Manager.setTestClockOffsetSeconds(31L * 86400L);
             for (int i = 0; i < 3; i++) {
@@ -2392,10 +2392,10 @@ final class SpiderE2EV2 {
                 });
                 SpiderE2E.sleep(250);
             }
-            int pendingAdded = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_CRASH_REJ).size() - pendingBeforeLoop;
+            int epochsAdded = SpiderV2Manager.epochCountForTest(SpiderE2E.ME, GROUP_CRASH_REJ) - epochsBeforeLoop;
             SpiderE2E.check("B-Step0-1c: post-reject recovery excludes Carol and never creates epochs in a loop",
-                    dirtyBeforeRecovery && bobCleanRead && carolExcluded && pendingAdded == 1,
-                    "dirty=" + dirtyBeforeRecovery + " bob=" + bobCleanRead + " carolOut=" + carolExcluded + " pendingAdded=" + pendingAdded);
+                    dirtyBeforeRecovery && bobCleanRead && carolExcluded && epochsAdded == 1,
+                    "dirty=" + dirtyBeforeRecovery + " bob=" + bobCleanRead + " carolOut=" + carolExcluded + " epochsAdded=" + epochsAdded);
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -2510,8 +2510,8 @@ final class SpiderE2EV2 {
         }
         SpiderE2E.log("== B-Step0-2-restart: verifying consent clearance & legacy invalidation after real restart");
         SpiderV2Manager.setTestFreshServerTime(true);
-        // Advance +31d so all 3 epochs are unsendable after restart
-        SpiderV2Manager.setTestClockOffsetSeconds(31L * 86400L);
+        // Advance +120d so all 3 epochs (including any auto-refreshed during B-Step0-3a at +35d) are expired after restart
+        SpiderV2Manager.setTestClockOffsetSeconds(120L * 86400L);
         try {
             boolean peerPlain = SpiderAuto.hasAgreedPlain(SpiderE2E.ME, GROUP_PLAIN_PEER);
             boolean ownPlain = SpiderAuto.hasAgreedPlain(SpiderE2E.ME, GROUP_PLAIN_OWN);
