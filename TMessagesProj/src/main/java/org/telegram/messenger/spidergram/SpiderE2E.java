@@ -1080,6 +1080,7 @@ public final class SpiderE2E {
             prefs().edit().putBoolean("after_sigkill", false).commit();
             await("chats are listed after SIGKILL", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
             SpiderE2EV2.afterSigkill();
+            SpiderE2EV2.runStep0AfterRestart();
             musicAfterRestart();
             multiAccountAfterLogout();
             SpiderE2EV2.verifyLogoutWipedV2();
@@ -1144,6 +1145,7 @@ public final class SpiderE2E {
         stage("rich", SpiderE2E::richDraft);
         stage("release_a", () -> releaseA(peer));
         stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
+        stage("v2_step0", SpiderE2EV2::runStep0Checks);
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
@@ -7990,6 +7992,7 @@ public final class SpiderE2E {
             stage("folders", SpiderE2E::foldersAfterRestart);
             stage("boards", () -> boardsAfterRestart(peer));
             stage("release_a", SpiderE2E::releaseAAfterRestart);
+            stage("v2_step0", SpiderE2EV2::runStep0AfterRestart);
             log("END");
             return;
         }
@@ -8071,6 +8074,7 @@ public final class SpiderE2E {
         if (upgraded) {
             SpiderE2EV2.verifyUpgradeFromSpider35(peer);
             SpiderE2EV2.runAll(peer, true);
+            SpiderE2EV2.runStep0Checks();
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
             log("SIGKILL_NOW");
             sleep(60000);
