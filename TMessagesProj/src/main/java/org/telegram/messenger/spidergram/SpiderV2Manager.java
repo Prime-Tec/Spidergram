@@ -365,21 +365,21 @@ public final class SpiderV2Manager {
         } else {
             for (int i = 0; i < v1Keys.size(); i++) {
                 SpiderKeys.Key k = v1Keys.get(i);
-                rt.engine.initV1Chat(wireChatId, k.keyId, k.secret, i == 0 ? peers : null, confirm);
+                rt.engine.initV1Chat(wireChatId, k.keyId, k.aeadKey, i == 0 ? peers : null, confirm);
             }
         }
     }
 
-    /** Syncs a newly received/generated v1 chat key into v2 engine's legacyV1Keys (never downgrades a v2 chat). */
-    static void noteV1ChatKey(long ownerUid, long dialogId, int keyId, byte[] secret) {
-        if (ownerUid == 0 || dialogId == 0 || secret == null) return;
+    /** Syncs a newly received/generated v1 chat AEAD key into v2 engine's legacyV1Keys (never downgrades a v2 chat). */
+    static void noteV1ChatKey(long ownerUid, long dialogId, int keyId, byte[] aeadKey) {
+        if (ownerUid == 0 || dialogId == 0 || aeadKey == null) return;
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
             boolean confirm = dialogId > 0 && SpiderSecurityPrefs.effectiveConfirmNewDevices(ownerUid, dialogId);
-            rt.engine.initV1Chat(wireChatId, keyId, secret, SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId), confirm);
+            rt.engine.initV1Chat(wireChatId, keyId, aeadKey, SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId), confirm);
         }
     }
 

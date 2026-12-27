@@ -499,7 +499,7 @@ public final class SpiderKeys {
         long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
         Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
         addKey(ownerUid, dialogId, key, true);
-        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.secret);
+        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         return key;
     }
 
@@ -602,7 +602,7 @@ public final class SpiderKeys {
             return existing.dialogId == dialogId ? existing : null;
         }
         addKey(ownerUid, dialogId, key, false);
-        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.secret);
+        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         pruneLocked();
         return key;
     }
