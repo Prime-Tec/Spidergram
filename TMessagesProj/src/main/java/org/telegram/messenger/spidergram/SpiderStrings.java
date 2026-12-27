@@ -532,6 +532,8 @@ final class SpiderStrings {
             return "Spidergram: сообщение не удалось зашифровать, оно не отправлено. Напишите покороче или в сам чат";
         } else if ("no_key".equals(reason)) {
             return "Spidergram: ключ этого чата ещё не пришёл, поэтому сообщение не отправлено. Чтобы отправить его без шифрования, откройте чат и повторите отправку";
+        } else if ("keys_pending".equals(reason)) {
+            return "Spidergram: ключи новой эпохи ещё отправляются, сообщение не отправлено. Попробуйте через пару секунд";
         } else if ("todo".equals(reason)) {
             return "Spidergram: этот список создан без шифрования, изменения ушли бы открытым текстом. Действие отменено";
         } else if ("folder".equals(reason)) {

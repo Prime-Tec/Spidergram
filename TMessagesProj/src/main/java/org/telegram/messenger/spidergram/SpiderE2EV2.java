@@ -214,6 +214,13 @@ final class SpiderE2EV2 {
         mockSendOrderLog.clear();
     }
 
+    private static void confirmAll(SpiderV2Engine eng, long wireChatId, byte[] epochId, List<String> packets) {
+        if (eng == null || epochId == null || packets == null) return;
+        for (String pkt : packets) {
+            eng.confirmEpochPacketSent(wireChatId, epochId, pkt);
+        }
+    }
+
     private SpiderE2EV2() {
     }
 
@@ -588,7 +595,7 @@ final class SpiderE2EV2 {
                     SpiderV2Engine.ControlResult kr = bob.engine.onKeysV2(chatId, pktWire, true);
                     if (kr.accepted) bobInstalledFromOutbox = true;
                 }
-                engRef[0].confirmEpochPacketsSent(chatId, p.epochId);
+                confirmAll(engRef[0], chatId, p.epochId, p.packets);
             }
             SpiderE2E.check("B-crash: epoch_rotate afterCommit recovers outbox from SQLite and delivers to Bob",
                     threw && !outbox.isEmpty() && bobInstalledFromOutbox, "outbox=" + outbox.size());
@@ -732,7 +739,7 @@ final class SpiderE2EV2 {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_V2, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
         }
         if (bobRot1.ok && bobRot1.epochId != null) {
-            bob.engine.confirmEpochPacketsSent(wireChatId, bobRot1.epochId);
+            confirmAll(bob.engine, wireChatId, bobRot1.epochId, bobRot1.packets);
         }
         SpiderV2Engine.EpochState bobEp1 = bob.engine.activeSendEpoch(wireChatId);
         SpiderE2E.check("B-2dev: fresh v2 chat established between ME and fictional Bob",
@@ -776,14 +783,14 @@ final class SpiderE2EV2 {
         for (String pktWire : bobRot2.packets) {
             bob.postControlToRelay(bobEp1, pktWire);
         }
-        bob.engine.confirmEpochPacketsSent(wireChatId, bobRot2.epochId);
+        confirmAll(bob.engine, wireChatId, bobRot2.epochId, bobRot2.packets);
 
         SpiderV2Engine.RotateResult bobRot3 = bob.engine.rotateEpoch(wireChatId, true);
         SpiderV2Engine.EpochState bobEp3 = bob.engine.activeSendEpoch(wireChatId);
         for (String pktWire : bobRot3.packets) {
             bob.postControlToRelay(bobEp2, pktWire);
         }
-        bob.engine.confirmEpochPacketsSent(wireChatId, bobRot3.epochId);
+        confirmAll(bob.engine, wireChatId, bobRot3.epochId, bobRot3.packets);
 
         SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_V2);
         byte[] e3Body = Spidergram.Body.pack(SpiderE2E.ME, "Через цепочку эпох в запасном канале", new ArrayList<>(), null, null);
@@ -795,7 +802,7 @@ final class SpiderE2EV2 {
         // Item 3: UNKNOWN_EPOCH arrives first -> waits -> KEYS_V2 placed on relay -> auto-decrypts into archive
         SpiderV2Engine.RotateResult bobRot4 = bob.engine.rotateEpoch(wireChatId, true);
         // Mark E4 confirmed on Bob (as if Bob sent KEYS_V2(E4), but ME hasn't received it yet!) so Bob sends in E4!
-        bob.engine.confirmEpochPacketsSent(wireChatId, bobRot4.epochId);
+        confirmAll(bob.engine, wireChatId, bobRot4.epochId, bobRot4.packets);
         byte[] e4Body = Spidergram.Body.pack(SpiderE2E.ME, "Открылось само после прихода ключа E4", new ArrayList<>(), null, null);
         String e4Wire = bob.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, e4Body, false, false, true).wire;
         TLRPC.Message waitingMsg = SpiderE2E.fromTelegram(0, GROUP_V2, PEER_BOB, 98100, e4Wire, SpiderE2E.now());
@@ -1100,7 +1107,7 @@ final class SpiderE2EV2 {
         long day0 = SpiderV2Manager.serverNowSeconds(0);
         carol.clockOverrideSec = day0 + 25L * 86400L;
         SpiderV2Engine.RotateResult carolRot = carol.engine.rotateEpoch(wireChatId, true);
-        carol.engine.confirmEpochPacketsSent(wireChatId, carolRot.epochId);
+        confirmAll(carol.engine, wireChatId, carolRot.epochId, carolRot.packets);
         byte[] body35 = Spidergram.Body.pack(SpiderE2E.ME, "Сообщение после 35 дней отпуска", new ArrayList<>(), null, null);
         String wire35 = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, body35, false, false, true).wire;
 
@@ -1355,7 +1362,7 @@ final class SpiderE2EV2 {
             // Carol rotates on day0 + 5d; KEYS_V2 sits at depth 300 (oldest of 300 messages!), encrypted msg at top (#300)
             carol.clockOverrideSec = day0 + 5L * 86400L;
             SpiderV2Engine.RotateResult deepRot = carol.engine.rotateEpoch(wireChatId, true);
-            carol.engine.confirmEpochPacketsSent(wireChatId, deepRot.epochId);
+            confirmAll(carol.engine, wireChatId, deepRot.epochId, deepRot.packets);
             byte[] deepBody = Spidergram.Body.pack(SpiderE2E.ME, "Открылось на глубине 300 сообщений", new ArrayList<>(), null, null);
             String deepMsgWire = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, deepBody, false, false, true).wire;
 
@@ -1407,7 +1414,7 @@ final class SpiderE2EV2 {
             carol.clockOverrideSec = nowNow - 10L * 86400L;
             carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
             SpiderV2Engine.RotateResult midRot = carol.engine.rotateEpoch(wireChatId, true);
-            carol.engine.confirmEpochPacketsSent(wireChatId, midRot.epochId);
+            confirmAll(carol.engine, wireChatId, midRot.epochId, midRot.packets);
             byte[] midBody = Spidergram.Body.pack(SpiderE2E.ME, "Найдено по дате на глубине 151", new ArrayList<>(), null, null);
             String midWire = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, midBody, false, false, true).wire;
 
@@ -1478,9 +1485,9 @@ final class SpiderE2EV2 {
             SpiderAuto.approve(0, GROUP_ERR_GOOD, carol.key());
             SpiderV2Engine.RotateResult goodRot = carol.engine.rotateEpoch(goodWireChat, true);
 
-            // Evict GROUP_ERR_NOPEER from MessagesController in-memory cache so getInputPeer returns TL_inputPeerEmpty!
+            // Evict GROUP_ERR_NOPEER from MessagesController in-memory cache so getChat() returns null!
             SpiderE2E.ui(() -> MessagesController.getInstance(0).getChats().remove(GROUP_ERR_NOPEER_ID));
-            TLRPC.InputPeer beforePeer = MessagesController.getInstance(0).getInputPeer(GROUP_ERR_NOPEER);
+            boolean chatWasEvicted = MessagesController.getInstance(0).getChat(GROUP_ERR_NOPEER_ID) == null;
 
             resetMockTelegram();
             TLRPC.TL_error chanPriv = new TLRPC.TL_error();
@@ -1515,12 +1522,13 @@ final class SpiderE2EV2 {
             int tempCalls = mockHistoryCallsByDialog.get(GROUP_ERR_TEMP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_ERR_TEMP).get();
             int noPeerCalls = mockHistoryCallsByDialog.get(GROUP_ERR_NOPEER) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_ERR_NOPEER).get();
             boolean goodEpochOk = SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ERR_GOOD, goodRot.epochId);
-            boolean peerWasEmpty = beforePeer == null || beforePeer instanceof TLRPC.TL_inputPeerEmpty;
+            boolean chatRestored = MessagesController.getInstance(0).getChat(GROUP_ERR_NOPEER_ID) != null;
 
             SpiderE2E.check("B-Check3: permanent error isolated, FLOOD_WAIT retried, missing InputPeer loaded & fetched",
-                    peerWasEmpty && goodEpochOk && tempCalls >= 2 && noPeerCalls >= 1
+                    chatWasEvicted && chatRestored && goodEpochOk && tempCalls >= 2 && noPeerCalls >= 1
                             && SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
-                    "peerEmpty=" + peerWasEmpty + " goodEp=" + goodEpochOk + " tempCalls=" + tempCalls + " noPeerCalls=" + noPeerCalls);
+                    "evicted=" + chatWasEvicted + " restored=" + chatRestored + " goodEp=" + goodEpochOk
+                            + " tempCalls=" + tempCalls + " noPeerCalls=" + noPeerCalls);
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -1654,10 +1662,15 @@ final class SpiderE2EV2 {
             SpiderE2E.connected = true;
 
             boolean rotOk = SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_BIG, true, null);
-            SpiderE2E.await("B-Check5: server saw all 3 control packets (2 OK + 1 FAIL)", 8000,
-                    () -> mockSendOrderLog.size() >= 3,
-                    () -> "log=" + mockSendOrderLog);
-            SpiderE2E.sleep(400);
+            // 36 trusted v2 peers -> MEMBERS_V2 + 9 KEYS_V2 chunks = 10 packets; packet #3 fails with 500 INTERNAL
+            SpiderE2E.await("B-Check5: server saw all 10 control packets (9 OK + 1 FAIL) and 1 packet remains pending", 10000,
+                    () -> {
+                        if (mockSendOrderLog.size() < 10) return false;
+                        List<SpiderV2Engine.PendingEpochOutbox> cur = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG);
+                        return cur.size() == 1 && cur.get(0).packets.size() == 1;
+                    },
+                    () -> "logSize=" + mockSendOrderLog.size() + " rem=" + SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG).size()
+                            + " log=" + mockSendOrderLog);
 
             List<SpiderV2Engine.PendingEpochOutbox> afterPartial = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG);
             int remainingAfterPartial = afterPartial.isEmpty() ? 0 : afterPartial.get(0).packets.size();
@@ -1676,18 +1689,18 @@ final class SpiderE2EV2 {
             // Now allow packet 3 to succeed on server and retry pending outbox dispatch via onChatOpened
             mockSendFailOnIndex = -1;
             SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, GROUP_BIG);
-            SpiderE2E.await("B-Check5: remaining packet 3 confirmed by server and pending outbox becomes empty", 8000,
+            SpiderE2E.await("B-Check5: remaining packet 3 confirmed by server and pending outbox becomes empty", 10000,
                     () -> SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG).isEmpty(),
                     () -> "rem=" + SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG).size()
                             + " log=" + mockSendOrderLog);
 
-            // Now send first message of the new epoch through ConnectionsManager -> goes out encrypted AFTER all 3 key packets!
+            // Now send first message of the new epoch through ConnectionsManager -> goes out encrypted AFTER all 10 key packets!
             CountDownLatch sentLatch = new CountDownLatch(1);
             final boolean[] sentOk = new boolean[1];
             TLRPC.TL_messages_sendMessage dataReq = new TLRPC.TL_messages_sendMessage();
             dataReq.peer = bigPeer;
             dataReq.random_id = 950002L;
-            dataReq.message = "Первое сообщение после всех 3 пакетов KEYS_V2";
+            dataReq.message = "Первое сообщение после всех пакетов KEYS_V2";
             ConnectionsManager.getInstance(0).sendRequest(dataReq, (resp, err) -> {
                 sentOk[0] = err == null && resp != null;
                 sentLatch.countDown();
@@ -1707,11 +1720,11 @@ final class SpiderE2EV2 {
                 }
             }
 
-            SpiderE2E.check("B-Check5: partial failure keeps unsent packet, blocks early data, sends all 3 key packets before data",
+            SpiderE2E.check("B-Check5: partial failure keeps unsent packet, blocks early data, sends all key packets before data",
                     rotOk && remainingAfterPartial == 1 && blockedWhileKeysPending
-                            && sentOk[0] && okKeysCount >= 3 && firstDataIdx > lastOkKeyIdx && lastOkKeyIdx >= 0,
+                            && sentOk[0] && okKeysCount >= 10 && firstDataIdx > lastOkKeyIdx && lastOkKeyIdx >= 0,
                     "remAfterPartial=" + remainingAfterPartial + " blockedPending=" + blockedWhileKeysPending
-                            + " sentOk=" + sentOk[0] + " log=" + mockSendOrderLog);
+                            + " sentOk=" + sentOk[0] + " okKeys=" + okKeysCount + " log=" + mockSendOrderLog);
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -1896,7 +1909,7 @@ final class SpiderE2EV2 {
         for (String pktWire : bRot.packets) {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
         }
-        if (bRot.ok && bRot.epochId != null) bob.engine.confirmEpochPacketsSent(wireChatId, bRot.epochId);
+        if (bRot.ok && bRot.epochId != null) confirmAll(bob.engine, wireChatId, bRot.epochId, bRot.packets);
         SpiderE2E.sleep(400);
 
         TLRPC.InputPeer inputPeer = MessagesController.getInstance(0).getInputPeer(GROUP_BENCH);

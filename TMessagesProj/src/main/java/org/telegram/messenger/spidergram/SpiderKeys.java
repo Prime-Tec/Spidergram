@@ -308,12 +308,38 @@ public final class SpiderKeys {
         return hasLegacyV1KeysForUid(ownerUid, dialogId) || SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
     }
 
+    /**
+     * True ONLY if this chat currently has a key/epoch that can actually encrypt an outgoing message.
+     * In a v2 chat, lingering legacy v1 keys NEVER count as a sendable key.
+     */
+    static boolean hasSendableKeyForUid(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return false;
+        }
+        if (SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            return SpiderV2Manager.hasSendableV2Epoch(ownerUid, dialogId);
+        }
+        return hasLegacyV1KeysForUid(ownerUid, dialogId);
+    }
+
+    /** True if the user explicitly switched sending encryption off for this chat (chat.send == false). */
+    static boolean isSendExplicitlyDisabled(long ownerUid, long dialogId) {
+        Chat chat = of(ownerUid).chats.get(dialogId);
+        return chat != null && !chat.send;
+    }
+
     public static boolean isSendEnabled(long ownerUid, long dialogId) {
         Chat chat = of(ownerUid).chats.get(dialogId);
-        if (chat != null) {
-            return chat.send && (!chat.keys.isEmpty() || SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId));
+        if (SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            if (chat != null && !chat.send) {
+                return false;
+            }
+            return SpiderAuto.isAuto(ownerUid, dialogId) || SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
         }
-        return SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
+        if (chat != null) {
+            return chat.send && !chat.keys.isEmpty();
+        }
+        return false;
     }
 
     /** True if this chat can currently send encrypted (via v2 epoch OR legacy v1 key) in the given topic. */
@@ -364,10 +390,13 @@ public final class SpiderKeys {
         publish(nextAccounts);
     }
 
-    /** The key outgoing messages of this chat are encrypted with, or null if sending is plain or only read-only epochs exist. */
+    /** The key outgoing messages of this chat are encrypted with, or null if sending is plain, v2, or only read-only epochs exist. */
     public static Key currentForSending(long ownerUid, long dialogId) {
         if (ownerUid == 0 || dialogId == 0) {
             return null;
+        }
+        if (SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            return null; // v2 chats NEVER fall back to legacy v1 keys for sending
         }
         AccountKeys ak = of(ownerUid);
         Chat chat = ak.chats.get(dialogId);

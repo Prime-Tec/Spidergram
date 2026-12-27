@@ -39,12 +39,15 @@ public final class SpiderCalls {
         if (dialogId == 0 || !Spidergram.isSupportedDialog(uid, dialogId)) {
             return null;
         }
+        if (Spidergram.isExplicitlyPlainForCall(account, dialogId)) {
+            return null;
+        }
         ArrayList<TLRPC.TL_textWithEntities> out = new ArrayList<>();
         boolean v2 = SpiderV2Manager.isV2Chat(uid, dialogId);
         SpiderKeys.Key key = v2 ? null : SpiderKeys.currentForSending(uid, dialogId);
         if (v2 ? !SpiderKeys.canSendEncrypted(uid, dialogId, 0) : key == null) {
-            // GroupCallActivity asks first; whatever comes here without that waits for the key.
-            return SpiderGuard.waits(account, dialogId) ? out : null;
+            // Fail closed: encryption is active here and no sendable key/epoch exists -> block send (empty list).
+            return out;
         }
         try {
             int now = (int) SpiderV2Manager.serverNowSeconds(account);
