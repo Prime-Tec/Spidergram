@@ -578,6 +578,10 @@ public final class SpiderV2Engine {
     // ---- Device identity & pre-key lifecycle ----------------------------------------------------
 
     public DeviceState ensureInitialized(long explicitDeviceId) {
+        return ensureInitialized(explicitDeviceId, null, null);
+    }
+
+    public DeviceState ensureInitialized(long explicitDeviceId, byte[] existingEd25519Pub, byte[] existingEd25519Priv) {
         if (device != null) return device;
         byte[] raw = storage.loadDeviceMeta();
         if (raw != null) {
@@ -588,12 +592,23 @@ public final class SpiderV2Engine {
             }
         }
         long devId = explicitDeviceId > 0 ? explicitDeviceId : randomPositiveLong();
-        SpiderPq.KeyPair ed = SpiderPq.ed25519Generate();
+        byte[] edPub;
+        byte[] edPriv;
+        if (existingEd25519Pub != null && existingEd25519Priv != null
+                && existingEd25519Pub.length == SpiderPq.ED25519_PUBLIC_BYTES
+                && existingEd25519Priv.length == 32) {
+            edPub = existingEd25519Pub.clone();
+            edPriv = existingEd25519Priv.clone();
+        } else {
+            SpiderPq.KeyPair ed = SpiderPq.ed25519Generate();
+            edPub = ed.publicKey;
+            edPriv = ed.privateKey;
+        }
         SpiderPq.KeyPair x = SpiderPq.x25519Generate();
         SpiderPq.KeyPair kem = SpiderPq.mlKemGenerate();
         long now = clock.nowSeconds();
 
-        DeviceState st = new DeviceState(ownerUid, devId, ed.publicKey, ed.privateKey, 1, now);
+        DeviceState st = new DeviceState(ownerUid, devId, edPub, edPriv, 1, now);
         st.preKeys.put(1, new PreKeyMeta(1, now, 0L, x.publicKey, kem.publicKey));
         byte[] pkBlob = encodePreKeySecret(x.privateKey, kem.privateKey);
         Arrays.fill(x.privateKey, (byte) 0);
@@ -756,13 +771,26 @@ public final class SpiderV2Engine {
     public void initV1Chat(long chatId, int v1KeyId, byte[] v1Secret, List<PeerDevice> existingPeers, boolean confirmNewDevices) {
         ensureInitialized(0L);
         ChatState st = chat(chatId);
-        st.protocolVersion = 1;
-        st.v2UpgradedAt = 0L;
+        if (st.protocolVersion < 2) {
+            st.protocolVersion = 1;
+            st.v2UpgradedAt = 0L;
+        }
         st.confirmNewDevices = confirmNewDevices;
-        st.legacyV1Keys.put(v1KeyId, v1Secret.clone());
+        if (v1Secret != null && v1Secret.length == SpiderCrypto.KEY_BYTES) {
+            st.legacyV1Keys.put(v1KeyId, v1Secret.clone());
+        }
         if (existingPeers != null) {
             for (PeerDevice p : existingPeers) {
-                st.knownDevices.put(p.key(), p);
+                PeerDevice cur = st.knownDevices.get(p.key());
+                if (cur == null) {
+                    st.knownDevices.put(p.key(), p);
+                } else if (Arrays.equals(cur.ed25519Pub, p.ed25519Pub)) {
+                    cur.trusted = p.trusted;
+                    cur.rejected = p.rejected;
+                    if (p.rejected && cur.rejectedAt == 0L) cur.rejectedAt = p.rejectedAt;
+                    cur.verified = cur.verified || p.verified;
+                    cur.capsLevel = Math.max(cur.capsLevel, p.capsLevel);
+                }
             }
         }
         commitOrClearChat(chatId, "chat_init_v1", Durability.NORMAL,
@@ -1177,6 +1205,17 @@ public final class SpiderV2Engine {
             return new ControlResult(false, "creator_not_in_D", false, false, pkt.epochId);
         }
 
+        boolean creatorWasPreviouslyTrusted = isSelfSender
+                || (senderPeer != null && senderPeer.trusted && !senderPeer.rejected);
+        boolean hadLegacyV1 = !st.legacyV1Keys.isEmpty();
+        boolean hadOtherTrustedBefore = false;
+        for (PeerDevice p : st.knownDevices.values()) {
+            if (p.trusted && !p.rejected) {
+                hadOtherTrustedBefore = true;
+                break;
+            }
+        }
+
         // Validate all member pins before mutating st.knownDevices
         for (SpiderV2Codec.Member m : members) {
             if (m.userId == d.ownerUid && m.deviceId == d.deviceId) continue;
@@ -1226,9 +1265,28 @@ public final class SpiderV2Engine {
                 pkt.epochSecretForMe, hasUnconfirmed, Collections.emptyList());
         Arrays.fill(pkt.epochSecretForMe, (byte) 0);
 
-        if (st.protocolVersion < 2) {
-            st.protocolVersion = 2;
-            st.v2UpgradedAt = now;
+        if (st.protocolVersion < 2 && creatorTrusted && !hasUnconfirmed) {
+            boolean canUpgrade = creatorWasPreviouslyTrusted || (!hadLegacyV1 && !hadOtherTrustedBefore);
+            if (canUpgrade) {
+                Set<String> memberKeySet = new HashSet<>(members.size() * 2);
+                for (SpiderV2Codec.Member m : members) {
+                    memberKeySet.add(peerKey(m.userId, m.deviceId));
+                }
+                for (PeerDevice p : st.knownDevices.values()) {
+                    if (!p.trusted || p.rejected) continue;
+                    boolean hasValidPreKey = p.highestPreKeyId > 0
+                            && p.x25519Pub != null
+                            && p.mlkemPub != null;
+                    if (p.capsLevel < SpiderV2Codec.CAPS_LEVEL_V2 || (!hasValidPreKey && !memberKeySet.contains(p.key()))) {
+                        canUpgrade = false;
+                        break;
+                    }
+                }
+            }
+            if (canUpgrade) {
+                st.protocolVersion = 2;
+                st.v2UpgradedAt = now;
+            }
         }
         installEpochLocked(st, ep, now);
         st.pendingMembers.remove(SpiderControl.toHex(pkt.membersHash));
