@@ -40,10 +40,9 @@ if [ -f e2e/FROM ]; then
   cp "$APK" $UPDATE; rm -rf /tmp/keep; mkdir /tmp/keep; cp -r e2e relay-yc /tmp/keep/
   git fetch -q --depth 1 origin "$(tr -d ' \r\n' < e2e/FROM)" && git checkout -q -f FETCH_HEAD || exit 1
   rm -rf TMessagesProj_AppStandalone/build/outputs TMessagesProj/e2e_libs
-  # Its modules in Java are of other versions, one lies elsewhere. The native ones are not built here.
-  rm -rf .git/modules/TMessagesProj/lib/jlatexmath .git/modules/TMessagesProj_Modules/media TMessagesProj_Modules/media TMessagesProj_Modules/jlatexmath TMessagesProj/lib/jlatexmath
+  # Keep Java submodules aligned with the checked-out commit.
   git submodule sync -q
-  git submodule update -q --init --recursive --force TMessagesProj/lib/jlatexmath TMessagesProj_Modules/media || exit 1
+  git submodule update -q --init --recursive TMessagesProj_Modules/jlatexmath TMessagesProj_Modules/media || exit 1
   python3 e2e/libs.py || exit 1
   if [ -f /tmp/keep/e2e/bench35.py ]; then
     python3 /tmp/keep/e2e/bench35.py || exit 1
