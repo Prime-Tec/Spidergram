@@ -1062,40 +1062,19 @@ public final class SpiderRelay {
     }
 
     /**
-     * Item 2: Posts a v2 control packet (ANNOUNCE_V2 / KEYS_V2 / VOUCH_V2 / MEMBERS_V2) to the backup
-     * channel across up to 3 newest v2 epoch boxes + up to 2 legacy v1 boxes (so v1->v2 upgrade works
-     * even when Telegram is down) + any {@code extraRelayKeys} (e.g. old box from which NEED_EPOCH came).
+     * Item 2: Posts a v2 control packet (ANNOUNCE_V2 / VOUCH_V2) to the backup channel.
      */
     static boolean postV2Control(long ownerUid, long dialogId, String wire, List<byte[]> extraRelayKeys) {
         if (ownerUid == 0 || dialogId == 0 || wire == null) {
             return false;
         }
         try {
-            ArrayList<BoxSpec> boxes = new ArrayList<>(boxesForDialog(ownerUid, dialogId, 3, KEYS_PER_CHAT));
-            if (extraRelayKeys != null && !extraRelayKeys.isEmpty()) {
-                List<BoxSpec> allKnown = boxesForDialog(ownerUid, dialogId, 16, 8);
-                HashSet<String> have = new HashSet<>();
-                for (BoxSpec b : boxes) {
-                    have.add(SpiderControl.toHex(b.relayKey));
-                }
-                for (byte[] extra : extraRelayKeys) {
-                    if (extra == null) continue;
-                    String hex = SpiderControl.toHex(extra);
-                    if (have.contains(hex)) continue;
-                    for (BoxSpec cand : allKnown) {
-                        if (SpiderControl.toHex(cand.relayKey).equals(hex)) {
-                            boxes.add(cand);
-                            have.add(hex);
-                            break;
-                        }
-                    }
-                }
-            }
+            ArrayList<BoxSpec> boxes = collectV2ControlBoxes(ownerUid, dialogId, extraRelayKeys, null);
             if (boxes.isEmpty()) {
                 return false;
             }
             byte[] env = SpiderCodec.unwrapBytes(wire);
-            if (env == null) {
+            if (env == null || env.length > SpiderRelayCodec.MAX_ENVELOPE || signerFor(ownerUid, dialogId) == null) {
                 return false;
             }
             postToBoxes(ownerUid, dialogId, boxes, SpiderRelayCodec.TYPE_CONTROL, 0, 0, 0, null, env, 0, SpiderKeys.now(), null, 0, 0);
@@ -1104,6 +1083,118 @@ public final class SpiderRelay {
             FileLog.e(e);
             return false;
         }
+    }
+
+    /**
+     * Persists ONE MEMBERS_V2 / KEYS_V2 packet durably (fsync) into the backup-channel outbox
+     * targeting at least one PREVIOUS box already known to recipients (excluding {@code excludeEpochId}).
+     * Returns {@code true} ONLY after the outbox file is synced and atomically renamed on disk.
+     */
+    static boolean postV2ControlDurable(long ownerUid, long dialogId, String wire, List<byte[]> extraRelayKeys, byte[] excludeEpochId) {
+        if (ownerUid == 0 || dialogId == 0 || wire == null || ApplicationLoader.applicationContext == null) {
+            return false;
+        }
+        try {
+            String excludeHex = excludeEpochId == null ? null : SpiderControl.toHex(excludeEpochId);
+            ArrayList<BoxSpec> boxes = collectV2ControlBoxes(ownerUid, dialogId, extraRelayKeys, excludeHex);
+            if (boxes.isEmpty()) {
+                return false;
+            }
+            Signer signer = signerFor(ownerUid, dialogId);
+            byte[] env = SpiderCodec.unwrapBytes(wire);
+            if (signer == null || env == null || env.length > SpiderRelayCodec.MAX_ENVELOPE) {
+                return false;
+            }
+            SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+            item.type = SpiderRelayCodec.TYPE_CONTROL;
+            item.flags = 0;
+            item.userId = signer.uid;
+            item.deviceId = signer.deviceId;
+            item.date = SpiderKeys.now();
+            item.envelope = env;
+            final ArrayList<Pending> posts = new ArrayList<>(boxes.size());
+            for (BoxSpec box : boxes) {
+                byte[] relayKey = box.relayKey;
+                byte[] raw = SpiderRelayCodec.seal(item, relayKey, signer.ed25519Priv);
+                raw = SpiderRelayCodec.hide(raw, relayKey, box.itemKey);
+                posts.add(new Pending(b64(relayKey), b64(raw), 0L, SpiderKeys.now(), null, 0));
+            }
+            if (posts.isEmpty()) {
+                return false;
+            }
+            final boolean[] saved = new boolean[1];
+            if (Thread.currentThread() == queue) {
+                ensureLoaded();
+                synchronized (lock) {
+                    outbox.addAll(posts);
+                    while (outbox.size() > MAX_OUTBOX + posts.size()) {
+                        dropPending(outbox.remove(0));
+                    }
+                }
+                saved[0] = saveSync();
+                queue.postRunnable(flush);
+                return saved[0];
+            }
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            queue.postRunnable(() -> {
+                try {
+                    ensureLoaded();
+                    synchronized (lock) {
+                        outbox.addAll(posts);
+                        while (outbox.size() > MAX_OUTBOX + posts.size()) {
+                            dropPending(outbox.remove(0));
+                        }
+                    }
+                    saved[0] = saveSync();
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                    saved[0] = false;
+                } finally {
+                    latch.countDown();
+                }
+                if (saved[0]) {
+                    queue.postRunnable(flush);
+                }
+            });
+            boolean done = latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            return done && saved[0];
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    private static ArrayList<BoxSpec> collectV2ControlBoxes(long ownerUid, long dialogId,
+                                                           List<byte[]> extraRelayKeys, String excludeEpochHex) {
+        ArrayList<BoxSpec> boxes = new ArrayList<>();
+        HashSet<String> have = new HashSet<>();
+        String excludeLabel = excludeEpochHex == null ? null : "v2:" + excludeEpochHex;
+        for (BoxSpec b : boxesForDialog(ownerUid, dialogId, 4, KEYS_PER_CHAT)) {
+            if (excludeLabel != null && excludeLabel.equals(b.idTag)) {
+                continue;
+            }
+            String hex = SpiderControl.toHex(b.relayKey);
+            if (have.add(hex)) {
+                boxes.add(b);
+            }
+        }
+        if (extraRelayKeys != null && !extraRelayKeys.isEmpty()) {
+            List<BoxSpec> allKnown = boxesForDialog(ownerUid, dialogId, 16, 8);
+            for (byte[] extra : extraRelayKeys) {
+                if (extra == null) continue;
+                String hex = SpiderControl.toHex(extra);
+                if (have.contains(hex)) continue;
+                for (BoxSpec cand : allKnown) {
+                    if (excludeLabel != null && excludeLabel.equals(cand.idTag)) continue;
+                    if (SpiderControl.toHex(cand.relayKey).equals(hex)) {
+                        boxes.add(cand);
+                        have.add(hex);
+                        break;
+                    }
+                }
+            }
+        }
+        return boxes;
     }
 
     private static void post(long ownerUid, long dialogId, List<SpiderKeys.Key> keys, byte type, int flags, long topicId, int replyTo, byte[] replyWire, String wire, long randomId, long date) {
@@ -4332,6 +4423,10 @@ public final class SpiderRelay {
     }
 
     private static void save() {
+        saveSync();
+    }
+
+    private static boolean saveSync() {
         String text;
         synchronized (lock) {
             saveQueued = false;
@@ -4459,20 +4554,25 @@ public final class SpiderRelay {
                 text = o.toString();
             } catch (Throwable e) {
                 FileLog.e(e);
-                return;
+                return false;
             }
         }
         File f = file();
+        if (f == null) {
+            return false;
+        }
         File tmp = new File(f.getPath() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();
         } catch (Throwable e) {
             FileLog.e(e);
-            return;
+            return false;
         }
         if (!tmp.renameTo(f)) {
             FileLog.e("spidergram relay: cannot save state");
+            return false;
         }
+        return true;
     }
 }

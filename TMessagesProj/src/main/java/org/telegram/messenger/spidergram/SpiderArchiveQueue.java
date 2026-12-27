@@ -124,6 +124,19 @@ public final class SpiderArchiveQueue {
         }
     }
 
+    private static final class ExclusiveHandle {
+        static final int STATE_PENDING = 0;
+        static final int STATE_RUNNING = 1;
+        static final int STATE_CANCELLED = 2;
+        static final int STATE_DONE = 3;
+
+        final Object lock = new Object();
+        int state = STATE_PENDING;
+        boolean ok;
+        Object value;
+        Throwable error;
+    }
+
     private static final class Op {
         final long seq;
         final OpKind kind;
@@ -134,22 +147,24 @@ public final class SpiderArchiveQueue {
         final long dialogId;
         final int msgId;
         final TxCallable<?> exclusiveTask;
+        final ExclusiveHandle exclusiveHandle;
         volatile SyncResult syncResult;
 
         static Op put(long seq, SpiderArchiveCodec.Record record, String wireHex, String replacesWireHex, SyncResult result) {
-            return new Op(seq, OpKind.PUT, wireHex, record.wireId, record, replacesWireHex, record.dialogId, record.msgId, null, result);
+            return new Op(seq, OpKind.PUT, wireHex, record.wireId, record, replacesWireHex, record.dialogId, record.msgId, null, null, result);
         }
 
         static Op updateMsgId(long seq, byte[] wireId, String wireHex, long dialogId, int msgId, SyncResult result) {
-            return new Op(seq, OpKind.UPDATE_MSG_ID, wireHex, wireId, null, null, dialogId, msgId, null, result);
+            return new Op(seq, OpKind.UPDATE_MSG_ID, wireHex, wireId, null, null, dialogId, msgId, null, null, result);
         }
 
-        static Op exclusive(long seq, TxCallable<?> task, SyncResult result) {
-            return new Op(seq, OpKind.EXCLUSIVE, null, null, null, null, 0L, 0, task, result);
+        static Op exclusive(long seq, TxCallable<?> task, ExclusiveHandle handle) {
+            return new Op(seq, OpKind.EXCLUSIVE, null, null, null, null, 0L, 0, task, handle, null);
         }
 
         private Op(long seq, OpKind kind, String wireHex, byte[] wireId, SpiderArchiveCodec.Record record,
-                   String replacesWireHex, long dialogId, int msgId, TxCallable<?> exclusiveTask, SyncResult syncResult) {
+                   String replacesWireHex, long dialogId, int msgId, TxCallable<?> exclusiveTask,
+                   ExclusiveHandle exclusiveHandle, SyncResult syncResult) {
             this.seq = seq;
             this.kind = kind;
             this.wireHex = wireHex;
@@ -159,6 +174,7 @@ public final class SpiderArchiveQueue {
             this.dialogId = dialogId;
             this.msgId = msgId;
             this.exclusiveTask = exclusiveTask;
+            this.exclusiveHandle = exclusiveHandle;
             this.syncResult = syncResult;
         }
     }
@@ -337,31 +353,88 @@ public final class SpiderArchiveQueue {
     }
 
     /**
-     * Runs an exclusive DB task (delete, atomic import, backfill state write) strictly on the
-     * single writer thread after draining preceding queued operations.
+     * Runs an exclusive DB task (delete, atomic import, v2 transaction) strictly on the single
+     * writer thread after draining preceding queued operations.
+     *
+     * <p>Timeout semantics are strictly mutually exclusive:
+     * <ul>
+     *   <li>If the timeout expires before the worker starts executing {@code task}, the task is
+     *       atomically transitioned {@code PENDING -> CANCELLED}, removed from the queue, and
+     *       guaranteed NEVER to run later; returns {@code fallbackOnFailure}.</li>
+     *   <li>If the worker has already started executing {@code task} ({@code STATE_RUNNING}), the
+     *       caller waits for that in-flight transaction to finish and returns its true commit
+     *       outcome so memory and SQLite never diverge.</li>
+     * </ul>
      */
     @SuppressWarnings("unchecked")
     public <T> T runExclusiveSync(long timeoutMs, T fallbackOnFailure, TxCallable<T> task) {
         if (closed || task == null) {
             return fallbackOnFailure;
         }
-        SyncResult res = new SyncResult();
+        ExclusiveHandle handle = new ExclusiveHandle();
+        final long seq;
         synchronized (queueLock) {
             if (closed) {
                 return fallbackOnFailure;
             }
-            queue.addLast(Op.exclusive(nextSeq++, task, res));
+            seq = nextSeq++;
+            queue.addLast(Op.exclusive(seq, task, handle));
             flushScheduled = true;
         }
         if (scheduler.isWorkerThread()) {
             drainOnce();
-            return res.completed.get() && res.ok.get() ? (T) res.value.get() : fallbackOnFailure;
+            synchronized (handle.lock) {
+                return handle.state == ExclusiveHandle.STATE_DONE && handle.ok ? (T) handle.value : fallbackOnFailure;
+            }
         }
         scheduler.post(this::drainQuietly);
-        if (!awaitBoolean(res, timeoutMs)) {
+
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs));
+        boolean cancelled = false;
+        boolean interrupted = false;
+        synchronized (handle.lock) {
+            while (handle.state == ExclusiveHandle.STATE_PENDING) {
+                long remNs = deadlineNs - System.nanoTime();
+                if (remNs <= 0L) {
+                    handle.state = ExclusiveHandle.STATE_CANCELLED;
+                    cancelled = true;
+                    break;
+                }
+                long remMs = remNs / 1_000_000L;
+                int remNanos = (int) (remNs % 1_000_000L);
+                try {
+                    handle.lock.wait(remMs, remNanos);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (handle.state == ExclusiveHandle.STATE_PENDING) {
+                        handle.state = ExclusiveHandle.STATE_CANCELLED;
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+            if (!cancelled) {
+                // Worker already transitioned PENDING -> RUNNING: wait for the active SQLite tx to finish
+                // so the caller observes its true commit/rollback result instead of rolling back RAM on a committed DB.
+                while (handle.state == ExclusiveHandle.STATE_RUNNING) {
+                    try {
+                        handle.lock.wait();
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        if (cancelled) {
+            removeSeqs(Collections.singleton(seq));
             return fallbackOnFailure;
         }
-        return (T) res.value.get();
+        synchronized (handle.lock) {
+            return handle.state == ExclusiveHandle.STATE_DONE && handle.ok ? (T) handle.value : fallbackOnFailure;
+        }
     }
 
     /**
@@ -429,6 +502,16 @@ public final class SpiderArchiveQueue {
                 SyncResult r = op.syncResult;
                 if (r != null) {
                     r.complete(false, null, new IllegalStateException("archive closed"));
+                }
+                ExclusiveHandle h = op.exclusiveHandle;
+                if (h != null) {
+                    synchronized (h.lock) {
+                        if (h.state == ExclusiveHandle.STATE_PENDING) {
+                            h.state = ExclusiveHandle.STATE_CANCELLED;
+                            h.error = new IllegalStateException("archive closed");
+                            h.lock.notifyAll();
+                        }
+                    }
                 }
             }
             queue.clear();
@@ -672,25 +755,51 @@ public final class SpiderArchiveQueue {
     }
 
     private boolean runExclusiveOp(Op op) {
+        ExclusiveHandle h = op.exclusiveHandle;
+        if (h != null) {
+            synchronized (h.lock) {
+                if (h.state != ExclusiveHandle.STATE_PENDING) {
+                    removeSeqs(Collections.singleton(op.seq));
+                    return true;
+                }
+                h.state = ExclusiveHandle.STATE_RUNNING;
+            }
+        }
         if (closed || !backend.isOpen()) {
             removeSeqs(Collections.singleton(op.seq));
-            completeFailure(op, new IllegalStateException("archive database closed"));
+            IllegalStateException err = new IllegalStateException("archive database closed");
+            completeExclusive(op, false, null, err);
             return false;
         }
         try {
             Object val = op.exclusiveTask.call();
             removeSeqs(Collections.singleton(op.seq));
-            SyncResult r = op.syncResult;
-            if (r != null) {
-                op.syncResult = null;
-                r.complete(true, val, null);
-            }
+            completeExclusive(op, true, val, null);
             return true;
         } catch (Throwable e) {
             reportError(e);
             removeSeqs(Collections.singleton(op.seq));
-            completeFailure(op, e);
+            completeExclusive(op, false, null, e);
             return false;
+        }
+    }
+
+    private void completeExclusive(Op op, boolean ok, Object val, Throwable err) {
+        ExclusiveHandle h = op.exclusiveHandle;
+        if (h != null) {
+            synchronized (h.lock) {
+                h.ok = ok;
+                h.value = val;
+                h.error = err;
+                h.state = ExclusiveHandle.STATE_DONE;
+                h.lock.notifyAll();
+            }
+        } else {
+            SyncResult r = op.syncResult;
+            if (r != null) {
+                op.syncResult = null;
+                r.complete(ok, val, err);
+            }
         }
     }
 

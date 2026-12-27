@@ -128,13 +128,14 @@ public final class SpiderGuard {
         if (!Spidergram.isSupportedDialog(uid, dialogId)) {
             return false;
         }
+        long normTopic = Spidergram.normalizeTopic(account, dialogId, topicId);
         boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)
                 && (SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId));
-        if (alwaysEnc && SpiderKeys.currentForSending(uid, dialogId, Spidergram.normalizeTopic(account, dialogId, topicId)) == null) {
+        if (alwaysEnc && !SpiderKeys.canSendEncrypted(uid, dialogId, normTopic)) {
             return true;
         }
         return SpiderAuto.waitsForKey(uid, dialogId)
-                && !SpiderKeys.isTopicPlain(uid, dialogId, Spidergram.normalizeTopic(account, dialogId, topicId));
+                && !SpiderKeys.isTopicPlain(uid, dialogId, normTopic);
     }
 
     private static WeakReference<AlertDialog> question = new WeakReference<>(null);

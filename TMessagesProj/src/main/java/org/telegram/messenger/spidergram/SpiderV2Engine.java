@@ -1089,8 +1089,10 @@ public final class SpiderV2Engine {
 
         installEpochLocked(st, ep, now);
         st.rotationTimestamps.add(now);
-        commitOrClearChat(chatId, "epoch_rotate", Durability.FULL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        if (!commitOrClearChat(chatId, "epoch_rotate", Durability.FULL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))))) {
+            return new RotateResult(false, "storage_commit_failed", null, 0, Collections.emptyList(), skippedNoPk);
+        }
         return new RotateResult(true, "ok", epochId, newSeq, packets, skippedNoPk);
     }
 
@@ -1106,14 +1108,15 @@ public final class SpiderV2Engine {
         return out;
     }
 
-    public boolean confirmEpochPacketsSent(long chatId, byte[] epochId) {
+    /** Confirms ONE specific MEMBERS_V2 / KEYS_V2 packet delivered; keeps remaining packets until every chunk is confirmed. */
+    public boolean confirmEpochPacketSent(long chatId, byte[] epochId, String packetWire) {
+        if (epochId == null || packetWire == null || packetWire.isEmpty()) return false;
         ChatState st = chat(chatId);
         EpochState ep = st.epochs.get(SpiderControl.toHex(epochId));
         if (ep == null || ep.pendingKeyPackets.isEmpty()) return false;
-        ep.pendingKeyPackets.clear();
-        commitOrClearChat(chatId, "epoch_packets_sent", Durability.NORMAL,
+        if (!ep.pendingKeyPackets.remove(packetWire)) return false;
+        return commitOrClearChat(chatId, "epoch_packet_sent", Durability.NORMAL,
                 Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-        return true;
     }
 
     public ControlResult onKeysV2(long chatId, String wire, boolean allowTofu) {
@@ -1395,12 +1398,14 @@ public final class SpiderV2Engine {
             if (!fbOk) {
                 ep.sendChain.nextIndex = i;
                 ep.sendChain.chainKey = oldCk;
+                chats.remove(chatId);
                 Arrays.fill(mk, (byte) 0);
                 return SendResult.fail("storage_commit_failed", false);
             }
         } else if (!archived) {
             ep.sendChain.nextIndex = i;
             ep.sendChain.chainKey = oldCk;
+            chats.remove(chatId);
             Arrays.fill(mk, (byte) 0);
             return SendResult.fail("storage_commit_failed", false);
         }
@@ -1928,18 +1933,26 @@ public final class SpiderV2Engine {
         return false;
     }
 
-    private void commitOrClearDevice(String stage, Durability durability, List<WriteOp> ops) {
+    private boolean commitOrClearDevice(String stage, Durability durability, List<WriteOp> ops) {
         try {
-            storage.commitBatch(stage, durability, ops);
+            boolean ok = storage.commitBatch(stage, durability, ops);
+            if (!ok) {
+                device = null;
+            }
+            return ok;
         } catch (RuntimeException err) {
             device = null;
             throw err;
         }
     }
 
-    private void commitOrClearChat(long chatId, String stage, Durability durability, List<WriteOp> ops) {
+    private boolean commitOrClearChat(long chatId, String stage, Durability durability, List<WriteOp> ops) {
         try {
-            storage.commitBatch(stage, durability, ops);
+            boolean ok = storage.commitBatch(stage, durability, ops);
+            if (!ok) {
+                chats.remove(chatId);
+            }
+            return ok;
         } catch (RuntimeException err) {
             chats.remove(chatId);
             throw err;

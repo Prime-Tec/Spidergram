@@ -1784,6 +1784,8 @@ public final class Spidergram {
                 }
             }
             if (SpiderCodec.kind(message.message) == SpiderCodec.CONTROL) {
+                long ctrlDialog = org.telegram.messenger.MessageObject.getDialogId(message);
+                SpiderV2Manager.onTelegramControlConfirmed(ownerUid, ctrlDialog, message.message);
                 int prev = pushAccount(account);
                 try {
                     onMessage(message);
@@ -1824,7 +1826,7 @@ public final class Spidergram {
 
     /** Encrypts the text fields of a request bound for an encrypted chat. Null if the request is not ours. */
     private static Runnable seal(TLObject request, int account) throws Blocked {
-        if (request == null || !SpiderKeys.hasAny() && !SpiderAuto.hasAny()) {
+        if (request == null || !SpiderKeys.hasAny() && !SpiderAuto.hasAny() && !SpiderV2Manager.hasAnyV2()) {
             return null;
         }
         dropGhostReplies(account, request);
@@ -1871,6 +1873,7 @@ public final class Spidergram {
                 if (sealingFor(account, dialogId, null, 0) != null) {
                     throw new Blocked("quick_reply");
                 }
+                stopWithoutKey(account, dialogId, null, 0);
             } else if (request instanceof TLRPC.TL_messages_appendTodoList) {
                 TLRPC.TL_messages_appendTodoList r = (TLRPC.TL_messages_appendTodoList) request;
                 long dialogId = DialogIdOf.input(r.peer);
@@ -1956,9 +1959,98 @@ public final class Spidergram {
     }
 
     /**
-     * Null if the message goes out in the clear: the chat (or this topic, or B4 recorded intent) has
-     * no encryption and it is not a forward of something that was encrypted. Such a forward is always
-     * sealed, with the key/epoch of the chat it goes to or else of the one it comes from.
+     * Explicit-only plaintext decision: returns {@code true} ONLY when unencrypted sending was
+     * explicitly permitted (unsupported chat, encryption disabled in this chat, explicitly unlocked
+     * topic lock, B4 {@code recorded == false} without alwaysEncrypt, or explicit user plainOk
+     * consent while no sendable key exists). In ALL other cases plaintext is forbidden and missing
+     * keys/epochs fail closed with {@link Blocked}.
+     */
+    static boolean isExplicitlyPlain(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
+        long uid = SpiderKeys.uidOf(account);
+        if (!isSupportedDialog(uid, dialogId)) {
+            return true;
+        }
+        Boolean recorded = randomId == 0 ? null : SpiderMarks.outgoingEncryption(uid, randomId);
+        boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
+        // B4: recorded == true NEVER goes out plaintext under any circumstance.
+        if (Boolean.TRUE.equals(recorded)) {
+            return false;
+        }
+        // B4: recorded == false goes plain unless alwaysEncrypt overrides.
+        if (Boolean.FALSE.equals(recorded) && !alwaysEnc) {
+            return true;
+        }
+        boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+        if (!configured) {
+            return true;
+        }
+        if (!alwaysEnc) {
+            if (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)) {
+                return true;
+            }
+            if (goesPlain(account, dialogId, replyTo, randomId)) {
+                return true;
+            }
+            if (SpiderAuto.hasAgreedPlain(uid, dialogId) && !SpiderKeys.hasSendableKeyForUid(uid, dialogId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Explicit-only plaintext decision for group voice chat messages (no topics, no recorded randomId). */
+    static boolean isExplicitlyPlainForCall(int account, long dialogId) {
+        long uid = SpiderKeys.uidOf(account);
+        if (!isSupportedDialog(uid, dialogId)) {
+            return true;
+        }
+        boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+        if (!configured) {
+            return true;
+        }
+        if (!SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)) {
+            if (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)) {
+                return true;
+            }
+            if (SpiderAuto.hasAgreedPlain(uid, dialogId) && !SpiderKeys.hasSendableKeyForUid(uid, dialogId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Explicit-only plaintext decision for editing a message. Encrypted messages NEVER edit to plaintext. */
+    private static boolean isExplicitlyPlainForEdit(int account, long dialogId, int messageId) {
+        long uid = SpiderKeys.uidOf(account);
+        if (!isSupportedDialog(uid, dialogId)) {
+            return true;
+        }
+        if (SpiderMarks.isEncrypted(uid, dialogId, messageId)) {
+            return false;
+        }
+        boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+        if (!configured) {
+            return true;
+        }
+        if (!SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)) {
+            if (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)) {
+                return true;
+            }
+            Long editTop = editTopics.get(uid + ":" + dialogId + ":" + messageId);
+            if (editTop != null && SpiderKeys.isTopicPlain(uid, dialogId, editTop)) {
+                return true;
+            }
+            if (SpiderAuto.hasAgreedPlain(uid, dialogId) && !SpiderKeys.hasSendableKeyForUid(uid, dialogId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Null ONLY when the message is explicitly permitted to go out in the clear and is not a forward
+     * of an encrypted message. Whenever encryption is required and no sendable key/epoch is ready,
+     * fails closed by throwing {@link Blocked}.
      */
     private static Sealing sealingFor(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) throws Blocked {
         long uid = SpiderKeys.uidOf(account);
@@ -1974,29 +2066,24 @@ public final class Spidergram {
         s.groupedId = grp == null ? 0 : grp;
         s.forward = SpiderForward.outgoing(randomId);
 
-        // B4: honor send-time intent recorded when the unsent message was queued (unless alwaysEncrypt overrides)
-        Boolean recorded = randomId == 0 ? null : SpiderMarks.outgoingEncryption(uid, randomId);
-        boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
-        boolean plainByIntent = recorded != null && !recorded && !alwaysEnc;
-        boolean encryptByIntent = Boolean.TRUE.equals(recorded) || alwaysEnc;
-
-        if (!plainByIntent && isSupportedDialog(uid, dialogId)
-                && (encryptByIntent || !goesPlain(account, dialogId, replyTo, randomId))) {
+        if (!isExplicitlyPlain(account, dialogId, replyTo, randomId)) {
             if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
-                if (hasAnySendChannel(uid, dialogId) && SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+                if (SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
                     s.v2 = true;
                     return s;
                 }
-            } else {
-                s.key = keyFor(uid, dialogId);
-                if (s.key != null) {
-                    return s;
-                }
+                throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
             }
+            s.key = keyFor(uid, dialogId);
+            if (s.key != null) {
+                return s;
+            }
+            throw new Blocked("no_key");
         }
         if (s.forward != null) {
             // Encrypted forward always stays encrypted (use target chat key/v2 if available, else source chat)
-            if (isSupportedDialog(uid, dialogId) && SpiderV2Manager.isV2Chat(uid, dialogId) && SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+            if (isSupportedDialog(uid, dialogId) && SpiderV2Manager.isV2Chat(uid, dialogId)
+                    && SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
                 s.v2 = true;
                 s.sourceDialogId = dialogId;
                 return s;
@@ -2005,11 +2092,14 @@ public final class Spidergram {
             if (s.key != null) {
                 return s;
             }
-            if (SpiderV2Manager.isV2Chat(uid, s.forward.source) && SpiderV2Manager.hasSendableV2Epoch(uid, s.forward.source)) {
-                s.v2 = true;
-                s.sourceDialogId = s.forward.source;
-                s.context = SpiderCodec.CONTEXT_FORWARD;
-                return s;
+            if (SpiderV2Manager.isV2Chat(uid, s.forward.source)) {
+                if (SpiderV2Manager.hasSendableV2Epoch(uid, s.forward.source)) {
+                    s.v2 = true;
+                    s.sourceDialogId = s.forward.source;
+                    s.context = SpiderCodec.CONTEXT_FORWARD;
+                    return s;
+                }
+                throw new Blocked("forward_key");
             }
             java.util.List<SpiderKeys.Key> keys = SpiderKeys.keys(uid, s.forward.source);
             if (keys.isEmpty()) {
@@ -2055,16 +2145,8 @@ public final class Spidergram {
      * a notification, a message left from an earlier run) is stopped here and can be sent again from the chat.
      */
     private static boolean waits(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
-        long uid = SpiderKeys.uidOf(account);
-        if (!isSupportedDialog(uid, dialogId)) {
-            return false;
-        }
-        // A5 "Always encrypt": fail-closed whenever encryption is configured on this chat and no sendable key is active.
-        if (SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)
-                && (SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId))) {
-            return true;
-        }
-        return SpiderAuto.waitsForKey(uid, dialogId) && !goesPlain(account, dialogId, replyTo, randomId);
+        return !isExplicitlyPlain(account, dialogId, replyTo, randomId)
+                && !SpiderKeys.hasSendableKeyForUid(SpiderKeys.uidOf(account), dialogId);
     }
 
     private static void stopWithoutKey(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) throws Blocked {
@@ -2314,16 +2396,26 @@ public final class Spidergram {
     private static Runnable wireUploadMedia(final TLRPC.TL_messages_uploadMedia r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final long uid = SpiderKeys.uidOf(account);
-        final boolean hasEnc = hasAnySendChannel(uid, dialogId);
         SpiderMedia.Sent sent = r.media == null ? null : SpiderMedia.sentForFile(r.media.file);
         boolean forwarded = sent != null && sent.forward; // an encrypted album forwarded into a chat without encryption
-        if (!hasEnc && !forwarded || r.media != null && r.media.file != null && sent == null && SpiderKeys.hasPlainTopics(uid, dialogId)) {
-            // No key, or an album file that went up plain because its topic sends plain (the lock is open there).
-            if (!hasEnc) {
-                stopWithoutKey(account, dialogId, null, 0);
+        if (!forwarded) {
+            if (isExplicitlyPlain(account, dialogId, null, 0)) {
+                checkNotForeign(r.media);
+                return null;
             }
-            checkNotForeign(r.media);
-            return null;
+            if (r.media != null && r.media.file != null && sent == null
+                    && SpiderKeys.hasPlainTopics(uid, dialogId)
+                    && !SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId)) {
+                checkNotForeign(r.media);
+                return null;
+            }
+            if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
+                if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+                    throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                }
+            } else if (!hasAnySendChannel(uid, dialogId)) {
+                throw new Blocked("no_key");
+            }
         }
         if (!(r.media instanceof TLRPC.TL_inputMediaUploadedPhoto) && !(r.media instanceof TLRPC.TL_inputMediaUploadedDocument)) {
             throw new Blocked("media");
@@ -2384,11 +2476,13 @@ public final class Spidergram {
     private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final long uid = SpiderKeys.uidOf(account);
+        if (r.media instanceof TLRPC.TL_inputMediaPoll && ((TLRPC.TL_inputMediaPoll) r.media).poll.closed
+                && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
+                && (r.flags & 2048) == 0 && r.rich_message == null) {
+            return null; // closing an unencrypted poll from before encryption: carries no new text
+        }
         final Sealing sealing = editSealing(account, dialogId, r.id);
         if (sealing == null) {
-            if ((r.flags & 2048) != 0 && !TextUtils.isEmpty(r.message) || r.rich_message != null || r.media != null && r.media.file != null) {
-                stopWithoutKey(account, dialogId, null, 0); // a new text or a new file; closing a poll and the like goes on
-            }
             checkNotForeign(r.media);
             return null;
         }
@@ -2505,11 +2599,7 @@ public final class Spidergram {
     private static Runnable wireSaveDraft(final TLRPC.TL_messages_saveDraft r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final long uid = SpiderKeys.uidOf(account);
-        final boolean plainTopic = goesPlain(account, dialogId, r.reply_to, 0);
-        final boolean v2Draft = !plainTopic && isSupportedDialog(uid, dialogId)
-                && SpiderV2Manager.isV2Chat(uid, dialogId) && hasAnySendChannel(uid, dialogId);
-        final SpiderKeys.Key key = v2Draft ? null : keyFor(account, dialogId, r.reply_to, 0);
-        if (!v2Draft && key == null && !waits(account, dialogId, r.reply_to, 0)) {
+        if (isExplicitlyPlain(account, dialogId, r.reply_to, 0)) {
             if (SpiderForward.quotesSealed(account, dialogId, r.reply_to)) {
                 Restore restore = new Restore();
                 stripQuote(r.reply_to, restore);
@@ -2517,6 +2607,8 @@ public final class Spidergram {
             }
             return null;
         }
+        final boolean v2Chat = SpiderV2Manager.isV2Chat(uid, dialogId);
+        final SpiderKeys.Key key = v2Chat ? null : keyFor(uid, dialogId);
         Restore restore = new Restore();
         final String message = r.message;
         final ArrayList<TLRPC.MessageEntity> entities = r.entities;
@@ -2524,10 +2616,10 @@ public final class Spidergram {
         final TL_iv.TL_inputRichMessage rich = r.rich_message;
         final long effect = r.effect;
         final int flags = r.flags;
-        if (!v2Draft && key == null) {
-            r.message = ""; // no key yet: until it comes the draft is kept on this phone only
+        if (!v2Chat && key == null) {
+            r.message = ""; // no key yet: keep draft local-only, never send plaintext to server
         } else if (!TextUtils.isEmpty(r.message) || SpiderRich.of(rich) != null) {
-            if (v2Draft) {
+            if (v2Chat) {
                 SpiderExtras ex = new SpiderExtras();
                 String txt = r.message;
                 ArrayList<TLRPC.MessageEntity> ents = r.entities;
@@ -2568,16 +2660,6 @@ public final class Spidergram {
 
     private static SpiderKeys.Key keyFor(long ownerUid, long dialogId) {
         return isSupportedDialog(ownerUid, dialogId) ? SpiderKeys.currentForSending(ownerUid, dialogId) : null;
-    }
-
-    /**
-     * The key for a message to one topic, or null if that topic sends plain (the open lock).
-     * When it is not certain which topic a reply goes to, it is encrypted unless every candidate
-     * topic sends plain.
-     */
-    private static SpiderKeys.Key keyFor(int account, long dialogId, TLRPC.InputReplyTo replyTo, long randomId) {
-        SpiderKeys.Key key = keyFor(SpiderKeys.uidOf(account), dialogId);
-        return key == null || goesPlain(account, dialogId, replyTo, randomId) ? null : key;
     }
 
     /** True if the lock is open where this message goes (in every topic it may go to, if that is not certain). */
@@ -2881,7 +2963,7 @@ public final class Spidergram {
             if (look != null) {
                 return look;
             }
-            if (!SpiderKeys.hasAny()) {
+            if (!SpiderKeys.hasAny() && !SpiderV2Manager.hasAnyV2()) {
                 return null;
             }
             if (request instanceof TLRPC.TL_messages_uploadMedia) {
@@ -2946,12 +3028,18 @@ public final class Spidergram {
         s.targetDialogId = dialogId;
         s.sourceDialogId = dialogId;
         s.editMsgId = msgId;
-        if (SpiderV2Manager.isV2Chat(uid, dialogId) && hasAnySendChannel(uid, dialogId)) {
+        if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
+            if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+                throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+            }
             s.v2 = true;
             return sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
         }
         s.key = keyFor(uid, dialogId);
-        return s.key == null ? null : sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
+        if (s.key == null) {
+            throw new Blocked("no_key");
+        }
+        return sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
     }
 
     /** SpiderRelay: the text of a message that came over the backup channel, or null. */
@@ -3022,8 +3110,11 @@ public final class Spidergram {
         return e;
     }
 
-    /** Null if the edit goes out in the clear. */
+    /** Null ONLY when the edit is explicitly permitted to go out in the clear. Fails closed otherwise. */
     private static Sealing editSealing(int account, long dialogId, int messageId) throws Blocked {
+        if (isExplicitlyPlainForEdit(account, dialogId, messageId)) {
+            return null;
+        }
         long uid = SpiderKeys.uidOf(account);
         Sealing s = new Sealing();
         s.account = account;
@@ -3031,20 +3122,34 @@ public final class Spidergram {
         s.targetDialogId = dialogId;
         s.sourceDialogId = dialogId;
         s.editMsgId = messageId;
-        Long editTop = editTopics.get(uid + ":" + dialogId + ":" + messageId);
-        boolean plainEditTopic = editTop != null && SpiderKeys.isTopicPlain(uid, dialogId, editTop)
-                && !SpiderMarks.isEncrypted(uid, dialogId, messageId)
-                && !SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
-        if (!plainEditTopic && isSupportedDialog(uid, dialogId) && SpiderV2Manager.isV2Chat(uid, dialogId)) {
-            if (hasAnySendChannel(uid, dialogId) && SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+
+        if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
+            if (SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
                 s.v2 = true;
                 return s;
             }
+            if (SpiderMarks.isEncrypted(uid, dialogId, messageId)) {
+                long source = SpiderForward.sourceOf(uid, dialogId, messageId);
+                if (source != 0 && source != dialogId) {
+                    return forwardedEditSealing(uid, dialogId, source, s);
+                }
+            }
+            throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
         }
         s.key = editKeyFor(uid, dialogId, messageId);
-        if (s.key == null && SpiderMarks.isEncrypted(uid, dialogId, messageId)) {
+        if (s.key != null) {
+            return s;
+        }
+        if (SpiderMarks.isEncrypted(uid, dialogId, messageId)) {
             long source = SpiderForward.sourceOf(uid, dialogId, messageId);
-            if (SpiderV2Manager.isV2Chat(uid, source) && SpiderV2Manager.hasSendableV2Epoch(uid, source)) {
+            return forwardedEditSealing(uid, dialogId, source, s);
+        }
+        throw new Blocked("no_key");
+    }
+
+    private static Sealing forwardedEditSealing(long uid, long dialogId, long source, Sealing s) throws Blocked {
+        if (SpiderV2Manager.isV2Chat(uid, source)) {
+            if (SpiderV2Manager.hasSendableV2Epoch(uid, source)) {
                 s.v2 = true;
                 s.sourceDialogId = source;
                 if (source != dialogId) {
@@ -3052,18 +3157,18 @@ public final class Spidergram {
                 }
                 return s;
             }
-            // A copy sealed with the key of the chat it was forwarded from.
-            java.util.List<SpiderKeys.Key> keys = SpiderKeys.keys(uid, source);
-            if (keys.isEmpty()) {
-                throw new Blocked("forward_key");
-            }
-            s.key = keys.get(0);
-            s.sourceDialogId = source;
-            if (s.key.dialogId != dialogId) {
-                s.context = SpiderCodec.CONTEXT_FORWARD;
-            }
+            throw new Blocked("forward_key");
         }
-        return s.key == null ? null : s;
+        java.util.List<SpiderKeys.Key> keys = SpiderKeys.keys(uid, source);
+        if (keys.isEmpty()) {
+            throw new Blocked("forward_key");
+        }
+        s.key = keys.get(0);
+        s.sourceDialogId = source;
+        if (s.key.dialogId != dialogId) {
+            s.context = SpiderCodec.CONTEXT_FORWARD;
+        }
+        return s;
     }
 
     /** SendMessagesHelper: an edit of this message is about to be sent. */
@@ -3219,7 +3324,7 @@ public final class Spidergram {
                     s.account, uid, s.cryptoDialogId(), s.context, body, false, s.viewOnce,
                     cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, ref));
             if (res == null || !res.ok || res.wire == null) {
-                throw new Blocked("no_key");
+                throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
             }
             if (res.wire.length() > maxChars) {
                 throw new Blocked("too_long");
@@ -3292,7 +3397,7 @@ public final class Spidergram {
                             s.account, uid, s.cryptoDialogId(), s.context, body, true, s.viewOnce,
                             cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, d.ref));
                     if (res == null || !res.ok || res.wire == null) {
-                        throw new Blocked("no_key");
+                        throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
                     }
                     if (res.wire.length() <= maxChars) {
                         return res.wire;

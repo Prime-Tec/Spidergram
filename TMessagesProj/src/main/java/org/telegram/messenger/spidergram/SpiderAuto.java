@@ -303,10 +303,19 @@ public final class SpiderAuto {
         return any && autoChats.contains(SpiderKeys.chatKey(ownerUid, dialogId));
     }
 
-    /** Encryption is on in this chat, but its key has not come yet and nobody agreed to write without it. */
+    /** Encryption is on in this chat, but its sendable key/epoch has not come yet and nobody agreed to write without it. */
     static boolean waitsForKey(long ownerUid, long dialogId) {
-        return isAuto(ownerUid, dialogId) && !SpiderKeys.hasKeysForUid(ownerUid, dialogId)
+        return isAuto(ownerUid, dialogId) && !SpiderKeys.hasSendableKeyForUid(ownerUid, dialogId)
                 && !agreedChats.contains(SpiderKeys.chatKey(ownerUid, dialogId));
+    }
+
+    /** True if the user explicitly consented to send plaintext in this chat while waiting for a key. */
+    static boolean hasAgreedPlain(long ownerUid, long dialogId) {
+        if (ownerUid == 0) {
+            return false;
+        }
+        ensureLoaded();
+        return any && agreedChats.contains(SpiderKeys.chatKey(ownerUid, dialogId));
     }
 
     /** The person agreed to write here without encryption until the key comes. */
@@ -314,7 +323,7 @@ public final class SpiderAuto {
         ensureLoaded();
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
-            if (st != null && st.enabled && !st.plainOk && !SpiderKeys.hasKeysForUid(ownerUid, dialogId)) {
+            if (st != null && st.enabled && !st.plainOk && !SpiderKeys.hasSendableKeyForUid(ownerUid, dialogId)) {
                 st.plainOk = true;
                 recomputeAnyLocked();
                 save();
@@ -504,7 +513,7 @@ public final class SpiderAuto {
         List<SpiderKeys.Key> keys = SpiderKeys.keys(uid, dialogId);
         if (v2St != null && v2St.onV2) {
             s.keyCreated = v2St.activeEpochCreated > 0 ? v2St.activeEpochCreated : (keys.isEmpty() ? 0 : keys.get(0).created);
-            s.waitingForKey = s.auto && !SpiderKeys.hasKeysForUid(uid, dialogId);
+            s.waitingForKey = s.auto && !SpiderV2Manager.hasSendableV2Epoch(uid, dialogId);
         } else {
             s.keyCreated = keys.isEmpty() ? 0 : keys.get(0).created;
             s.waitingForKey = s.auto && !SpiderKeys.hasKeysForUid(uid, dialogId);
