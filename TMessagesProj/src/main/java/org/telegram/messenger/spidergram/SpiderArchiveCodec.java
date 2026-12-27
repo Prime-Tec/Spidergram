@@ -64,6 +64,12 @@ public final class SpiderArchiveCodec {
     public static final int FLAG_IS_CHANNEL = 1 << 4;
     /** Set when whether the dialog is a channel/supergroup vs DM/basic group was known for certain at write time. */
     public static final int FLAG_CHANNEL_KNOWN = 1 << 5;
+    /** Set when a legacy v1 message arrived in a v2-upgraded chat after upgrade (shown as "старый формат"). */
+    public static final int FLAG_LEGACY_FORMAT = 1 << 6;
+    /** Set when this message must NOT display a trusted lock (e.g. post-upgrade v1 or unverified transfer). */
+    public static final int FLAG_UNTRUSTED_LOCK = 1 << 7;
+    /** Set when this record was imported via admin 30-day history transfer without a pinned Ed25519 signature. */
+    public static final int FLAG_ADMIN_TRANSFERRED = 1 << 8;
 
     public static final byte LOCK_TELEGRAM = 1;
     public static final byte LOCK_RELAY_ONLY = 2;
@@ -83,6 +89,8 @@ public final class SpiderArchiveCodec {
 
     private static final byte[] AAD_PREFIX = "spidergram/archive/1".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] FILE_MARKER_AAD_PREFIX = "spidergram/file-marker/2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PLAYLIST_MARKER_AAD_PREFIX = "spidergram/playlist-marker/2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] STORE_BLOB_AAD_PREFIX = "spidergram/v2-store/".getBytes(StandardCharsets.US_ASCII);
 
     private SpiderArchiveCodec() {
     }
@@ -140,6 +148,18 @@ public final class SpiderArchiveCodec {
 
         public boolean isChannel() {
             return (flags & FLAG_IS_CHANNEL) != 0;
+        }
+
+        public boolean isLegacyFormat() {
+            return (flags & FLAG_LEGACY_FORMAT) != 0;
+        }
+
+        public boolean hasTrustedLock() {
+            return (flags & FLAG_UNTRUSTED_LOCK) == 0;
+        }
+
+        public boolean isAdminTransferred() {
+            return (flags & FLAG_ADMIN_TRANSFERRED) != 0;
         }
 
         /**
@@ -411,6 +431,90 @@ public final class SpiderArchiveCodec {
         }
         byte[] aad = ByteBuffer.allocate(FILE_MARKER_AAD_PREFIX.length + 16)
                 .put(FILE_MARKER_AAD_PREFIX).putLong(ownerUid).putLong(docId).array();
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(archiveKey, "AES"), new GCMParameterSpec(TAG_BYTES * 8, blob, 0, NONCE_BYTES));
+            c.updateAAD(aad);
+            return c.doFinal(blob, NONCE_BYTES, blob.length - NONCE_BYTES);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    // ---- Playlist markers sealed with the archive key (sppl2:, survives v2 epoch expiry) --------
+
+    public static byte[] sealPlaylistMarker(byte[] archiveKey, long ownerUid, long dialogId, String wireHex, byte[] payload) {
+        if (archiveKey == null || archiveKey.length != KEY_BYTES || wireHex == null || payload == null) {
+            throw new IllegalArgumentException("bad playlist marker args");
+        }
+        byte[] wireBytes = wireHex.getBytes(StandardCharsets.US_ASCII);
+        byte[] nonce = SpiderCrypto.randomBytes(NONCE_BYTES);
+        byte[] aad = ByteBuffer.allocate(PLAYLIST_MARKER_AAD_PREFIX.length + 16 + wireBytes.length)
+                .put(PLAYLIST_MARKER_AAD_PREFIX).putLong(ownerUid).putLong(dialogId).put(wireBytes).array();
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(archiveKey, "AES"), new GCMParameterSpec(TAG_BYTES * 8, nonce));
+            c.updateAAD(aad);
+            byte[] ct = c.doFinal(payload);
+            byte[] out = new byte[NONCE_BYTES + ct.length];
+            System.arraycopy(nonce, 0, out, 0, NONCE_BYTES);
+            System.arraycopy(ct, 0, out, NONCE_BYTES, ct.length);
+            return out;
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static byte[] openPlaylistMarker(byte[] archiveKey, long ownerUid, long dialogId, String wireHex, byte[] blob) {
+        if (archiveKey == null || archiveKey.length != KEY_BYTES || wireHex == null || blob == null || blob.length < NONCE_BYTES + TAG_BYTES) {
+            return null;
+        }
+        byte[] wireBytes = wireHex.getBytes(StandardCharsets.US_ASCII);
+        byte[] aad = ByteBuffer.allocate(PLAYLIST_MARKER_AAD_PREFIX.length + 16 + wireBytes.length)
+                .put(PLAYLIST_MARKER_AAD_PREFIX).putLong(ownerUid).putLong(dialogId).put(wireBytes).array();
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(archiveKey, "AES"), new GCMParameterSpec(TAG_BYTES * 8, blob, 0, NONCE_BYTES));
+            c.updateAAD(aad);
+            return c.doFinal(blob, NONCE_BYTES, blob.length - NONCE_BYTES);
+        } catch (GeneralSecurityException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    // ---- Generic encrypted blobs for v2 state tables inside the unified SQLite DB ---------------
+
+    public static byte[] sealStoreBlob(byte[] archiveKey, String domain, long ownerUid, byte[] scope, byte[] plain) {
+        if (archiveKey == null || archiveKey.length != KEY_BYTES || domain == null || plain == null) {
+            throw new IllegalArgumentException("bad store blob args");
+        }
+        byte[] dom = domain.getBytes(StandardCharsets.US_ASCII);
+        byte[] sc = scope == null ? new byte[0] : scope;
+        byte[] nonce = SpiderCrypto.randomBytes(NONCE_BYTES);
+        byte[] aad = ByteBuffer.allocate(STORE_BLOB_AAD_PREFIX.length + dom.length + 1 + 8 + sc.length)
+                .put(STORE_BLOB_AAD_PREFIX).put(dom).put((byte) 0).putLong(ownerUid).put(sc).array();
+        try {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(archiveKey, "AES"), new GCMParameterSpec(TAG_BYTES * 8, nonce));
+            c.updateAAD(aad);
+            byte[] ct = c.doFinal(plain);
+            byte[] out = new byte[NONCE_BYTES + ct.length];
+            System.arraycopy(nonce, 0, out, 0, NONCE_BYTES);
+            System.arraycopy(ct, 0, out, NONCE_BYTES, ct.length);
+            return out;
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static byte[] openStoreBlob(byte[] archiveKey, String domain, long ownerUid, byte[] scope, byte[] blob) {
+        if (archiveKey == null || archiveKey.length != KEY_BYTES || domain == null || blob == null || blob.length < NONCE_BYTES + TAG_BYTES) {
+            return null;
+        }
+        byte[] dom = domain.getBytes(StandardCharsets.US_ASCII);
+        byte[] sc = scope == null ? new byte[0] : scope;
+        byte[] aad = ByteBuffer.allocate(STORE_BLOB_AAD_PREFIX.length + dom.length + 1 + 8 + sc.length)
+                .put(STORE_BLOB_AAD_PREFIX).put(dom).put((byte) 0).putLong(ownerUid).put(sc).array();
         try {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(archiveKey, "AES"), new GCMParameterSpec(TAG_BYTES * 8, blob, 0, NONCE_BYTES));

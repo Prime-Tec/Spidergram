@@ -64,6 +64,7 @@ public final class SpiderArchive {
     private static final String KEY_PREFS = "spidergram_archive_keys";
     private static final String KEYSTORE = "AndroidKeyStore";
     private static final String ALIAS_PREFIX = "spidergram-archive-";
+    static final String PREKEY_ALIAS_PREFIX = "spidergram-prekey-";
     private static final String WRAPPED = "a1:";
     private static final String PLAIN = "p1:";
 
@@ -88,7 +89,7 @@ public final class SpiderArchive {
         }
     };
 
-    private static final class SqliteBackend implements SpiderArchiveQueue.Backend {
+    static final class SqliteBackend implements SpiderArchiveQueue.Backend {
         final long ownerUid;
         final SQLiteDatabase db;
         final byte[] archiveKey;
@@ -122,6 +123,25 @@ public final class SpiderArchive {
         @Override
         public List<String> putInTx(SpiderArchiveCodec.Record record) {
             String wireHex = record.wireIdHex();
+            List<String> removed = new ArrayList<>();
+            if (record.msgId > 0) {
+                try (Cursor c = db.rawQuery(
+                        "SELECT wire_hex, edit_date FROM records WHERE dialog_id = ? AND msg_id = ?",
+                        new String[]{Long.toString(record.dialogId), Integer.toString(record.msgId)})) {
+                    while (c.moveToNext()) {
+                        String oldHex = c.getString(0);
+                        int oldEditDate = c.getInt(1);
+                        if (oldHex != null && !oldHex.equals(wireHex)) {
+                            if (oldEditDate > record.editDate) {
+                                // Newer edit already archived for this (dialogId, msgId): never overwrite with an older original!
+                                return Collections.emptyList();
+                            }
+                            db.delete("records", "wire_hex = ?", new String[]{oldHex});
+                            removed.add(oldHex);
+                        }
+                    }
+                }
+            }
             byte[] blob = SpiderArchiveCodec.sealRecord(archiveKey, ownerUid, record);
             if (blob == null) {
                 throw new SpiderArchiveQueue.PoisonRecordException("failed to seal archive record");
@@ -134,23 +154,10 @@ public final class SpiderArchive {
             cv.put("msg_id", record.msgId);
             cv.put("sender_id", record.senderId);
             cv.put("date", record.date);
+            cv.put("edit_date", record.editDate);
             cv.put("flags", record.flags);
             cv.put("blob", blob);
 
-            List<String> removed = new ArrayList<>();
-            if (record.msgId > 0) {
-                try (Cursor c = db.rawQuery(
-                        "SELECT wire_hex FROM records WHERE dialog_id = ? AND msg_id = ?",
-                        new String[]{Long.toString(record.dialogId), Integer.toString(record.msgId)})) {
-                    while (c.moveToNext()) {
-                        String oldHex = c.getString(0);
-                        if (oldHex != null && !oldHex.equals(wireHex)) {
-                            db.delete("records", "wire_hex = ?", new String[]{oldHex});
-                            removed.add(oldHex);
-                        }
-                    }
-                }
-            }
             long rowId = db.insertWithOnConflict("records", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
             if (rowId == -1L) {
                 throw new IllegalStateException("sqlite insertWithOnConflict returned -1");
@@ -205,10 +212,11 @@ public final class SpiderArchive {
         }
     }
 
-    private static final class AccountDb {
+    static final class AccountDb {
         final long ownerUid;
         final SQLiteDatabase db;
         final byte[] archiveKey;
+        final SqliteBackend backend;
         final Set<Long> completedDialogs = Collections.newSetFromMap(new ConcurrentHashMap<>());
         final SpiderArchiveQueue queue;
 
@@ -216,8 +224,9 @@ public final class SpiderArchive {
             this.ownerUid = ownerUid;
             this.db = db;
             this.archiveKey = archiveKey;
+            this.backend = new SqliteBackend(ownerUid, db, archiveKey);
             this.queue = new SpiderArchiveQueue(
-                    new SqliteBackend(ownerUid, db, archiveKey),
+                    this.backend,
                     ARCHIVE_SCHEDULER,
                     FileLog::e);
         }
@@ -334,8 +343,32 @@ public final class SpiderArchive {
 
     // ---- Database lifecycle ---------------------------------------------------------------------
 
-    private static File dbFile(long ownerUid) {
+    static File dbFile(long ownerUid) {
         return new File(ApplicationLoader.applicationContext.getFilesDir(), "spider_archive_" + ownerUid + ".db");
+    }
+
+    static synchronized AccountDb openAccountDb(long ownerUid) {
+        return open(ownerUid);
+    }
+
+    static void execPragma(SQLiteDatabase db, String pragmaSql) {
+        try (Cursor c = db.rawQuery(pragmaSql, null)) {
+            if (c != null) {
+                c.moveToFirst();
+            }
+        }
+    }
+
+    private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
+        try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            while (c.moveToNext()) {
+                if (column.equalsIgnoreCase(c.getString(1))) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignore) {
+        }
+        return false;
     }
 
     private static synchronized AccountDb open(long ownerUid) {
@@ -354,8 +387,10 @@ public final class SpiderArchive {
             File f = dbFile(ownerUid);
             SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(f, null);
             db.enableWriteAheadLogging();
+            // Always zero deleted/overwritten B-tree pages (v2 key erasure requirement)
+            execPragma(db, "PRAGMA secure_delete = ON");
             // WAL + NORMAL is crash-safe across SIGKILL while avoiding per-message fsync stalls on history loads.
-            db.execSQL("PRAGMA synchronous=NORMAL");
+            execPragma(db, "PRAGMA synchronous = NORMAL");
             db.execSQL("CREATE TABLE IF NOT EXISTS records ("
                     + "wire_hex TEXT PRIMARY KEY, "
                     + "dialog_id INTEGER NOT NULL, "
@@ -364,8 +399,12 @@ public final class SpiderArchive {
                     + "msg_id INTEGER NOT NULL, "
                     + "sender_id INTEGER NOT NULL, "
                     + "date INTEGER NOT NULL, "
+                    + "edit_date INTEGER NOT NULL DEFAULT 0, "
                     + "flags INTEGER NOT NULL, "
                     + "blob BLOB NOT NULL)");
+            if (!hasColumn(db, "records", "edit_date")) {
+                db.execSQL("ALTER TABLE records ADD COLUMN edit_date INTEGER NOT NULL DEFAULT 0");
+            }
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_dialog_msg ON records(dialog_id, msg_id)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_dialog_date ON records(dialog_id, date)");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_dialog_topic ON records(dialog_id, topic_id)");
@@ -384,6 +423,49 @@ public final class SpiderArchive {
             db.execSQL("CREATE TABLE IF NOT EXISTS media_paths ("
                     + "wire_hex TEXT PRIMARY KEY, "
                     + "local_path TEXT NOT NULL)");
+            // Release B unified v2 state & row-level epoch key tables (same DB & single transaction as archive)
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_device ("
+                    + "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                    + "blob BLOB NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_prekeys ("
+                    + "prekey_id INTEGER PRIMARY KEY, "
+                    + "blob BLOB NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_chats ("
+                    + "chat_id INTEGER PRIMARY KEY, "
+                    + "blob BLOB NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_epoch_keys ("
+                    + "chat_id INTEGER NOT NULL, "
+                    + "epoch_hex TEXT NOT NULL, "
+                    + "kind INTEGER NOT NULL, "
+                    + "sender_idx INTEGER NOT NULL, "
+                    + "msg_index INTEGER NOT NULL, "
+                    + "wire_hex TEXT, "
+                    + "created_at INTEGER NOT NULL, "
+                    + "blob BLOB, "
+                    + "PRIMARY KEY (chat_id, epoch_hex, kind, sender_idx, msg_index))");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_v2_ek_wire ON v2_epoch_keys(chat_id, kind, wire_hex)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_sent_cache ("
+                    + "cache_key TEXT PRIMARY KEY, "
+                    + "dialog_id INTEGER NOT NULL, "
+                    + "wire_hex TEXT NOT NULL, "
+                    + "epoch_hex TEXT, "
+                    + "created_at INTEGER NOT NULL, "
+                    + "blob BLOB NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_pending_wire ("
+                    + "dialog_id INTEGER NOT NULL, "
+                    + "msg_id INTEGER NOT NULL, "
+                    + "wire_hex TEXT NOT NULL, "
+                    + "epoch_hex TEXT NOT NULL, "
+                    + "sender_id INTEGER NOT NULL, "
+                    + "date INTEGER NOT NULL, "
+                    + "view_once INTEGER NOT NULL, "
+                    + "created_at INTEGER NOT NULL, "
+                    + "blob BLOB NOT NULL, "
+                    + "PRIMARY KEY (dialog_id, wire_hex))");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_v2_pw_epoch ON v2_pending_wire(dialog_id, epoch_hex)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS v2_meta ("
+                    + "k TEXT PRIMARY KEY, "
+                    + "v TEXT NOT NULL)");
 
             AccountDb adb = new AccountDb(ownerUid, db, key);
             // Warm wire_hex set up to 10k newest entries for fast duplicate checks
@@ -891,6 +973,7 @@ public final class SpiderArchive {
                     cv.put("msg_id", r.msgId);
                     cv.put("sender_id", r.senderId);
                     cv.put("date", r.date);
+                    cv.put("edit_date", r.editDate);
                     cv.put("flags", r.flags);
                     cv.put("blob", blob);
                     long rowId = adb.db.insertWithOnConflict("records", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
@@ -1031,6 +1114,45 @@ public final class SpiderArchive {
         return SpiderArchiveCodec.openFileMarker(adb.archiveKey, ownerUid, docId, blob);
     }
 
+    // ---- Playlist markers sealed with the archive key (sppl2:) ----------------------------------
+
+    static byte[] sealPlaylistMarker(long ownerUid, long dialogId, String wireHex, byte[] payload) {
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return null;
+        }
+        return SpiderArchiveCodec.sealPlaylistMarker(adb.archiveKey, ownerUid, dialogId, wireHex, payload);
+    }
+
+    static byte[] openPlaylistMarker(long ownerUid, long dialogId, String wireHex, byte[] blob) {
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return null;
+        }
+        return SpiderArchiveCodec.openPlaylistMarker(adb.archiveKey, ownerUid, dialogId, wireHex, blob);
+    }
+
+    /** Runs PRAGMA wal_checkpoint(TRUNCATE) exclusively on the archive writer thread so erased keys leave -wal too. */
+    public static boolean checkpointWalTruncate(long ownerUid) {
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return false;
+        }
+        Boolean ok = adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> {
+            execPragma(adb.db, "PRAGMA wal_checkpoint(TRUNCATE)");
+            return Boolean.TRUE;
+        });
+        return Boolean.TRUE.equals(ok);
+    }
+
+    static void postWriteQueue(Runnable task, long delayMs) {
+        if (delayMs <= 0L) {
+            archiveWriteQueue.postRunnable(task);
+        } else {
+            archiveWriteQueue.postRunnable(task, delayMs);
+        }
+    }
+
     // ---- Logout wipe: erase database files, wrapped key, and Keystore entry ---------------------
 
     public static synchronized void forgetAccount(long ownerUid) {
@@ -1067,6 +1189,21 @@ public final class SpiderArchive {
             String alias = aliasFor(ownerUid);
             if (ks.containsAlias(alias)) {
                 ks.deleteEntry(alias);
+            }
+            String pkPrefix = PREKEY_ALIAS_PREFIX + ownerUid + "-";
+            List<String> pkAliases = new ArrayList<>();
+            java.util.Enumeration<String> en = ks.aliases();
+            while (en.hasMoreElements()) {
+                String a = en.nextElement();
+                if (a != null && a.startsWith(pkPrefix)) {
+                    pkAliases.add(a);
+                }
+            }
+            for (String a : pkAliases) {
+                try {
+                    ks.deleteEntry(a);
+                } catch (Throwable ignore) {
+                }
             }
         } catch (Throwable e) {
             FileLog.e(e);
