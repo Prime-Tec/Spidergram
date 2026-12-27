@@ -101,9 +101,19 @@ method = r'''
         }
         double reopen50Ms = (System.nanoTime() - tReopen0) / 1e6;
         CountDownLatch benchStoreLatch = new CountDownLatch(1);
+        final int lastBenchId = stored50.get(stored50.size() - 1).id;
         MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
-            try { MessagesStorage.getInstance(0).putMessages(stored50, false, false, false, 0, 0, 0); }
-            finally { benchStoreLatch.countDown(); }
+            try {
+                MessagesStorage.getInstance(0).putMessages(stored50, false, false, false, 0, 0, 0);
+                try {
+                    MessagesStorage.getInstance(0).getDatabase().executeFast(
+                            "UPDATE dialogs SET unread_count = 0, inbox_max = " + lastBenchId
+                                    + ", outbox_max = " + lastBenchId + " WHERE did = " + benchDid
+                    ).stepThis().dispose();
+                } catch (Throwable ignore) {}
+            } finally {
+                benchStoreLatch.countDown();
+            }
         });
         benchStoreLatch.await(15, TimeUnit.SECONDS);
         final TLRPC.Message lastBenchMsg = stored50.get(stored50.size() - 1);

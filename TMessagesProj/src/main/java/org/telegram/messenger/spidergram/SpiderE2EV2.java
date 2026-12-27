@@ -1267,6 +1267,7 @@ final class SpiderE2EV2 {
                 wireChatId, SpiderE2E.now()), SpiderE2E.now());
         SpiderAuto.onControl(SpiderE2E.ME, pinDave, GROUP_KILL, PEER_DAVE);
         String appRes = SpiderAuto.approve(0, GROUP_KILL, dave.key());
+        SpiderE2E.sleep(300);
 
         String killMsgWire = SpiderV2Manager.rotateUnconfirmedAndSendForTest(
                 SpiderE2E.ME, GROUP_KILL, "Выжило после настоящего SIGKILL");
@@ -1413,6 +1414,16 @@ final class SpiderE2EV2 {
         storage.getStorageQueue().postRunnable(() -> {
             try {
                 storage.putMessages(list, false, false, false, 0, 0, 0);
+                if (!list.isEmpty()) {
+                    int lastId = list.get(list.size() - 1).id;
+                    try {
+                        storage.getDatabase().executeFast(
+                                "UPDATE dialogs SET unread_count = 0, inbox_max = " + lastId
+                                        + ", outbox_max = " + lastId + " WHERE did = " + dialogId
+                        ).stepThis().dispose();
+                    } catch (Throwable ignore) {
+                    }
+                }
             } finally {
                 latch.countDown();
             }

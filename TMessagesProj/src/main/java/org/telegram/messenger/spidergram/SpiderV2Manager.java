@@ -1895,6 +1895,9 @@ public final class SpiderV2Manager {
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
+            if (rt.engine.canSendV1(wireChatId)) {
+                rt.engine.initFreshV2Chat(wireChatId, false);
+            }
             SpiderV2Engine.RotateResult rot = rt.engine.rotateEpoch(wireChatId, true);
             if (!rot.ok) return null;
             byte[] body = Spidergram.Body.pack(ownerUid, text, new ArrayList<>(), null, null);
