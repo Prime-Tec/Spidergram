@@ -475,7 +475,9 @@ final class SpiderE2EV2 {
             testMultiPacketEpochConfirmAndOrder();
             benchV2(bob);
             testV1ToV2UpgradeAndScreenshots(bob);
-            prepareRealSigkill();
+            if (!upgraded) {
+                prepareRealSigkill();
+            }
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -2092,7 +2094,9 @@ final class SpiderE2EV2 {
 
     // ---- Step 4: Real OS SIGKILL (-9) right after epoch_rotate commit ---------------------------
 
-    private static void prepareRealSigkill() throws Exception {
+    static void prepareRealSigkill() throws Exception {
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
         SpiderE2E.log("== B-Step4: preparing real OS SIGKILL (-9) after epoch_rotate commit");
         registerGroupInApp(GROUP_KILL_ID, "Тест SIGKILL", PEER_DAVE, "Дэйв", "Краш");
         SpiderAuto.enable(0, GROUP_KILL);
