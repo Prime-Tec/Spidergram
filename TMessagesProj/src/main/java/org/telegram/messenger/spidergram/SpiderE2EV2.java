@@ -44,14 +44,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class SpiderE2EV2 {
 
-    private static final long GROUP_V2_ID = 1999000010L;
+    private static final long GROUP_V2_ID = 1999000110L;
     private static final long GROUP_V2 = -GROUP_V2_ID;
-    private static final long GROUP_OFFLINE_ID = 1999000011L;
+    private static final long GROUP_OFFLINE_ID = 1999000111L;
     private static final long GROUP_OFFLINE = -GROUP_OFFLINE_ID;
-    private static final long GROUP_UPGRADE_ID = 1999000012L;
+    private static final long GROUP_UPGRADE_ID = 1999000112L;
     private static final long GROUP_UPGRADE = -GROUP_UPGRADE_ID;
-    private static final long GROUP_KILL_ID = 1999000013L;
+    private static final long GROUP_KILL_ID = 1999000113L;
     private static final long GROUP_KILL = -GROUP_KILL_ID;
+    private static final long GROUP_BENCH_ID = 1999000114L;
+    private static final long GROUP_BENCH = -GROUP_BENCH_ID;
 
     private static final long PEER_BOB = 777055L;
     private static final long PEER_CAROL = 777056L;
@@ -708,11 +710,12 @@ final class SpiderE2EV2 {
                         && openedCall != null && "Привет в звонке".equals(new String(openedCall, StandardCharsets.UTF_8)),
                 "draft=" + (draftWire != null) + "/" + (openedDraft != null) + " call=" + (callWire != null) + "/" + (openedCall != null));
 
-        // Item 7: Server clock guard (without fresh server time, markSynced does not run)
+        // Item 7: Server clock guard (without fresh server time, neither markSynced nor partial maintenance runs)
         SpiderV2Manager.setTestBlockServerTimeForTest(true);
         SpiderV2Manager.setTestFreshServerTime(false);
         SpiderV2Manager.setTestClockOffsetSeconds(40L * 86400L);
         int pkBeforeClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).preKeys.size();
+        int curPkBeforeClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
         try {
             SpiderV2Manager.onTelegramSynced(0);
             SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
@@ -723,8 +726,10 @@ final class SpiderE2EV2 {
             SpiderV2Manager.setTestBlockServerTimeForTest(false);
         }
         int pkAfterClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).preKeys.size();
-        SpiderE2E.check("B-Item7: unverified clock jump does not prune pre-keys",
-                pkAfterClockTest >= pkBeforeClockTest, "before=" + pkBeforeClockTest + " after=" + pkAfterClockTest);
+        int curPkAfterClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
+        SpiderE2E.check("B-Item7: unverified clock jump does not rotate or prune pre-keys",
+                pkAfterClockTest == pkBeforeClockTest && curPkAfterClockTest == curPkBeforeClockTest,
+                "count=" + pkBeforeClockTest + "->" + pkAfterClockTest + " cur=" + curPkBeforeClockTest + "->" + curPkAfterClockTest);
 
         // Item 8: Concurrency (8 threads simultaneously sending through single per-account engine)
         CountDownLatch concLatch = new CountDownLatch(8);
@@ -950,16 +955,20 @@ final class SpiderE2EV2 {
         TLRPC.Message opened35 = SpiderE2E.fromTelegram(0, GROUP_OFFLINE, PEER_CAROL, 98400, wire35, (int) (day0 + 25L * 86400L));
 
         SpiderV2Manager.completeTelegramSyncForTest(0);
-        SpiderE2E.await("B-35days: pre-key rotates once full sync completes", 8000,
-                () -> SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId > preKeyDay0,
-                () -> "pk=" + SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId);
+        SpiderE2E.await("B-35days: pre-key rotates and lastSyncedAt advances once full sync completes", 8000,
+                () -> SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId > preKeyDay0
+                        && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 34L * 86400L,
+                () -> "pk=" + SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId
+                        + " lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt);
         int preKeyAfterWake = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
+        long syncedAfterWake = SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt;
 
         SpiderV2Manager.setTestClockOffsetSeconds(0L);
         SpiderE2E.check("B-35days: pre-key kept until sync finishes, 35-day old KEYS_V2 opens message, then rotates",
                 preKeyAliveBeforeKeys
                         && "Сообщение после 35 дней отпуска".equals(opened35.message)
-                        && preKeyAfterWake > preKeyDay0,
+                        && preKeyAfterWake > preKeyDay0
+                        && syncedAfterWake >= day0 + 34L * 86400L,
                 "alive=" + preKeyAliveBeforeKeys + " text=" + opened35.message + " pk=" + preKeyDay0 + "->" + preKeyAfterWake);
     }
 
@@ -1118,8 +1127,29 @@ final class SpiderE2EV2 {
 
     private static void benchV2(FictionalV2Peer bob) throws Exception {
         SpiderE2E.log("== B-Step4: speed benchmark (v2 send 20 & open chat 50)");
-        long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_V2);
-        TLRPC.InputPeer inputPeer = MessagesController.getInstance(0).getInputPeer(GROUP_V2);
+        registerGroupInApp(GROUP_BENCH_ID, "Бенчмарк v2", PEER_BOB, "Боб", "Тестов");
+        SpiderAuto.enable(0, GROUP_BENCH);
+        long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_BENCH);
+        bob.storage.backfillComplete.add(wireChatId);
+        bob.engine.initFreshV2Chat(wireChatId, false);
+        bob.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_BENCH), true);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, bob.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+        TLRPC.TL_message pinBenchBob = SpiderE2E.message(GROUP_BENCH, PEER_BOB, 99001, SpiderControl.announce(
+                new SpiderControl.Identity(bob.asControlBundle(), bob.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                wireChatId, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pinBenchBob, GROUP_BENCH, PEER_BOB);
+        SpiderAuto.approve(0, GROUP_BENCH, bob.key());
+        SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_BENCH, true, null);
+        for (SpiderV2Engine.PendingEpochOutbox p : SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BENCH)) {
+            for (String pktWire : p.packets) bob.engine.onKeysV2(wireChatId, pktWire, true);
+        }
+        SpiderV2Engine.RotateResult bRot = bob.engine.rotateEpoch(wireChatId, true);
+        for (String pktWire : bRot.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
+        }
+        if (bRot.ok && bRot.epochId != null) bob.engine.confirmEpochPacketsSent(wireChatId, bRot.epochId);
+
+        TLRPC.InputPeer inputPeer = MessagesController.getInstance(0).getInputPeer(GROUP_BENCH);
         String payload = "Тестовое сообщение для замера скорости шифрования отправки в чате Spidergram!";
         long[] sendNs = new long[20];
         for (int i = -3; i < 20; i++) {
@@ -1132,7 +1162,7 @@ final class SpiderE2EV2 {
             if (undo != null) undo.run();
             long dt = System.nanoTime() - t0;
             if (i >= 0) sendNs[i] = dt;
-            notifySent(GROUP_V2, 99100 + i, req.random_id, payload + " #" + i);
+            notifySent(GROUP_BENCH, 99100 + i, req.random_id, payload + " #" + i);
         }
         long sendTotalNs = 0L;
         for (long v : sendNs) sendTotalNs += v;
@@ -1153,7 +1183,7 @@ final class SpiderE2EV2 {
             int prev = Spidergram.pushAccount(0);
             try {
                 for (int i = 0; i < 50; i++) {
-                    TLRPC.TL_message m = SpiderE2E.message(GROUP_V2, PEER_BOB, 99200 + i, wires50[i], baseDate + i);
+                    TLRPC.TL_message m = SpiderE2E.message(GROUP_BENCH, PEER_BOB, 99200 + i, wires50[i], baseDate + i);
                     Spidergram.onMessage(m);
                 }
             } finally {
@@ -1171,7 +1201,7 @@ final class SpiderE2EV2 {
             int prev = Spidergram.pushAccount(0);
             try {
                 for (int i = 0; i < 50; i++) {
-                    TLRPC.TL_message m = SpiderE2E.message(GROUP_V2, PEER_BOB, 99200 + i, wires50[i], baseDate + i);
+                    TLRPC.TL_message m = SpiderE2E.message(GROUP_BENCH, PEER_BOB, 99200 + i, wires50[i], baseDate + i);
                     Spidergram.onMessage(m);
                     stored50.add(m);
                 }
@@ -1183,23 +1213,25 @@ final class SpiderE2EV2 {
         }
         double reopen50Ms = (System.nanoTime() - tReopen0) / 1e6;
 
-        // Store the 50 messages in MessagesStorage so UI chat open renders all 50 messages!
-        putMessagesSync(stored50);
+        // Store the 50 messages in MessagesStorage synchronously & update dialog top_message so UI opens from SQLite
+        putMessagesSync(GROUP_BENCH, stored50);
 
         long openUiTotalNs = 0L;
         for (int r = 0; r < 3; r++) {
             long tUi0 = System.nanoTime();
-            SpiderE2E.ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(GROUP_V2)));
+            SpiderE2E.ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(GROUP_BENCH)));
             long deadline = System.nanoTime() + 10_000_000_000L;
             while (System.nanoTime() < deadline) {
-                final int[] kids = new int[1];
+                final boolean[] ready = new boolean[1];
                 SpiderE2E.ui(() -> {
                     BaseFragment f = LaunchActivity.getLastFragment();
-                    if (f instanceof ChatActivity && ((ChatActivity) f).getChatListView() != null) {
-                        kids[0] = ((ChatActivity) f).getChatListView().getChildCount();
+                    if (f instanceof ChatActivity) {
+                        ChatActivity c = (ChatActivity) f;
+                        ready[0] = c.getDialogId() == GROUP_BENCH && !c.messages.isEmpty()
+                                && c.getChatListView() != null && c.getChatListView().getChildCount() > 0;
                     }
                 });
-                if (kids[0] > 0) break;
+                if (ready[0]) break;
                 SpiderE2E.sleep(15);
             }
             openUiTotalNs += (System.nanoTime() - tUi0);
@@ -1210,7 +1242,10 @@ final class SpiderE2EV2 {
         SpiderE2E.log(String.format(Locale.US,
                 "BENCH_V2 send20_total_ms=%.2f send_avg_ms=%.2f send_p95_ms=%.2f recv50_ms=%.2f reopen50_ms=%.2f open_ui_avg_ms=%.2f",
                 sendTotalMs, sendAvgMs, sendP95Ms, recv50Ms, reopen50Ms, openUiAvgMs));
-        SpiderE2E.check("B-Bench: v2 send & open benchmarks completed", sendTotalMs > 0 && recv50Ms > 0 && openUiAvgMs > 0, null);
+        SpiderE2E.check("B-Bench: v2 send & open benchmarks completed",
+                sendTotalMs > 0 && recv50Ms > 0 && openUiAvgMs > 0 && openUiAvgMs < 8000.0,
+                "open_ui_avg_ms=" + openUiAvgMs);
+        SpiderV2Manager.forgetChatKeys(SpiderE2E.ME, GROUP_BENCH);
     }
 
     // ---- Step 4: Real OS SIGKILL (-9) right after epoch_rotate commit ---------------------------
@@ -1231,7 +1266,7 @@ final class SpiderE2EV2 {
                 new SpiderControl.Identity(dave.asControlBundle(), dave.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
                 wireChatId, SpiderE2E.now()), SpiderE2E.now());
         SpiderAuto.onControl(SpiderE2E.ME, pinDave, GROUP_KILL, PEER_DAVE);
-        SpiderAuto.approve(0, GROUP_KILL, dave.key());
+        String appRes = SpiderAuto.approve(0, GROUP_KILL, dave.key());
 
         String killMsgWire = SpiderV2Manager.rotateUnconfirmedAndSendForTest(
                 SpiderE2E.ME, GROUP_KILL, "Выжило после настоящего SIGKILL");
@@ -1247,7 +1282,8 @@ final class SpiderE2EV2 {
                 .putLong("sigkill_wire_chat", wireChatId)
                 .commit();
         SpiderE2E.check("B-SIGKILL: unconfirmed epoch outbox persisted before kill -9",
-                killMsgWire != null && !SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_KILL).isEmpty(), null);
+                appRes == null && killMsgWire != null && !SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_KILL).isEmpty(),
+                "approve=" + appRes + " wire=" + (killMsgWire != null));
     }
 
     static void afterSigkill() {
@@ -1304,40 +1340,45 @@ final class SpiderE2EV2 {
 
     private static void registerGroupInApp(long channelId, String title, long peerUid, String first, String last) {
         final long dialogId = -channelId;
-        final ArrayList<TLRPC.Chat> chats = new ArrayList<>();
-        final ArrayList<TLRPC.User> users = new ArrayList<>();
+        final int seedDate = SpiderE2E.now() - 3600;
         final TLRPC.TL_channel ch = SpiderE2E.group();
         ch.id = channelId;
         ch.title = title;
         ch.creator = true;
-        chats.add(ch);
-        users.add(SpiderE2E.user(peerUid, first, last, "user_" + peerUid));
-        SpiderE2E.ui(() -> {
-            MessagesController.getInstance(0).putChats(chats, false);
-            MessagesController.getInstance(0).putUsers(users, false);
+        final TLRPC.TL_user peerUser = SpiderE2E.user(peerUid, first, last, "user_" + peerUid);
 
-            TLRPC.TL_dialog d = new TLRPC.TL_dialog();
-            d.id = dialogId;
-            d.peer = new TLRPC.TL_peerChannel();
-            d.peer.channel_id = channelId;
-            d.pts = 1;
-            d.flags |= 1;
-            d.top_message = 1;
+        final TLRPC.TL_messages_dialogs pack = new TLRPC.TL_messages_dialogs();
+        pack.chats.add(ch);
+        pack.users.add(peerUser);
+        final TLRPC.TL_dialog d = new TLRPC.TL_dialog();
+        d.id = dialogId;
+        d.peer = new TLRPC.TL_peerChannel();
+        d.peer.channel_id = channelId;
+        d.pts = 1;
+        d.flags |= 1;
+        d.top_message = 1;
+        d.read_inbox_max_id = 1;
+        d.read_outbox_max_id = 1;
+        d.notify_settings = new TLRPC.TL_peerNotifySettings();
+        d.last_message_date = seedDate;
+        pack.dialogs.add(d);
+        pack.messages.add(SpiderE2E.message(dialogId, peerUid, 1, "Чат создан", seedDate));
+
+        MessagesStorage storage = MessagesStorage.getInstance(0);
+        storage.putUsersAndChats(pack.users, pack.chats, true, true);
+        SpiderE2E.ui(() -> {
+            MessagesController.getInstance(0).putChats(pack.chats, false);
+            MessagesController.getInstance(0).putUsers(pack.users, false);
             MessagesController.getInstance(0).dialogs_dict.put(dialogId, d);
         });
+        storage.putDialogs(pack, 0);
         CountDownLatch latch = new CountDownLatch(1);
-        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
-            try {
-                MessagesStorage.getInstance(0).putUsersAndChats(users, chats, true, true);
-            } finally {
-                latch.countDown();
-            }
-        });
+        storage.getStorageQueue().postRunnable(latch::countDown);
         try {
             latch.await(10, TimeUnit.SECONDS);
         } catch (InterruptedException ignore) {
         }
-        SpiderE2E.sleep(200);
+        SpiderE2E.sleep(150);
     }
 
     private static void seedBadgeMessagesInChat(long dialogId) throws Exception {
@@ -1363,20 +1404,34 @@ final class SpiderE2EV2 {
         TLRPC.TL_message m5 = SpiderE2E.message(dialogId, PEER_BOB, 98905, SpiderStrings.V2_UNAVAILABLE, base + 40);
         list.add(m5);
 
-        putMessagesSync(list);
+        putMessagesSync(dialogId, list);
     }
 
-    private static void putMessagesSync(ArrayList<TLRPC.Message> list) throws Exception {
+    private static void putMessagesSync(long dialogId, ArrayList<TLRPC.Message> list) throws Exception {
+        MessagesStorage storage = MessagesStorage.getInstance(0);
         CountDownLatch latch = new CountDownLatch(1);
-        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
+        storage.getStorageQueue().postRunnable(() -> {
             try {
-                MessagesStorage.getInstance(0).putMessages(list, false, true, true, 0, 0, 0);
+                storage.putMessages(list, false, false, false, 0, 0, 0);
             } finally {
                 latch.countDown();
             }
         });
         latch.await(15, TimeUnit.SECONDS);
-        SpiderE2E.sleep(300);
+        if (!list.isEmpty()) {
+            final TLRPC.Message last = list.get(list.size() - 1);
+            SpiderE2E.ui(() -> {
+                TLRPC.Dialog d = MessagesController.getInstance(0).dialogs_dict.get(dialogId);
+                if (d != null) {
+                    d.top_message = last.id;
+                    d.read_inbox_max_id = last.id;
+                    d.read_outbox_max_id = last.id;
+                    d.last_message_date = last.date;
+                    d.unread_count = 0;
+                }
+            });
+        }
+        SpiderE2E.sleep(200);
     }
 
     private static boolean fileContains(File f, byte[] needle) throws Exception {

@@ -21,30 +21,36 @@ method = r'''
         // Use an isolated benchmark group so PEER/GROUP/FORUM state for post-upgrade checks stays untouched!
         final long benchChanId = 1999000099L;
         final long benchDid = -benchChanId;
-        final ArrayList<TLRPC.Chat> cs = new ArrayList<>();
+        final int seedDate = now() - 3600;
+        final TLRPC.TL_channel ch = group();
+        ch.id = benchChanId;
+        ch.title = "Бенчмарк 35";
+        ch.creator = true;
+        final TLRPC.TL_messages_dialogs pack = new TLRPC.TL_messages_dialogs();
+        pack.chats.add(ch);
+        final TLRPC.TL_dialog d = new TLRPC.TL_dialog();
+        d.id = benchDid;
+        d.peer = new TLRPC.TL_peerChannel();
+        d.peer.channel_id = benchChanId;
+        d.pts = 1;
+        d.flags |= 1;
+        d.top_message = 1;
+        d.read_inbox_max_id = 1;
+        d.read_outbox_max_id = 1;
+        d.notify_settings = new TLRPC.TL_peerNotifySettings();
+        d.last_message_date = seedDate;
+        pack.dialogs.add(d);
+        pack.messages.add(message(benchDid, PEER, 1, "Чат создан", seedDate));
+        MessagesStorage.getInstance(0).putUsersAndChats(pack.users, pack.chats, true, true);
         ui(() -> {
-            TLRPC.TL_channel ch = group();
-            ch.id = benchChanId;
-            ch.title = "Бенчмарк 35";
-            ch.creator = true;
-            cs.add(ch);
-            MessagesController.getInstance(0).putChats(cs, false);
-            TLRPC.TL_dialog d = new TLRPC.TL_dialog();
-            d.id = benchDid;
-            d.peer = new TLRPC.TL_peerChannel();
-            d.peer.channel_id = benchChanId;
-            d.pts = 1;
-            d.flags |= 1;
-            d.top_message = 1;
+            MessagesController.getInstance(0).putChats(pack.chats, false);
             MessagesController.getInstance(0).dialogs_dict.put(benchDid, d);
         });
+        MessagesStorage.getInstance(0).putDialogs(pack, 0);
         CountDownLatch chLatch = new CountDownLatch(1);
-        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
-            try { MessagesStorage.getInstance(0).putUsersAndChats(new ArrayList<>(), cs, true, true); }
-            finally { chLatch.countDown(); }
-        });
+        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(chLatch::countDown);
         chLatch.await(10, TimeUnit.SECONDS);
-        sleep(200);
+        sleep(150);
         SpiderAuto.e2eJoin(benchDid, ME, peer.id.bundle);
 
         // 1. Send benchmark: 20 encrypted messages through Spidergram.beforeWire (warmup 3)
@@ -96,27 +102,40 @@ method = r'''
         double reopen50Ms = (System.nanoTime() - tReopen0) / 1e6;
         CountDownLatch benchStoreLatch = new CountDownLatch(1);
         MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
-            try { MessagesStorage.getInstance(0).putMessages(stored50, false, true, true, 0, 0, 0); }
+            try { MessagesStorage.getInstance(0).putMessages(stored50, false, false, false, 0, 0, 0); }
             finally { benchStoreLatch.countDown(); }
         });
         benchStoreLatch.await(15, TimeUnit.SECONDS);
-        sleep(250);
+        final TLRPC.Message lastBenchMsg = stored50.get(stored50.size() - 1);
+        ui(() -> {
+            TLRPC.Dialog bd = MessagesController.getInstance(0).dialogs_dict.get(benchDid);
+            if (bd != null) {
+                bd.top_message = lastBenchMsg.id;
+                bd.read_inbox_max_id = lastBenchMsg.id;
+                bd.read_outbox_max_id = lastBenchMsg.id;
+                bd.last_message_date = lastBenchMsg.date;
+                bd.unread_count = 0;
+            }
+        });
+        sleep(200);
 
-        // 3. UI chat open benchmark (3 runs of ChatActivity.of(benchDid) until list has rendered children)
+        // 3. UI chat open benchmark (3 runs of ChatActivity.of(benchDid) until messages are rendered)
         long openUiTotalNs = 0L;
         for (int r = 0; r < 3; r++) {
             long tUi0 = System.nanoTime();
             ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(benchDid)));
             long deadline = System.nanoTime() + 10_000_000_000L;
             while (System.nanoTime() < deadline) {
-                final int[] kids = new int[1];
+                final boolean[] ready = new boolean[1];
                 ui(() -> {
                     BaseFragment f = LaunchActivity.getLastFragment();
-                    if (f instanceof ChatActivity && ((ChatActivity) f).getChatListView() != null) {
-                        kids[0] = ((ChatActivity) f).getChatListView().getChildCount();
+                    if (f instanceof ChatActivity) {
+                        ChatActivity c = (ChatActivity) f;
+                        ready[0] = c.getDialogId() == benchDid && !c.messages.isEmpty()
+                                && c.getChatListView() != null && c.getChatListView().getChildCount() > 0;
                     }
                 });
-                if (kids[0] > 0) break;
+                if (ready[0]) break;
                 sleep(15);
             }
             openUiTotalNs += (System.nanoTime() - tUi0);

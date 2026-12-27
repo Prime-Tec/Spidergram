@@ -240,7 +240,7 @@ public final class SpiderV2Manager {
     }
 
     public static boolean hasVerifiedServerTime() {
-        return hasFreshServerTime || testClockOffsetSec != 0L;
+        return hasFreshServerTime;
     }
 
     /** Emulator/test-only clock offset (in seconds) for 35-day offline & 7-day upgrade verification. */
@@ -1843,6 +1843,7 @@ public final class SpiderV2Manager {
             rt.telegramSynced = false;
             rt.relaySynced = false;
             rt.lastMarkSyncedMs = 0L;
+            rt.lastPartialMaintSec = 0L;
         }
     }
 
