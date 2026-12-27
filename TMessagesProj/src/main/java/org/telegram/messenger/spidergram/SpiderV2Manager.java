@@ -169,6 +169,8 @@ public final class SpiderV2Manager {
         final Map<Integer, Integer> retryAttemptsByMsgId = new ConcurrentHashMap<>();
         final Set<Long> scheduledEpochRefresh = Collections.newSetFromMap(new ConcurrentHashMap<>());
         final Map<Long, Long> lastAutoEpochRefreshFailMs = new ConcurrentHashMap<>();
+        /** Per-dialog syncGeneration for which Phase 1 top sweep has completed. */
+        final Map<Long, Long> catchupTopSweptGen = new ConcurrentHashMap<>();
         volatile long syncGeneration = 1L;
         volatile long syncEpochStartedAtSec;
         volatile boolean telegramSynced;
@@ -380,7 +382,7 @@ public final class SpiderV2Manager {
                     }
                 }
             }
-            if (hasAnyEp) {
+            if (hasAnyEp && !rt.forgotten && runtimes.get(rt.ownerUid) == rt) {
                 accountsWithV2.put(rt.ownerUid, Boolean.TRUE);
                 anyV2 = true;
             }
@@ -490,7 +492,7 @@ public final class SpiderV2Manager {
     }
 
     static boolean hasAnyV2(long ownerUid) {
-        return ownerUid != 0 && Boolean.TRUE.equals(accountsWithV2.get(ownerUid));
+        return ownerUid != 0 && runtimes.containsKey(ownerUid) && Boolean.TRUE.equals(accountsWithV2.get(ownerUid));
     }
 
     public static boolean isV2Chat(long ownerUid, long dialogId) {
@@ -685,8 +687,10 @@ public final class SpiderV2Manager {
         }
         rt.lastAutoEpochRefreshFailMs.remove(dialogId);
         rt.epochToDialog.put(SpiderControl.toHex(rr.epochId), dialogId);
-        accountsWithV2.put(rt.ownerUid, Boolean.TRUE);
-        anyV2 = true;
+        if (!rt.forgotten && runtimes.get(rt.ownerUid) == rt) {
+            accountsWithV2.put(rt.ownerUid, Boolean.TRUE);
+            anyV2 = true;
+        }
         if (outboxOut != null && rr.packets != null && !rr.packets.isEmpty()) {
             outboxOut.add(new PendingOutboxDispatch(dialogId, wireChatId, rr.epochId, rr.packets));
         }
@@ -978,31 +982,55 @@ public final class SpiderV2Manager {
 
     private static final class CatchupCursor {
         final long targetSinceUnix;
-        final int offsetId;
+        final int downOffsetId;
+        final int highWaterId;
+        final int topOffsetId;
+        final int topMaxId;
         final long startedAtSec;
         final int totalPages;
 
-        CatchupCursor(long targetSinceUnix, int offsetId, long startedAtSec, int totalPages) {
+        CatchupCursor(long targetSinceUnix, int downOffsetId, int highWaterId,
+                      int topOffsetId, int topMaxId, long startedAtSec, int totalPages) {
             this.targetSinceUnix = targetSinceUnix;
-            this.offsetId = offsetId;
+            this.downOffsetId = downOffsetId;
+            this.highWaterId = highWaterId > 0 ? highWaterId : downOffsetId;
+            this.topOffsetId = topOffsetId;
+            this.topMaxId = topMaxId;
             this.startedAtSec = startedAtSec;
             this.totalPages = totalPages;
         }
 
         String serialize() {
-            return targetSinceUnix + ":" + offsetId + ":" + startedAtSec + ":" + totalPages;
+            return targetSinceUnix + ":" + downOffsetId + ":" + highWaterId + ":"
+                    + topOffsetId + ":" + topMaxId + ":" + startedAtSec + ":" + totalPages;
         }
 
         static CatchupCursor parse(String raw) {
             if (raw == null || raw.isEmpty()) return null;
             String[] parts = raw.split(":");
-            if (parts.length != 4) return null;
-            long target = parseLongSafe(parts[0], -1L);
-            int off = parseIntSafe(parts[1], -1);
-            long started = parseLongSafe(parts[2], -1L);
-            int pages = parseIntSafe(parts[3], -1);
-            if (target < 0L || off <= 0 || started <= 0L || pages < 0) return null;
-            return new CatchupCursor(target, off, started, pages);
+            if (parts.length == 7) {
+                long target = parseLongSafe(parts[0], -1L);
+                int downOff = parseIntSafe(parts[1], -1);
+                int hw = parseIntSafe(parts[2], -1);
+                int topOff = parseIntSafe(parts[3], -1);
+                int topMax = parseIntSafe(parts[4], -1);
+                long started = parseLongSafe(parts[5], -1L);
+                int pages = parseIntSafe(parts[6], -1);
+                if (target < 0L || downOff <= 0 || hw < 0 || topOff < 0 || topMax < 0 || started <= 0L || pages < 0) {
+                    return null;
+                }
+                return new CatchupCursor(target, downOff, hw > 0 ? hw : downOff, topOff, topMax, started, pages);
+            }
+            // Backward-compatible upgrade from legacy 4-field cursor
+            if (parts.length == 4) {
+                long target = parseLongSafe(parts[0], -1L);
+                int off = parseIntSafe(parts[1], -1);
+                long started = parseLongSafe(parts[2], -1L);
+                int pages = parseIntSafe(parts[3], -1);
+                if (target < 0L || off <= 0 || started <= 0L || pages < 0) return null;
+                return new CatchupCursor(target, off, off, 0, 0, started, pages);
+            }
+            return null;
         }
     }
 
@@ -1015,11 +1043,17 @@ public final class SpiderV2Manager {
         final long gen;
         int dialogIndex;
         boolean dialogInitialized;
+        boolean phaseTop;
         long curTargetSinceUnix;
         long curStartedAtSec;
         int curTotalPages;
-        int offsetId;
+        int downOffsetId;
+        int highWaterId;
+        int topOffsetId;
+        int topMaxId;
         int pagesFetched;
+        int topPagesFetched;
+        int downPagesFetched;
         int transientRetries;
         boolean triedDialogsFetch;
         boolean triedPeerNetResolve;
@@ -1048,6 +1082,7 @@ public final class SpiderV2Manager {
             rt.relaySyncedGen = 0L;
             rt.relaySyncedAtSec = 0L;
             rt.relaySyncedElapsedSec = 0L;
+            rt.catchupTopSweptGen.clear();
         }
     }
 
@@ -1159,6 +1194,7 @@ public final class SpiderV2Manager {
                     rt.relaySyncedGen = 0L;
                     rt.relaySyncedAtSec = 0L;
                     rt.relaySyncedElapsedSec = 0L;
+                    rt.catchupTopSweptGen.clear();
                 } else if (rt.syncEpochStartedAtSec == 0L) {
                     rt.syncEpochStartedAtSec = relayFreshForGen ? Math.min(now, rt.relaySyncedAtSec) : now;
                 }
@@ -1214,11 +1250,17 @@ public final class SpiderV2Manager {
     private static void advanceCatchupDialog(CatchupState st) {
         st.dialogIndex++;
         st.dialogInitialized = false;
+        st.phaseTop = false;
         st.curTargetSinceUnix = 0L;
         st.curStartedAtSec = 0L;
         st.curTotalPages = 0;
-        st.offsetId = 0;
+        st.downOffsetId = 0;
+        st.highWaterId = 0;
+        st.topOffsetId = 0;
+        st.topMaxId = 0;
         st.pagesFetched = 0;
+        st.topPagesFetched = 0;
+        st.downPagesFetched = 0;
         st.transientRetries = 0;
         st.triedPeerNetResolve = false;
         v2Queue.postRunnable(() -> catchupStep(st), 40);
@@ -1226,6 +1268,7 @@ public final class SpiderV2Manager {
 
     private static void clearCatchupCursor(AccountRuntime rt, long dialogId) {
         rt.store.deleteMeta(META_CATCHUP_CURSOR_PREFIX + dialogId);
+        rt.catchupTopSweptGen.remove(dialogId);
     }
 
     private static boolean isCatchupHoldDeadlineExceeded(long nowSec, long startedAtSec, int totalPages) {
@@ -1279,20 +1322,26 @@ public final class SpiderV2Manager {
             CatchupCursor saved = CatchupCursor.parse(rt.store.getMeta(META_CATCHUP_CURSOR_PREFIX + dialogId));
             if (saved != null) {
                 st.curTargetSinceUnix = saved.targetSinceUnix;
-                st.offsetId = saved.offsetId;
+                st.downOffsetId = saved.downOffsetId;
+                st.highWaterId = saved.highWaterId;
+                st.topOffsetId = saved.topOffsetId;
+                st.topMaxId = saved.topMaxId;
                 st.curStartedAtSec = saved.startedAtSec;
                 st.curTotalPages = saved.totalPages;
+                Long sweptGen = rt.catchupTopSweptGen.get(dialogId);
+                st.phaseTop = saved.downOffsetId > 0
+                        && (saved.topOffsetId > 0 || sweptGen == null || sweptGen.longValue() != st.gen);
             } else {
                 st.curTargetSinceUnix = st.targetSinceUnix;
-                st.offsetId = 0;
+                st.downOffsetId = 0;
+                st.highWaterId = 0;
+                st.topOffsetId = 0;
+                st.topMaxId = 0;
                 st.curStartedAtSec = nowSec;
                 st.curTotalPages = 0;
+                st.phaseTop = false;
+                rt.catchupTopSweptGen.put(dialogId, st.gen);
             }
-        }
-        if (isCatchupHoldDeadlineExceeded(nowSec, st.curStartedAtSec, st.curTotalPages)) {
-            clearCatchupCursor(rt, dialogId);
-            advanceCatchupDialog(st);
-            return;
         }
 
         TLRPC.InputPeer peer = resolveInputPeerFromMemoryOrStorage(st.account, dialogId);
@@ -1303,7 +1352,7 @@ public final class SpiderV2Manager {
 
         TLRPC.TL_messages_getHistory req = new TLRPC.TL_messages_getHistory();
         req.peer = peer;
-        req.offset_id = st.offsetId;
+        req.offset_id = st.phaseTop ? st.topOffsetId : st.downOffsetId;
         req.limit = CATCHUP_PAGE_SIZE;
         ConnectionsManager.getInstance(st.account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
             if (rt.forgotten || runtimes.get(rt.ownerUid) != rt
@@ -1320,39 +1369,98 @@ public final class SpiderV2Manager {
             processUnprocessedMessagesIfAny(st.account, msgs);
             st.pagesFetched++;
             st.curTotalPages++;
+
+            int minId = Integer.MAX_VALUE;
+            int maxId = 0;
+            long minDate = Long.MAX_VALUE;
+            if (msgs != null) {
+                for (TLRPC.Message m : msgs) {
+                    if (m.id > 0 && m.id < minId) minId = m.id;
+                    if (m.id > maxId) maxId = m.id;
+                    if (m.date > 0 && m.date < minDate) minDate = m.date;
+                }
+            }
+
+            if (st.phaseTop) {
+                st.topPagesFetched++;
+                if (maxId > st.topMaxId) st.topMaxId = maxId;
+                boolean topNoProgress = msgs == null || msgs.isEmpty()
+                        || minId == Integer.MAX_VALUE
+                        || (st.topOffsetId > 0 && minId >= st.topOffsetId);
+                boolean reachedHighWater = st.highWaterId > 0
+                        && minId != Integer.MAX_VALUE
+                        && minId <= st.highWaterId;
+                boolean hitTopCap = st.topPagesFetched >= MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG
+                        || st.curTotalPages >= MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG * 2;
+                if (topNoProgress || reachedHighWater || hitTopCap) {
+                    if (st.topMaxId > st.highWaterId) st.highWaterId = st.topMaxId;
+                    st.topOffsetId = 0;
+                    st.topMaxId = 0;
+                    st.phaseTop = false;
+                    rt.catchupTopSweptGen.put(dialogId, st.gen);
+                    CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.downOffsetId,
+                            st.highWaterId, 0, 0, st.curStartedAtSec, st.curTotalPages);
+                    rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
+                    if (st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
+                        st.anyIncomplete = true;
+                        advanceCatchupDialog(st);
+                        return;
+                    }
+                    v2Queue.postRunnable(() -> catchupStep(st), 60);
+                    return;
+                }
+                st.topOffsetId = minId;
+                if (st.pagesFetched == 1 || st.pagesFetched % 10 == 0 || st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
+                    CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.downOffsetId,
+                            st.highWaterId, st.topOffsetId, st.topMaxId, st.curStartedAtSec, st.curTotalPages);
+                    rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
+                }
+                if (st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
+                    st.anyIncomplete = true;
+                    advanceCatchupDialog(st);
+                    return;
+                }
+                v2Queue.postRunnable(() -> catchupStep(st), 60);
+                return;
+            }
+
+            // Phase 2: DOWN (continuation from downOffsetId toward curTargetSinceUnix)
+            st.downPagesFetched++;
+            if (st.highWaterId == 0 && maxId > 0) {
+                st.highWaterId = maxId;
+            }
             if (msgs == null || msgs.isEmpty()) {
                 clearCatchupCursor(rt, dialogId);
                 advanceCatchupDialog(st);
                 return;
             }
-            int minId = Integer.MAX_VALUE;
-            long minDate = Long.MAX_VALUE;
-            for (TLRPC.Message m : msgs) {
-                if (m.id > 0 && m.id < minId) minId = m.id;
-                if (m.date > 0 && m.date < minDate) minDate = m.date;
-            }
-            boolean noProgress = minId == Integer.MAX_VALUE || (st.offsetId > 0 && minId >= st.offsetId);
+            boolean noProgress = minId == Integer.MAX_VALUE || (st.downOffsetId > 0 && minId >= st.downOffsetId);
             boolean reachedSince = st.curTargetSinceUnix > 0L && minDate != Long.MAX_VALUE && minDate <= st.curTargetSinceUnix;
             if (noProgress || reachedSince) {
                 clearCatchupCursor(rt, dialogId);
                 advanceCatchupDialog(st);
                 return;
             }
-            long cbNow = serverNowSeconds(st.account);
-            if (isCatchupHoldDeadlineExceeded(cbNow, st.curStartedAtSec, st.curTotalPages)) {
-                clearCatchupCursor(rt, dialogId);
-                advanceCatchupDialog(st);
-                return;
-            }
-            st.offsetId = minId;
-            if (st.pagesFetched == 1 || st.pagesFetched % 10 == 0 || st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
-                CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.offsetId, st.curStartedAtSec, st.curTotalPages);
-                rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
-            }
+            st.downOffsetId = minId;
             if (st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
+                long cbNow = serverNowSeconds(st.account);
+                // Only apply 7-day / 2000-page hold deadline AFTER Phase 1 finished AND a real downward pass ran!
+                if (st.downPagesFetched > 0 && isCatchupHoldDeadlineExceeded(cbNow, st.curStartedAtSec, st.curTotalPages)) {
+                    clearCatchupCursor(rt, dialogId);
+                    advanceCatchupDialog(st);
+                    return;
+                }
+                CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.downOffsetId,
+                        st.highWaterId, 0, 0, st.curStartedAtSec, st.curTotalPages);
+                rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
                 st.anyIncomplete = true;
                 advanceCatchupDialog(st);
                 return;
+            }
+            if (st.pagesFetched == 1 || st.pagesFetched % 10 == 0) {
+                CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.downOffsetId,
+                        st.highWaterId, 0, 0, st.curStartedAtSec, st.curTotalPages);
+                rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
             }
             v2Queue.postRunnable(() -> catchupStep(st), 60);
         }));
@@ -1925,8 +2033,10 @@ public final class SpiderV2Manager {
                 if (res.accepted) {
                     epochInstalled = true;
                     installedEpochId = res.epochId;
-                    accountsWithV2.put(ownerUid, Boolean.TRUE);
-                    anyV2 = true;
+                    if (!rt.forgotten && runtimes.get(ownerUid) == rt) {
+                        accountsWithV2.put(ownerUid, Boolean.TRUE);
+                        anyV2 = true;
+                    }
                     if (installedEpochId != null) {
                         rt.epochToDialog.put(SpiderControl.toHex(installedEpochId), dialogId);
                     }
@@ -2023,8 +2133,10 @@ public final class SpiderV2Manager {
             res = rt.engine.rotateEpoch(wireChatId, bypassRateLimit);
             if (res.ok && res.epochId != null) {
                 rt.epochToDialog.put(SpiderControl.toHex(res.epochId), dialogId);
-                accountsWithV2.put(ownerUid, Boolean.TRUE);
-                anyV2 = true;
+                if (!rt.forgotten && runtimes.get(ownerUid) == rt) {
+                    accountsWithV2.put(ownerUid, Boolean.TRUE);
+                    anyV2 = true;
+                }
                 SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
                 if (active != null) {
                     recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
@@ -2950,6 +3062,7 @@ public final class SpiderV2Manager {
             rt.pendingKeysAwaitingMembers.clear();
             rt.scheduledEpochRefresh.clear();
             rt.lastAutoEpochRefreshFailMs.clear();
+            rt.catchupTopSweptGen.clear();
             rt.retryAttemptsByMsgId.clear();
             synchronized (rt.retryLock) {
                 rt.pendingSendRetries.clear();
