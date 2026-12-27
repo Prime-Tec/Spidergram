@@ -89,6 +89,10 @@ final class SpiderE2EV2 {
     private static final long GROUP_DEEP_105 = -GROUP_DEEP_105_ID;
     private static final long GROUP_HUGE_DEADLINE_ID = 1999000129L;
     private static final long GROUP_HUGE_DEADLINE = -GROUP_HUGE_DEADLINE_ID;
+    private static final long GROUP_CATCHUP_2D_ID = 1999000130L;
+    private static final long GROUP_CATCHUP_2D = -GROUP_CATCHUP_2D_ID;
+    private static final long GROUP_CATCHUP_8D_ID = 1999000131L;
+    private static final long GROUP_CATCHUP_8D = -GROUP_CATCHUP_8D_ID;
 
     private static final long PEER_BOB = 777055L;
     private static final long PEER_CAROL = 777056L;
@@ -2181,6 +2185,7 @@ final class SpiderE2EV2 {
         try {
             testSilent30DayAndPostRejectEpochRecovery();
             testDeepCatchupPast100PagesAndDeadline();
+            testTwoPhaseCatchupAfterShutdown2dAnd8d();
             testPlainWaitConsentClearedOnV2Epoch();
             // Inject legacy saved plainOk=true (without plainOkV2Seq) AFTER all SpiderAuto writes settle, right before RESTART!
             injectLegacyPlainConsentForRestart();
@@ -2578,12 +2583,13 @@ final class SpiderE2EV2 {
             carol.storage.backfillComplete.add(wireDeep);
             carol.engine.initFreshV2Chat(wireDeep, false);
 
-            long day0 = SpiderV2Manager.serverNowSeconds(0);
+            long realDay0 = SpiderV2Manager.serverNowSeconds(0);
             SpiderV2Engine.DeviceState ds0 = SpiderV2Manager.deviceState(SpiderE2E.ME);
             int pkDay0 = ds0.currentPreKeyId;
             SpiderV2Engine.PreKeyMeta pkMeta0 = ds0.preKeys.get(pkDay0);
-            long pkCreated0 = pkMeta0 != null ? pkMeta0.createdAt : day0;
-            long wakeOffsetSec = Math.max(35L * 86400L, (pkCreated0 - day0) + 35L * 86400L);
+            long pkCreated0 = pkMeta0 != null ? pkMeta0.createdAt : realDay0;
+            long day0 = Math.max(realDay0, pkCreated0);
+            long wakeOffsetSec = (day0 - realDay0) + 35L * 86400L;
 
             carol.engine.onAnnounceV2(wireDeep, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_DEEP_105), true);
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_DEEP_105, PEER_CAROL, carol.announceWire(wireDeep, false), (int) day0, false, null);
@@ -2703,6 +2709,134 @@ final class SpiderE2EV2 {
                 SpiderAuto.disable(0, d);
                 SpiderKeys.removeAll(SpiderE2E.ME, d);
             }
+        }
+    }
+
+    private static void testTwoPhaseCatchupAfterShutdown2dAnd8d() throws Exception {
+        runTwoPhaseCatchupShutdownCase(GROUP_CATCHUP_2D_ID, "Догрузка 2 дня", 91401L, 2, "B-Catchup-2d");
+        runTwoPhaseCatchupShutdownCase(GROUP_CATCHUP_8D_ID, "Догрузка 8 дней", 91402L, 8, "B-Catchup-8d");
+    }
+
+    private static void runTwoPhaseCatchupShutdownCase(long channelId, String title, long carolDeviceId,
+                                                       int offlineDaysAfterPause, String label) throws Exception {
+        long dialogId = -channelId;
+        SpiderE2E.log("== " + label + ": mid-catchup shutdown for " + offlineDaysAfterPause + "d with new KEYS_V2 above cursor");
+        registerGroupInApp(channelId, title, PEER_CAROL, "Кэрол", "Пауза");
+        try {
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderAuto.enable(0, dialogId);
+            long wireChat = Spidergram.wireChatId(SpiderE2E.ME, dialogId);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, carolDeviceId);
+            carol.storage.backfillComplete.add(wireChat);
+            carol.engine.initFreshV2Chat(wireChat, false);
+
+            long realNow = SpiderV2Manager.serverNowSeconds(0);
+            SpiderV2Engine.DeviceState ds0 = SpiderV2Manager.deviceState(SpiderE2E.ME);
+            SpiderV2Engine.PreKeyMeta pkMeta0 = ds0.preKeys.get(ds0.currentPreKeyId);
+            long baseDay = Math.max(realNow, pkMeta0 != null ? pkMeta0.createdAt : realNow);
+
+            carol.clockOverrideSec = baseDay;
+            carol.engine.onAnnounceV2(wireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId), true);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, dialogId, PEER_CAROL, carol.announceWire(wireChat, false), (int) baseDay, false, null);
+            TLRPC.TL_message pinC = SpiderE2E.message(dialogId, PEER_CAROL, 62500 + offlineDaysAfterPause, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    wireChat, (int) baseDay), (int) baseDay);
+            SpiderAuto.onControl(SpiderE2E.ME, pinC, dialogId, PEER_CAROL);
+            SpiderAuto.approve(0, dialogId, carol.key());
+            SpiderKeys.removeAll(SpiderE2E.ME, dialogId);
+
+            // Day +1: Carol rotates oldRot -> KEYS_V2 sits at msgId 1001 beneath 5250 flood messages
+            carol.clockOverrideSec = baseDay + 1L * 86400L;
+            SpiderV2Engine.RotateResult oldRot = carol.engine.rotateEpoch(wireChat, true);
+            confirmAll(carol.engine, wireChat, oldRot.epochId, oldRot.packets);
+            String oldPlain = "Сообщение старой эпохи (" + offlineDaysAfterPause + "д)";
+            byte[] oldBody = Spidergram.Body.pack(SpiderE2E.ME, oldPlain, new ArrayList<>(), null, null);
+            String oldMsgWire = carol.engine.sendMessage(wireChat, SpiderCodec.CONTEXT_MESSAGE, oldBody, false, false, true).wire;
+
+            List<TLRPC.Message> hist = new ArrayList<>(5265);
+            int curId = 1000;
+            hist.add(SpiderE2E.message(dialogId, PEER_CAROL, curId++, "До выключения", (int) (baseDay - 7200L)));
+            for (String pkt : oldRot.packets) {
+                hist.add(SpiderE2E.message(dialogId, PEER_CAROL, curId++, pkt, (int) (baseDay + 1L * 86400L)));
+            }
+            for (int i = 1; i <= 5248; i++) {
+                hist.add(SpiderE2E.message(dialogId, PEER_CAROL, curId++, "Поток #" + i, (int) (baseDay + 1L * 86400L + i * 10L)));
+            }
+            int oldMsgId = curId++;
+            hist.add(SpiderE2E.message(dialogId, PEER_CAROL, oldMsgId, oldMsgWire, (int) (baseDay + 2L * 86400L - 100L)));
+
+            resetMockTelegram();
+            mockHistoryByDialog.put(dialogId, hist);
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+
+            // Day +2: Pass 1 reads 100 pages (5000 msgs) and persists cursor, then app shuts down BEFORE pass 2
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, baseDay);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderV2Manager.setTestClockOffsetSeconds((baseDay - realNow) + 2L * 86400L);
+            SpiderV2Manager.onTelegramSynced(0);
+
+            SpiderE2E.await(label + ": pass 1 hits 100-page boundary and pauses", 25000,
+                    () -> mockHistoryCallsByDialog.get(dialogId) != null && mockHistoryCallsByDialog.get(dialogId).get() >= 100,
+                    () -> "calls=" + mockHistoryCallsByDialog.get(dialogId));
+            // Let page 100 callback persist catchup_cur before simulating shutdown (well inside 1200ms pass-2 delay)
+            SpiderE2E.sleep(250);
+            // Simulate immediate shutdown after pass 1 (drop connection & in-memory runtime, keeping SQLite cursor)
+            SpiderV2Manager.onTelegramDisconnected(0);
+            SpiderE2E.connected = false;
+            SpiderE2E.sleep(200);
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+
+            // While shut down for offlineDaysAfterPause days, Carol rotates NEW epoch above highWaterId
+            long wakeSec = baseDay + (2L + offlineDaysAfterPause) * 86400L;
+            carol.clockOverrideSec = wakeSec - 300L;
+            SpiderV2Engine.RotateResult newRot = carol.engine.rotateEpoch(wireChat, true);
+            confirmAll(carol.engine, wireChat, newRot.epochId, newRot.packets);
+            String newPlain = "Пришло за " + offlineDaysAfterPause + " дней выключения";
+            byte[] newBody = Spidergram.Body.pack(SpiderE2E.ME, newPlain, new ArrayList<>(), null, null);
+            String newMsgWire = carol.engine.sendMessage(wireChat, SpiderCodec.CONTEXT_MESSAGE, newBody, false, false, true).wire;
+
+            int topStart = curId + 10;
+            for (String pkt : newRot.packets) {
+                hist.add(SpiderE2E.message(dialogId, PEER_CAROL, topStart++, pkt, (int) (wakeSec - 300L)));
+            }
+            int newMsgId = topStart++;
+            hist.add(SpiderE2E.message(dialogId, PEER_CAROL, newMsgId, newMsgWire, (int) (wakeSec - 60L)));
+            hist.add(SpiderE2E.message(dialogId, PEER_CAROL, topStart++, "Самое свежее сообщение", (int) (wakeSec - 10L)));
+
+            int callsBeforeWake = mockHistoryCallsByDialog.get(dialogId) == null ? 0 : mockHistoryCallsByDialog.get(dialogId).get();
+            // Reopen app at wakeSec and trigger catch-up
+            SpiderV2Manager.setTestClockOffsetSeconds(wakeSec - realNow);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderE2E.connected = true;
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderV2Manager.onTelegramSynced(0);
+
+            SpiderE2E.await(label + ": catchup completes after wake", 35000,
+                    () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
+                    () -> "callsAfter=" + ((mockHistoryCallsByDialog.get(dialogId) == null ? 0 : mockHistoryCallsByDialog.get(dialogId).get()) - callsBeforeWake)
+                            + " newEp=" + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, dialogId, newRot.epochId)
+                            + " oldEp=" + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, dialogId, oldRot.epochId));
+
+            int callsAfterWake = (mockHistoryCallsByDialog.get(dialogId) == null ? 0 : mockHistoryCallsByDialog.get(dialogId).get()) - callsBeforeWake;
+            boolean hasNewEp = SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, dialogId, newRot.epochId);
+            boolean hasOldEp = SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, dialogId, oldRot.epochId);
+            TLRPC.Message openedNew = SpiderE2E.fromTelegram(0, dialogId, PEER_CAROL, newMsgId, newMsgWire, (int) (wakeSec - 60L));
+            TLRPC.Message openedOld = SpiderE2E.fromTelegram(0, dialogId, PEER_CAROL, oldMsgId, oldMsgWire, (int) (baseDay + 2L * 86400L - 100L));
+
+            SpiderE2E.check(label + ": swept new top KEYS_V2 and finished downward scan after " + offlineDaysAfterPause + "d shutdown",
+                    callsAfterWake > 0 && hasNewEp && hasOldEp
+                            && newPlain.equals(openedNew.message)
+                            && oldPlain.equals(openedOld.message),
+                    "callsAfter=" + callsAfterWake + " newEp=" + hasNewEp + " oldEp=" + hasOldEp
+                            + " newTxt=" + openedNew.message + " oldTxt=" + openedOld.message);
+        } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, dialogId);
+            SpiderAuto.disable(0, dialogId);
+            SpiderKeys.removeAll(SpiderE2E.ME, dialogId);
         }
     }
 

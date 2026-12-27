@@ -8073,8 +8073,8 @@ public final class SpiderE2E {
         multiAccountBeforeLogout();
         if (upgraded) {
             SpiderE2EV2.verifyUpgradeFromSpider35(peer);
-            SpiderE2EV2.runAll(peer, true);
             SpiderE2EV2.runStep0Checks();
+            SpiderE2EV2.runAll(peer, true);
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
             log("SIGKILL_NOW");
             sleep(60000);
