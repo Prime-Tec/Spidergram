@@ -3211,12 +3211,12 @@ public final class SpiderV2Manager {
         }
     }
 
-    static int epochCountForTest(long ownerUid, long dialogId) {
+    static int maxEpochSeqForTest(long ownerUid, long dialogId) {
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return 0;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         synchronized (rt.engineLock) {
-            return rt.engine.chat(wireChatId).epochs.size();
+            return rt.engine.chat(wireChatId).maxEpochSeq;
         }
     }
 
