@@ -1,80 +1,88 @@
-/*
- * Spidergram v2: pure state machine & key lifecycle engine (B1, B2, B3, B5).
- * Pure Java (no Android or Telegram classes), byte-compatible with Desktop src/spidergram/v2/engine.ts.
- * Licensed under GNU GPL v. 2 or later, like the rest of this source tree.
- */
-
 package org.telegram.messenger.spidergram;
 
 import java.io.ByteArrayOutputStream;
-import java.io.DataInputStream;
-import java.io.DataOutputStream;
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.Iterator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Pure v2 protocol engine managing rotating pre-keys, per-epoch sender chains, single-use message
- * keys, author signatures, v1-&gt;v2 upgrade, crash-safe write ordering, and key erasure.
+ * Pure, platform-agnostic v2 protocol state machine (Android/JVM).
+ * Mirrors Desktop src/spidergram/v2/engine.ts 1:1 in behaviour, state transitions, and binary serialization.
  *
- * <p>The application supplies {@link Storage}, {@link ArchiveSink}, and {@link Clock}. The engine
- * itself enforces the ordering invariant: a message key is erased ONLY after {@link ArchiveSink#putDurable}
- * confirms persistence (or when the message is view-once).
+ * Security invariants enforced directly by the engine:
+ *  - Own chain exists ONLY as sendChain (myIdx is never placed in recvChains).
+ *  - Pre-keys are erased upon ACK of all active peers (+24h) and strictly within <=7d after rotate / <=14d from creation.
+ *  - Skipped keys are stored row-by-row with capacity >= MAX_CHAIN_INDEX (no destructive eviction on reverse history load).
+ *  - Active send epoch dynamically checks current peer trust (rejected/untrusted/removed devices never receive new sends).
+ *  - Messages from rejected devices never get a trusted lock (existing archived messages remain untouched).
+ *  - KEYS_V2 enforces creator membership in D and respects confirmNewDevices even before ANNOUNCE_V2.
+ *  - Outgoing KEYS_V2 packets are committed atomically with the epoch (pendingKeyPackets) until confirmed sent.
+ *  - Incoming KEYS_V2 expiry and seenEpochIds retention are measured relative to min(now, lastSyncedAt).
+ *  - Legacy v1 messages in flight / in history still open while v1 keys exist; post-upgrade new v1 gets no trusted lock.
+ *  - draftKey / callKey of superseded epochs expire in 24h / 1h (max 8d overall).
+ *  - v2Auth verification checks the pinned Ed25519 key for (senderUserId, senderDeviceId).
+ *  - v2 upgrade requires both CAPS_LEVEL_V2 and a valid pre-key for every active trusted peer.
+ *  - viewOnce messages retain mk until explicit consumeViewOnce() (max 7d), never touching the archive.
+ *  - All state + row-level epoch keys + archive writes commit atomically via Storage.commitBatch().
  */
 public final class SpiderV2Engine {
 
-    public static final long PREKEY_ROTATE_SECONDS = 7L * 86400;
-    public static final long PREKEY_KEEP_SECONDS = 30L * 86400;
-    public static final long PREKEY_WAKEUP_GRACE_SECONDS = 24L * 3600;
-    public static final long EPOCH_ROTATE_SECONDS = 7L * 86400;
+    // ---- Protocol timing & bounds constants (matching src/spidergram/v2/engine.ts) --------------
+
+    public static final long PREKEY_ROTATE_SECONDS = 7L * 86400L;
+    public static final long PREKEY_KEEP_AFTER_ROTATE_SECONDS = 7L * 86400L;
+    public static final long PREKEY_MAX_LIFETIME_SECONDS = 14L * 86400L;
+    public static final long PREKEY_ACK_GRACE_SECONDS = 24L * 3600L;
+    public static final long PREKEY_WAKEUP_GRACE_SECONDS = 24L * 3600L;
+
+    public static final long EPOCH_ROTATE_SECONDS = 7L * 86400L;
     public static final int EPOCH_ROTATE_MESSAGES = 4096;
-    public static final long EPOCH_KEEP_SECONDS = 30L * 86400;
-    public static final long SEEN_EPOCHS_KEEP_SECONDS = 45L * 86400;
-    public static final int MIN_SEEN_EPOCHS_KEPT = 512;
-    public static final int MAX_SKIP_AHEAD = 8192;
-    public static final int MAX_STORED_SKIPPED_PER_CHAIN = 2048;
-    public static final int MAX_STORED_SKIPPED_PER_CHAT = 8192;
-    public static final int MAX_EPOCH_SEQ_JUMP = 256;
-    public static final long V2_UPGRADE_GRACE_SECONDS = 7L * 86400;
-    public static final long SILENT_DEVICE_PATIENCE_SECONDS = 10L * 86400;
-    public static final int MAX_ROTATIONS_PER_DAY = 8;
-    public static final int MAX_CONSUMED_PER_EPOCH = 256;
-    public static final long MAX_CLOCK_SKEW_SECONDS = 600L;
+    public static final long EPOCH_KEEP_SECONDS = 30L * 86400L;
+
+    public static final long DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS = 24L * 3600L;
+    public static final long CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS = 3600L;
+    public static final long SERVICE_KEY_MAX_LIFETIME_SECONDS = 8L * 86400L;
+
+    public static final long VIEW_ONCE_MAX_KEEP_SECONDS = 7L * 86400L;
+    public static final long V1_IN_FLIGHT_GRACE_SECONDS = 300L;
+
+    public static final long SEEN_EPOCHS_KEEP_SECONDS = 45L * 86400L;
+    public static final int MIN_SEEN_EPOCHS = 512;
+
+    public static final int MAX_SKIP_AHEAD = SpiderV2Codec.MAX_CHAIN_INDEX;
     public static final int BAD_JUMP_THRESHOLD = 256;
-    public static final int BAD_JUMP_LIMIT_PER_MIN = 4;
+    public static final int BAD_JUMP_LIMIT_PER_MIN = 5;
+    public static final int MAX_EPOCH_SEQ_JUMP = 256;
+    public static final long V2_UPGRADE_GRACE_SECONDS = 7L * 86400L;
+    public static final long SILENT_DEVICE_PATIENCE_SECONDS = 10L * 86400L;
+    public static final int MAX_ROTATIONS_PER_DAY = 8;
+    public static final long MAX_CLOCK_SKEW_SECONDS = 600L;
 
-    private static final int STATE_MAGIC = 0x53505632; // "SPV2"
-    private static final byte STATE_VERSION = 1;
+    public static final byte KEY_KIND_SKIPPED = 1;
+    public static final byte KEY_KIND_PENDING_ARCHIVE = 2;
+    public static final byte KEY_KIND_VIEW_ONCE = 3;
+    public static final byte KEY_KIND_CONSUMED = 4;
 
-    // ---- Pluggable external dependencies --------------------------------------------------------
+    private static final byte[] STATE_MAGIC = {'S', 'P', 'V', '2'};
+    private static final byte STATE_VERSION = 2;
+    private static final byte KIND_DEVICE = 1;
+    private static final byte KIND_CHAT = 2;
+    private static final byte KIND_PREKEY = 3;
 
-    public interface Clock {
-        long nowSeconds();
-    }
+    // ---- Unified transactional storage & archive interfaces -------------------------------------
 
-    /** External atomic state storage; {@code stage} lets crash tests inject SIGKILL at any write point. */
-    public interface Storage {
-        byte[] loadDeviceState();
-
-        void saveDeviceState(String stage, byte[] data);
-
-        byte[] loadChatState(long chatId);
-
-        void saveChatState(long chatId, String stage, byte[] data);
-
-        byte[] loadPreKey(int preKeyId);
-
-        void savePreKey(int preKeyId, byte[] secretBlob);
-
-        void deletePreKey(int preKeyId);
+    public enum Durability {
+        FULL,
+        NORMAL
     }
 
     public static final class ArchiveEntry {
@@ -86,149 +94,154 @@ public final class SpiderV2Engine {
         public final byte[] body;
         public final boolean isMedia;
         public final byte[] v2Auth;
+        public final boolean legacyFormat;
+        public final boolean trustedLock;
 
         public ArchiveEntry(byte[] wireId, long chatId, long senderUserId, long senderDeviceId,
-                            long date, byte[] body, boolean isMedia, byte[] v2Auth) {
-            this.wireId = wireId.clone();
+                            long date, byte[] body, boolean isMedia, byte[] v2Auth,
+                            boolean legacyFormat, boolean trustedLock) {
+            this.wireId = wireId;
             this.chatId = chatId;
             this.senderUserId = senderUserId;
             this.senderDeviceId = senderDeviceId;
             this.date = date;
-            this.body = body.clone();
-            this.isMedia = isMedia;
-            this.v2Auth = v2Auth == null ? null : v2Auth.clone();
-        }
-    }
-
-    /** External durable encrypted archive (A3). */
-    public interface ArchiveSink {
-        /** Returns true ONLY when the entry is durably committed to disk. */
-        boolean putDurable(ArchiveEntry entry);
-
-        ArchiveEntry get(byte[] wireId);
-
-        boolean isDialogBackfillComplete(long chatId);
-    }
-
-    // ---- Result types ---------------------------------------------------------------------------
-
-    public enum RecvStatus {
-        OK,
-        FROM_ARCHIVE,
-        INVALID_SIGNATURE,
-        DECRYPT_FAILED,
-        UNKNOWN_EPOCH,
-        EXPIRED_KEY,
-        KEY_ERASED,
-        SKIP_LIMIT_EXCEEDED,
-        RATE_LIMITED,
-        DOWNGRADE_REJECTED,
-        MALFORMED
-    }
-
-    public static final class SendResult {
-        public final boolean ok;
-        public final String error;
-        public final String wire;
-        public final byte[] wireId;
-        public final byte[] epochId;
-        public final int senderIdx;
-        public final int msgIndex;
-        public final byte[] v2Auth;
-        public final boolean archiveSaved;
-        public final boolean needRotation;
-        public final List<String> rotationPackets;
-
-        SendResult(boolean ok, String error, String wire, byte[] wireId, byte[] epochId,
-                   int senderIdx, int msgIndex, byte[] v2Auth, boolean archiveSaved,
-                   boolean needRotation, List<String> rotationPackets) {
-            this.ok = ok;
-            this.error = error;
-            this.wire = wire;
-            this.wireId = wireId;
-            this.epochId = epochId;
-            this.senderIdx = senderIdx;
-            this.msgIndex = msgIndex;
-            this.v2Auth = v2Auth;
-            this.archiveSaved = archiveSaved;
-            this.needRotation = needRotation;
-            this.rotationPackets = rotationPackets == null ? Collections.emptyList() : rotationPackets;
-        }
-
-        static SendResult fail(String error) {
-            return new SendResult(false, error, null, null, null, -1, -1, null, false, false, null);
-        }
-    }
-
-    public static final class RecvResult {
-        public final RecvStatus status;
-        public final byte[] body;
-        public final boolean isMedia;
-        public final long senderUserId;
-        public final long senderDeviceId;
-        public final byte[] epochId;
-        public final int msgIndex;
-        public final byte[] v2Auth;
-        public final boolean archiveFailed;
-        public final boolean needRotation;
-        public final boolean snapshotRollbackDetected;
-        public final boolean duplicateIndexAnomaly;
-
-        RecvResult(RecvStatus status, byte[] body, boolean isMedia, long senderUserId, long senderDeviceId,
-                   byte[] epochId, int msgIndex, byte[] v2Auth, boolean archiveFailed,
-                   boolean needRotation, boolean snapshotRollbackDetected, boolean duplicateIndexAnomaly) {
-            this.status = status;
             this.body = body;
             this.isMedia = isMedia;
-            this.senderUserId = senderUserId;
-            this.senderDeviceId = senderDeviceId;
-            this.epochId = epochId;
-            this.msgIndex = msgIndex;
             this.v2Auth = v2Auth;
-            this.archiveFailed = archiveFailed;
-            this.needRotation = needRotation;
-            this.snapshotRollbackDetected = snapshotRollbackDetected;
-            this.duplicateIndexAnomaly = duplicateIndexAnomaly;
+            this.legacyFormat = legacyFormat;
+            this.trustedLock = trustedLock;
         }
 
-        static RecvResult of(RecvStatus status) {
-            return new RecvResult(status, null, false, 0, 0, null, -1, null, false, false, false, false);
+        public ArchiveEntry copy() {
+            return new ArchiveEntry(
+                    wireId == null ? null : wireId.clone(), chatId, senderUserId, senderDeviceId, date,
+                    body == null ? null : body.clone(), isMedia, v2Auth == null ? null : v2Auth.clone(),
+                    legacyFormat, trustedLock);
         }
     }
 
-    public static final class ControlResult {
-        public final boolean accepted;
-        public final String reason;
-        public final boolean needRotation;
-        public final boolean preKeyExpired;
+    public static final class EpochKeyRow {
+        public final long chatId;
         public final byte[] epochId;
+        public final byte kind;
+        public final int senderIdx;
+        public final int msgIndex;
+        public final byte[] msgKey;
+        public final byte[] wireId;
+        public final long createdAt;
 
-        ControlResult(boolean accepted, String reason, boolean needRotation, boolean preKeyExpired, byte[] epochId) {
-            this.accepted = accepted;
-            this.reason = reason;
-            this.needRotation = needRotation;
-            this.preKeyExpired = preKeyExpired;
+        public EpochKeyRow(long chatId, byte[] epochId, byte kind, int senderIdx, int msgIndex,
+                           byte[] msgKey, byte[] wireId, long createdAt) {
+            this.chatId = chatId;
             this.epochId = epochId;
+            this.kind = kind;
+            this.senderIdx = senderIdx;
+            this.msgIndex = msgIndex;
+            this.msgKey = msgKey;
+            this.wireId = wireId;
+            this.createdAt = createdAt;
+        }
+
+        public EpochKeyRow copy() {
+            return new EpochKeyRow(
+                    chatId, epochId.clone(), kind, senderIdx, msgIndex,
+                    msgKey == null ? null : msgKey.clone(),
+                    wireId == null ? null : wireId.clone(),
+                    createdAt);
         }
     }
 
-    public static final class RotateResult {
-        public final boolean ok;
-        public final String reason;
+    public enum WriteOpType {
+        SAVE_DEVICE_META,
+        SAVE_PREKEY,
+        DELETE_PREKEY,
+        SAVE_CHAT_META,
+        PUT_EPOCH_KEY,
+        DELETE_EPOCH_KEY,
+        DELETE_ALL_EPOCH_KEYS,
+        PUT_ARCHIVE
+    }
+
+    public static final class WriteOp {
+        public final WriteOpType type;
+        public final long chatId;
+        public final int preKeyId;
+        public final byte[] data;
         public final byte[] epochId;
-        public final int epochSeq;
-        public final List<String> packets;
+        public final byte kind;
+        public final int senderIdx;
+        public final int msgIndex;
+        public final EpochKeyRow row;
+        public final ArchiveEntry archiveEntry;
 
-        RotateResult(boolean ok, String reason, byte[] epochId, int epochSeq, List<String> packets) {
-            this.ok = ok;
-            this.reason = reason;
+        private WriteOp(WriteOpType type, long chatId, int preKeyId, byte[] data, byte[] epochId,
+                        byte kind, int senderIdx, int msgIndex, EpochKeyRow row, ArchiveEntry archiveEntry) {
+            this.type = type;
+            this.chatId = chatId;
+            this.preKeyId = preKeyId;
+            this.data = data;
             this.epochId = epochId;
-            this.epochSeq = epochSeq;
-            this.packets = packets == null ? Collections.emptyList() : packets;
+            this.kind = kind;
+            this.senderIdx = senderIdx;
+            this.msgIndex = msgIndex;
+            this.row = row;
+            this.archiveEntry = archiveEntry;
+        }
+
+        public static WriteOp saveDeviceMeta(byte[] data) {
+            return new WriteOp(WriteOpType.SAVE_DEVICE_META, 0L, 0, data, null, (byte) 0, 0, 0, null, null);
+        }
+
+        public static WriteOp savePreKey(int preKeyId, byte[] blob) {
+            return new WriteOp(WriteOpType.SAVE_PREKEY, 0L, preKeyId, blob, null, (byte) 0, 0, 0, null, null);
+        }
+
+        public static WriteOp deletePreKey(int preKeyId) {
+            return new WriteOp(WriteOpType.DELETE_PREKEY, 0L, preKeyId, null, null, (byte) 0, 0, 0, null, null);
+        }
+
+        public static WriteOp saveChatMeta(long chatId, byte[] data) {
+            return new WriteOp(WriteOpType.SAVE_CHAT_META, chatId, 0, data, null, (byte) 0, 0, 0, null, null);
+        }
+
+        public static WriteOp putEpochKey(EpochKeyRow row) {
+            return new WriteOp(WriteOpType.PUT_EPOCH_KEY, row.chatId, 0, null, row.epochId, row.kind, row.senderIdx, row.msgIndex, row, null);
+        }
+
+        public static WriteOp deleteEpochKey(long chatId, byte[] epochId, byte kind, int senderIdx, int msgIndex) {
+            return new WriteOp(WriteOpType.DELETE_EPOCH_KEY, chatId, 0, null, epochId, kind, senderIdx, msgIndex, null, null);
+        }
+
+        public static WriteOp deleteAllEpochKeys(long chatId, byte[] epochId) {
+            return new WriteOp(WriteOpType.DELETE_ALL_EPOCH_KEYS, chatId, 0, null, epochId, (byte) 0, 0, 0, null, null);
+        }
+
+        public static WriteOp putArchive(ArchiveEntry entry) {
+            return new WriteOp(WriteOpType.PUT_ARCHIVE, entry.chatId, 0, null, null, (byte) 0, 0, 0, null, entry);
         }
     }
 
-    // ---- Internal state models ------------------------------------------------------------------
+    /**
+     * Single transactional storage + archive interface backed by SQLite (secure_delete=ON)
+     * in Android or an in-memory implementation in tests/simulation.
+     */
+    public interface Storage {
+        byte[] loadDeviceMeta();
+        byte[] loadPreKey(int preKeyId);
+        byte[] loadChatMeta(long chatId);
+        EpochKeyRow getEpochKey(long chatId, byte[] epochId, byte kind, int senderIdx, int msgIndex);
+        EpochKeyRow findEpochKeyByWireId(long chatId, byte kind, byte[] wireId);
+        List<EpochKeyRow> listEpochKeys(long chatId, byte[] epochIdOrNull, byte kindOrZero);
+        ArchiveEntry getArchive(byte[] wireId);
+        boolean isDialogBackfillComplete(long chatId);
+        boolean commitBatch(String stage, Durability durability, List<WriteOp> ops);
+    }
+
+    public interface Clock {
+        long nowSeconds();
+    }
+
+    // ---- State data structures ------------------------------------------------------------------
 
     public static final class PreKeyMeta {
         public final int preKeyId;
@@ -247,31 +260,62 @@ public final class SpiderV2Engine {
     }
 
     public static final class DeviceState {
-        public long ownerUid;
-        public long deviceId;
-        public byte[] ed25519Pub;
-        public byte[] ed25519Priv;
+        public final long ownerUid;
+        public final long deviceId;
+        public final byte[] ed25519Pub;
+        public final byte[] ed25519Priv;
         public int currentPreKeyId;
-        public long lastOnlineAt;
-        public final Map<Integer, PreKeyMeta> preKeys = new LinkedHashMap<>();
+        public long lastSyncedAt;
+        public final Map<Integer, PreKeyMeta> preKeys = new HashMap<>();
+
+        public DeviceState(long ownerUid, long deviceId, byte[] ed25519Pub, byte[] ed25519Priv,
+                           int currentPreKeyId, long lastSyncedAt) {
+            this.ownerUid = ownerUid;
+            this.deviceId = deviceId;
+            this.ed25519Pub = ed25519Pub;
+            this.ed25519Priv = ed25519Priv;
+            this.currentPreKeyId = currentPreKeyId;
+            this.lastSyncedAt = lastSyncedAt;
+        }
     }
 
     public static final class PeerDevice {
-        public long userId;
-        public long deviceId;
-        public byte[] ed25519Pub;
+        public final long userId;
+        public final long deviceId;
+        public final byte[] ed25519Pub;
         public boolean trusted;
         public boolean rejected;
+        public long rejectedAt;
         public boolean verified;
         public int capsLevel;
         public int highestPreKeyId;
         public long preKeyCreated;
         public byte[] x25519Pub;
         public byte[] mlkemPub;
-        public long firstSeenAt;
+        public int ackedMyPreKeyId;
+        public final long firstSeenAt;
+
+        public PeerDevice(long userId, long deviceId, byte[] ed25519Pub, boolean trusted, boolean rejected,
+                          long rejectedAt, boolean verified, int capsLevel, int highestPreKeyId,
+                          long preKeyCreated, byte[] x25519Pub, byte[] mlkemPub, int ackedMyPreKeyId, long firstSeenAt) {
+            this.userId = userId;
+            this.deviceId = deviceId;
+            this.ed25519Pub = ed25519Pub;
+            this.trusted = trusted;
+            this.rejected = rejected;
+            this.rejectedAt = rejectedAt;
+            this.verified = verified;
+            this.capsLevel = capsLevel;
+            this.highestPreKeyId = highestPreKeyId;
+            this.preKeyCreated = preKeyCreated;
+            this.x25519Pub = x25519Pub;
+            this.mlkemPub = mlkemPub;
+            this.ackedMyPreKeyId = ackedMyPreKeyId;
+            this.firstSeenAt = firstSeenAt;
+        }
 
         public String key() {
-            return userId + ":" + deviceId;
+            return peerKey(userId, deviceId);
         }
     }
 
@@ -281,52 +325,58 @@ public final class SpiderV2Engine {
         public int badJumpCount;
         public long badJumpWindowAt;
 
-        public ChainState(int nextIndex, byte[] chainKey) {
+        public ChainState(int nextIndex, byte[] chainKey, int badJumpCount, long badJumpWindowAt) {
             this.nextIndex = nextIndex;
             this.chainKey = chainKey;
-        }
-    }
-
-    public static final class StoredMsgKey {
-        public final int senderIdx;
-        public final int msgIndex;
-        public final byte[] msgKey;
-        public final byte[] wireId; // non-null for pendingArchiveKeys
-        public final long createdAt;
-
-        public StoredMsgKey(int senderIdx, int msgIndex, byte[] msgKey, byte[] wireId, long createdAt) {
-            this.senderIdx = senderIdx;
-            this.msgIndex = msgIndex;
-            this.msgKey = msgKey;
-            this.wireId = wireId;
-            this.createdAt = createdAt;
-        }
-
-        public String key() {
-            return senderIdx + ":" + msgIndex;
+            this.badJumpCount = badJumpCount;
+            this.badJumpWindowAt = badJumpWindowAt;
         }
     }
 
     public static final class EpochState {
-        public byte[] epochId;
-        public int epochSeq;
-        public long createdAt;
+        public final byte[] epochId;
+        public final int epochSeq;
+        public final long createdAt;
+        public final long installedAt;
         public long supersededAt;
-        public long creatorUserId;
-        public long creatorDeviceId;
-        public byte[] membersHash;
-        public final List<SpiderV2Codec.Member> members = new ArrayList<>();
+        public final long creatorUserId;
+        public final long creatorDeviceId;
+        public final byte[] membersHash;
+        public final List<SpiderV2Codec.Member> members;
         public boolean readOnly;
-        public int myIdx;
-        public ChainState sendChain;
-        public final Map<Integer, ChainState> recvChains = new LinkedHashMap<>();
-        public final Map<String, StoredMsgKey> skippedKeys = new LinkedHashMap<>();
-        public final Map<String, StoredMsgKey> pendingArchiveKeys = new LinkedHashMap<>();
-        public final Map<String, String> consumedIndices = new LinkedHashMap<>();
-        public byte[] relayKey;
-        public byte[] relayItemKey;
+        public final int myIdx;
+        public final ChainState sendChain;
+        /** Strictly for peer indices idx != myIdx. Own chain NEVER resides here. */
+        public final Map<Integer, ChainState> recvChains = new HashMap<>();
+        public final byte[] relayKey;
+        public final byte[] relayItemKey;
         public byte[] draftKey;
         public byte[] callKey;
+        public List<String> pendingKeyPackets;
+
+        public EpochState(byte[] epochId, int epochSeq, long createdAt, long installedAt, long supersededAt,
+                          long creatorUserId, long creatorDeviceId, byte[] membersHash,
+                          List<SpiderV2Codec.Member> members, boolean readOnly, int myIdx, ChainState sendChain,
+                          byte[] relayKey, byte[] relayItemKey, byte[] draftKey, byte[] callKey,
+                          List<String> pendingKeyPackets) {
+            this.epochId = epochId;
+            this.epochSeq = epochSeq;
+            this.createdAt = createdAt;
+            this.installedAt = installedAt;
+            this.supersededAt = supersededAt;
+            this.creatorUserId = creatorUserId;
+            this.creatorDeviceId = creatorDeviceId;
+            this.membersHash = membersHash;
+            this.members = new ArrayList<>(members);
+            this.readOnly = readOnly;
+            this.myIdx = myIdx;
+            this.sendChain = sendChain;
+            this.relayKey = relayKey;
+            this.relayItemKey = relayItemKey;
+            this.draftKey = draftKey;
+            this.callKey = callKey;
+            this.pendingKeyPackets = new ArrayList<>(pendingKeyPackets);
+        }
 
         public String epochIdHex() {
             return SpiderControl.toHex(epochId);
@@ -334,294 +384,485 @@ public final class SpiderV2Engine {
     }
 
     public static final class ChatState {
-        public long chatId;
+        public final long chatId;
         public int protocolVersion = 1;
-        public long v2ReadySince;
-        public int maxEpochSeq;
-        public boolean confirmNewDevices;
-        public final Map<String, Long> seenEpochIds = new LinkedHashMap<>();
-        public final Map<String, PeerDevice> knownDevices = new LinkedHashMap<>();
-        public final Map<String, EpochState> epochs = new LinkedHashMap<>();
-        public final List<Long> rotationTimestamps = new ArrayList<>();
-        /** Legacy v1 chat secrets kept ONLY until local archive backfill is complete. */
-        public final Map<Integer, byte[]> legacyV1Keys = new LinkedHashMap<>();
-        /** Buffered external MEMBERS_V2 lists keyed by membersHash hex. */
-        public final Map<String, List<SpiderV2Codec.Member>> pendingMembers = new LinkedHashMap<>();
+        public boolean confirmNewDevices = false;
+        public long v2ReadySince = 0L;
+        public long v2UpgradedAt = 0L;
+        public int maxEpochSeq = 0;
+        public final Map<Integer, byte[]> legacyV1Keys = new HashMap<>();
+        public final Map<String, Long> seenEpochIds = new HashMap<>();
+        public List<Long> rotationTimestamps = new ArrayList<>();
+        public final Map<String, PeerDevice> knownDevices = new HashMap<>();
+        public final Map<String, List<SpiderV2Codec.Member>> pendingMembers = new HashMap<>();
+        public final Map<String, EpochState> epochs = new HashMap<>();
+
+        public ChatState(long chatId) {
+            this.chatId = chatId;
+        }
     }
 
-    // ---- Engine fields --------------------------------------------------------------------------
+    // ---- Operation result types -----------------------------------------------------------------
+
+    public static final class ControlResult {
+        public final boolean accepted;
+        public final String reason;
+        public final boolean needRotation;
+        public final boolean preKeyExpired;
+        public final byte[] epochId;
+
+        public ControlResult(boolean accepted, String reason, boolean needRotation, boolean preKeyExpired, byte[] epochId) {
+            this.accepted = accepted;
+            this.reason = reason;
+            this.needRotation = needRotation;
+            this.preKeyExpired = preKeyExpired;
+            this.epochId = epochId;
+        }
+    }
+
+    public static final class RotateResult {
+        public final boolean ok;
+        public final String reason;
+        public final byte[] epochId;
+        public final int epochSeq;
+        public final List<String> packets;
+        public final List<String> skippedDevicesWithoutPreKey;
+
+        public RotateResult(boolean ok, String reason, byte[] epochId, int epochSeq,
+                            List<String> packets, List<String> skippedDevicesWithoutPreKey) {
+            this.ok = ok;
+            this.reason = reason;
+            this.epochId = epochId;
+            this.epochSeq = epochSeq;
+            this.packets = packets;
+            this.skippedDevicesWithoutPreKey = skippedDevicesWithoutPreKey;
+        }
+    }
+
+    public static final class PendingEpochOutbox {
+        public final byte[] epochId;
+        public final int epochSeq;
+        public final List<String> packets;
+
+        public PendingEpochOutbox(byte[] epochId, int epochSeq, List<String> packets) {
+            this.epochId = epochId;
+            this.epochSeq = epochSeq;
+            this.packets = packets;
+        }
+    }
+
+    public static final class SendResult {
+        public final boolean ok;
+        public final String error;
+        public final String wire;
+        public final byte[] wireId;
+        public final byte[] epochId;
+        public final int senderIdx;
+        public final int msgIndex;
+        public final byte[] v2Auth;
+        public final boolean archiveSaved;
+        public final boolean needRotation;
+        public final List<String> rotationPackets;
+
+        public SendResult(boolean ok, String error, String wire, byte[] wireId, byte[] epochId,
+                          int senderIdx, int msgIndex, byte[] v2Auth, boolean archiveSaved,
+                          boolean needRotation, List<String> rotationPackets) {
+            this.ok = ok;
+            this.error = error;
+            this.wire = wire;
+            this.wireId = wireId;
+            this.epochId = epochId;
+            this.senderIdx = senderIdx;
+            this.msgIndex = msgIndex;
+            this.v2Auth = v2Auth;
+            this.archiveSaved = archiveSaved;
+            this.needRotation = needRotation;
+            this.rotationPackets = rotationPackets;
+        }
+
+        static SendResult fail(String error, boolean needRotation) {
+            return new SendResult(false, error, null, null, null, -1, -1, null, false, needRotation, Collections.emptyList());
+        }
+    }
+
+    public enum RecvStatus {
+        OK,
+        FROM_ARCHIVE,
+        OK_LEGACY_V1,
+        DOWNGRADE_LEGACY_V1,
+        DOWNGRADE_REJECTED,
+        SENDER_REJECTED,
+        UNKNOWN_EPOCH,
+        EXPIRED_KEY,
+        KEY_ERASED,
+        SKIP_LIMIT_EXCEEDED,
+        RATE_LIMITED,
+        DECRYPT_FAILED,
+        INVALID_SIGNATURE,
+        MALFORMED
+    }
+
+    public static final class RecvResult {
+        public final RecvStatus status;
+        public final byte[] body;
+        public final boolean isMedia;
+        public final long senderUserId;
+        public final long senderDeviceId;
+        public final byte[] epochId;
+        public final int msgIndex;
+        public final byte[] v2Auth;
+        public final boolean archiveFailed;
+        public final boolean needRotation;
+        public final boolean snapshotRollbackDetected;
+        public final boolean duplicateIndexAnomaly;
+        public final boolean trustedLock;
+        public final boolean legacyFormat;
+
+        public RecvResult(RecvStatus status, byte[] body, boolean isMedia, long senderUserId, long senderDeviceId,
+                          byte[] epochId, int msgIndex, byte[] v2Auth, boolean archiveFailed, boolean needRotation,
+                          boolean snapshotRollbackDetected, boolean duplicateIndexAnomaly,
+                          boolean trustedLock, boolean legacyFormat) {
+            this.status = status;
+            this.body = body;
+            this.isMedia = isMedia;
+            this.senderUserId = senderUserId;
+            this.senderDeviceId = senderDeviceId;
+            this.epochId = epochId;
+            this.msgIndex = msgIndex;
+            this.v2Auth = v2Auth;
+            this.archiveFailed = archiveFailed;
+            this.needRotation = needRotation;
+            this.snapshotRollbackDetected = snapshotRollbackDetected;
+            this.duplicateIndexAnomaly = duplicateIndexAnomaly;
+            this.trustedLock = trustedLock;
+            this.legacyFormat = legacyFormat;
+        }
+
+        static RecvResult of(RecvStatus status) {
+            return new RecvResult(status, null, false, 0L, 0L, null, -1, null, false, false, false, false, false, false);
+        }
+    }
+
+    public static final class BatchRecvItem {
+        public final byte context;
+        public final String wire;
+        public final long transportSenderUid;
+        public final boolean viewOnce;
+        public final long messageDate;
+
+        public BatchRecvItem(byte context, String wire, long transportSenderUid, boolean viewOnce, long messageDate) {
+            this.context = context;
+            this.wire = wire;
+            this.transportSenderUid = transportSenderUid;
+            this.viewOnce = viewOnce;
+            this.messageDate = messageDate;
+        }
+    }
+
+    // ---- Engine instance fields -----------------------------------------------------------------
 
     private final long ownerUid;
     private final Storage storage;
-    private final ArchiveSink archive;
     private final Clock clock;
     private DeviceState device;
     private final Map<Long, ChatState> chats = new HashMap<>();
 
-    public SpiderV2Engine(long ownerUid, Storage storage, ArchiveSink archive, Clock clock) {
+    public SpiderV2Engine(long ownerUid, Storage storage, Clock clock) {
         this.ownerUid = ownerUid;
         this.storage = storage;
-        this.archive = archive;
         this.clock = clock;
-        byte[] rawDev = storage.loadDeviceState();
-        if (rawDev != null) {
-            this.device = decodeDeviceState(rawDev);
-        }
     }
 
-    /** Initializes a fresh device identity + preKey #1 if not yet present on storage. */
+    // ---- Device identity & pre-key lifecycle ----------------------------------------------------
+
     public DeviceState ensureInitialized(long explicitDeviceId) {
-        if (device != null) {
-            return device;
+        if (device != null) return device;
+        byte[] raw = storage.loadDeviceMeta();
+        if (raw != null) {
+            DeviceState loaded = decodeDeviceState(raw);
+            if (loaded != null && loaded.ownerUid == ownerUid) {
+                device = loaded;
+                return device;
+            }
         }
-        long now = clock.nowSeconds();
+        long devId = explicitDeviceId > 0 ? explicitDeviceId : randomPositiveLong();
         SpiderPq.KeyPair ed = SpiderPq.ed25519Generate();
-        long did = explicitDeviceId > 0
-                ? explicitDeviceId
-                : (java.nio.ByteBuffer.wrap(SpiderCrypto.randomBytes(8)).getLong() & Long.MAX_VALUE);
-        if (did == 0) did = 1;
-
-        DeviceState ds = new DeviceState();
-        ds.ownerUid = ownerUid;
-        ds.deviceId = did;
-        ds.ed25519Pub = ed.publicKey;
-        ds.ed25519Priv = ed.privateKey;
-        ds.currentPreKeyId = 1;
-        ds.lastOnlineAt = now;
-
         SpiderPq.KeyPair x = SpiderPq.x25519Generate();
         SpiderPq.KeyPair kem = SpiderPq.mlKemGenerate();
-        storage.savePreKey(1, encodePreKeySecret(1, x.privateKey, x.publicKey, kem.privateKey, kem.publicKey));
-        ds.preKeys.put(1, new PreKeyMeta(1, now, 0, x.publicKey, kem.publicKey));
-        storage.saveDeviceState("init_device", encodeDeviceState(ds));
-        this.device = ds;
-        return ds;
+        long now = clock.nowSeconds();
+
+        DeviceState st = new DeviceState(ownerUid, devId, ed.publicKey, ed.privateKey, 1, now);
+        st.preKeys.put(1, new PreKeyMeta(1, now, 0L, x.publicKey, kem.publicKey));
+        byte[] pkBlob = encodePreKeySecret(x.privateKey, kem.privateKey);
+        Arrays.fill(x.privateKey, (byte) 0);
+        Arrays.fill(kem.privateKey, (byte) 0);
+
+        List<WriteOp> ops = new ArrayList<>(2);
+        ops.add(WriteOp.savePreKey(1, pkBlob));
+        ops.add(WriteOp.saveDeviceMeta(encodeDeviceState(st)));
+        commitOrClearDevice("device_init", Durability.FULL, ops);
+        device = st;
+        return st;
     }
 
     public DeviceState deviceState() {
-        return device;
-    }
-
-    public SpiderV2Codec.Member selfMember() {
-        return new SpiderV2Codec.Member(device.ownerUid, device.deviceId, device.ed25519Pub);
+        return ensureInitialized(0L);
     }
 
     public PreKeyMeta currentPreKeyMeta() {
-        return device == null ? null : device.preKeys.get(device.currentPreKeyId);
+        DeviceState d = ensureInitialized(0L);
+        PreKeyMeta pk = d.preKeys.get(d.currentPreKeyId);
+        if (pk == null) throw new IllegalStateException("missing current pre-key");
+        return pk;
     }
 
-    /** Rotates the device's X25519 + ML-KEM-768 pre-key when older than 7 days (or forced). */
-    public boolean maybeRotatePreKey(boolean force) {
-        ensureInitialized(0);
+    public int markSynced() {
+        DeviceState d = ensureInitialized(0L);
         long now = clock.nowSeconds();
-        PreKeyMeta cur = device.preKeys.get(device.currentPreKeyId);
+        if (now > d.lastSyncedAt) {
+            d.lastSyncedAt = now;
+            commitOrClearDevice("mark_synced", Durability.NORMAL,
+                    Collections.singletonList(WriteOp.saveDeviceMeta(encodeDeviceState(d))));
+        }
+        return pruneExpiredPreKeys(true);
+    }
+
+    public boolean maybeRotatePreKey(boolean force) {
+        DeviceState d = ensureInitialized(0L);
+        long now = clock.nowSeconds();
+        PreKeyMeta cur = d.preKeys.get(d.currentPreKeyId);
         if (!force && cur != null && now - cur.createdAt < PREKEY_ROTATE_SECONDS) {
             return false;
         }
-        int nextId = device.currentPreKeyId + 1;
+        int nextId = d.currentPreKeyId + 1;
         SpiderPq.KeyPair x = SpiderPq.x25519Generate();
         SpiderPq.KeyPair kem = SpiderPq.mlKemGenerate();
-        storage.savePreKey(nextId, encodePreKeySecret(nextId, x.privateKey, x.publicKey, kem.privateKey, kem.publicKey));
-        if (cur != null && cur.replacedAt == 0) {
+        if (cur != null && cur.replacedAt == 0L) {
             cur.replacedAt = now;
         }
-        device.preKeys.put(nextId, new PreKeyMeta(nextId, now, 0, x.publicKey, kem.publicKey));
-        device.currentPreKeyId = nextId;
-        device.lastOnlineAt = now;
-        storage.saveDeviceState("prekey_rotate", encodeDeviceState(device));
+        d.preKeys.put(nextId, new PreKeyMeta(nextId, now, 0L, x.publicKey, kem.publicKey));
+        d.currentPreKeyId = nextId;
+        byte[] pkBlob = encodePreKeySecret(x.privateKey, kem.privateKey);
+        Arrays.fill(x.privateKey, (byte) 0);
+        Arrays.fill(kem.privateKey, (byte) 0);
+
+        List<WriteOp> ops = new ArrayList<>(2);
+        ops.add(WriteOp.savePreKey(nextId, pkBlob));
+        ops.add(WriteOp.saveDeviceMeta(encodeDeviceState(d)));
+        commitOrClearDevice("prekey_rotate", Durability.NORMAL, ops);
         return true;
     }
 
-    /**
-     * Erases replaced pre-keys older than 30 days, respecting a 24h wakeup grace window if the
-     * device has just returned from prolonged offline sleep and hasn't finished syncing history yet.
-     */
-    public int pruneExpiredPreKeys(boolean syncedSinceWakeup) {
-        if (device == null) return 0;
+    public int pruneExpiredPreKeys(boolean synced) {
+        if (!synced) return 0;
+        DeviceState d = ensureInitialized(0L);
         long now = clock.nowSeconds();
-        long offlineGap = device.lastOnlineAt > 0 ? Math.max(0, now - device.lastOnlineAt) : 0;
-        boolean protectRecentWakeup = !syncedSinceWakeup && offlineGap > PREKEY_KEEP_SECONDS;
-
-        int latestReplacedId = -1;
-        for (PreKeyMeta pk : device.preKeys.values()) {
-            if (pk.preKeyId != device.currentPreKeyId && pk.preKeyId > latestReplacedId) {
-                latestReplacedId = pk.preKeyId;
+        boolean updatedSync = false;
+        if (now > d.lastSyncedAt) {
+            d.lastSyncedAt = now;
+            updatedSync = true;
+        }
+        boolean allAcked = allActiveTrustedPeersAckedPreKey(d.currentPreKeyId);
+        List<Integer> toDelete = new ArrayList<>();
+        for (PreKeyMeta pk : d.preKeys.values()) {
+            if (pk.preKeyId == d.currentPreKeyId) continue;
+            if (pk.replacedAt <= 0L) continue;
+            boolean pastRotateKeep = now - pk.replacedAt >= PREKEY_KEEP_AFTER_ROTATE_SECONDS;
+            boolean pastMaxLife = now - pk.createdAt >= PREKEY_MAX_LIFETIME_SECONDS;
+            boolean ackedAndGraced = allAcked && now - pk.replacedAt >= PREKEY_ACK_GRACE_SECONDS;
+            if (pastRotateKeep || pastMaxLife || ackedAndGraced) {
+                toDelete.add(pk.preKeyId);
             }
         }
-
-        List<Integer> toRemove = new ArrayList<>();
-        for (PreKeyMeta pk : device.preKeys.values()) {
-            if (pk.preKeyId == device.currentPreKeyId) continue;
-            if (protectRecentWakeup && pk.preKeyId == latestReplacedId) continue;
-            long refTime = pk.replacedAt > 0 ? pk.replacedAt : pk.createdAt;
-            if (now - refTime > PREKEY_KEEP_SECONDS) {
-                toRemove.add(pk.preKeyId);
-            }
-        }
-        if (toRemove.isEmpty()) {
-            if (syncedSinceWakeup) {
-                device.lastOnlineAt = now;
-                storage.saveDeviceState("online_mark", encodeDeviceState(device));
+        if (toDelete.isEmpty()) {
+            if (updatedSync) {
+                commitOrClearDevice("prekey_sync_ts", Durability.NORMAL,
+                        Collections.singletonList(WriteOp.saveDeviceMeta(encodeDeviceState(d))));
             }
             return 0;
         }
-        for (int id : toRemove) {
-            device.preKeys.remove(id);
-            storage.deletePreKey(id);
+        List<WriteOp> ops = new ArrayList<>(toDelete.size() + 1);
+        for (int id : toDelete) {
+            d.preKeys.remove(id);
+            ops.add(WriteOp.deletePreKey(id));
         }
-        if (syncedSinceWakeup) {
-            device.lastOnlineAt = now;
+        ops.add(WriteOp.saveDeviceMeta(encodeDeviceState(d)));
+        commitOrClearDevice("prekey_prune", Durability.NORMAL, ops);
+        return toDelete.size();
+    }
+
+    private boolean allActiveTrustedPeersAckedPreKey(int targetPreKeyId) {
+        boolean sawAnyPeer = false;
+        for (ChatState st : chats.values()) {
+            if (st.protocolVersion < 2) continue;
+            for (PeerDevice p : st.knownDevices.values()) {
+                if (!p.trusted || p.rejected) continue;
+                sawAnyPeer = true;
+                if (p.ackedMyPreKeyId < targetPreKeyId) return false;
+            }
         }
-        storage.saveDeviceState("prekey_prune", encodeDeviceState(device));
-        return toRemove.size();
+        return sawAnyPeer;
     }
 
     public String buildAnnounce(long chatId, boolean needEpoch) {
-        ensureInitialized(0);
-        PreKeyMeta pk = device.preKeys.get(device.currentPreKeyId);
-        long now = clock.nowSeconds();
-        int flags = needEpoch ? SpiderV2Codec.ANNOUNCE_FLAG_NEED_EPOCH : 0;
+        DeviceState d = ensureInitialized(0L);
+        PreKeyMeta pk = currentPreKeyMeta();
         return SpiderV2Codec.buildAnnounceV2(
-                chatId, device.ownerUid, device.deviceId, now,
-                SpiderV2Codec.CAPS_LEVEL_V2, flags,
-                device.ed25519Pub, device.ed25519Priv,
-                pk.preKeyId, pk.createdAt, pk.x25519Pub, pk.mlkemPub);
+                chatId, d.ownerUid, d.deviceId, clock.nowSeconds(), SpiderV2Codec.CAPS_LEVEL_V2,
+                needEpoch ? SpiderV2Codec.ANNOUNCE_FLAG_NEED_EPOCH : 0,
+                d.ed25519Pub, d.ed25519Priv, pk.preKeyId, pk.createdAt, pk.x25519Pub, pk.mlkemPub);
     }
 
-    public String buildVouch(long chatId, byte verdict, long targetUserId, long targetDeviceId, byte[] targetEd25519Pub) {
-        ensureInitialized(0);
+    public String buildVouch(long chatId, byte verdict, long targetUserId, long targetDeviceId, byte[] targetEd25519) {
+        DeviceState d = ensureInitialized(0L);
         return SpiderV2Codec.buildVouchV2(
-                chatId, device.ownerUid, device.deviceId, device.ed25519Pub, device.ed25519Priv,
-                verdict, targetUserId, targetDeviceId, targetEd25519Pub, clock.nowSeconds());
+                chatId, d.ownerUid, d.deviceId, d.ed25519Pub, d.ed25519Priv, verdict,
+                targetUserId, targetDeviceId, targetEd25519, clock.nowSeconds());
     }
 
-    // ---- Chat loading & v1->v2 migration --------------------------------------------------------
+    // ---- Chat initialization & v1 -> v2 upgrade -------------------------------------------------
 
     public ChatState chat(long chatId) {
         ChatState st = chats.get(chatId);
         if (st != null) return st;
-        byte[] raw = storage.loadChatState(chatId);
+        byte[] raw = storage.loadChatMeta(chatId);
         if (raw != null) {
-            st = decodeChatState(raw);
-        } else {
-            st = new ChatState();
-            st.chatId = chatId;
+            ChatState loaded = decodeChatState(raw);
+            if (loaded != null && loaded.chatId == chatId) {
+                chats.put(chatId, loaded);
+                return loaded;
+            }
         }
+        st = new ChatState(chatId);
         chats.put(chatId, st);
         return st;
     }
 
-    /** Configures an existing v1 chat state (legacy key + already trusted devices with their v1 caps). */
-    public void initV1Chat(long chatId, int legacyKeyId, byte[] legacySecret, List<PeerDevice> initialPeers, boolean confirmNewDevices) {
-        ensureInitialized(0);
+    public void initV1Chat(long chatId, int v1KeyId, byte[] v1Secret, List<PeerDevice> existingPeers, boolean confirmNewDevices) {
+        ensureInitialized(0L);
         ChatState st = chat(chatId);
+        st.protocolVersion = 1;
+        st.v2UpgradedAt = 0L;
         st.confirmNewDevices = confirmNewDevices;
-        if (legacySecret != null && legacySecret.length == SpiderCrypto.KEY_BYTES) {
-            st.legacyV1Keys.put(legacyKeyId, legacySecret.clone());
-        }
-        if (initialPeers != null) {
-            for (PeerDevice p : initialPeers) {
-                st.knownDevices.put(p.key(), copyPeer(p));
+        st.legacyV1Keys.put(v1KeyId, v1Secret.clone());
+        if (existingPeers != null) {
+            for (PeerDevice p : existingPeers) {
+                st.knownDevices.put(p.key(), p);
             }
         }
-        storage.saveChatState(chatId, "init_v1", encodeChatState(st));
+        commitOrClearChat(chatId, "chat_init_v1", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
 
-    /** Activates v2 immediately for a brand-new v2 chat (no v1 history). */
     public void initFreshV2Chat(long chatId, boolean confirmNewDevices) {
-        ensureInitialized(0);
+        ensureInitialized(0L);
         ChatState st = chat(chatId);
         st.protocolVersion = 2;
+        if (st.v2UpgradedAt == 0L) st.v2UpgradedAt = clock.nowSeconds();
         st.confirmNewDevices = confirmNewDevices;
-        storage.saveChatState(chatId, "init_v2", encodeChatState(st));
+        commitOrClearChat(chatId, "chat_init_v2", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
 
     public void setConfirmNewDevices(long chatId, boolean enabled) {
         ChatState st = chat(chatId);
         st.confirmNewDevices = enabled;
-        storage.saveChatState(chatId, "confirm_flag", encodeChatState(st));
+        commitOrClearChat(chatId, "set_confirm", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
 
-    /**
-     * Checks whether all trusted devices in this chat have announced {@code CAPS_LEVEL_V2} and
-     * the 7-day upgrade grace period has elapsed.
-     *
-     * <p>Upgrading protocolVersion from 1 to 2 depends ONLY on device versions and the 7-day
-     * window — NEVER on archive backfill completeness (so a broken/unloaded device cannot freeze
-     * the chat on v1 forever).
-     */
+    public void notePeerCapsLevel(long chatId, long userId, long deviceId, int capsLevel, byte[] ed25519Pub, boolean trusted) {
+        DeviceState d = ensureInitialized(0L);
+        if (userId == d.ownerUid && deviceId == d.deviceId) return;
+        ChatState st = chat(chatId);
+        String k = peerKey(userId, deviceId);
+        PeerDevice existing = st.knownDevices.get(k);
+        if (existing != null) {
+            if (capsLevel > existing.capsLevel) {
+                existing.capsLevel = capsLevel;
+                commitOrClearChat(chatId, "note_peer_caps", Durability.NORMAL,
+                        Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+            }
+            return;
+        }
+        if (ed25519Pub == null || ed25519Pub.length != SpiderPq.ED25519_PUBLIC_BYTES) return;
+        st.knownDevices.put(k, new PeerDevice(
+                userId, deviceId, ed25519Pub.clone(), trusted && !st.confirmNewDevices, false, 0L, false,
+                capsLevel, 0, 0L, null, null, 0, clock.nowSeconds()));
+        commitOrClearChat(chatId, "note_peer_caps", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+    }
+
     public boolean checkV2Upgrade(long chatId) {
         ChatState st = chat(chatId);
-        if (st.protocolVersion >= 2) {
-            return true;
-        }
-        long now = clock.nowSeconds();
-        boolean allV2 = true;
+        if (st.protocolVersion >= 2) return true;
+        int trustedCount = 0;
         for (PeerDevice p : st.knownDevices.values()) {
             if (!p.trusted || p.rejected) continue;
-            if (p.userId == device.ownerUid && p.deviceId == device.deviceId) continue;
-            if (p.capsLevel < SpiderV2Codec.CAPS_LEVEL_V2) {
-                allV2 = false;
-                break;
+            trustedCount++;
+            boolean hasPreKey = p.highestPreKeyId > 0
+                    && p.x25519Pub != null
+                    && p.mlkemPub != null
+                    && SpiderPq.isValidX25519Public(p.x25519Pub)
+                    && SpiderPq.isValidMlKemPublic(p.mlkemPub);
+            if (p.capsLevel < SpiderV2Codec.CAPS_LEVEL_V2 || !hasPreKey) {
+                if (st.v2ReadySince != 0L) {
+                    st.v2ReadySince = 0L;
+                    commitOrClearChat(chatId, "v2_ready_reset", Durability.NORMAL,
+                            Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+                }
+                return false;
             }
         }
-        if (!allV2) {
-            return false;
-        }
-        if (st.v2ReadySince == 0) {
+        if (trustedCount == 0) return false;
+        long now = clock.nowSeconds();
+        if (st.v2ReadySince == 0L) {
             st.v2ReadySince = now;
-            storage.saveChatState(chatId, "v2_ready_timer", encodeChatState(st));
+            commitOrClearChat(chatId, "v2_ready_timer", Durability.NORMAL,
+                    Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         }
         if (now - st.v2ReadySince >= V2_UPGRADE_GRACE_SECONDS) {
             st.protocolVersion = 2;
-            storage.saveChatState(chatId, "v2_upgrade", encodeChatState(st));
+            st.v2UpgradedAt = now;
+            commitOrClearChat(chatId, "v2_upgrade", Durability.NORMAL,
+                    Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
             return true;
         }
         return false;
     }
 
-    /**
-     * Erases legacy v1 keys for this chat ONLY when this chat is already on v2 AND this device's
-     * local archive backfill for this chat has durably completed.
-     */
     public boolean maybePruneLegacyV1Keys(long chatId) {
         ChatState st = chat(chatId);
-        if (st.protocolVersion < 2 || st.legacyV1Keys.isEmpty()) {
-            return false;
-        }
-        if (!archive.isDialogBackfillComplete(chatId)) {
-            return false;
-        }
-        for (byte[] k : st.legacyV1Keys.values()) {
-            Arrays.fill(k, (byte) 0);
-        }
+        if (st.protocolVersion < 2 || st.legacyV1Keys.isEmpty()) return false;
+        if (!storage.isDialogBackfillComplete(chatId)) return false;
+        for (byte[] k : st.legacyV1Keys.values()) Arrays.fill(k, (byte) 0);
         st.legacyV1Keys.clear();
-        storage.saveChatState(chatId, "prune_v1_keys", encodeChatState(st));
+        commitOrClearChat(chatId, "prune_v1_keys", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return true;
     }
 
-    /** Rejects any v1 message or v1 KEYS after the chat has latched to v2. */
-    public boolean acceptV1Packet(long chatId) {
+    public boolean canSendV1(long chatId) {
         return chat(chatId).protocolVersion < 2;
     }
 
-    // ---- Control packet handlers ----------------------------------------------------------------
+    // ---- Control handlers -----------------------------------------------------------------------
 
     public ControlResult onAnnounceV2(long chatId, String wire, boolean autoTrust) {
-        ensureInitialized(0);
+        DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.AnnounceV2 ann = SpiderV2Codec.parseAnnounceV2(wire);
         if (ann == null || ann.chatId != chatId) {
             return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
         }
-        if (ann.userId == device.ownerUid && ann.deviceId == device.deviceId) {
+        if (ann.userId == d.ownerUid && ann.deviceId == d.deviceId) {
             return new ControlResult(true, "self", false, false, null);
         }
         ChatState st = chat(chatId);
         long now = clock.nowSeconds();
-        String k = ann.userId + ":" + ann.deviceId;
+        String k = peerKey(ann.userId, ann.deviceId);
         PeerDevice existing = st.knownDevices.get(k);
         if (existing != null) {
-            if (!SpiderCrypto.constantTimeEquals(existing.ed25519Pub, ann.ed25519Pub)) {
+            if (!Arrays.equals(existing.ed25519Pub, ann.ed25519Pub)) {
                 return new ControlResult(false, "ed25519_pin_mismatch", false, false, null);
             }
             if (existing.rejected) {
@@ -632,235 +873,268 @@ public final class SpiderV2Engine {
             }
             if (ann.preKeyId == existing.highestPreKeyId) {
                 if (existing.x25519Pub != null
-                        && (!SpiderCrypto.constantTimeEquals(existing.x25519Pub, ann.x25519Pub)
-                        || !SpiderCrypto.constantTimeEquals(existing.mlkemPub, ann.mlkemPub))) {
+                        && (!Arrays.equals(existing.x25519Pub, ann.x25519Pub)
+                        || !Arrays.equals(existing.mlkemPub, ann.mlkemPub))) {
                     return new ControlResult(false, "prekey_mismatch_same_id", false, false, null);
                 }
             }
-            boolean upgraded = ann.preKeyId > existing.highestPreKeyId || ann.capsLevel > existing.capsLevel;
+            boolean upgraded = ann.preKeyId > existing.highestPreKeyId
+                    || ann.capsLevel > existing.capsLevel
+                    || existing.x25519Pub == null;
             existing.highestPreKeyId = Math.max(existing.highestPreKeyId, ann.preKeyId);
             existing.preKeyCreated = ann.preKeyCreated;
             existing.x25519Pub = ann.x25519Pub.clone();
             existing.mlkemPub = ann.mlkemPub.clone();
             existing.capsLevel = Math.max(existing.capsLevel, ann.capsLevel);
-            boolean needRot = existing.trusted && (ann.needsEpoch() || !isInActiveEpoch(st, ann.userId, ann.deviceId));
+            boolean needsEpochFlag = (ann.flags & SpiderV2Codec.ANNOUNCE_FLAG_NEED_EPOCH) != 0;
+            boolean needRot = existing.trusted && (needsEpochFlag || !isInActiveEpoch(st, ann.userId, ann.deviceId, now));
             if (upgraded || needRot) {
-                storage.saveChatState(chatId, "announce_update", encodeChatState(st));
+                commitOrClearChat(chatId, "announce_update", Durability.NORMAL,
+                        Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
             }
             return new ControlResult(true, "updated", needRot, false, null);
         }
 
-        PeerDevice fresh = new PeerDevice();
-        fresh.userId = ann.userId;
-        fresh.deviceId = ann.deviceId;
-        fresh.ed25519Pub = ann.ed25519Pub.clone();
-        fresh.trusted = autoTrust && !st.confirmNewDevices;
-        fresh.rejected = false;
-        fresh.verified = false;
-        fresh.capsLevel = ann.capsLevel;
-        fresh.highestPreKeyId = ann.preKeyId;
-        fresh.preKeyCreated = ann.preKeyCreated;
-        fresh.x25519Pub = ann.x25519Pub.clone();
-        fresh.mlkemPub = ann.mlkemPub.clone();
-        fresh.firstSeenAt = now;
+        PeerDevice fresh = new PeerDevice(
+                ann.userId, ann.deviceId, ann.ed25519Pub.clone(),
+                autoTrust && !st.confirmNewDevices, false, 0L, false,
+                ann.capsLevel, ann.preKeyId, ann.preKeyCreated,
+                ann.x25519Pub.clone(), ann.mlkemPub.clone(), 0, now);
         st.knownDevices.put(k, fresh);
-        storage.saveChatState(chatId, "announce_new", encodeChatState(st));
+        commitOrClearChat(chatId, "announce_new", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return new ControlResult(true, "new_device", fresh.trusted, false, null);
     }
 
     public ControlResult onVouchV2(long chatId, String wire, boolean senderIsAdminOrSelf) {
-        ensureInitialized(0);
+        ensureInitialized(0L);
         SpiderV2Codec.VouchV2 v = SpiderV2Codec.parseVouchV2(wire);
         if (v == null || v.chatId != chatId) {
             return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
         }
         ChatState st = chat(chatId);
         if (!senderIsAdminOrSelf) {
-            String sk = v.userId + ":" + v.deviceId;
-            PeerDevice sender = st.knownDevices.get(sk);
-            if (sender == null || !sender.trusted || sender.rejected
-                    || !SpiderCrypto.constantTimeEquals(sender.ed25519Pub, v.ed25519Pub)) {
+            PeerDevice sender = st.knownDevices.get(peerKey(v.userId, v.deviceId));
+            if (sender == null || !sender.trusted || sender.rejected || !Arrays.equals(sender.ed25519Pub, v.ed25519Pub)) {
                 return new ControlResult(false, "untrusted_voucher", false, false, null);
             }
         }
-        String tk = v.targetUserId + ":" + v.targetDeviceId;
-        PeerDevice target = st.knownDevices.get(tk);
+        PeerDevice target = st.knownDevices.get(peerKey(v.targetUserId, v.targetDeviceId));
         if (target == null) {
             return new ControlResult(false, "unknown_target", false, false, null);
         }
         byte[] expectedHash = SpiderV2Codec.identityHash(target.userId, target.deviceId, target.ed25519Pub);
-        if (!SpiderCrypto.constantTimeEquals(expectedHash, v.targetIdentityHash)) {
+        if (!Arrays.equals(expectedHash, v.targetIdentityHash)) {
             return new ControlResult(false, "target_hash_mismatch", false, false, null);
         }
         if (v.verdict == SpiderV2Codec.VERDICT_APPROVE) {
             target.trusted = true;
             target.rejected = false;
-            storage.saveChatState(chatId, "vouch_approve", encodeChatState(st));
+            target.rejectedAt = 0L;
+            commitOrClearChat(chatId, "vouch_approve", Durability.NORMAL,
+                    Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
             return new ControlResult(true, "approved", true, false, null);
         }
         target.trusted = false;
         target.rejected = true;
-        storage.saveChatState(chatId, "vouch_reject", encodeChatState(st));
+        target.rejectedAt = clock.nowSeconds();
+        commitOrClearChat(chatId, "vouch_reject", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return new ControlResult(true, "rejected", true, false, null);
     }
 
     public boolean approveDevice(long chatId, long userId, long deviceId, byte[] expectedEd25519) {
         ChatState st = chat(chatId);
-        PeerDevice p = st.knownDevices.get(userId + ":" + deviceId);
-        if (p == null || (expectedEd25519 != null && !SpiderCrypto.constantTimeEquals(p.ed25519Pub, expectedEd25519))) {
+        PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
+        if (p == null || (expectedEd25519 != null && !Arrays.equals(p.ed25519Pub, expectedEd25519))) {
             return false;
         }
         p.trusted = true;
         p.rejected = false;
-        storage.saveChatState(chatId, "approve_local", encodeChatState(st));
+        p.rejectedAt = 0L;
+        commitOrClearChat(chatId, "approve_local", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return true;
     }
 
     public boolean rejectDevice(long chatId, long userId, long deviceId) {
         ChatState st = chat(chatId);
-        PeerDevice p = st.knownDevices.get(userId + ":" + deviceId);
+        PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
         if (p == null) return false;
         p.trusted = false;
         p.rejected = true;
-        storage.saveChatState(chatId, "reject_local", encodeChatState(st));
+        p.rejectedAt = clock.nowSeconds();
+        commitOrClearChat(chatId, "reject_local", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        return true;
+    }
+
+    public boolean removeDevice(long chatId, long userId, long deviceId) {
+        ChatState st = chat(chatId);
+        if (st.knownDevices.remove(peerKey(userId, deviceId)) == null) return false;
+        commitOrClearChat(chatId, "remove_device", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return true;
     }
 
     public ControlResult onMembersV2(long chatId, String wire) {
-        ensureInitialized(0);
+        DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.MembersV2 pkt = SpiderV2Codec.parseMembersV2(wire);
         if (pkt == null || pkt.chatId != chatId) {
             return new ControlResult(false, "malformed_members", false, false, null);
         }
         ChatState st = chat(chatId);
-        String sk = pkt.senderUserId + ":" + pkt.senderDeviceId;
-        if (!(pkt.senderUserId == device.ownerUid && pkt.senderDeviceId == device.deviceId)) {
-            PeerDevice sender = st.knownDevices.get(sk);
-            if (sender != null && !SpiderCrypto.constantTimeEquals(sender.ed25519Pub, pkt.senderEd25519)) {
+        if (!(pkt.senderUserId == d.ownerUid && pkt.senderDeviceId == d.deviceId)) {
+            PeerDevice sender = st.knownDevices.get(peerKey(pkt.senderUserId, pkt.senderDeviceId));
+            if (sender != null && !Arrays.equals(sender.ed25519Pub, pkt.senderEd25519)) {
                 return new ControlResult(false, "sender_pin_mismatch", false, false, null);
             }
         }
         st.pendingMembers.put(SpiderControl.toHex(pkt.membersHash), pkt.members);
-        storage.saveChatState(chatId, "members_buffer", encodeChatState(st));
+        commitOrClearChat(chatId, "members_buffer", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return new ControlResult(true, "buffered", false, false, pkt.epochId);
     }
 
-    // ---- Epoch rotation & reception -------------------------------------------------------------
+    // ---- Epoch rotation, atomic outbox & reception ----------------------------------------------
 
-    /**
-     * Generates a fresh v2 epoch secret E, derives all per-member chains and service keys,
-     * wraps E for every trusted device's current pre-key, erases E immediately, and persists state.
-     */
     public RotateResult rotateEpoch(long chatId, boolean bypassRateLimit) {
-        ensureInitialized(0);
+        DeviceState d = ensureInitialized(0L);
         ChatState st = chat(chatId);
         if (st.protocolVersion < 2) {
-            return new RotateResult(false, "not_on_v2", null, 0, null);
+            return new RotateResult(false, "not_on_v2", null, 0, Collections.emptyList(), Collections.emptyList());
         }
         long now = clock.nowSeconds();
-        pruneRotationTimestamps(st, now);
+        List<Long> kept = new ArrayList<>();
+        for (long ts : st.rotationTimestamps) {
+            if (now - ts <= 86400L) kept.add(ts);
+        }
+        st.rotationTimestamps = kept;
         if (!bypassRateLimit && st.rotationTimestamps.size() >= MAX_ROTATIONS_PER_DAY) {
-            return new RotateResult(false, "rate_limited", null, 0, null);
+            return new RotateResult(false, "rate_limited", null, 0, Collections.emptyList(), Collections.emptyList());
         }
 
         List<SpiderV2Codec.Member> membersList = new ArrayList<>();
-        List<SpiderV2Codec.RecipientPreKey> recipients = new ArrayList<>();
         membersList.add(selfMember());
+        List<SpiderV2Codec.RecipientPreKey> recipients = new ArrayList<>();
+        List<String> skippedNoPk = new ArrayList<>();
         for (PeerDevice p : st.knownDevices.values()) {
             if (!p.trusted || p.rejected) continue;
-            if (p.userId == device.ownerUid && p.deviceId == device.deviceId) continue;
-            if (p.highestPreKeyId <= 0 || p.x25519Pub == null || p.mlkemPub == null) continue;
+            if (p.userId == d.ownerUid && p.deviceId == d.deviceId) continue;
+            if (p.highestPreKeyId <= 0 || p.x25519Pub == null || p.mlkemPub == null) {
+                skippedNoPk.add(peerKey(p.userId, p.deviceId));
+                continue;
+            }
             membersList.add(new SpiderV2Codec.Member(p.userId, p.deviceId, p.ed25519Pub));
             recipients.add(new SpiderV2Codec.RecipientPreKey(p.userId, p.deviceId, p.highestPreKeyId, p.x25519Pub, p.mlkemPub));
         }
         List<SpiderV2Codec.Member> canonical = SpiderV2Codec.canonicalMembers(membersList);
         int newSeq = st.maxEpochSeq + 1;
         byte[] epochSecret = SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES);
-        PreKeyMeta myPk = device.preKeys.get(device.currentPreKeyId);
-
+        PreKeyMeta myPk = currentPreKeyMeta();
         byte[] membersHash = SpiderV2Codec.computeMembersHash(canonical);
-        byte[] epochId = SpiderV2Codec.computeEpochId(chatId, newSeq, now, device.ownerUid, device.deviceId, membersHash, epochSecret);
+        byte[] epochId = SpiderV2Codec.computeEpochId(chatId, newSeq, now, d.ownerUid, d.deviceId, membersHash, epochSecret);
 
         List<String> packets = SpiderV2Codec.buildKeysV2Packets(
-                chatId, device.ownerUid, device.deviceId, device.ed25519Pub, device.ed25519Priv,
-                SpiderV2Codec.CAPS_LEVEL_V2, myPk.preKeyId, myPk.createdAt, myPk.x25519Pub, myPk.mlkemPub,
+                chatId, d.ownerUid, d.deviceId, d.ed25519Pub, d.ed25519Priv, SpiderV2Codec.CAPS_LEVEL_V2,
+                myPk.preKeyId, myPk.createdAt, myPk.x25519Pub, myPk.mlkemPub,
                 newSeq, now, epochSecret, canonical, recipients);
 
-        EpochState ep = buildEpochState(chatId, epochId, newSeq, now, device.ownerUid, device.deviceId,
-                membersHash, canonical, epochSecret, false);
-        // Immediately erase E in RAM before saving!
+        EpochState ep = buildEpochState(
+                chatId, epochId, newSeq, now, now, d.ownerUid, d.deviceId, membersHash, canonical, epochSecret, false, packets);
         Arrays.fill(epochSecret, (byte) 0);
 
         installEpochLocked(st, ep, now);
         st.rotationTimestamps.add(now);
-        storage.saveChatState(chatId, "epoch_rotate", encodeChatState(st));
-        return new RotateResult(true, "ok", epochId, newSeq, packets);
+        commitOrClearChat(chatId, "epoch_rotate", Durability.FULL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        return new RotateResult(true, "ok", epochId, newSeq, packets, skippedNoPk);
+    }
+
+    public List<PendingEpochOutbox> pendingEpochPackets(long chatId) {
+        ChatState st = chat(chatId);
+        List<PendingEpochOutbox> out = new ArrayList<>();
+        for (EpochState ep : st.epochs.values()) {
+            if (!ep.pendingKeyPackets.isEmpty()) {
+                out.add(new PendingEpochOutbox(ep.epochId.clone(), ep.epochSeq, new ArrayList<>(ep.pendingKeyPackets)));
+            }
+        }
+        out.sort(Comparator.comparingInt(a -> a.epochSeq));
+        return out;
+    }
+
+    public boolean confirmEpochPacketsSent(long chatId, byte[] epochId) {
+        ChatState st = chat(chatId);
+        EpochState ep = st.epochs.get(SpiderControl.toHex(epochId));
+        if (ep == null || ep.pendingKeyPackets.isEmpty()) return false;
+        ep.pendingKeyPackets.clear();
+        commitOrClearChat(chatId, "epoch_packets_sent", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        return true;
     }
 
     public ControlResult onKeysV2(long chatId, String wire, boolean allowTofu) {
-        ensureInitialized(0);
-        SpiderV2Codec.KeysV2 pkt = SpiderV2Codec.parseKeysV2(wire, device.ownerUid, device.deviceId, this::loadPreKeySecret);
+        DeviceState d = ensureInitialized(0L);
+        SpiderV2Codec.KeysV2 pkt = SpiderV2Codec.parseKeysV2(wire, d.ownerUid, d.deviceId, this::loadPreKeySecret);
         if (pkt == null || pkt.chatId != chatId) {
             return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
         }
         ChatState st = chat(chatId);
         long now = clock.nowSeconds();
+        String sk = peerKey(pkt.senderUserId, pkt.senderDeviceId);
+        boolean isSelfSender = pkt.senderUserId == d.ownerUid && pkt.senderDeviceId == d.deviceId;
+        PeerDevice senderPeer = null;
+        PeerDevice newPeerToAdd = null;
 
-        // Enforce sender Ed25519 pin and trust
-        String sk = pkt.senderUserId + ":" + pkt.senderDeviceId;
-        if (!(pkt.senderUserId == device.ownerUid && pkt.senderDeviceId == device.deviceId)) {
-            PeerDevice sender = st.knownDevices.get(sk);
-            if (sender != null) {
-                if (!SpiderCrypto.constantTimeEquals(sender.ed25519Pub, pkt.senderEd25519)) {
+        if (!isSelfSender) {
+            senderPeer = st.knownDevices.get(sk);
+            if (senderPeer != null) {
+                if (!Arrays.equals(senderPeer.ed25519Pub, pkt.senderEd25519)) {
+                    zeroize(pkt.epochSecretForMe);
                     return new ControlResult(false, "sender_pin_mismatch", false, false, pkt.epochId);
                 }
-                if (sender.rejected) {
+                if (senderPeer.rejected) {
+                    zeroize(pkt.epochSecretForMe);
                     return new ControlResult(false, "sender_rejected", false, false, pkt.epochId);
                 }
-                if (!sender.trusted && !allowTofu) {
+                if (!senderPeer.trusted && !allowTofu) {
+                    zeroize(pkt.epochSecretForMe);
                     return new ControlResult(false, "sender_untrusted", false, false, pkt.epochId);
                 }
-                if (pkt.senderPreKeyId > sender.highestPreKeyId) {
-                    sender.highestPreKeyId = pkt.senderPreKeyId;
-                    sender.preKeyCreated = pkt.senderPreKeyCreated;
-                    sender.x25519Pub = pkt.senderX25519.clone();
-                    sender.mlkemPub = pkt.senderMlKem.clone();
-                }
-                sender.capsLevel = Math.max(sender.capsLevel, pkt.senderCapsLevel);
             } else {
                 if (!allowTofu) {
+                    zeroize(pkt.epochSecretForMe);
                     return new ControlResult(false, "unknown_sender", false, false, pkt.epochId);
                 }
-                PeerDevice fresh = new PeerDevice();
-                fresh.userId = pkt.senderUserId;
-                fresh.deviceId = pkt.senderDeviceId;
-                fresh.ed25519Pub = pkt.senderEd25519.clone();
-                fresh.trusted = true;
-                fresh.capsLevel = pkt.senderCapsLevel;
-                fresh.highestPreKeyId = pkt.senderPreKeyId;
-                fresh.preKeyCreated = pkt.senderPreKeyCreated;
-                fresh.x25519Pub = pkt.senderX25519.clone();
-                fresh.mlkemPub = pkt.senderMlKem.clone();
-                fresh.firstSeenAt = now;
-                st.knownDevices.put(sk, fresh);
+                newPeerToAdd = new PeerDevice(
+                        pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519.clone(),
+                        !st.confirmNewDevices, false, 0L, false,
+                        pkt.senderCapsLevel, pkt.senderPreKeyId, pkt.senderPreKeyCreated,
+                        pkt.senderX25519.clone(), pkt.senderMlKem.clone(),
+                        Math.max(pkt.matchedPreKeyId, 0), now);
             }
         }
 
         String epHex = SpiderControl.toHex(pkt.epochId);
         if (st.seenEpochIds.containsKey(epHex)) {
+            zeroize(pkt.epochSecretForMe);
             return new ControlResult(false, "epoch_replay", false, false, pkt.epochId);
         }
-        if (now - pkt.epochCreated > EPOCH_KEEP_SECONDS) {
+        long refTime = Math.min(now, d.lastSyncedAt);
+        if (refTime - pkt.epochCreated > EPOCH_KEEP_SECONDS) {
+            zeroize(pkt.epochSecretForMe);
             return new ControlResult(false, "epoch_expired", false, false, pkt.epochId);
         }
         if (st.maxEpochSeq > 0 && pkt.epochSeq > st.maxEpochSeq + MAX_EPOCH_SEQ_JUMP) {
+            zeroize(pkt.epochSecretForMe);
             return new ControlResult(false, "epoch_seq_jump", false, false, pkt.epochId);
         }
         if (!pkt.myEntryFound) {
+            zeroize(pkt.epochSecretForMe);
             return new ControlResult(false, "not_for_me", false, false, pkt.epochId);
         }
         if (pkt.epochSecretForMe == null) {
-            boolean missingPreKey = !device.preKeys.containsKey(pkt.matchedPreKeyId);
+            boolean missingPreKey = !d.preKeys.containsKey(pkt.matchedPreKeyId);
             return new ControlResult(false, missingPreKey ? "prekey_expired" : "unwrap_failed",
                     missingPreKey, missingPreKey, pkt.epochId);
         }
@@ -873,910 +1147,1181 @@ public final class SpiderV2Engine {
             return new ControlResult(false, "missing_members_list", false, false, pkt.epochId);
         }
         if (!SpiderV2Codec.isCanonicalOrder(members)
-                || !SpiderCrypto.constantTimeEquals(SpiderV2Codec.computeMembersHash(members), pkt.membersHash)) {
+                || !Arrays.equals(SpiderV2Codec.computeMembersHash(members), pkt.membersHash)) {
             Arrays.fill(pkt.epochSecretForMe, (byte) 0);
             return new ControlResult(false, "members_hash_mismatch", false, false, pkt.epochId);
         }
-
-        // Verify self presence and check for unconfirmed devices (A5 readOnly epoch rule)
-        int myIdx = findMemberIndex(members, device.ownerUid, device.deviceId, device.ed25519Pub);
+        int myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
         if (myIdx < 0) {
             Arrays.fill(pkt.epochSecretForMe, (byte) 0);
             return new ControlResult(false, "self_not_in_D", false, false, pkt.epochId);
         }
-        boolean hasUnconfirmed = false;
+        int creatorIdx = findMemberIndex(members, pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519);
+        if (creatorIdx < 0) {
+            Arrays.fill(pkt.epochSecretForMe, (byte) 0);
+            return new ControlResult(false, "creator_not_in_D", false, false, pkt.epochId);
+        }
+
+        // Validate all member pins before mutating st.knownDevices
         for (SpiderV2Codec.Member m : members) {
-            if (m.userId == device.ownerUid && m.deviceId == device.deviceId) continue;
-            PeerDevice known = st.knownDevices.get(m.key());
-            if (known != null) {
-                if (!SpiderCrypto.constantTimeEquals(known.ed25519Pub, m.ed25519Pub)) {
-                    Arrays.fill(pkt.epochSecretForMe, (byte) 0);
-                    return new ControlResult(false, "member_pin_mismatch", false, false, pkt.epochId);
-                }
-                if (known.rejected || (st.confirmNewDevices && !known.trusted)) {
-                    hasUnconfirmed = true;
-                }
-            } else if (st.confirmNewDevices) {
-                hasUnconfirmed = true;
+            if (m.userId == d.ownerUid && m.deviceId == d.deviceId) continue;
+            PeerDevice known = st.knownDevices.get(peerKey(m.userId, m.deviceId));
+            if (known != null && !Arrays.equals(known.ed25519Pub, m.ed25519Pub)) {
+                Arrays.fill(pkt.epochSecretForMe, (byte) 0);
+                return new ControlResult(false, "member_pin_mismatch", false, false, pkt.epochId);
             }
         }
 
-        EpochState ep = buildEpochState(chatId, pkt.epochId, pkt.epochSeq, pkt.epochCreated,
-                pkt.senderUserId, pkt.senderDeviceId, pkt.membersHash, members, pkt.epochSecretForMe, hasUnconfirmed);
+        if (newPeerToAdd != null) {
+            st.knownDevices.put(sk, newPeerToAdd);
+            senderPeer = newPeerToAdd;
+        } else if (senderPeer != null) {
+            if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
+                senderPeer.highestPreKeyId = pkt.senderPreKeyId;
+                senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
+                senderPeer.x25519Pub = pkt.senderX25519.clone();
+                senderPeer.mlkemPub = pkt.senderMlKem.clone();
+            }
+            senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
+            if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
+                senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
+            }
+        }
+
+        boolean creatorTrusted = isSelfSender || (senderPeer != null && senderPeer.trusted && !senderPeer.rejected);
+        boolean hasUnconfirmed = !creatorTrusted;
+        for (SpiderV2Codec.Member m : members) {
+            if (m.userId == d.ownerUid && m.deviceId == d.deviceId) continue;
+            String mk = peerKey(m.userId, m.deviceId);
+            PeerDevice known = st.knownDevices.get(mk);
+            if (known != null) {
+                if (known.rejected || !known.trusted) hasUnconfirmed = true;
+            } else {
+                boolean autoTrustMember = allowTofu && !st.confirmNewDevices && creatorTrusted;
+                st.knownDevices.put(mk, new PeerDevice(
+                        m.userId, m.deviceId, m.ed25519Pub.clone(), autoTrustMember, false, 0L, false,
+                        SpiderV2Codec.CAPS_LEVEL_V2, 0, 0L, null, null, 0, now));
+                if (!autoTrustMember) hasUnconfirmed = true;
+            }
+        }
+
+        EpochState ep = buildEpochState(
+                chatId, pkt.epochId, pkt.epochSeq, pkt.epochCreated, now,
+                pkt.senderUserId, pkt.senderDeviceId, pkt.membersHash, members,
+                pkt.epochSecretForMe, hasUnconfirmed, Collections.emptyList());
         Arrays.fill(pkt.epochSecretForMe, (byte) 0);
 
-        st.protocolVersion = 2; // Receiving a valid v2 epoch irreversibly latches chat to v2
+        if (st.protocolVersion < 2) {
+            st.protocolVersion = 2;
+            st.v2UpgradedAt = now;
+        }
         installEpochLocked(st, ep, now);
         st.pendingMembers.remove(SpiderControl.toHex(pkt.membersHash));
-        storage.saveChatState(chatId, "epoch_install", encodeChatState(st));
+        commitOrClearChat(chatId, "epoch_install", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         return new ControlResult(true, "installed", hasUnconfirmed, false, pkt.epochId);
     }
 
-    // ---- Sending & receiving v2 messages --------------------------------------------------------
+    // ---- Sending v2 messages (single FULL atomic transaction) -----------------------------------
 
     public SendResult sendMessage(long chatId, byte context, byte[] body, boolean isMedia, boolean viewOnce, boolean autoRotate) {
-        ensureInitialized(0);
+        DeviceState d = ensureInitialized(0L);
         ChatState st = chat(chatId);
         if (st.protocolVersion < 2) {
-            return SendResult.fail("chat_not_on_v2");
+            return SendResult.fail("chat_not_on_v2", false);
         }
         long now = clock.nowSeconds();
-        EpochState ep = activeSendEpoch(st, now);
-        List<String> rotPackets = null;
-        if (ep == null || ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES
-                || now - ep.createdAt >= EPOCH_ROTATE_SECONDS) {
+        EpochState ep = selectSendEpoch(st, now, true);
+        List<String> rotPackets = Collections.emptyList();
+
+        EpochState pendingClean = selectSendEpoch(st, now, false);
+        if (ep != null && pendingClean != null && !Arrays.equals(ep.epochId, pendingClean.epochId)
+                && !pendingClean.pendingKeyPackets.isEmpty()) {
+            rotPackets = new ArrayList<>(pendingClean.pendingKeyPackets);
+        }
+
+        boolean needsFresh = ep == null
+                || ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES
+                || now - ep.createdAt >= EPOCH_ROTATE_SECONDS;
+
+        if (needsFresh) {
             if (autoRotate) {
-                RotateResult rr = rotateEpoch(chatId, true);
-                if (rr.ok) {
-                    rotPackets = rr.packets;
-                    ep = activeSendEpoch(st, now);
+                if (pendingClean != null && !pendingClean.pendingKeyPackets.isEmpty()
+                        && pendingClean.sendChain.nextIndex < EPOCH_ROTATE_MESSAGES
+                        && now - pendingClean.createdAt < EPOCH_ROTATE_SECONDS) {
+                    ep = pendingClean;
+                    rotPackets = new ArrayList<>(pendingClean.pendingKeyPackets);
+                } else {
+                    RotateResult rr = rotateEpoch(chatId, true);
+                    if (rr.ok && rr.epochId != null) {
+                        rotPackets = rr.packets;
+                        ep = st.epochs.get(SpiderControl.toHex(rr.epochId));
+                    }
                 }
+            } else if (ep == null) {
+                if (pendingClean != null && !pendingClean.pendingKeyPackets.isEmpty()) {
+                    return new SendResult(false, "epoch_keys_pending", null, null, null, -1, -1, null, false, false,
+                            new ArrayList<>(pendingClean.pendingKeyPackets));
+                }
+                return SendResult.fail("no_sendable_epoch", true);
             }
         }
-        if (ep == null) {
-            return SendResult.fail("no_sendable_epoch");
-        }
-        if (ep.sendChain.nextIndex >= SpiderV2Codec.MAX_CHAIN_INDEX) {
-            return SendResult.fail("chain_exhausted");
-        }
+
+        if (ep == null) return SendResult.fail("no_sendable_epoch", true);
+        if (ep.sendChain.nextIndex >= SpiderV2Codec.MAX_CHAIN_INDEX) return SendResult.fail("chain_exhausted", true);
 
         int i = ep.sendChain.nextIndex;
-        byte[] oldCk = ep.sendChain.chainKey;
+        byte[] oldCk = ep.sendChain.chainKey.clone();
         byte[] mk = SpiderV2Codec.deriveMsgKey(oldCk, chatId, ep.epochId, ep.myIdx, i);
         byte[] nextCk = SpiderV2Codec.deriveNextChainKey(oldCk, chatId, ep.epochId, ep.myIdx, i);
-
         SpiderV2Codec.Member me = ep.members.get(ep.myIdx);
         SpiderV2Codec.SealedMessage sealed = SpiderV2Codec.sealMessageV2(
-                mk, device.ed25519Priv, context, chatId, ep.epochId, ep.epochSeq, ep.membersHash,
+                mk, d.ed25519Priv, context, chatId, ep.epochId, ep.epochSeq, ep.membersHash,
                 me, ep.myIdx, i, body, isMedia, true, null);
 
-        // Step A (BEFORE network): commit advanced sendChain + erase oldCk; park mk in pendingArchiveKeys until archive confirms.
         ep.sendChain.nextIndex = i + 1;
         ep.sendChain.chainKey = nextCk;
-        Arrays.fill(oldCk, (byte) 0);
-        putConsumedIndex(ep, ep.myIdx + ":" + i, SpiderControl.toHex(sealed.wireId));
+
+        EpochKeyRow consumedRow = new EpochKeyRow(chatId, ep.epochId.clone(), KEY_KIND_CONSUMED, ep.myIdx, i, null, sealed.wireId.clone(), now);
+        byte[] metaBytes = encodeChatState(st);
+
+        List<WriteOp> primaryOps = new ArrayList<>(3);
+        primaryOps.add(WriteOp.saveChatMeta(chatId, metaBytes));
+        primaryOps.add(WriteOp.putEpochKey(consumedRow));
         if (!viewOnce) {
-            ep.pendingArchiveKeys.put(ep.myIdx + ":" + i,
-                    new StoredMsgKey(ep.myIdx, i, mk.clone(), sealed.wireId, now));
+            primaryOps.add(WriteOp.putArchive(new ArchiveEntry(
+                    sealed.wireId, chatId, d.ownerUid, d.deviceId, now, body, isMedia, sealed.v2Auth, false, true)));
         }
-        storage.saveChatState(chatId, "pre_send_advance", encodeChatState(st));
 
-        // Step B: durable write to encrypted archive (skipped for view-once).
-        boolean archived = viewOnce || archive.putDurable(new ArchiveEntry(
-                sealed.wireId, chatId, device.ownerUid, device.deviceId, now, body, isMedia, sealed.v2Auth));
+        boolean archived;
+        try {
+            archived = storage.commitBatch("pre_send_commit", Durability.FULL, primaryOps);
+        } catch (RuntimeException err) {
+            chats.remove(chatId);
+            Arrays.fill(mk, (byte) 0);
+            Arrays.fill(oldCk, (byte) 0);
+            throw err;
+        }
 
-        // Step C: erase mk ONLY after confirmed archive write (or viewOnce).
-        if (archived) {
-            StoredMsgKey parked = ep.pendingArchiveKeys.remove(ep.myIdx + ":" + i);
-            if (parked != null) {
-                Arrays.fill(parked.msgKey, (byte) 0);
+        if (!archived && !viewOnce) {
+            List<WriteOp> fallbackOps = new ArrayList<>(3);
+            fallbackOps.add(WriteOp.saveChatMeta(chatId, metaBytes));
+            fallbackOps.add(WriteOp.putEpochKey(consumedRow));
+            fallbackOps.add(WriteOp.putEpochKey(new EpochKeyRow(
+                    chatId, ep.epochId.clone(), KEY_KIND_PENDING_ARCHIVE, ep.myIdx, i, mk.clone(), sealed.wireId.clone(), now)));
+            boolean fbOk;
+            try {
+                fbOk = storage.commitBatch("pre_send_archive_fallback", Durability.FULL, fallbackOps);
+            } catch (RuntimeException err) {
+                chats.remove(chatId);
+                Arrays.fill(mk, (byte) 0);
+                Arrays.fill(oldCk, (byte) 0);
+                throw err;
             }
+            if (!fbOk) {
+                ep.sendChain.nextIndex = i;
+                ep.sendChain.chainKey = oldCk;
+                Arrays.fill(mk, (byte) 0);
+                return SendResult.fail("storage_commit_failed", false);
+            }
+        } else if (!archived) {
+            ep.sendChain.nextIndex = i;
+            ep.sendChain.chainKey = oldCk;
             Arrays.fill(mk, (byte) 0);
-            storage.saveChatState(chatId, "post_send_erase_mk", encodeChatState(st));
-        } else {
-            Arrays.fill(mk, (byte) 0);
+            return SendResult.fail("storage_commit_failed", false);
         }
 
-        boolean needRot = ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES;
-        return new SendResult(true, null, sealed.wire, sealed.wireId, ep.epochId.clone(),
-                ep.myIdx, i, sealed.v2Auth, archived, needRot, rotPackets);
+        Arrays.fill(oldCk, (byte) 0);
+        Arrays.fill(mk, (byte) 0);
+        return new SendResult(
+                true, null, sealed.wire, sealed.wireId, ep.epochId.clone(), ep.myIdx, i,
+                sealed.v2Auth, viewOnce || archived, ep.sendChain.nextIndex >= EPOCH_ROTATE_MESSAGES, rotPackets);
     }
 
-    public RecvResult receiveMessage(long chatId, byte expectedContext, String wire, long transportSenderUid, boolean viewOnce) {
-        ensureInitialized(0);
-        if (wire == null || wire.isEmpty()) {
-            return RecvResult.of(RecvStatus.MALFORMED);
-        }
-        byte[] wireId = SpiderRelayCodec.wireIdBytes(wire);
+    // ---- Receiving messages (single & batch atomic transaction) ---------------------------------
 
-        // 1. Archive-first lookup: erased keys never break already-archived messages.
-        ArchiveEntry cached = archive.get(wireId);
+    public RecvResult receiveMessage(long chatId, byte expectedContext, String wire, long transportSenderUid, boolean viewOnce) {
+        return receiveMessage(chatId, expectedContext, wire, transportSenderUid, viewOnce, 0L);
+    }
+
+    public RecvResult receiveMessage(long chatId, byte expectedContext, String wire, long transportSenderUid, boolean viewOnce, long messageDate) {
+        ensureInitialized(0L);
+        return receiveInternal(chatId, expectedContext, wire, transportSenderUid, viewOnce, messageDate,
+                new ArrayList<>(), new HashMap<>(), true);
+    }
+
+    public List<RecvResult> receiveMessageBatch(long chatId, List<BatchRecvItem> items) {
+        ensureInitialized(0L);
+        if (items == null || items.isEmpty()) return Collections.emptyList();
+        if (items.size() == 1) {
+            BatchRecvItem it = items.get(0);
+            return Collections.singletonList(receiveMessage(chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate));
+        }
+
+        ChatState st = chat(chatId);
+        byte[] snapshotBefore = encodeChatState(st);
+        List<WriteOp> ops = new ArrayList<>();
+        Map<String, EpochKeyRow> overlay = new HashMap<>();
+        List<RecvResult> results = new ArrayList<>(items.size());
+        boolean stateMutated = false;
+
+        for (BatchRecvItem it : items) {
+            int prevLen = ops.size();
+            RecvResult r = receiveInternal(chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate, ops, overlay, false);
+            if (ops.size() > prevLen) stateMutated = true;
+            results.add(r);
+        }
+        if (!stateMutated) return results;
+
+        List<WriteOp> collapsed = collapseBatchOps(chatId, encodeChatState(st), ops);
+        boolean ok;
+        try {
+            ok = storage.commitBatch("recv_batch", Durability.NORMAL, collapsed);
+        } catch (RuntimeException err) {
+            chats.remove(chatId);
+            throw err;
+        }
+        if (ok) return results;
+
+        ChatState restored = decodeChatState(snapshotBefore);
+        if (restored != null) chats.put(chatId, restored);
+        else chats.remove(chatId);
+        List<RecvResult> fallback = new ArrayList<>(items.size());
+        for (BatchRecvItem it : items) {
+            fallback.add(receiveMessage(chatId, it.context, it.wire, it.transportSenderUid, it.viewOnce, it.messageDate));
+        }
+        return fallback;
+    }
+
+    public boolean consumeViewOnce(long chatId, byte[] wireId) {
+        ensureInitialized(0L);
+        EpochKeyRow row = storage.findEpochKeyByWireId(chatId, KEY_KIND_VIEW_ONCE, wireId);
+        if (row == null) return false;
+        List<WriteOp> ops = new ArrayList<>(2);
+        ops.add(WriteOp.deleteEpochKey(chatId, row.epochId, KEY_KIND_VIEW_ONCE, row.senderIdx, row.msgIndex));
+        ops.add(WriteOp.putEpochKey(new EpochKeyRow(
+                chatId, row.epochId.clone(), KEY_KIND_CONSUMED, row.senderIdx, row.msgIndex, null, wireId.clone(), clock.nowSeconds())));
+        return storage.commitBatch("view_once_consume", Durability.NORMAL, ops);
+    }
+
+    public SpiderV2Codec.V2AuthVerifyResult verifyImportedAuth(long chatId, long senderUserId, byte[] body, boolean isMedia, byte[] v2Auth) {
+        DeviceState d = ensureInitialized(0L);
+        long senderDeviceId = SpiderV2Codec.extractV2AuthDeviceId(v2Auth);
+        if (senderDeviceId < 0L) return SpiderV2Codec.V2AuthVerifyResult.invalid();
+        byte[] pinnedEd = null;
+        if (senderUserId == d.ownerUid && senderDeviceId == d.deviceId) {
+            pinnedEd = d.ed25519Pub;
+        } else {
+            PeerDevice peer = chat(chatId).knownDevices.get(peerKey(senderUserId, senderDeviceId));
+            if (peer != null) pinnedEd = peer.ed25519Pub;
+        }
+        return SpiderV2Codec.verifyV2Auth(chatId, senderUserId, body, isMedia, v2Auth, pinnedEd);
+    }
+
+    private RecvResult receiveInternal(long chatId, byte expectedContext, String wire, long transportSenderUid,
+                                       boolean viewOnce, long messageDate, List<WriteOp> batchOps,
+                                       Map<String, EpochKeyRow> overlay, boolean commitNow) {
+        if (wire == null || wire.isEmpty()) return RecvResult.of(RecvStatus.MALFORMED);
+        byte[] wireId = SpiderRelayCodec.wireIdBytes(wire);
+        long now = clock.nowSeconds();
+
+        // 1. Archive-first lookup
+        ArchiveEntry cached = storage.getArchive(wireId);
         if (cached != null && cached.chatId == chatId) {
-            cleanupArchivedPendingKey(chatId, wireId);
-            return new RecvResult(RecvStatus.FROM_ARCHIVE, cached.body, cached.isMedia,
-                    cached.senderUserId, cached.senderDeviceId, null, -1, cached.v2Auth,
-                    false, false, false, false);
+            EpochKeyRow pending = storage.findEpochKeyByWireId(chatId, KEY_KIND_PENDING_ARCHIVE, wireId);
+            if (pending != null) {
+                WriteOp delOp = WriteOp.deleteEpochKey(chatId, pending.epochId, KEY_KIND_PENDING_ARCHIVE, pending.senderIdx, pending.msgIndex);
+                if (commitNow) storage.commitBatch("cleanup_pending_archive", Durability.NORMAL, Collections.singletonList(delOp));
+                else batchOps.add(delOp);
+            }
+            return new RecvResult(
+                    RecvStatus.FROM_ARCHIVE, cached.body, cached.isMedia, cached.senderUserId, cached.senderDeviceId,
+                    null, -1, cached.v2Auth, false, false, false, false, cached.trustedLock, cached.legacyFormat);
         }
 
         ChatState st = chat(chatId);
         int kind = SpiderCodec.kind(wire);
+
+        // 2. Legacy v1 envelope handling
         if (kind == SpiderCodec.VERSION) {
-            if (st.protocolVersion >= 2) {
-                return RecvResult.of(RecvStatus.DOWNGRADE_REJECTED);
+            SpiderCodec.Envelope env = SpiderCodec.parse(wire);
+            if (env != null) {
+                byte[] v1Key = st.legacyV1Keys.get(env.keyId);
+                if (v1Key != null) {
+                    try {
+                        SpiderCodec.Opened openedV1 = SpiderCodec.openAny(env, v1Key, expectedContext, chatId, transportSenderUid);
+                        long effDate = messageDate > 0L ? messageDate : now;
+                        boolean isHistoricalOrInFlight = st.protocolVersion < 2
+                                || (st.v2UpgradedAt > 0L && effDate <= st.v2UpgradedAt + V1_IN_FLIGHT_GRACE_SECONDS);
+                        RecvStatus status = isHistoricalOrInFlight ? RecvStatus.OK_LEGACY_V1 : RecvStatus.DOWNGRADE_LEGACY_V1;
+                        boolean trustedLock = isHistoricalOrInFlight;
+                        boolean archiveFailed = false;
+                        if (!viewOnce) {
+                            WriteOp arcOp = WriteOp.putArchive(new ArchiveEntry(
+                                    wireId, chatId, transportSenderUid, 0L, effDate, openedV1.body, openedV1.media, null, true, trustedLock));
+                            if (commitNow) archiveFailed = !storage.commitBatch("recv_legacy_v1", Durability.NORMAL, Collections.singletonList(arcOp));
+                            else batchOps.add(arcOp);
+                        }
+                        return new RecvResult(status, openedV1.body, openedV1.media, transportSenderUid, 0L, null, -1, null,
+                                archiveFailed, false, false, false, trustedLock, true);
+                    } catch (SpiderCrypto.AuthenticationException ignored) {
+                        // fall through
+                    }
+                }
             }
-            return RecvResult.of(RecvStatus.MALFORMED);
-        }
-        if (kind != SpiderV2Codec.VERSION_MSG_V2) {
-            return RecvResult.of(RecvStatus.MALFORMED);
+            return RecvResult.of(st.protocolVersion >= 2 ? RecvStatus.DOWNGRADE_REJECTED : RecvStatus.DECRYPT_FAILED);
         }
 
+        if (kind != SpiderV2Codec.VERSION_MSG_V2) return RecvResult.of(RecvStatus.MALFORMED);
+
         SpiderV2Codec.ParsedMessageV2 parsed = SpiderV2Codec.parseMessageV2(wire);
-        if (parsed == null) {
-            return RecvResult.of(RecvStatus.MALFORMED);
-        }
+        if (parsed == null) return RecvResult.of(RecvStatus.MALFORMED);
         String epHex = SpiderControl.toHex(parsed.epochId);
         EpochState ep = st.epochs.get(epHex);
         if (ep == null) {
-            if (st.seenEpochIds.containsKey(epHex)) {
-                return RecvResult.of(RecvStatus.EXPIRED_KEY);
-            }
-            return RecvResult.of(RecvStatus.UNKNOWN_EPOCH);
+            return RecvResult.of(st.seenEpochIds.containsKey(epHex) ? RecvStatus.EXPIRED_KEY : RecvStatus.UNKNOWN_EPOCH);
         }
-        if (parsed.senderIdx < 0 || parsed.senderIdx >= ep.members.size()) {
-            return RecvResult.of(RecvStatus.MALFORMED);
-        }
+        if (parsed.senderIdx < 0 || parsed.senderIdx >= ep.members.size()) return RecvResult.of(RecvStatus.MALFORMED);
         SpiderV2Codec.Member sender = ep.members.get(parsed.senderIdx);
-        if (transportSenderUid > 0 && sender.userId != transportSenderUid) {
+        if (transportSenderUid > 0L && sender.userId != transportSenderUid) {
             return RecvResult.of(RecvStatus.INVALID_SIGNATURE);
         }
 
-        long now = clock.nowSeconds();
-        String keySlot = parsed.senderIdx + ":" + parsed.msgIndex;
-
-        // Snapshot rollback detection: if we observe our own message with msgIndex >= sendChain.nextIndex!
-        boolean rollbackDetected = false;
-        if (parsed.senderIdx == ep.myIdx && parsed.msgIndex >= ep.sendChain.nextIndex) {
-            rollbackDetected = true;
-        }
-
-        // Resolve candidate message key WITHOUT mutating durable state!
-        byte[] candidateMk = null;
-        boolean fromPendingArchive = false;
-        boolean fromSkipped = false;
-        byte[] nextCkCandidate = null;
-        List<StoredMsgKey> newSkipped = null;
-        int jump = 0;
-
-        ChainState recvChain = ep.recvChains.get(parsed.senderIdx);
-        if (recvChain == null) {
-            return RecvResult.of(RecvStatus.MALFORMED);
-        }
-
-        StoredMsgKey pendingArc = ep.pendingArchiveKeys.get(keySlot);
-        if (pendingArc != null) {
-            candidateMk = pendingArc.msgKey.clone();
-            fromPendingArchive = true;
-        } else {
-            StoredMsgKey skipped = ep.skippedKeys.get(keySlot);
-            if (skipped != null) {
-                candidateMk = skipped.msgKey.clone();
-                fromSkipped = true;
-            } else if (parsed.msgIndex < recvChain.nextIndex) {
-                String existingWireHex = ep.consumedIndices.get(keySlot);
-                boolean dupAnomaly = existingWireHex != null && !existingWireHex.equals(SpiderControl.toHex(wireId));
-                return new RecvResult(RecvStatus.KEY_ERASED, null, false, sender.userId, sender.deviceId,
-                        parsed.epochId, parsed.msgIndex, null, false, dupAnomaly, rollbackDetected, dupAnomaly);
-            } else {
-                jump = parsed.msgIndex - recvChain.nextIndex;
-                if (jump > MAX_SKIP_AHEAD) {
-                    return RecvResult.of(RecvStatus.SKIP_LIMIT_EXCEEDED);
-                }
-                if (jump > BAD_JUMP_THRESHOLD) {
-                    if (now - recvChain.badJumpWindowAt > 60) {
-                        recvChain.badJumpWindowAt = now;
-                        recvChain.badJumpCount = 0;
-                    }
-                    if (recvChain.badJumpCount >= BAD_JUMP_LIMIT_PER_MIN) {
-                        return RecvResult.of(RecvStatus.RATE_LIMITED);
-                    }
-                }
-                byte[] tmpCk = recvChain.chainKey.clone();
-                newSkipped = jump > 0 ? new ArrayList<>(Math.min(jump, MAX_STORED_SKIPPED_PER_CHAIN)) : Collections.emptyList();
-                for (int idx = recvChain.nextIndex; idx < parsed.msgIndex; idx++) {
-                    byte[] skMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
-                    byte[] next = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
-                    Arrays.fill(tmpCk, (byte) 0);
-                    tmpCk = next;
-                    newSkipped.add(new StoredMsgKey(parsed.senderIdx, idx, skMk, null, now));
-                }
-                candidateMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
-                nextCkCandidate = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
-                Arrays.fill(tmpCk, (byte) 0);
+        // 3. Reject NEW messages from a rejected device
+        boolean isOwnSender = parsed.senderIdx == ep.myIdx;
+        if (!isOwnSender) {
+            PeerDevice peer = st.knownDevices.get(peerKey(sender.userId, sender.deviceId));
+            if (peer != null && peer.rejected) {
+                return new RecvResult(RecvStatus.SENDER_REJECTED, null, false, sender.userId, sender.deviceId,
+                        parsed.epochId, parsed.msgIndex, null, false, false, false, false, false, false);
             }
         }
 
-        // Verify BOTH AEAD and Ed25519 BEFORE touching any chain or erasing any key!
+        byte[] candidateMk;
+        byte sourceKind = 0;
+        byte[] nextCkCandidate = null;
+        List<EpochKeyRow> newSkipped = Collections.emptyList();
+        int jump = 0;
+        boolean rollbackDetected = false;
+
+        EpochKeyRow pendingArc = getOverlayRow(overlay, chatId, epHex, ep.epochId, KEY_KIND_PENDING_ARCHIVE, parsed.senderIdx, parsed.msgIndex);
+        EpochKeyRow pendingVo = pendingArc == null ? getOverlayRow(overlay, chatId, epHex, ep.epochId, KEY_KIND_VIEW_ONCE, parsed.senderIdx, parsed.msgIndex) : null;
+        EpochKeyRow skippedRow = (pendingArc == null && pendingVo == null) ? getOverlayRow(overlay, chatId, epHex, ep.epochId, KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex) : null;
+
+        if (pendingArc != null && pendingArc.msgKey != null) {
+            candidateMk = pendingArc.msgKey.clone();
+            sourceKind = KEY_KIND_PENDING_ARCHIVE;
+        } else if (pendingVo != null && pendingVo.msgKey != null) {
+            candidateMk = pendingVo.msgKey.clone();
+            sourceKind = KEY_KIND_VIEW_ONCE;
+        } else if (skippedRow != null && skippedRow.msgKey != null) {
+            candidateMk = skippedRow.msgKey.clone();
+            sourceKind = KEY_KIND_SKIPPED;
+        } else if (isOwnSender) {
+            if (parsed.msgIndex < ep.sendChain.nextIndex) {
+                EpochKeyRow cons = getOverlayRow(overlay, chatId, epHex, ep.epochId, KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex);
+                boolean dupAnomaly = cons != null && cons.wireId != null && !Arrays.equals(cons.wireId, wireId);
+                return new RecvResult(RecvStatus.KEY_ERASED, null, false, sender.userId, sender.deviceId,
+                        parsed.epochId, parsed.msgIndex, null, false, dupAnomaly, false, dupAnomaly, false, false);
+            }
+            jump = parsed.msgIndex - ep.sendChain.nextIndex;
+            if (jump > MAX_SKIP_AHEAD) return RecvResult.of(RecvStatus.SKIP_LIMIT_EXCEEDED);
+            rollbackDetected = true;
+            byte[] tmpCk = ep.sendChain.chainKey.clone();
+            newSkipped = new ArrayList<>(jump);
+            for (int idx = ep.sendChain.nextIndex; idx < parsed.msgIndex; idx++) {
+                byte[] skMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+                byte[] next = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+                Arrays.fill(tmpCk, (byte) 0);
+                tmpCk = next;
+                newSkipped.add(new EpochKeyRow(chatId, ep.epochId.clone(), KEY_KIND_SKIPPED, parsed.senderIdx, idx, skMk, null, now));
+            }
+            candidateMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+            nextCkCandidate = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+            Arrays.fill(tmpCk, (byte) 0);
+        } else {
+            ChainState recvChain = ep.recvChains.get(parsed.senderIdx);
+            if (recvChain == null) return RecvResult.of(RecvStatus.MALFORMED);
+            if (parsed.msgIndex < recvChain.nextIndex) {
+                EpochKeyRow cons = getOverlayRow(overlay, chatId, epHex, ep.epochId, KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex);
+                boolean dupAnomaly = cons != null && cons.wireId != null && !Arrays.equals(cons.wireId, wireId);
+                return new RecvResult(RecvStatus.KEY_ERASED, null, false, sender.userId, sender.deviceId,
+                        parsed.epochId, parsed.msgIndex, null, false, dupAnomaly, false, dupAnomaly, false, false);
+            }
+            jump = parsed.msgIndex - recvChain.nextIndex;
+            if (jump > MAX_SKIP_AHEAD) return RecvResult.of(RecvStatus.SKIP_LIMIT_EXCEEDED);
+            if (jump > BAD_JUMP_THRESHOLD) {
+                if (now - recvChain.badJumpWindowAt > 60L) {
+                    recvChain.badJumpWindowAt = now;
+                    recvChain.badJumpCount = 0;
+                }
+                if (recvChain.badJumpCount >= BAD_JUMP_LIMIT_PER_MIN) return RecvResult.of(RecvStatus.RATE_LIMITED);
+            }
+            byte[] tmpCk = recvChain.chainKey.clone();
+            newSkipped = new ArrayList<>(jump);
+            for (int idx = recvChain.nextIndex; idx < parsed.msgIndex; idx++) {
+                byte[] skMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+                byte[] next = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, idx);
+                Arrays.fill(tmpCk, (byte) 0);
+                tmpCk = next;
+                newSkipped.add(new EpochKeyRow(chatId, ep.epochId.clone(), KEY_KIND_SKIPPED, parsed.senderIdx, idx, skMk, null, now));
+            }
+            candidateMk = SpiderV2Codec.deriveMsgKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+            nextCkCandidate = SpiderV2Codec.deriveNextChainKey(tmpCk, chatId, ep.epochId, parsed.senderIdx, parsed.msgIndex);
+            Arrays.fill(tmpCk, (byte) 0);
+        }
+
+        // 4. Verify BOTH AEAD and Ed25519 BEFORE mutating any chain or erasing any key!
         SpiderV2Codec.OpenedMessageV2 opened = SpiderV2Codec.openMessageV2(
                 parsed, candidateMk, expectedContext, chatId, ep.epochSeq, ep.membersHash, sender);
-        if (opened.status != SpiderV2Codec.OpenStatus.OK) {
+        if (opened.status != SpiderV2Codec.OpenStatus.OK || opened.body == null) {
             Arrays.fill(candidateMk, (byte) 0);
-            if (nextCkCandidate != null) Arrays.fill(nextCkCandidate, (byte) 0);
-            if (newSkipped != null) {
-                for (StoredMsgKey sm : newSkipped) Arrays.fill(sm.msgKey, (byte) 0);
-            }
-            if (opened.status == SpiderV2Codec.OpenStatus.DECRYPT_FAILED && jump > BAD_JUMP_THRESHOLD) {
-                recvChain.badJumpCount++;
-                recvChain.badJumpWindowAt = now;
+            zeroize(nextCkCandidate);
+            for (EpochKeyRow sm : newSkipped) zeroize(sm.msgKey);
+            if (!isOwnSender && opened.status == SpiderV2Codec.OpenStatus.DECRYPT_FAILED && jump > BAD_JUMP_THRESHOLD) {
+                ChainState rc = ep.recvChains.get(parsed.senderIdx);
+                if (rc != null) {
+                    rc.badJumpCount++;
+                    rc.badJumpWindowAt = now;
+                }
             }
             return new RecvResult(
-                    opened.status == SpiderV2Codec.OpenStatus.INVALID_SIGNATURE
-                            ? RecvStatus.INVALID_SIGNATURE
-                            : RecvStatus.DECRYPT_FAILED,
-                    null, false, sender.userId, sender.deviceId, parsed.epochId, parsed.msgIndex,
-                    null, false, false, false, false);
+                    opened.status == SpiderV2Codec.OpenStatus.INVALID_SIGNATURE ? RecvStatus.INVALID_SIGNATURE : RecvStatus.DECRYPT_FAILED,
+                    null, false, sender.userId, sender.deviceId, parsed.epochId, parsed.msgIndex, null,
+                    false, false, false, false, false, false);
         }
 
-        // Both AEAD and Ed25519 verified!
-        // Step D: Durable write to archive FIRST (unless view-once).
-        boolean archived = viewOnce || archive.putDurable(new ArchiveEntry(
-                wireId, chatId, sender.userId, sender.deviceId, now, opened.body, opened.isMedia, opened.v2Auth));
+        // 5. Build atomic transaction ops
+        List<WriteOp> itemOps = new ArrayList<>();
+        long effDate = messageDate > 0L ? messageDate : now;
 
-        // Step E: Advance chain & erase mk ONLY if archived (or viewOnce); otherwise park mk in pendingArchiveKeys.
-        if (fromPendingArchive) {
-            if (archived) {
-                StoredMsgKey removed = ep.pendingArchiveKeys.remove(keySlot);
-                if (removed != null) Arrays.fill(removed.msgKey, (byte) 0);
-            }
-        } else if (fromSkipped) {
-            StoredMsgKey removed = ep.skippedKeys.remove(keySlot);
-            if (removed != null) Arrays.fill(removed.msgKey, (byte) 0);
-            if (!archived) {
-                ep.pendingArchiveKeys.put(keySlot, new StoredMsgKey(parsed.senderIdx, parsed.msgIndex, candidateMk.clone(), wireId, now));
-            }
-        } else {
-            // Advance recvChain & store skipped keys
-            Arrays.fill(recvChain.chainKey, (byte) 0);
-            recvChain.chainKey = nextCkCandidate;
-            recvChain.nextIndex = parsed.msgIndex + 1;
-            recvChain.badJumpCount = 0;
-            for (StoredMsgKey sm : newSkipped) {
-                ep.skippedKeys.put(sm.key(), sm);
-            }
-            enforceSkippedLimits(ep, parsed.senderIdx);
-            if (!archived) {
-                ep.pendingArchiveKeys.put(keySlot, new StoredMsgKey(parsed.senderIdx, parsed.msgIndex, candidateMk.clone(), wireId, now));
+        ChainState targetChain = isOwnSender ? ep.sendChain : ep.recvChains.get(parsed.senderIdx);
+        int prevNextIdx = targetChain.nextIndex;
+        byte[] prevChainKey = targetChain.chainKey.clone();
+        int prevBadJump = targetChain.badJumpCount;
+        boolean chainAdvanced = false;
+
+        if (sourceKind == 0) {
+            Arrays.fill(targetChain.chainKey, (byte) 0);
+            targetChain.chainKey = nextCkCandidate;
+            targetChain.nextIndex = parsed.msgIndex + 1;
+            targetChain.badJumpCount = 0;
+            chainAdvanced = true;
+            for (EpochKeyRow sm : newSkipped) {
+                itemOps.add(WriteOp.putEpochKey(sm));
+                overlay.put(epochKeyMapId(chatId, epHex, sm.kind, sm.senderIdx, sm.msgIndex), sm);
             }
         }
 
-        // If snapshot rollback on our own chain was observed, leapfrog sendChain past the seen index!
-        if (rollbackDetected) {
-            byte[] tmpSend = ep.sendChain.chainKey.clone();
-            for (int sIdx = ep.sendChain.nextIndex; sIdx <= parsed.msgIndex; sIdx++) {
-                byte[] nextS = SpiderV2Codec.deriveNextChainKey(tmpSend, chatId, ep.epochId, ep.myIdx, sIdx);
-                Arrays.fill(tmpSend, (byte) 0);
-                tmpSend = nextS;
+        if (viewOnce) {
+            if (sourceKind == KEY_KIND_SKIPPED) {
+                itemOps.add(WriteOp.deleteEpochKey(chatId, ep.epochId.clone(), KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex));
+                overlay.put(epochKeyMapId(chatId, epHex, KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex), null);
             }
-            Arrays.fill(ep.sendChain.chainKey, (byte) 0);
-            ep.sendChain.chainKey = tmpSend;
-            ep.sendChain.nextIndex = parsed.msgIndex + 1;
+            if (sourceKind != KEY_KIND_VIEW_ONCE) {
+                EpochKeyRow voRow = new EpochKeyRow(chatId, ep.epochId.clone(), KEY_KIND_VIEW_ONCE, parsed.senderIdx, parsed.msgIndex,
+                        candidateMk.clone(), wireId.clone(), now);
+                itemOps.add(WriteOp.putEpochKey(voRow));
+                overlay.put(epochKeyMapId(chatId, epHex, KEY_KIND_VIEW_ONCE, parsed.senderIdx, parsed.msgIndex), voRow);
+            }
+            if (chainAdvanced) {
+                itemOps.add(WriteOp.saveChatMeta(chatId, encodeChatState(st)));
+            }
+            Arrays.fill(candidateMk, (byte) 0);
+            Arrays.fill(prevChainKey, (byte) 0);
+            if (commitNow && !itemOps.isEmpty()) {
+                try {
+                    storage.commitBatch("recv_view_once", Durability.NORMAL, itemOps);
+                } catch (RuntimeException err) {
+                    chats.remove(chatId);
+                    throw err;
+                }
+            } else {
+                batchOps.addAll(itemOps);
+            }
+            return new RecvResult(RecvStatus.OK, opened.body, opened.isMedia, sender.userId, sender.deviceId,
+                    parsed.epochId, parsed.msgIndex, opened.v2Auth, false, rollbackDetected, rollbackDetected, false, true, false);
         }
 
-        putConsumedIndex(ep, keySlot, SpiderControl.toHex(wireId));
+        WriteOp archiveOp = WriteOp.putArchive(new ArchiveEntry(
+                wireId, chatId, sender.userId, sender.deviceId, effDate, opened.body, opened.isMedia, opened.v2Auth, false, true));
+        EpochKeyRow consumedRow = new EpochKeyRow(chatId, ep.epochId.clone(), KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex, null, wireId.clone(), now);
+
+        List<WriteOp> primaryOps = new ArrayList<>(itemOps.size() + 4);
+        primaryOps.addAll(itemOps);
+        primaryOps.add(archiveOp);
+        primaryOps.add(WriteOp.putEpochKey(consumedRow));
+        if (sourceKind == KEY_KIND_SKIPPED || sourceKind == KEY_KIND_PENDING_ARCHIVE || sourceKind == KEY_KIND_VIEW_ONCE) {
+            primaryOps.add(WriteOp.deleteEpochKey(chatId, ep.epochId.clone(), sourceKind, parsed.senderIdx, parsed.msgIndex));
+        }
+        if (chainAdvanced) {
+            primaryOps.add(WriteOp.saveChatMeta(chatId, encodeChatState(st)));
+        }
+
+        if (!commitNow) {
+            if (sourceKind == KEY_KIND_SKIPPED || sourceKind == KEY_KIND_PENDING_ARCHIVE || sourceKind == KEY_KIND_VIEW_ONCE) {
+                overlay.put(epochKeyMapId(chatId, epHex, sourceKind, parsed.senderIdx, parsed.msgIndex), null);
+            }
+            overlay.put(epochKeyMapId(chatId, epHex, KEY_KIND_CONSUMED, parsed.senderIdx, parsed.msgIndex), consumedRow);
+            batchOps.addAll(primaryOps);
+            Arrays.fill(candidateMk, (byte) 0);
+            Arrays.fill(prevChainKey, (byte) 0);
+            return new RecvResult(RecvStatus.OK, opened.body, opened.isMedia, sender.userId, sender.deviceId,
+                    parsed.epochId, parsed.msgIndex, opened.v2Auth, false, rollbackDetected, rollbackDetected, false, true, false);
+        }
+
+        boolean committed;
+        try {
+            committed = storage.commitBatch("recv_commit", Durability.NORMAL, primaryOps);
+        } catch (RuntimeException err) {
+            chats.remove(chatId);
+            Arrays.fill(candidateMk, (byte) 0);
+            Arrays.fill(prevChainKey, (byte) 0);
+            throw err;
+        }
+
+        if (!committed) {
+            List<WriteOp> fallbackOps = new ArrayList<>(itemOps.size() + 4);
+            fallbackOps.addAll(itemOps);
+            fallbackOps.add(WriteOp.putEpochKey(consumedRow));
+            if (sourceKind == KEY_KIND_SKIPPED) {
+                fallbackOps.add(WriteOp.deleteEpochKey(chatId, ep.epochId.clone(), KEY_KIND_SKIPPED, parsed.senderIdx, parsed.msgIndex));
+            }
+            if (sourceKind != KEY_KIND_PENDING_ARCHIVE) {
+                fallbackOps.add(WriteOp.putEpochKey(new EpochKeyRow(
+                        chatId, ep.epochId.clone(), KEY_KIND_PENDING_ARCHIVE, parsed.senderIdx, parsed.msgIndex,
+                        candidateMk.clone(), wireId.clone(), now)));
+            }
+            if (chainAdvanced) {
+                fallbackOps.add(WriteOp.saveChatMeta(chatId, encodeChatState(st)));
+            }
+            boolean fbOk;
+            try {
+                fbOk = storage.commitBatch("recv_archive_fallback", Durability.NORMAL, fallbackOps);
+            } catch (RuntimeException err) {
+                chats.remove(chatId);
+                Arrays.fill(candidateMk, (byte) 0);
+                Arrays.fill(prevChainKey, (byte) 0);
+                throw err;
+            }
+            if (!fbOk) {
+                targetChain.nextIndex = prevNextIdx;
+                targetChain.chainKey = prevChainKey;
+                targetChain.badJumpCount = prevBadJump;
+                Arrays.fill(candidateMk, (byte) 0);
+                return RecvResult.of(RecvStatus.DECRYPT_FAILED);
+            }
+        }
+
         Arrays.fill(candidateMk, (byte) 0);
-        storage.saveChatState(chatId, archived ? "post_recv_erase_mk" : "post_recv_archive_failed", encodeChatState(st));
-
+        Arrays.fill(prevChainKey, (byte) 0);
         return new RecvResult(RecvStatus.OK, opened.body, opened.isMedia, sender.userId, sender.deviceId,
-                parsed.epochId, parsed.msgIndex, opened.v2Auth, !archived, rollbackDetected, rollbackDetected, false);
+                parsed.epochId, parsed.msgIndex, opened.v2Auth, !committed, rollbackDetected, rollbackDetected, false, true, false);
     }
 
-    // ---- Service messages (drafts & voice calls) ------------------------------------------------
+    // ---- Service messages: drafts & group voice calls (short TTL keys) --------------------------
 
     public String sealDraft(long chatId, byte[] body) {
-        ensureInitialized(0);
-        ChatState st = chat(chatId);
-        EpochState ep = activeSendEpoch(st, clock.nowSeconds());
-        if (ep == null) return null;
-        return SpiderV2Codec.sealServiceV2(ep.draftKey, SpiderCodec.CONTEXT_DRAFT, ep.epochId, chatId, device.ownerUid, body, true, null);
+        DeviceState d = ensureInitialized(0L);
+        long now = clock.nowSeconds();
+        EpochState ep = activeSendEpoch(chatId);
+        if (ep == null || ep.draftKey == null || now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return null;
+        return SpiderV2Codec.sealServiceV2(ep.draftKey, SpiderCodec.CONTEXT_DRAFT, ep.epochId, chatId, d.ownerUid, body, true, null);
     }
 
     public byte[] openDraft(long chatId, String wire) {
-        ensureInitialized(0);
-        byte[] epId = SpiderV2Codec.peekServiceEpochId(wire);
+        DeviceState d = ensureInitialized(0L);
+        byte[] epId = extractServiceEpochId(wire, SpiderCodec.CONTEXT_DRAFT);
         if (epId == null) return null;
         EpochState ep = chat(chatId).epochs.get(SpiderControl.toHex(epId));
-        if (ep == null) return null;
-        return SpiderV2Codec.openServiceV2(wire, ep.draftKey, SpiderCodec.CONTEXT_DRAFT, ep.epochId, chatId, device.ownerUid);
+        if (ep == null || ep.draftKey == null) return null;
+        if (isDraftKeyExpired(ep, clock.nowSeconds())) return null;
+        return SpiderV2Codec.openServiceV2(wire, ep.draftKey, SpiderCodec.CONTEXT_DRAFT, ep.epochId, chatId, d.ownerUid);
     }
 
-    public String sealCallMessage(long chatId, long callScope, long senderId, byte[] body) {
-        ensureInitialized(0);
-        EpochState ep = activeSendEpoch(chat(chatId), clock.nowSeconds());
-        if (ep == null) return null;
-        return SpiderV2Codec.sealServiceV2(ep.callKey, SpiderCodec.CONTEXT_CALL, ep.epochId, callScope, senderId, body, true, null);
+    public String sealCallMessage(long chatId, long scopeId, long senderId, byte[] body) {
+        long now = clock.nowSeconds();
+        EpochState ep = activeSendEpoch(chatId);
+        if (ep == null || ep.callKey == null || now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return null;
+        return SpiderV2Codec.sealServiceV2(ep.callKey, SpiderCodec.CONTEXT_CALL, ep.epochId, scopeId, senderId, body, true, null);
     }
 
-    public byte[] openCallMessage(long chatId, long callScope, long senderId, String wire) {
-        ensureInitialized(0);
-        byte[] epId = SpiderV2Codec.peekServiceEpochId(wire);
+    public byte[] openCallMessage(long chatId, long scopeId, long senderId, String wire) {
+        byte[] epId = extractServiceEpochId(wire, SpiderCodec.CONTEXT_CALL);
         if (epId == null) return null;
         EpochState ep = chat(chatId).epochs.get(SpiderControl.toHex(epId));
-        if (ep == null) return null;
-        return SpiderV2Codec.openServiceV2(wire, ep.callKey, SpiderCodec.CONTEXT_CALL, ep.epochId, callScope, senderId);
+        if (ep == null || ep.callKey == null) return null;
+        if (isCallKeyExpired(ep, clock.nowSeconds())) return null;
+        return SpiderV2Codec.openServiceV2(wire, ep.callKey, SpiderCodec.CONTEXT_CALL, ep.epochId, scopeId, senderId);
     }
 
-    // ---- Maintenance: epoch pruning, pending-archive cleanup, legacy v1 pruning -----------------
+    // ---- Maintenance & key expiration -----------------------------------------------------------
 
     public boolean maintenance(long chatId) {
-        ensureInitialized(0);
+        DeviceState d = ensureInitialized(0L);
         ChatState st = chat(chatId);
         long now = clock.nowSeconds();
-        boolean changed = false;
+        long refTime = Math.min(now, d.lastSyncedAt);
+        boolean metaChanged = false;
+        List<WriteOp> ops = new ArrayList<>();
 
-        // 1. Reclaim any pendingArchiveKeys whose message is now confirmed in archive
-        for (EpochState ep : st.epochs.values()) {
-            for (Iterator<Map.Entry<String, StoredMsgKey>> it = ep.pendingArchiveKeys.entrySet().iterator(); it.hasNext(); ) {
-                StoredMsgKey sm = it.next().getValue();
-                boolean inArchive = sm.wireId != null && archive.get(sm.wireId) != null;
-                boolean expired = now - sm.createdAt > EPOCH_KEEP_SECONDS;
-                if (inArchive || expired) {
-                    Arrays.fill(sm.msgKey, (byte) 0);
-                    it.remove();
-                    changed = true;
-                }
+        for (String epHex : new ArrayList<>(st.epochs.keySet())) {
+            EpochState ep = st.epochs.get(epHex);
+            if (ep == null) continue;
+            if (ep.draftKey != null && isDraftKeyExpired(ep, now)) {
+                Arrays.fill(ep.draftKey, (byte) 0);
+                ep.draftKey = null;
+                metaChanged = true;
             }
-            for (Iterator<Map.Entry<String, StoredMsgKey>> it = ep.skippedKeys.entrySet().iterator(); it.hasNext(); ) {
-                StoredMsgKey sm = it.next().getValue();
-                if (now - sm.createdAt > EPOCH_KEEP_SECONDS) {
-                    Arrays.fill(sm.msgKey, (byte) 0);
-                    it.remove();
-                    changed = true;
-                }
+            if (ep.callKey != null && isCallKeyExpired(ep, now)) {
+                Arrays.fill(ep.callKey, (byte) 0);
+                ep.callKey = null;
+                metaChanged = true;
             }
-        }
-
-        // 2. Erase superseded epochs older than 30 days (keep the active send epoch!)
-        EpochState active = activeSendEpoch(st, now);
-        String activeHex = active == null ? null : active.epochIdHex();
-        for (Iterator<Map.Entry<String, EpochState>> it = st.epochs.entrySet().iterator(); it.hasNext(); ) {
-            Map.Entry<String, EpochState> e = it.next();
-            EpochState ep = e.getValue();
-            if (e.getKey().equals(activeHex)) continue;
-            long ref = ep.supersededAt > 0 ? ep.supersededAt : ep.createdAt;
-            if (now - ref > EPOCH_KEEP_SECONDS) {
-                wipeEpochMemory(ep);
-                it.remove();
-                changed = true;
+            if (ep.supersededAt > 0L
+                    && now - ep.supersededAt >= EPOCH_KEEP_SECONDS
+                    && now - ep.installedAt >= EPOCH_KEEP_SECONDS) {
+                zeroizeEpoch(ep);
+                st.epochs.remove(epHex);
+                ops.add(WriteOp.deleteAllEpochKeys(chatId, ep.epochId.clone()));
+                metaChanged = true;
             }
         }
 
-        // 3. Prune very old seenEpochIds only beyond 45 days AND keeping at least 512 newest
-        if (st.seenEpochIds.size() > MIN_SEEN_EPOCHS_KEPT) {
+        for (EpochKeyRow row : storage.listEpochKeys(chatId, null, (byte) 0)) {
+            if (!st.epochs.containsKey(SpiderControl.toHex(row.epochId))) continue;
+            if (row.kind == KEY_KIND_SKIPPED && now - row.createdAt >= EPOCH_KEEP_SECONDS) {
+                ops.add(WriteOp.deleteEpochKey(chatId, row.epochId, row.kind, row.senderIdx, row.msgIndex));
+            } else if (row.kind == KEY_KIND_VIEW_ONCE && now - row.createdAt >= VIEW_ONCE_MAX_KEEP_SECONDS) {
+                ops.add(WriteOp.deleteEpochKey(chatId, row.epochId, row.kind, row.senderIdx, row.msgIndex));
+            }
+        }
+
+        if (st.seenEpochIds.size() > MIN_SEEN_EPOCHS) {
             List<Map.Entry<String, Long>> entries = new ArrayList<>(st.seenEpochIds.entrySet());
             entries.sort(Comparator.comparingLong(Map.Entry::getValue));
-            int removable = st.seenEpochIds.size() - MIN_SEEN_EPOCHS_KEPT;
-            for (int i = 0; i < entries.size() && removable > 0; i++) {
-                if (now - entries.get(i).getValue() > SEEN_EPOCHS_KEEP_SECONDS && !st.epochs.containsKey(entries.get(i).getKey())) {
-                    st.seenEpochIds.remove(entries.get(i).getKey());
-                    removable--;
-                    changed = true;
+            for (Map.Entry<String, Long> e : entries) {
+                if (st.seenEpochIds.size() <= MIN_SEEN_EPOCHS) break;
+                if (!st.epochs.containsKey(e.getKey()) && refTime - e.getValue() > SEEN_EPOCHS_KEEP_SECONDS) {
+                    st.seenEpochIds.remove(e.getKey());
+                    metaChanged = true;
                 }
             }
         }
 
-        if (changed) {
-            storage.saveChatState(chatId, "epoch_prune", encodeChatState(st));
+        if (metaChanged) {
+            ops.add(WriteOp.saveChatMeta(chatId, encodeChatState(st)));
         }
-        if (maybePruneLegacyV1Keys(chatId)) {
-            changed = true;
+        if (!ops.isEmpty()) {
+            commitOrClearChat(chatId, "maintenance", Durability.NORMAL, ops);
+            return true;
         }
-        return changed;
+        return false;
     }
 
     public EpochState activeSendEpoch(long chatId) {
-        return activeSendEpoch(chat(chatId), clock.nowSeconds());
+        return selectSendEpoch(chat(chatId), clock.nowSeconds(), true);
     }
 
     // ---- Internal helpers -----------------------------------------------------------------------
 
-    private void cleanupArchivedPendingKey(long chatId, byte[] wireId) {
-        ChatState st = chat(chatId);
-        boolean changed = false;
-        for (EpochState ep : st.epochs.values()) {
-            for (Iterator<Map.Entry<String, StoredMsgKey>> it = ep.pendingArchiveKeys.entrySet().iterator(); it.hasNext(); ) {
-                StoredMsgKey sm = it.next().getValue();
-                if (sm.wireId != null && SpiderCrypto.constantTimeEquals(sm.wireId, wireId)) {
-                    Arrays.fill(sm.msgKey, (byte) 0);
-                    it.remove();
-                    changed = true;
-                }
-            }
-        }
-        if (changed) {
-            storage.saveChatState(chatId, "cleanup_archived_mk", encodeChatState(st));
-        }
-    }
-
-    private EpochState buildEpochState(long chatId, byte[] epochId, int epochSeq, long createdAt,
-                                       long creatorUid, long creatorDid, byte[] membersHash,
-                                       List<SpiderV2Codec.Member> canonical, byte[] epochSecret, boolean readOnly) {
-        int myIdx = findMemberIndex(canonical, device.ownerUid, device.deviceId, device.ed25519Pub);
-        if (myIdx < 0) {
-            throw new IllegalStateException("self not present in D");
-        }
-        EpochState ep = new EpochState();
-        ep.epochId = epochId.clone();
-        ep.epochSeq = epochSeq;
-        ep.createdAt = createdAt;
-        ep.supersededAt = 0;
-        ep.creatorUserId = creatorUid;
-        ep.creatorDeviceId = creatorDid;
-        ep.membersHash = membersHash.clone();
-        ep.members.addAll(canonical);
-        ep.readOnly = readOnly;
-        ep.myIdx = myIdx;
-        for (int idx = 0; idx < canonical.size(); idx++) {
-            byte[] ck0 = SpiderV2Codec.deriveChainKey0(epochSecret, chatId, epochId, epochSeq, membersHash, canonical.get(idx), idx);
-            if (idx == myIdx) {
-                ep.sendChain = new ChainState(0, ck0.clone());
-            }
-            ep.recvChains.put(idx, new ChainState(0, ck0));
-        }
-        SpiderV2Codec.ServiceKeys svc = SpiderV2Codec.deriveServiceKeys(epochSecret, chatId, epochId);
-        ep.relayKey = svc.relayKey;
-        ep.relayItemKey = svc.relayItemKey;
-        ep.draftKey = svc.draftKey;
-        ep.callKey = svc.callKey;
-        return ep;
-    }
-
-    private void installEpochLocked(ChatState st, EpochState ep, long now) {
-        String epHex = ep.epochIdHex();
-        st.seenEpochIds.put(epHex, now);
-        st.epochs.put(epHex, ep);
-        if (ep.epochSeq > st.maxEpochSeq) {
-            st.maxEpochSeq = ep.epochSeq;
-        }
-        EpochState winner = activeSendEpoch(st, now);
-        String winnerHex = winner == null ? null : winner.epochIdHex();
-        for (EpochState other : st.epochs.values()) {
-            if (other.epochIdHex().equals(winnerHex)) {
-                other.supersededAt = 0;
-            } else if (other.supersededAt == 0) {
-                other.supersededAt = now;
-            }
-        }
-    }
-
-    private static EpochState activeSendEpoch(ChatState st, long now) {
+    private EpochState selectSendEpoch(ChatState st, long now, boolean requireConfirmedKeys) {
+        DeviceState d = ensureInitialized(0L);
         EpochState best = null;
         for (EpochState ep : st.epochs.values()) {
-            if (ep.readOnly || ep.sendChain == null) continue;
-            if (best == null || compareEpochs(ep, best, now) > 0) {
+            if (!isEpochSendable(st, ep, d.ownerUid, d.deviceId, now, requireConfirmedKeys)) continue;
+            if (best == null || compareEpochPrecedence(ep, best, now) > 0) {
                 best = ep;
             }
         }
         return best;
     }
 
-    /** Deterministic ordering: (epochSeq, min(createdAt, now + 600), epochId_unsigned). */
-    public static int compareEpochs(EpochState a, EpochState b, long now) {
-        int c = Integer.compare(a.epochSeq, b.epochSeq);
-        if (c != 0) return c;
-        long ca = Math.min(a.createdAt, now + MAX_CLOCK_SKEW_SECONDS);
-        long cb = Math.min(b.createdAt, now + MAX_CLOCK_SKEW_SECONDS);
-        c = Long.compare(ca, cb);
-        if (c != 0) return c;
-        return SpiderV2Codec.compareEpochIdUnsigned(a.epochId, b.epochId);
-    }
-
-    private static boolean isInActiveEpoch(ChatState st, long userId, long deviceId) {
-        for (EpochState ep : st.epochs.values()) {
-            if (ep.supersededAt != 0) continue;
-            for (SpiderV2Codec.Member m : ep.members) {
-                if (m.userId == userId && m.deviceId == deviceId) return true;
-            }
+    private boolean isInActiveEpoch(ChatState st, long userId, long deviceId, long now) {
+        EpochState active = selectSendEpoch(st, now, false);
+        if (active == null) return false;
+        for (SpiderV2Codec.Member m : active.members) {
+            if (m.userId == userId && m.deviceId == deviceId) return true;
         }
         return false;
     }
 
-    private static int findMemberIndex(List<SpiderV2Codec.Member> members, long uid, long did, byte[] ed) {
+    private void commitOrClearDevice(String stage, Durability durability, List<WriteOp> ops) {
+        try {
+            storage.commitBatch(stage, durability, ops);
+        } catch (RuntimeException err) {
+            device = null;
+            throw err;
+        }
+    }
+
+    private void commitOrClearChat(long chatId, String stage, Durability durability, List<WriteOp> ops) {
+        try {
+            storage.commitBatch(stage, durability, ops);
+        } catch (RuntimeException err) {
+            chats.remove(chatId);
+            throw err;
+        }
+    }
+
+    private EpochKeyRow getOverlayRow(Map<String, EpochKeyRow> overlay, long chatId, String epHex, byte[] epochId,
+                                      byte kind, int senderIdx, int msgIndex) {
+        String k = epochKeyMapId(chatId, epHex, kind, senderIdx, msgIndex);
+        if (overlay.containsKey(k)) return overlay.get(k);
+        return storage.getEpochKey(chatId, epochId, kind, senderIdx, msgIndex);
+    }
+
+    private SpiderV2Codec.Member selfMember() {
+        DeviceState d = ensureInitialized(0L);
+        return new SpiderV2Codec.Member(d.ownerUid, d.deviceId, d.ed25519Pub);
+    }
+
+    private SpiderV2Codec.PreKeySecret loadPreKeySecret(int preKeyId) {
+        DeviceState d = ensureInitialized(0L);
+        PreKeyMeta meta = d.preKeys.get(preKeyId);
+        byte[] blob = storage.loadPreKey(preKeyId);
+        if (meta == null || blob == null) return null;
+        return decodePreKeySecret(blob, preKeyId, meta.x25519Pub, meta.mlkemPub);
+    }
+
+    private EpochState buildEpochState(long chatId, byte[] epochId, int epochSeq, long createdAt, long installedAt,
+                                       long creatorUserId, long creatorDeviceId, byte[] membersHash,
+                                       List<SpiderV2Codec.Member> members, byte[] epochSecret, boolean readOnly,
+                                       List<String> pendingKeyPackets) {
+        DeviceState d = ensureInitialized(0L);
+        int myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
+        if (myIdx < 0) throw new IllegalStateException("self missing in epoch members");
+        SpiderV2Codec.ServiceKeys svc = SpiderV2Codec.deriveServiceKeys(epochSecret, chatId, epochId);
+        ChainState sendChain = null;
+        Map<Integer, ChainState> recvChains = new HashMap<>();
+        for (int idx = 0; idx < members.size(); idx++) {
+            byte[] ck0 = SpiderV2Codec.deriveChainKey0(epochSecret, chatId, epochId, epochSeq, membersHash, members.get(idx), idx);
+            if (idx == myIdx) {
+                // CRITICAL: own chain is ONLY sendChain — NEVER stored in recvChains!
+                sendChain = new ChainState(0, ck0, 0, 0L);
+            } else {
+                recvChains.put(idx, new ChainState(0, ck0, 0, 0L));
+            }
+        }
+        EpochState ep = new EpochState(
+                epochId.clone(), epochSeq, createdAt, installedAt, 0L,
+                creatorUserId, creatorDeviceId, membersHash.clone(), members, readOnly, myIdx, sendChain,
+                svc.relayKey, svc.relayItemKey, svc.draftKey, svc.callKey, pendingKeyPackets);
+        ep.recvChains.putAll(recvChains);
+        return ep;
+    }
+
+    private static int findMemberIndex(List<SpiderV2Codec.Member> members, long userId, long deviceId, byte[] ed25519Pub) {
         for (int i = 0; i < members.size(); i++) {
             SpiderV2Codec.Member m = members.get(i);
-            if (m.userId == uid && m.deviceId == did && SpiderCrypto.constantTimeEquals(m.ed25519Pub, ed)) {
-                return i;
-            }
+            if (m.userId == userId && m.deviceId == deviceId && Arrays.equals(m.ed25519Pub, ed25519Pub)) return i;
         }
         return -1;
     }
 
-    private static void putConsumedIndex(EpochState ep, String slotKey, String wireHex) {
-        ep.consumedIndices.put(slotKey, wireHex);
-        if (ep.consumedIndices.size() > MAX_CONSUMED_PER_EPOCH) {
-            Iterator<String> it = ep.consumedIndices.keySet().iterator();
-            while (ep.consumedIndices.size() > MAX_CONSUMED_PER_EPOCH && it.hasNext()) {
-                it.next();
-                it.remove();
-            }
-        }
-    }
-
-    private static void enforceSkippedLimits(EpochState ep, int senderIdx) {
-        // Per-chain limit (2048): evict lowest msgIndex first
-        List<StoredMsgKey> chainEntries = new ArrayList<>();
-        for (StoredMsgKey sm : ep.skippedKeys.values()) {
-            if (sm.senderIdx == senderIdx) {
-                chainEntries.add(sm);
-            }
-        }
-        if (chainEntries.size() > MAX_STORED_SKIPPED_PER_CHAIN) {
-            chainEntries.sort(Comparator.comparingInt(a -> a.msgIndex));
-            int toDrop = chainEntries.size() - MAX_STORED_SKIPPED_PER_CHAIN;
-            for (int i = 0; i < toDrop; i++) {
-                StoredMsgKey sm = chainEntries.get(i);
-                Arrays.fill(sm.msgKey, (byte) 0);
-                ep.skippedKeys.remove(sm.key());
-            }
-        }
-        // Per-chat limit (8192): evict oldest createdAt first
-        if (ep.skippedKeys.size() > MAX_STORED_SKIPPED_PER_CHAT) {
-            List<StoredMsgKey> all = new ArrayList<>(ep.skippedKeys.values());
-            all.sort((a, b) -> {
-                int c = Long.compare(a.createdAt, b.createdAt);
-                return c != 0 ? c : Integer.compare(a.msgIndex, b.msgIndex);
-            });
-            int toDrop = ep.skippedKeys.size() - MAX_STORED_SKIPPED_PER_CHAT;
-            for (int i = 0; i < toDrop; i++) {
-                StoredMsgKey sm = all.get(i);
-                Arrays.fill(sm.msgKey, (byte) 0);
-                ep.skippedKeys.remove(sm.key());
-            }
-        }
-    }
-
-    private static void pruneRotationTimestamps(ChatState st, long now) {
-        st.rotationTimestamps.removeIf(ts -> now - ts > 86400L);
-    }
-
-    private static void wipeEpochMemory(EpochState ep) {
-        if (ep.sendChain != null && ep.sendChain.chainKey != null) {
-            Arrays.fill(ep.sendChain.chainKey, (byte) 0);
-        }
-        for (ChainState cs : ep.recvChains.values()) {
-            if (cs.chainKey != null) Arrays.fill(cs.chainKey, (byte) 0);
-        }
-        for (StoredMsgKey sm : ep.skippedKeys.values()) Arrays.fill(sm.msgKey, (byte) 0);
-        for (StoredMsgKey sm : ep.pendingArchiveKeys.values()) Arrays.fill(sm.msgKey, (byte) 0);
-        if (ep.relayKey != null) Arrays.fill(ep.relayKey, (byte) 0);
-        if (ep.relayItemKey != null) Arrays.fill(ep.relayItemKey, (byte) 0);
-        if (ep.draftKey != null) Arrays.fill(ep.draftKey, (byte) 0);
-        if (ep.callKey != null) Arrays.fill(ep.callKey, (byte) 0);
-    }
-
-    private static PeerDevice copyPeer(PeerDevice p) {
-        PeerDevice c = new PeerDevice();
-        c.userId = p.userId;
-        c.deviceId = p.deviceId;
-        c.ed25519Pub = p.ed25519Pub == null ? null : p.ed25519Pub.clone();
-        c.trusted = p.trusted;
-        c.rejected = p.rejected;
-        c.verified = p.verified;
-        c.capsLevel = p.capsLevel;
-        c.highestPreKeyId = p.highestPreKeyId;
-        c.preKeyCreated = p.preKeyCreated;
-        c.x25519Pub = p.x25519Pub == null ? null : p.x25519Pub.clone();
-        c.mlkemPub = p.mlkemPub == null ? null : p.mlkemPub.clone();
-        c.firstSeenAt = p.firstSeenAt;
-        return c;
-    }
-
-    private SpiderV2Codec.PreKeySecret loadPreKeySecret(int preKeyId) {
-        byte[] blob = storage.loadPreKey(preKeyId);
-        return blob == null ? null : decodePreKeySecret(blob);
-    }
-
-    // ---- Compact cross-platform binary state codecs (identical in Java and TS) ------------------
-
-    public static byte[] encodePreKeySecret(int preKeyId, byte[] xPriv, byte[] xPub, byte[] kemPriv, byte[] kemPub) {
-        try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(baos);
-            out.writeInt(STATE_MAGIC);
-            out.writeByte(STATE_VERSION);
-            out.writeInt(preKeyId);
-            writeBytes(out, xPriv);
-            writeBytes(out, xPub);
-            writeBytes(out, kemPriv);
-            writeBytes(out, kemPub);
-            return baos.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    public static SpiderV2Codec.PreKeySecret decodePreKeySecret(byte[] blob) {
-        try {
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(blob));
-            if (in.readInt() != STATE_MAGIC || in.readByte() != STATE_VERSION) return null;
-            int id = in.readInt();
-            byte[] xPriv = readBytes(in);
-            byte[] xPub = readBytes(in);
-            byte[] kemPriv = readBytes(in);
-            byte[] kemPub = readBytes(in);
-            return new SpiderV2Codec.PreKeySecret(id, xPriv, xPub, kemPriv, kemPub);
-        } catch (IOException e) {
+    private static byte[] extractServiceEpochId(String wire, byte expectedSubtype) {
+        byte[] raw = SpiderCodec.unwrapBytes(wire);
+        if (raw == null || raw.length < 2 + SpiderV2Codec.EPOCH_ID_BYTES
+                || raw[0] != SpiderV2Codec.VERSION_SVC_V2 || raw[1] != expectedSubtype) {
             return null;
         }
+        return SpiderCodec.slice(raw, 2, SpiderV2Codec.EPOCH_ID_BYTES);
     }
 
-    public static byte[] encodeDeviceState(DeviceState ds) {
-        try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(baos);
-            out.writeInt(STATE_MAGIC);
-            out.writeByte(STATE_VERSION);
-            out.writeLong(ds.ownerUid);
-            out.writeLong(ds.deviceId);
-            writeBytes(out, ds.ed25519Pub);
-            writeBytes(out, ds.ed25519Priv);
-            out.writeInt(ds.currentPreKeyId);
-            out.writeLong(ds.lastOnlineAt);
-            out.writeInt(ds.preKeys.size());
-            for (PreKeyMeta pk : ds.preKeys.values()) {
-                out.writeInt(pk.preKeyId);
-                out.writeLong(pk.createdAt);
-                out.writeLong(pk.replacedAt);
-                writeBytes(out, pk.x25519Pub);
-                writeBytes(out, pk.mlkemPub);
-            }
-            return baos.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
+    private static boolean isDraftKeyExpired(EpochState ep, long now) {
+        if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
+        return ep.supersededAt > 0L && now - ep.supersededAt >= DRAFT_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
+    }
+
+    private static boolean isCallKeyExpired(EpochState ep, long now) {
+        if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
+        return ep.supersededAt > 0L && now - ep.supersededAt >= CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
+    }
+
+    private static boolean isEpochSendable(ChatState st, EpochState ep, long myUid, long myDid, long now, boolean requireConfirmedKeys) {
+        if (ep.readOnly) return false;
+        if (now - ep.createdAt >= EPOCH_KEEP_SECONDS) return false;
+        if (requireConfirmedKeys && !ep.pendingKeyPackets.isEmpty()) return false;
+        for (SpiderV2Codec.Member m : ep.members) {
+            if (m.userId == myUid && m.deviceId == myDid) continue;
+            PeerDevice known = st.knownDevices.get(peerKey(m.userId, m.deviceId));
+            if (known == null || !known.trusted || known.rejected) return false;
+            if (!Arrays.equals(known.ed25519Pub, m.ed25519Pub)) return false;
         }
+        return true;
+    }
+
+    private static void installEpochLocked(ChatState st, EpochState ep, long now) {
+        String epHex = ep.epochIdHex();
+        st.epochs.put(epHex, ep);
+        st.seenEpochIds.put(epHex, now);
+        if (ep.epochSeq > st.maxEpochSeq) st.maxEpochSeq = ep.epochSeq;
+        EpochState winner = null;
+        for (EpochState cand : st.epochs.values()) {
+            if (cand.readOnly) continue;
+            if (winner == null || compareEpochPrecedence(cand, winner, now) > 0) winner = cand;
+        }
+        for (EpochState cand : st.epochs.values()) {
+            if (cand == winner) {
+                cand.supersededAt = 0L;
+            } else if (cand.supersededAt == 0L) {
+                cand.supersededAt = now;
+            }
+        }
+    }
+
+    private static int compareEpochPrecedence(EpochState a, EpochState b, long now) {
+        if (a.epochSeq != b.epochSeq) return Long.compare(a.epochSeq & 0xffffffffL, b.epochSeq & 0xffffffffL);
+        long maxAllowed = now + MAX_CLOCK_SKEW_SECONDS;
+        long ac = Math.min(a.createdAt, maxAllowed);
+        long bc = Math.min(b.createdAt, maxAllowed);
+        if (ac != bc) return Long.compare(ac, bc);
+        return SpiderV2Codec.compareEpochIdUnsigned(a.epochId, b.epochId);
+    }
+
+    private static List<WriteOp> collapseBatchOps(long chatId, byte[] finalMetaBytes, List<WriteOp> rawOps) {
+        Map<String, WriteOp> keyState = new LinkedHashMap<>();
+        List<WriteOp> archiveOps = new ArrayList<>();
+        for (WriteOp op : rawOps) {
+            if (op.type == WriteOpType.PUT_ARCHIVE) {
+                archiveOps.add(op);
+            } else if (op.type == WriteOpType.PUT_EPOCH_KEY) {
+                String k = epochKeyMapId(op.row.chatId, SpiderControl.toHex(op.row.epochId), op.row.kind, op.row.senderIdx, op.row.msgIndex);
+                keyState.put(k, op);
+            } else if (op.type == WriteOpType.DELETE_EPOCH_KEY) {
+                String k = epochKeyMapId(op.chatId, SpiderControl.toHex(op.epochId), op.kind, op.senderIdx, op.msgIndex);
+                WriteOp prev = keyState.get(k);
+                if (prev != null && prev.type == WriteOpType.PUT_EPOCH_KEY) {
+                    keyState.remove(k);
+                } else {
+                    keyState.put(k, op);
+                }
+            }
+        }
+        List<WriteOp> out = new ArrayList<>(archiveOps.size() + keyState.size() + 1);
+        out.addAll(archiveOps);
+        out.addAll(keyState.values());
+        out.add(WriteOp.saveChatMeta(chatId, finalMetaBytes));
+        return out;
+    }
+
+    private static void zeroizeEpoch(EpochState ep) {
+        Arrays.fill(ep.sendChain.chainKey, (byte) 0);
+        for (ChainState c : ep.recvChains.values()) Arrays.fill(c.chainKey, (byte) 0);
+        Arrays.fill(ep.relayKey, (byte) 0);
+        Arrays.fill(ep.relayItemKey, (byte) 0);
+        zeroize(ep.draftKey);
+        zeroize(ep.callKey);
+        ep.draftKey = null;
+        ep.callKey = null;
+        ep.pendingKeyPackets.clear();
+    }
+
+    private static void zeroize(byte[] a) {
+        if (a != null) Arrays.fill(a, (byte) 0);
+    }
+
+    private static String peerKey(long uid, long did) {
+        return uid + ":" + did;
+    }
+
+    private static String epochKeyMapId(long chatId, String epochIdHex, byte kind, int senderIdx, int msgIndex) {
+        return chatId + "|" + epochIdHex + "|" + kind + "|" + senderIdx + "|" + msgIndex;
+    }
+
+    private static long randomPositiveLong() {
+        byte[] b = SpiderCrypto.randomBytes(8);
+        long v = ByteBuffer.wrap(b).getLong() & Long.MAX_VALUE;
+        return v == 0L ? 1L : v;
+    }
+
+    // ---- Cross-platform binary serialization (SPV2 v2, byte-identical to engine.ts) -------------
+
+    public static byte[] encodePreKeySecret(byte[] x25519Priv, byte[] mlkemPriv) {
+        ByteBuffer b = ByteBuffer.allocate(STATE_MAGIC.length + 2 + 4 + x25519Priv.length + 4 + mlkemPriv.length);
+        b.put(STATE_MAGIC).put(STATE_VERSION).put(KIND_PREKEY)
+                .putInt(x25519Priv.length).put(x25519Priv)
+                .putInt(mlkemPriv.length).put(mlkemPriv);
+        return b.array();
+    }
+
+    public static SpiderV2Codec.PreKeySecret decodePreKeySecret(byte[] raw) {
+        return decodePreKeySecret(raw, 0, new byte[SpiderPq.X25519_BYTES], new byte[SpiderPq.MLKEM_PUBLIC_BYTES]);
+    }
+
+    public static SpiderV2Codec.PreKeySecret decodePreKeySecret(byte[] raw, int preKeyId, byte[] x25519Pub, byte[] mlkemPub) {
+        if (raw == null || raw.length < 14 || !hasMagic(raw, KIND_PREKEY)) return null;
+        ByteBuffer b = ByteBuffer.wrap(raw, 6, raw.length - 6);
+        int xl = b.getInt();
+        if (xl != SpiderPq.X25519_BYTES || b.remaining() < xl + 4) return null;
+        byte[] x = take(b, xl);
+        int ml = b.getInt();
+        if (ml <= 0 || b.remaining() != ml) return null;
+        byte[] m = take(b, ml);
+        return new SpiderV2Codec.PreKeySecret(preKeyId, x, x25519Pub, m, mlkemPub);
+    }
+
+    public static byte[] encodeDeviceState(DeviceState d) {
+        List<PreKeyMeta> pks = new ArrayList<>(d.preKeys.values());
+        pks.sort(Comparator.comparingInt(a -> a.preKeyId));
+        int pkEntryBytes = 4 + 8 + 8 + SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES;
+        ByteBuffer b = ByteBuffer.allocate(6 + 8 + 8 + SpiderPq.ED25519_PUBLIC_BYTES * 2 + 4 + 8 + 4 + pks.size() * pkEntryBytes);
+        b.put(STATE_MAGIC).put(STATE_VERSION).put(KIND_DEVICE)
+                .putLong(d.ownerUid).putLong(d.deviceId)
+                .put(d.ed25519Pub).put(d.ed25519Priv)
+                .putInt(d.currentPreKeyId)
+                .putLong(d.lastSyncedAt)
+                .putInt(pks.size());
+        for (PreKeyMeta pk : pks) {
+            b.putInt(pk.preKeyId).putLong(pk.createdAt).putLong(pk.replacedAt)
+                    .put(pk.x25519Pub).put(pk.mlkemPub);
+        }
+        return b.array();
     }
 
     public static DeviceState decodeDeviceState(byte[] raw) {
-        try {
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw));
-            if (in.readInt() != STATE_MAGIC || in.readByte() != STATE_VERSION) return null;
-            DeviceState ds = new DeviceState();
-            ds.ownerUid = in.readLong();
-            ds.deviceId = in.readLong();
-            ds.ed25519Pub = readBytes(in);
-            ds.ed25519Priv = readBytes(in);
-            ds.currentPreKeyId = in.readInt();
-            ds.lastOnlineAt = in.readLong();
-            int n = in.readInt();
-            for (int i = 0; i < n; i++) {
-                int id = in.readInt();
-                long created = in.readLong();
-                long replaced = in.readLong();
-                byte[] xPub = readBytes(in);
-                byte[] kemPub = readBytes(in);
-                ds.preKeys.put(id, new PreKeyMeta(id, created, replaced, xPub, kemPub));
-            }
-            return ds;
-        } catch (IOException e) {
-            return null;
+        if (raw == null || raw.length < 6 + 16 + 64 + 4 + 8 + 4 || !hasMagic(raw, KIND_DEVICE)) return null;
+        ByteBuffer b = ByteBuffer.wrap(raw, 6, raw.length - 6);
+        long ownerUid = b.getLong();
+        long deviceId = b.getLong();
+        byte[] edPub = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+        byte[] edPriv = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+        int curId = b.getInt();
+        long lastSyncedAt = b.getLong();
+        int n = b.getInt();
+        DeviceState d = new DeviceState(ownerUid, deviceId, edPub, edPriv, curId, lastSyncedAt);
+        for (int i = 0; i < n; i++) {
+            int id = b.getInt();
+            long cr = b.getLong();
+            long rep = b.getLong();
+            byte[] xp = take(b, SpiderPq.X25519_BYTES);
+            byte[] mp = take(b, SpiderPq.MLKEM_PUBLIC_BYTES);
+            d.preKeys.put(id, new PreKeyMeta(id, cr, rep, xp, mp));
         }
+        return d;
     }
 
     public static byte[] encodeChatState(ChatState st) {
-        try {
-            ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(baos);
-            out.writeInt(STATE_MAGIC);
-            out.writeByte(STATE_VERSION);
-            out.writeLong(st.chatId);
-            out.writeInt(st.protocolVersion);
-            out.writeLong(st.v2ReadySince);
-            out.writeInt(st.maxEpochSeq);
-            out.writeBoolean(st.confirmNewDevices);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
+        write(out, ByteBuffer.allocate(6 + 8 + 1 + 1 + 8 + 8 + 4)
+                .put(STATE_MAGIC).put(STATE_VERSION).put(KIND_CHAT)
+                .putLong(st.chatId).put((byte) st.protocolVersion).put((byte) (st.confirmNewDevices ? 1 : 0))
+                .putLong(st.v2ReadySince).putLong(st.v2UpgradedAt).putInt(st.maxEpochSeq).array());
 
-            out.writeInt(st.seenEpochIds.size());
-            for (Map.Entry<String, Long> e : st.seenEpochIds.entrySet()) {
-                out.writeUTF(e.getKey());
-                out.writeLong(e.getValue());
-            }
+        // legacyV1Keys
+        List<Map.Entry<Integer, byte[]>> v1s = new ArrayList<>(st.legacyV1Keys.entrySet());
+        v1s.sort(Comparator.comparingInt(Map.Entry::getKey));
+        ByteBuffer bv1 = ByteBuffer.allocate(4 + v1s.size() * (4 + SpiderCrypto.KEY_BYTES));
+        bv1.putInt(v1s.size());
+        for (Map.Entry<Integer, byte[]> e : v1s) bv1.putInt(e.getKey()).put(e.getValue());
+        write(out, bv1.array());
 
-            out.writeInt(st.knownDevices.size());
-            for (PeerDevice p : st.knownDevices.values()) {
-                out.writeLong(p.userId);
-                out.writeLong(p.deviceId);
-                writeBytes(out, p.ed25519Pub);
-                out.writeBoolean(p.trusted);
-                out.writeBoolean(p.rejected);
-                out.writeBoolean(p.verified);
-                out.writeInt(p.capsLevel);
-                out.writeInt(p.highestPreKeyId);
-                out.writeLong(p.preKeyCreated);
-                writeBytes(out, p.x25519Pub);
-                writeBytes(out, p.mlkemPub);
-                out.writeLong(p.firstSeenAt);
-            }
+        // seenEpochIds
+        List<Map.Entry<String, Long>> seen = new ArrayList<>(st.seenEpochIds.entrySet());
+        seen.sort(Map.Entry.comparingByKey());
+        ByteBuffer bSeen = ByteBuffer.allocate(4 + seen.size() * (SpiderV2Codec.EPOCH_ID_BYTES + 8));
+        bSeen.putInt(seen.size());
+        for (Map.Entry<String, Long> e : seen) bSeen.put(SpiderArchiveCodec.fromHex(e.getKey())).putLong(e.getValue());
+        write(out, bSeen.array());
 
-            out.writeInt(st.epochs.size());
-            for (EpochState ep : st.epochs.values()) {
-                writeBytes(out, ep.epochId);
-                out.writeInt(ep.epochSeq);
-                out.writeLong(ep.createdAt);
-                out.writeLong(ep.supersededAt);
-                out.writeLong(ep.creatorUserId);
-                out.writeLong(ep.creatorDeviceId);
-                writeBytes(out, ep.membersHash);
-                out.writeInt(ep.members.size());
-                for (SpiderV2Codec.Member m : ep.members) {
-                    out.writeLong(m.userId);
-                    out.writeLong(m.deviceId);
-                    writeBytes(out, m.ed25519Pub);
-                }
-                out.writeBoolean(ep.readOnly);
-                out.writeInt(ep.myIdx);
-                out.writeInt(ep.sendChain.nextIndex);
-                writeBytes(out, ep.sendChain.chainKey);
-                out.writeInt(ep.recvChains.size());
-                for (Map.Entry<Integer, ChainState> rc : ep.recvChains.entrySet()) {
-                    out.writeInt(rc.getKey());
-                    out.writeInt(rc.getValue().nextIndex);
-                    writeBytes(out, rc.getValue().chainKey);
-                }
-                writeStoredKeys(out, ep.skippedKeys);
-                writeStoredKeys(out, ep.pendingArchiveKeys);
-                out.writeInt(ep.consumedIndices.size());
-                for (Map.Entry<String, String> c : ep.consumedIndices.entrySet()) {
-                    out.writeUTF(c.getKey());
-                    out.writeUTF(c.getValue());
-                }
-                writeBytes(out, ep.relayKey);
-                writeBytes(out, ep.relayItemKey);
-                writeBytes(out, ep.draftKey);
-                writeBytes(out, ep.callKey);
-            }
+        // rotationTimestamps
+        ByteBuffer bRot = ByteBuffer.allocate(4 + st.rotationTimestamps.size() * 8);
+        bRot.putInt(st.rotationTimestamps.size());
+        for (long ts : st.rotationTimestamps) bRot.putLong(ts);
+        write(out, bRot.array());
 
-            out.writeInt(st.rotationTimestamps.size());
-            for (long ts : st.rotationTimestamps) out.writeLong(ts);
-
-            out.writeInt(st.legacyV1Keys.size());
-            for (Map.Entry<Integer, byte[]> lk : st.legacyV1Keys.entrySet()) {
-                out.writeInt(lk.getKey());
-                writeBytes(out, lk.getValue());
-            }
-
-            out.writeInt(st.pendingMembers.size());
-            for (Map.Entry<String, List<SpiderV2Codec.Member>> pm : st.pendingMembers.entrySet()) {
-                out.writeUTF(pm.getKey());
-                out.writeInt(pm.getValue().size());
-                for (SpiderV2Codec.Member m : pm.getValue()) {
-                    out.writeLong(m.userId);
-                    out.writeLong(m.deviceId);
-                    writeBytes(out, m.ed25519Pub);
-                }
-            }
-            return baos.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
+        // knownDevices
+        List<PeerDevice> peers = new ArrayList<>(st.knownDevices.values());
+        peers.sort((a, b) -> {
+            int c = Long.compare(a.userId, b.userId);
+            return c != 0 ? c : Long.compare(a.deviceId, b.deviceId);
+        });
+        writeInt(out, peers.size());
+        for (PeerDevice p : peers) {
+            boolean hasPk = p.x25519Pub != null && p.mlkemPub != null;
+            int flags = (p.trusted ? 1 : 0) | (p.rejected ? 2 : 0) | (p.verified ? 4 : 0) | (hasPk ? 8 : 0);
+            ByteBuffer bp = ByteBuffer.allocate(16 + SpiderPq.ED25519_PUBLIC_BYTES + 1 + 8 + 2 + 4 + 8 + 4 + 8
+                    + (hasPk ? SpiderPq.X25519_BYTES + SpiderPq.MLKEM_PUBLIC_BYTES : 0));
+            bp.putLong(p.userId).putLong(p.deviceId).put(p.ed25519Pub).put((byte) flags)
+                    .putLong(p.rejectedAt)
+                    .putShort((short) p.capsLevel)
+                    .putInt(p.highestPreKeyId).putLong(p.preKeyCreated)
+                    .putInt(p.ackedMyPreKeyId).putLong(p.firstSeenAt);
+            if (hasPk) bp.put(p.x25519Pub).put(p.mlkemPub);
+            write(out, bp.array());
         }
+
+        // pendingMembers
+        List<Map.Entry<String, List<SpiderV2Codec.Member>>> pmEntries = new ArrayList<>(st.pendingMembers.entrySet());
+        pmEntries.sort(Map.Entry.comparingByKey());
+        writeInt(out, pmEntries.size());
+        for (Map.Entry<String, List<SpiderV2Codec.Member>> e : pmEntries) {
+            List<SpiderV2Codec.Member> list = e.getValue();
+            ByteBuffer bpm = ByteBuffer.allocate(SpiderV2Codec.MEMBERS_HASH_BYTES + 2 + list.size() * (16 + SpiderPq.ED25519_PUBLIC_BYTES));
+            bpm.put(SpiderArchiveCodec.fromHex(e.getKey())).putShort((short) list.size());
+            for (SpiderV2Codec.Member m : list) bpm.putLong(m.userId).putLong(m.deviceId).put(m.ed25519Pub);
+            write(out, bpm.array());
+        }
+
+        // epochs
+        List<EpochState> eps = new ArrayList<>(st.epochs.values());
+        eps.sort(Comparator.comparing(EpochState::epochIdHex));
+        writeInt(out, eps.size());
+        for (EpochState ep : eps) {
+            List<Map.Entry<Integer, ChainState>> rcs = new ArrayList<>(ep.recvChains.entrySet());
+            rcs.sort(Comparator.comparingInt(Map.Entry::getKey));
+            int headLen = SpiderV2Codec.EPOCH_ID_BYTES + 4 + 8 + 8 + 8 + 16 + SpiderV2Codec.MEMBERS_HASH_BYTES + 1 + 2 + 2
+                    + ep.members.size() * (16 + SpiderPq.ED25519_PUBLIC_BYTES)
+                    + 4 + SpiderCrypto.KEY_BYTES + 2 + rcs.size() * (2 + 4 + SpiderCrypto.KEY_BYTES + 4 + 8)
+                    + SpiderCrypto.KEY_BYTES * 2
+                    + 1 + (ep.draftKey != null ? SpiderCrypto.KEY_BYTES : 0)
+                    + 1 + (ep.callKey != null ? SpiderCrypto.KEY_BYTES : 0)
+                    + 2;
+            ByteBuffer be = ByteBuffer.allocate(headLen);
+            be.put(ep.epochId).putInt(ep.epochSeq)
+                    .putLong(ep.createdAt).putLong(ep.installedAt).putLong(ep.supersededAt)
+                    .putLong(ep.creatorUserId).putLong(ep.creatorDeviceId)
+                    .put(ep.membersHash).put((byte) (ep.readOnly ? 1 : 0))
+                    .putShort((short) ep.myIdx).putShort((short) ep.members.size());
+            for (SpiderV2Codec.Member m : ep.members) be.putLong(m.userId).putLong(m.deviceId).put(m.ed25519Pub);
+            be.putInt(ep.sendChain.nextIndex).put(ep.sendChain.chainKey);
+            be.putShort((short) rcs.size());
+            for (Map.Entry<Integer, ChainState> rc : rcs) {
+                ChainState c = rc.getValue();
+                be.putShort((short) rc.getKey().intValue())
+                        .putInt(c.nextIndex).put(c.chainKey).putInt(c.badJumpCount).putLong(c.badJumpWindowAt);
+            }
+            be.put(ep.relayKey).put(ep.relayItemKey);
+            if (ep.draftKey != null) be.put((byte) 1).put(ep.draftKey);
+            else be.put((byte) 0);
+            if (ep.callKey != null) be.put((byte) 1).put(ep.callKey);
+            else be.put((byte) 0);
+            be.putShort((short) ep.pendingKeyPackets.size());
+            write(out, be.array());
+            for (String pkt : ep.pendingKeyPackets) {
+                byte[] pb = pkt.getBytes(StandardCharsets.UTF_8);
+                writeInt(out, pb.length);
+                write(out, pb);
+            }
+        }
+        return out.toByteArray();
     }
 
     public static ChatState decodeChatState(byte[] raw) {
-        try {
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(raw));
-            if (in.readInt() != STATE_MAGIC || in.readByte() != STATE_VERSION) return null;
-            ChatState st = new ChatState();
-            st.chatId = in.readLong();
-            st.protocolVersion = in.readInt();
-            st.v2ReadySince = in.readLong();
-            st.maxEpochSeq = in.readInt();
-            st.confirmNewDevices = in.readBoolean();
+        if (raw == null || raw.length < 36 || !hasMagic(raw, KIND_CHAT)) return null;
+        ByteBuffer b = ByteBuffer.wrap(raw, 6, raw.length - 6);
+        long chatId = b.getLong();
+        ChatState st = new ChatState(chatId);
+        st.protocolVersion = b.get() & 0xff;
+        st.confirmNewDevices = b.get() != 0;
+        st.v2ReadySince = b.getLong();
+        st.v2UpgradedAt = b.getLong();
+        st.maxEpochSeq = b.getInt();
 
-            int seenN = in.readInt();
-            for (int i = 0; i < seenN; i++) st.seenEpochIds.put(in.readUTF(), in.readLong());
+        int v1n = b.getInt();
+        for (int i = 0; i < v1n; i++) st.legacyV1Keys.put(b.getInt(), take(b, SpiderCrypto.KEY_BYTES));
 
-            int devN = in.readInt();
-            for (int i = 0; i < devN; i++) {
-                PeerDevice p = new PeerDevice();
-                p.userId = in.readLong();
-                p.deviceId = in.readLong();
-                p.ed25519Pub = readBytes(in);
-                p.trusted = in.readBoolean();
-                p.rejected = in.readBoolean();
-                p.verified = in.readBoolean();
-                p.capsLevel = in.readInt();
-                p.highestPreKeyId = in.readInt();
-                p.preKeyCreated = in.readLong();
-                p.x25519Pub = readBytes(in);
-                p.mlkemPub = readBytes(in);
-                p.firstSeenAt = in.readLong();
-                st.knownDevices.put(p.key(), p);
+        int sn = b.getInt();
+        for (int i = 0; i < sn; i++) st.seenEpochIds.put(SpiderControl.toHex(take(b, SpiderV2Codec.EPOCH_ID_BYTES)), b.getLong());
+
+        int rn = b.getInt();
+        for (int i = 0; i < rn; i++) st.rotationTimestamps.add(b.getLong());
+
+        int kn = b.getInt();
+        for (int i = 0; i < kn; i++) {
+            long uid = b.getLong();
+            long did = b.getLong();
+            byte[] ed = take(b, SpiderPq.ED25519_PUBLIC_BYTES);
+            int fl = b.get() & 0xff;
+            long rejectedAt = b.getLong();
+            int caps = b.getShort() & 0xffff;
+            int hp = b.getInt();
+            long pc = b.getLong();
+            int acked = b.getInt();
+            long fs = b.getLong();
+            byte[] xp = (fl & 8) != 0 ? take(b, SpiderPq.X25519_BYTES) : null;
+            byte[] mp = (fl & 8) != 0 ? take(b, SpiderPq.MLKEM_PUBLIC_BYTES) : null;
+            PeerDevice p = new PeerDevice(uid, did, ed, (fl & 1) != 0, (fl & 2) != 0, rejectedAt, (fl & 4) != 0,
+                    caps, hp, pc, xp, mp, acked, fs);
+            st.knownDevices.put(p.key(), p);
+        }
+
+        int pmn = b.getInt();
+        for (int i = 0; i < pmn; i++) {
+            String mh = SpiderControl.toHex(take(b, SpiderV2Codec.MEMBERS_HASH_BYTES));
+            int mc = b.getShort() & 0xffff;
+            List<SpiderV2Codec.Member> list = new ArrayList<>(mc);
+            for (int j = 0; j < mc; j++) {
+                list.add(new SpiderV2Codec.Member(b.getLong(), b.getLong(), take(b, SpiderPq.ED25519_PUBLIC_BYTES)));
             }
+            st.pendingMembers.put(mh, list);
+        }
 
-            int epN = in.readInt();
-            for (int i = 0; i < epN; i++) {
-                EpochState ep = new EpochState();
-                ep.epochId = readBytes(in);
-                ep.epochSeq = in.readInt();
-                ep.createdAt = in.readLong();
-                ep.supersededAt = in.readLong();
-                ep.creatorUserId = in.readLong();
-                ep.creatorDeviceId = in.readLong();
-                ep.membersHash = readBytes(in);
-                int mN = in.readInt();
-                for (int j = 0; j < mN; j++) {
-                    ep.members.add(new SpiderV2Codec.Member(in.readLong(), in.readLong(), readBytes(in)));
-                }
-                ep.readOnly = in.readBoolean();
-                ep.myIdx = in.readInt();
-                ep.sendChain = new ChainState(in.readInt(), readBytes(in));
-                int rcN = in.readInt();
-                for (int j = 0; j < rcN; j++) {
-                    int idx = in.readInt();
-                    ep.recvChains.put(idx, new ChainState(in.readInt(), readBytes(in)));
-                }
-                readStoredKeys(in, ep.skippedKeys);
-                readStoredKeys(in, ep.pendingArchiveKeys);
-                int consN = in.readInt();
-                for (int j = 0; j < consN; j++) ep.consumedIndices.put(in.readUTF(), in.readUTF());
-                ep.relayKey = readBytes(in);
-                ep.relayItemKey = readBytes(in);
-                ep.draftKey = readBytes(in);
-                ep.callKey = readBytes(in);
-                st.epochs.put(ep.epochIdHex(), ep);
+        int en = b.getInt();
+        for (int i = 0; i < en; i++) {
+            byte[] epochId = take(b, SpiderV2Codec.EPOCH_ID_BYTES);
+            int epochSeq = b.getInt();
+            long createdAt = b.getLong();
+            long installedAt = b.getLong();
+            long supersededAt = b.getLong();
+            long creatorUid = b.getLong();
+            long creatorDid = b.getLong();
+            byte[] membersHash = take(b, SpiderV2Codec.MEMBERS_HASH_BYTES);
+            boolean readOnly = b.get() != 0;
+            int myIdx = b.getShort() & 0xffff;
+            int mc = b.getShort() & 0xffff;
+            List<SpiderV2Codec.Member> members = new ArrayList<>(mc);
+            for (int j = 0; j < mc; j++) {
+                members.add(new SpiderV2Codec.Member(b.getLong(), b.getLong(), take(b, SpiderPq.ED25519_PUBLIC_BYTES)));
             }
-
-            int rotN = in.readInt();
-            for (int i = 0; i < rotN; i++) st.rotationTimestamps.add(in.readLong());
-
-            int legN = in.readInt();
-            for (int i = 0; i < legN; i++) st.legacyV1Keys.put(in.readInt(), readBytes(in));
-
-            int pmN = in.readInt();
-            for (int i = 0; i < pmN; i++) {
-                String mh = in.readUTF();
-                int mN = in.readInt();
-                List<SpiderV2Codec.Member> list = new ArrayList<>(mN);
-                for (int j = 0; j < mN; j++) {
-                    list.add(new SpiderV2Codec.Member(in.readLong(), in.readLong(), readBytes(in)));
-                }
-                st.pendingMembers.put(mh, list);
+            ChainState sendChain = new ChainState(b.getInt(), take(b, SpiderCrypto.KEY_BYTES), 0, 0L);
+            int rcn = b.getShort() & 0xffff;
+            Map<Integer, ChainState> recvChains = new HashMap<>();
+            for (int j = 0; j < rcn; j++) {
+                int idx = b.getShort() & 0xffff;
+                recvChains.put(idx, new ChainState(b.getInt(), take(b, SpiderCrypto.KEY_BYTES), b.getInt(), b.getLong()));
             }
-            return st;
-        } catch (IOException e) {
-            return null;
+            byte[] relayKey = take(b, SpiderCrypto.KEY_BYTES);
+            byte[] relayItemKey = take(b, SpiderCrypto.KEY_BYTES);
+            byte[] draftKey = b.get() != 0 ? take(b, SpiderCrypto.KEY_BYTES) : null;
+            byte[] callKey = b.get() != 0 ? take(b, SpiderCrypto.KEY_BYTES) : null;
+            int pktCount = b.getShort() & 0xffff;
+            List<String> pendingPkts = new ArrayList<>(pktCount);
+            for (int j = 0; j < pktCount; j++) {
+                int plen = b.getInt();
+                pendingPkts.add(new String(take(b, plen), StandardCharsets.UTF_8));
+            }
+            EpochState ep = new EpochState(
+                    epochId, epochSeq, createdAt, installedAt, supersededAt,
+                    creatorUid, creatorDid, membersHash, members, readOnly, myIdx, sendChain,
+                    relayKey, relayItemKey, draftKey, callKey, pendingPkts);
+            ep.recvChains.putAll(recvChains);
+            st.epochs.put(ep.epochIdHex(), ep);
         }
+        return st;
     }
 
-    private static void writeStoredKeys(DataOutputStream out, Map<String, StoredMsgKey> map) throws IOException {
-        out.writeInt(map.size());
-        for (StoredMsgKey sm : map.values()) {
-            out.writeInt(sm.senderIdx);
-            out.writeInt(sm.msgIndex);
-            writeBytes(out, sm.msgKey);
-            writeBytes(out, sm.wireId);
-            out.writeLong(sm.createdAt);
-        }
+    private static boolean hasMagic(byte[] raw, byte kind) {
+        return raw.length >= 6
+                && raw[0] == STATE_MAGIC[0] && raw[1] == STATE_MAGIC[1]
+                && raw[2] == STATE_MAGIC[2] && raw[3] == STATE_MAGIC[3]
+                && raw[4] == STATE_VERSION && raw[5] == kind;
     }
 
-    private static void readStoredKeys(DataInputStream in, Map<String, StoredMsgKey> map) throws IOException {
-        int n = in.readInt();
-        for (int i = 0; i < n; i++) {
-            StoredMsgKey sm = new StoredMsgKey(in.readInt(), in.readInt(), readBytes(in), readBytes(in), in.readLong());
-            map.put(sm.key(), sm);
-        }
-    }
-
-    private static void writeBytes(DataOutputStream out, byte[] b) throws IOException {
-        if (b == null) {
-            out.writeInt(-1);
-            return;
-        }
-        out.writeInt(b.length);
-        out.write(b);
-    }
-
-    private static byte[] readBytes(DataInputStream in) throws IOException {
-        int len = in.readInt();
-        if (len < 0) return null;
+    private static byte[] take(ByteBuffer b, int len) {
         byte[] out = new byte[len];
-        in.readFully(out);
+        b.get(out);
         return out;
+    }
+
+    private static void write(ByteArrayOutputStream out, byte[] data) {
+        out.write(data, 0, data.length);
+    }
+
+    private static void writeInt(ByteArrayOutputStream out, int v) {
+        out.write((v >>> 24) & 0xff);
+        out.write((v >>> 16) & 0xff);
+        out.write((v >>> 8) & 0xff);
+        out.write(v & 0xff);
     }
 }

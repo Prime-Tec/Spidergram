@@ -1091,10 +1091,53 @@ public final class SpiderV2Codec {
         return OpenedMessageV2.ok(body, isMedia, v2Auth, msgRand);
     }
 
-    /** Verifies an archived message's author signature without needing any epoch or message key. */
-    public static boolean verifyV2Auth(long chatId, long senderUserId, byte[] body, boolean isMedia, byte[] v2Auth) {
+    public enum V2AuthVerifyStatus {
+        VERIFIED_PINNED,
+        UNVERIFIED_UNKNOWN_DEVICE,
+        INVALID
+    }
+
+    public static final class V2AuthVerifyResult {
+        public final V2AuthVerifyStatus status;
+        public final long senderDeviceId;
+        public final byte[] senderEd25519;
+        public final byte[] epochId;
+        public final int epochSeq;
+        public final int senderIdx;
+        public final int msgIndex;
+
+        public V2AuthVerifyResult(V2AuthVerifyStatus status, long senderDeviceId, byte[] senderEd25519,
+                                  byte[] epochId, int epochSeq, int senderIdx, int msgIndex) {
+            this.status = status;
+            this.senderDeviceId = senderDeviceId;
+            this.senderEd25519 = senderEd25519;
+            this.epochId = epochId;
+            this.epochSeq = epochSeq;
+            this.senderIdx = senderIdx;
+            this.msgIndex = msgIndex;
+        }
+
+        public static V2AuthVerifyResult invalid() {
+            return new V2AuthVerifyResult(V2AuthVerifyStatus.INVALID, 0L, null, null, 0, -1, -1);
+        }
+    }
+
+    public static long extractV2AuthDeviceId(byte[] v2Auth) {
+        if (v2Auth == null || v2Auth.length != V2_AUTH_BYTES || v2Auth[0] != V2_AUTH_VERSION) {
+            return -1L;
+        }
+        int off = 1 + 1 + EPOCH_ID_BYTES + 4 + MEMBERS_HASH_BYTES;
+        return ByteBuffer.wrap(v2Auth, off, 8).getLong();
+    }
+
+    /**
+     * Verifies an archived message's Ed25519 signature against an externally pinned sender public key.
+     * Passing null for expectedSenderEd25519 can never produce VERIFIED_PINNED (only UNVERIFIED_UNKNOWN_DEVICE or INVALID).
+     */
+    public static V2AuthVerifyResult verifyV2Auth(long chatId, long senderUserId, byte[] body, boolean isMedia,
+                                                  byte[] v2Auth, byte[] expectedSenderEd25519) {
         if (body == null || v2Auth == null || v2Auth.length != V2_AUTH_BYTES || v2Auth[0] != V2_AUTH_VERSION) {
-            return false;
+            return V2AuthVerifyResult.invalid();
         }
         ByteBuffer b = ByteBuffer.wrap(v2Auth, 1, v2Auth.length - 1);
         byte context = b.get();
@@ -1110,11 +1153,20 @@ public final class SpiderV2Codec {
         byte[] signature = take(b, SpiderPq.ED25519_SIGNATURE_BYTES);
         byte expectedSemantic = (byte) (isMedia ? FLAG_MEDIA : 0);
         if (semanticFlags != expectedSemantic) {
-            return false;
+            return V2AuthVerifyResult.invalid();
+        }
+        if (expectedSenderEd25519 != null && !Arrays.equals(senderEd25519, expectedSenderEd25519)) {
+            return V2AuthVerifyResult.invalid();
         }
         byte[] sigInput = buildSigInput(context, chatId, epochId, epochSeq, membersHash,
                 senderUserId, senderDeviceId, senderIdx, msgIndex, semanticFlags, msgRand, body);
-        return SpiderPq.ed25519Verify(senderEd25519, sigInput, signature);
+        if (!SpiderPq.ed25519Verify(senderEd25519, sigInput, signature)) {
+            return V2AuthVerifyResult.invalid();
+        }
+        V2AuthVerifyStatus status = expectedSenderEd25519 != null
+                ? V2AuthVerifyStatus.VERIFIED_PINNED
+                : V2AuthVerifyStatus.UNVERIFIED_UNKNOWN_DEVICE;
+        return new V2AuthVerifyResult(status, senderDeviceId, senderEd25519, epochId, epochSeq, senderIdx, msgIndex);
     }
 
     /** Exact UTF-16 wire length a v2 message with {@code body} produces (for caption/parts splitting). */
