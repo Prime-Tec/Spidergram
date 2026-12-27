@@ -2107,6 +2107,7 @@ final class SpiderE2EV2 {
         String appRes = SpiderAuto.approve(0, GROUP_KILL, dave.key());
         SpiderE2E.sleep(300);
 
+        long killCreatedAt = SpiderV2Manager.serverNowSeconds(0);
         String killMsgWire = SpiderV2Manager.rotateUnconfirmedAndSendForTest(
                 SpiderE2E.ME, GROUP_KILL, "Выжило после настоящего SIGKILL");
 
@@ -2119,6 +2120,7 @@ final class SpiderE2EV2 {
                 .putString("sigkill_dave_chat", Base64.encodeToString(dave.storage.loadChatMeta(wireChatId), Base64.NO_WRAP))
                 .putString("sigkill_wire", killMsgWire)
                 .putLong("sigkill_wire_chat", wireChatId)
+                .putLong("sigkill_created_at", killCreatedAt)
                 .commit();
         SpiderE2E.check("B-SIGKILL: unconfirmed epoch outbox persisted before kill -9",
                 appRes == null && killMsgWire != null && !SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_KILL).isEmpty(),
@@ -2140,7 +2142,9 @@ final class SpiderE2EV2 {
             ds.preKeys.put(pkId, Base64.decode(SpiderE2E.prefs().getString("sigkill_dave_pk", ""), Base64.NO_WRAP));
             ds.chatMetas.put(wireChatId, Base64.decode(SpiderE2E.prefs().getString("sigkill_dave_chat", ""), Base64.NO_WRAP));
             ds.backfillComplete.add(wireChatId);
-            SpiderV2Engine dave = new SpiderV2Engine(PEER_DAVE, ds, () -> SpiderV2Manager.serverNowSeconds(0));
+            long daveClock = SpiderE2E.prefs().getLong("sigkill_created_at", 0L);
+            SpiderV2Engine dave = new SpiderV2Engine(PEER_DAVE, ds, () ->
+                    daveClock > 0L ? (daveClock + 5L) : SpiderV2Manager.serverNowSeconds(0));
             for (SpiderV2Engine.PendingEpochOutbox p : outbox) {
                 for (String pktWire : p.packets) {
                     dave.onKeysV2(wireChatId, pktWire, true);
@@ -2176,8 +2180,8 @@ final class SpiderE2EV2 {
         SpiderV2Manager.setTestClockOffsetSeconds(0L);
         try {
             testSilent30DayAndPostRejectEpochRecovery();
-            testPlainWaitConsentClearedOnV2Epoch();
             testDeepCatchupPast100PagesAndDeadline();
+            testPlainWaitConsentClearedOnV2Epoch();
             // Inject legacy saved plainOk=true (without plainOkV2Seq) AFTER all SpiderAuto writes settle, right before RESTART!
             injectLegacyPlainConsentForRestart();
         } finally {
@@ -2510,8 +2514,8 @@ final class SpiderE2EV2 {
         }
         SpiderE2E.log("== B-Step0-2-restart: verifying consent clearance & legacy invalidation after real restart");
         SpiderV2Manager.setTestFreshServerTime(true);
-        // Advance +120d so all 3 epochs (including any auto-refreshed during B-Step0-3a at +35d) are expired after restart
-        SpiderV2Manager.setTestClockOffsetSeconds(120L * 86400L);
+        // Advance +365d so all 3 epochs are guaranteed expired after restart regardless of earlier future-clock tests
+        SpiderV2Manager.setTestClockOffsetSeconds(365L * 86400L);
         try {
             boolean peerPlain = SpiderAuto.hasAgreedPlain(SpiderE2E.ME, GROUP_PLAIN_PEER);
             boolean ownPlain = SpiderAuto.hasAgreedPlain(SpiderE2E.ME, GROUP_PLAIN_OWN);
