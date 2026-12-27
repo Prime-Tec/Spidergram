@@ -529,6 +529,9 @@ public final class SpiderRelay {
         wake();
     }
 
+    /** Test-branch-only switch to simulate Yandex relay being temporarily unreachable. */
+    static volatile boolean testRelayUnreachable;
+
     /** Poll now (an encrypted chat opened, the connection changed, the app came back). */
     public static void wake() {
         queue.cancelRunnable(tick);
@@ -602,6 +605,9 @@ public final class SpiderRelay {
             if (sweep) {
                 sweepNow = false;
                 lastSweepMs = nowMs;
+            }
+            if (testRelayUnreachable) {
+                throw new java.io.IOException("test relay unreachable");
             }
             more = poll(sweep ? dialogs : Collections.singletonList(open), sweep && pollCount++ % OLD_BOX_EVERY == 0, !sweep);
             answered = true;

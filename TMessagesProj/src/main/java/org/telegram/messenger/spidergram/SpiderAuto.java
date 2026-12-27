@@ -921,10 +921,10 @@ public final class SpiderAuto {
         SpiderAvatars.forgetAccount(userId);
         SpiderTags.forgetAccount(userId);
         SpiderFolders.forgetAccount(userId);
+        SpiderV2Manager.forgetAccount(userId);
         SpiderArchive.forgetAccount(userId);
         SpiderBackup.forgetAccount(userId);
         SpiderSecurityPrefs.forgetAccount(userId);
-        SpiderV2Manager.forgetAccount(userId);
         SpiderMusic.forget(userId);
     }
 

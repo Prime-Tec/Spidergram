@@ -161,6 +161,7 @@ public final class SpiderV2Manager {
         volatile long lastPartialMaintSec;
         volatile boolean migratedFromV1;
         volatile boolean hasCodeNotice;
+        volatile boolean forgotten;
 
         AccountRuntime(long ownerUid) {
             this.ownerUid = ownerUid;
@@ -218,6 +219,7 @@ public final class SpiderV2Manager {
             long snap = serverSec;
             v2Queue.postRunnable(() -> {
                 for (AccountRuntime rt : runtimes.values()) {
+                    if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) continue;
                     try {
                         rt.store.putMeta("last_server_time", Long.toString(snap));
                     } catch (Throwable ignore) {
@@ -333,15 +335,11 @@ public final class SpiderV2Manager {
 
             // Index all live epochs -> dialogId and auto-create epoch #1 for any v2 chat left with 0 epochs
             boolean hasAnyEp = false;
-            final List<PendingOutboxDispatch> startupOutbox = new ArrayList<>();
             for (Long wireChatId : rt.store.listChatIds()) {
                 long dialogId = rt.store.resolveDialogIdForWireChat(wireChatId);
                 SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
                 if (dialogId != 0) {
                     maybeAutoCreateFirstEpochLocked(rt, dialogId, wireChatId, null);
-                    for (SpiderV2Engine.PendingEpochOutbox ob : rt.engine.pendingEpochPackets(wireChatId)) {
-                        startupOutbox.add(new PendingOutboxDispatch(dialogId, wireChatId, ob.epochId, ob.packets));
-                    }
                 }
                 if (!cs.epochs.isEmpty()) {
                     hasAnyEp = true;
@@ -355,14 +353,6 @@ public final class SpiderV2Manager {
             if (hasAnyEp) {
                 accountsWithV2.put(rt.ownerUid, Boolean.TRUE);
                 anyV2 = true;
-            }
-            if (!startupOutbox.isEmpty()) {
-                v2Queue.postRunnable(() -> {
-                    int acc = accountForUid(rt.ownerUid);
-                    for (PendingOutboxDispatch d : startupOutbox) {
-                        dispatchEpochPackets(acc, rt, d.dialogId, d.wireChatId, d.epochId, d.packets, null);
-                    }
-                });
             }
         }
     }
@@ -712,7 +702,7 @@ public final class SpiderV2Manager {
     }
 
     private static void retryPendingOutboxAndMissingEpochs(int account, AccountRuntime rt) {
-        if (rt == null || account < 0) return;
+        if (rt == null || account < 0 || rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
         List<PendingOutboxDispatch> outbox = new ArrayList<>();
         synchronized (rt.engineLock) {
             for (Long wireChatId : rt.store.listChatIds()) {
@@ -1190,6 +1180,7 @@ public final class SpiderV2Manager {
     }
 
     private static void executeMarkSynced(int account, AccountRuntime rt) {
+        if (rt == null || rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
         int preKeyBefore;
         int preKeyAfter;
         List<Long> upgradedDialogs = new ArrayList<>();
@@ -1256,6 +1247,7 @@ public final class SpiderV2Manager {
         if (now - rt.lastPartialMaintSec < 3600L) return;
         rt.lastPartialMaintSec = now;
         v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
             boolean rotated;
             synchronized (rt.engineLock) {
                 rotated = rt.engine.maybeRotatePreKey(false);
@@ -1310,6 +1302,7 @@ public final class SpiderV2Manager {
         final AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
         v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
             long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
             List<PendingOutboxDispatch> outbox = new ArrayList<>();
             boolean justUpgraded = false;
@@ -1598,8 +1591,9 @@ public final class SpiderV2Manager {
                 req.flags |= 2;
                 ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
                     rt.inFlightKeyPackets.remove(pktKey);
-                    if (error == null) {
+                    if (error == null && response != null) {
                         v2Queue.postRunnable(() -> {
+                            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
                             synchronized (rt.engineLock) {
                                 rt.engine.confirmEpochPacketSent(wireChatId, epCopy, pkt);
                             }
@@ -1622,6 +1616,7 @@ public final class SpiderV2Manager {
         if (rt == null) return;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
             synchronized (rt.engineLock) {
                 for (SpiderV2Engine.PendingEpochOutbox ob : rt.engine.pendingEpochPackets(wireChatId)) {
                     if (ob.packets.contains(rawControlWire)) {
@@ -1796,7 +1791,10 @@ public final class SpiderV2Manager {
         AccountRuntime rt = runtimes.get(ownerUid);
         if (rt == null) return;
         rt.sentWireLru.remove(cacheKey);
-        v2Queue.postRunnable(() -> rt.store.removeSentCache(cacheKey));
+        v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            rt.store.removeSentCache(cacheKey);
+        });
     }
 
     /**
@@ -2390,6 +2388,7 @@ public final class SpiderV2Manager {
     public static void onAppPaused() {
         v2Queue.postRunnable(() -> {
             for (AccountRuntime rt : runtimes.values()) {
+                if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) continue;
                 try {
                     rt.store.checkpointNow();
                 } catch (Throwable ignore) {
@@ -2405,6 +2404,7 @@ public final class SpiderV2Manager {
         anyV2 = !accountsWithV2.isEmpty();
         AccountRuntime rt = runtimes.remove(ownerUid);
         if (rt == null) return;
+        rt.forgotten = true;
         synchronized (rt.engineLock) {
             rt.epochToDialog.clear();
             rt.unknownSearchAtMs.clear();
@@ -2424,6 +2424,16 @@ public final class SpiderV2Manager {
             rt.relaySyncedGen = 0L;
             rt.relaySyncedAtSec = 0L;
             rt.relaySyncedElapsedSec = 0L;
+        }
+        // Drain any already-running v2Queue work before SpiderArchive deletes the SQLite DB file.
+        if (Thread.currentThread() != v2Queue) {
+            final java.util.concurrent.CountDownLatch drain = new java.util.concurrent.CountDownLatch(1);
+            v2Queue.postRunnable(drain::countDown);
+            try {
+                drain.await(2, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException ignore) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -2644,6 +2654,11 @@ public final class SpiderV2Manager {
     static boolean isTelegramSyncedForTest(long ownerUid) {
         AccountRuntime rt = runtimes.get(ownerUid);
         return rt != null && rt.telegramSynced;
+    }
+
+    static boolean isRelaySyncedForTest(long ownerUid) {
+        AccountRuntime rt = runtimes.get(ownerUid);
+        return rt != null && rt.relaySynced;
     }
 
     static void clearMarkSyncedThrottleForTest(long ownerUid) {

@@ -173,18 +173,22 @@ final class SpiderE2EV2 {
             }
             int kind = SpiderCodec.kind(r.message);
             if (kind == SpiderCodec.CONTROL) {
-                int seq = mockSendControlSeq.incrementAndGet();
                 byte[] raw = SpiderCodec.unwrapBytes(r.message);
-                String tag = (raw != null && raw.length >= 2 && raw[1] == SpiderV2Codec.TYPE_MEMBERS_V2)
-                        ? "MEMBERS_V2" : "KEYS_V2";
-                if (mockSendFailOnIndex > 0 && seq == mockSendFailOnIndex) {
-                    mockSendOrderLog.add("FAIL:" + tag);
-                    TLRPC.TL_error err = new TLRPC.TL_error();
-                    err.code = 500;
-                    err.text = "INTERNAL";
-                    return SpiderE2E.bytes(err);
+                byte ctrlType = (raw != null && raw.length >= 2) ? raw[1] : 0;
+                if (ctrlType == SpiderV2Codec.TYPE_MEMBERS_V2 || ctrlType == SpiderV2Codec.TYPE_KEYS_V2) {
+                    int seq = mockSendControlSeq.incrementAndGet();
+                    String tag = ctrlType == SpiderV2Codec.TYPE_MEMBERS_V2 ? "MEMBERS_V2" : "KEYS_V2";
+                    if (mockSendFailOnIndex > 0 && seq == mockSendFailOnIndex) {
+                        mockSendOrderLog.add("FAIL:" + tag);
+                        TLRPC.TL_error err = new TLRPC.TL_error();
+                        err.code = 500;
+                        err.text = "INTERNAL";
+                        return SpiderE2E.bytes(err);
+                    }
+                    mockSendOrderLog.add("OK:" + tag);
+                } else {
+                    mockSendOrderLog.add("OK:CTRL:" + ctrlType);
                 }
-                mockSendOrderLog.add("OK:" + tag);
             } else {
                 mockSendOrderLog.add("OK:DATA:" + kind);
             }
@@ -1350,7 +1354,12 @@ final class SpiderE2EV2 {
             carol.engine.initFreshV2Chat(wireChatId, false);
 
             long day0 = SpiderV2Manager.serverNowSeconds(0);
-            int pkDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
+            SpiderV2Engine.DeviceState ds0 = SpiderV2Manager.deviceState(SpiderE2E.ME);
+            int pkDay0 = ds0.currentPreKeyId;
+            SpiderV2Engine.PreKeyMeta pkMeta0 = ds0.preKeys.get(pkDay0);
+            long pkCreated0 = pkMeta0 != null ? pkMeta0.createdAt : day0;
+            // Ensure wake time is >= 35d after BOTH day0 and pkCreated0 (previous B-35days rotated at +35d)
+            long wakeOffsetSec = Math.max(35L * 86400L, (pkCreated0 - day0) + 35L * 86400L);
             carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), (int) day0, false, null);
             TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 50001, SpiderControl.announce(
@@ -1385,14 +1394,14 @@ final class SpiderE2EV2 {
 
             SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, day0);
             SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
-            SpiderV2Manager.setTestClockOffsetSeconds(35L * 86400L);
+            SpiderV2Manager.setTestClockOffsetSeconds(wakeOffsetSec);
             SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
             // Exercise the REAL onTelegramSynced -> runTelegramControlCatchup -> catchupNextDialog!
             SpiderV2Manager.onTelegramSynced(0);
 
             SpiderE2E.await("B-Check2: real catchup completes 6+ pages and advances lastSyncedAt", 15000,
                     () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
-                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 34L * 86400L,
+                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + wakeOffsetSec - 86400L,
                     () -> "tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
                             + " calls=" + (mockHistoryCallsByDialog.get(GROUP_CATCHUP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_CATCHUP).get()));
 
@@ -1579,8 +1588,13 @@ final class SpiderE2EV2 {
 
             // Phase 2: Process survives 14 days offline (disconnect -> reconnect WITHOUT resetSyncFlagsForTest or logout!)
             SpiderE2E.connected = false;
-            ConnectionsManager.onConnectionStateChanged(0, ConnectionsManager.ConnectionStateWaitingForNetwork);
-            SpiderE2E.sleep(200);
+            SpiderRelay.testRelayUnreachable = true;
+            ConnectionsManager.onConnectionStateChanged(ConnectionsManager.ConnectionStateWaitingForNetwork, 0);
+            SpiderE2E.await("B-Check4: disconnect clears both sync flags", 4000,
+                    () -> !SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
+                            && !SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME),
+                    () -> "tg=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
+                            + " rel=" + SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME));
 
             carol.clockOverrideSec = day0 + 10L * 86400L;
             SpiderV2Engine.RotateResult laterRot = carol.engine.rotateEpoch(wireChatId, true);
@@ -1598,26 +1612,30 @@ final class SpiderE2EV2 {
             SpiderV2Manager.setTestClockOffsetSeconds(14L * 86400L);
             SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
             SpiderE2E.connected = true;
-            ConnectionsManager.onConnectionStateChanged(0, ConnectionsManager.ConnectionStateConnected);
+            ConnectionsManager.onConnectionStateChanged(ConnectionsManager.ConnectionStateConnected, 0);
             SpiderE2E.sleep(800);
 
             // Wait for Telegram catch-up to re-run and install Carol's new epoch!
             SpiderE2E.await("B-Check4: reconnect runs fresh catchup without logout", 10000,
                     () -> SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, laterRot.epochId),
                     () -> "calls=" + mockHistoryCallsByDialog.get(GROUP_CATCHUP)
-                            + " tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME));
+                            + " tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
+                            + " getDiff=" + MessagesController.getInstance(0).gettingDifference);
 
-            // BEFORE fresh relay poll: stale relaySynced from 14 days ago MUST NOT permit markSynced()!
-            SpiderE2E.sleep(400);
+            // BEFORE fresh relay poll (relay is unreachable!): stale relaySynced from 14 days ago MUST NOT permit markSynced()!
+            SpiderE2E.sleep(600);
             long syncedBeforeRelay = SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt;
-            boolean blockedUntilFreshRelay = syncedBeforeRelay <= syncedDay0 + 60L;
+            boolean blockedUntilFreshRelay = syncedBeforeRelay <= syncedDay0 + 60L
+                    && !SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME);
 
-            // Now complete fresh relay poll -> markSynced() runs and advances lastSyncedAt!
+            // Now restore relay reachability and trigger a real relay poll -> markSynced() runs and advances lastSyncedAt!
+            SpiderRelay.testRelayUnreachable = false;
             SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
-            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
-            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 8000,
+            SpiderRelay.wake();
+            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 10000,
                     () -> SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 13L * 86400L,
-                    () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt);
+                    () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt
+                            + " relSynced=" + SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME));
 
             int reconnectCalls = mockHistoryCallsByDialog.get(GROUP_CATCHUP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_CATCHUP).get();
             SpiderE2E.check("B-Check4: disconnect/offline resets both flags, re-runs catchup, waits for fresh relay poll",
@@ -1628,6 +1646,7 @@ final class SpiderE2EV2 {
                     "calls=" + reconnectCalls + " blockedBeforeRelay=" + blockedUntilFreshRelay
                             + " syncBefore=" + syncedBeforeRelay + " syncDay0=" + syncedDay0);
         } finally {
+            SpiderRelay.testRelayUnreachable = false;
             resetMockTelegram();
             SpiderE2E.connected = false;
             SpiderV2Manager.setTestClockOffsetSeconds(0L);
@@ -1643,8 +1662,10 @@ final class SpiderE2EV2 {
         registerGroupInApp(GROUP_BIG_ID, "Большая группа v2", PEER_BOB, "Боб", "Большой");
         try {
             SpiderAuto.enable(0, GROUP_BIG);
+            // Clear any v1 key created by SpiderAuto.enable so GROUP_BIG truly has 0 prior relay boxes!
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_BIG);
             long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_BIG);
-            // Put GROUP_BIG on v2 with 0 prior epochs (no prior relay box!) and 36 trusted v2 devices (> 32 inline limit => 3 packets)
+            // Put GROUP_BIG on v2 with 0 prior epochs (no prior relay box!) and 36 trusted v2 devices (> 32 inline limit => 10 packets)
             SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_BIG, 0L, 0L, null, null, null);
             for (int i = 0; i < 36; i++) {
                 long uid = 780000L + i;
