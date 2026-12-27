@@ -155,8 +155,16 @@ public final class SpiderGuard {
             return false;
         }
         final ArrayList<Long> waiting = new ArrayList<>();
+        final long ownerUid = SpiderKeys.uidOf(account);
         for (Long dialogId : dialogIds) {
             if (dialogId != null && !waiting.contains(dialogId) && waits(account, dialogId)) {
+                if (SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+                    SpiderV2Manager.EpochSendReady ready = SpiderV2Manager.ensureEpochForSend(account, ownerUid, dialogId);
+                    if (ready == SpiderV2Manager.EpochSendReady.SENDABLE
+                            || ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING) {
+                        continue;
+                    }
+                }
                 waiting.add(dialogId);
             }
         }
