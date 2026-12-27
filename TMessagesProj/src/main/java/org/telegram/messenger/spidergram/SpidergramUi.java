@@ -996,9 +996,11 @@ public final class SpidergramUi {
             return;
         }
         boolean hasKeys = SpiderKeys.hasKeys(account, dialogId);
+        long uid = SpiderKeys.uidOf(account);
+        boolean v2Fresh = SpiderV2Manager.isV2Chat(uid, dialogId) && (SpiderAuto.isPrivateChat(dialogId) || canManage(account, dialogId));
         boolean decide = mayDecide(account, dialogId, d);
-        boolean canAct = decide && (hasKeys || d.sentKey);
-        boolean canReject = mayReject(account, dialogId, d) && (hasKeys || d.sentKey);
+        boolean canAct = decide && (hasKeys || d.sentKey || v2Fresh);
+        boolean canReject = mayReject(account, dialogId, d) && (hasKeys || d.sentKey || v2Fresh);
         String state;
         if (d.state == SpiderAuto.STATE_TRUSTED) {
             if (d.autoTrusted) {

@@ -1069,7 +1069,9 @@ public final class SpiderAuto {
             }
             hadKeysBefore = SpiderKeys.hasKeysForUid(uid, dialogId);
             boolean sentUsKey = hasHeldFrom(st, deviceKey);
-            if (!hadKeysBefore && !sentUsKey) {
+            boolean v2FreshCreator = SpiderV2Manager.isV2Chat(uid, dialogId)
+                    && (isPrivateChat(dialogId) || isChatAdmin(account, dialogId, uid));
+            if (!hadKeysBefore && !sentUsKey && !v2FreshCreator) {
                 // A brand-new device without chat keys must not approve old/other devices from history.
                 return "no_key";
             }
