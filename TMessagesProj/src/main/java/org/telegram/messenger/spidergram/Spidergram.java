@@ -1666,8 +1666,14 @@ public final class Spidergram {
             sentTopics.put(randomId, normalizeTopic(account, dialogId, topicId));
         }
         if (uid != 0 && isSupportedDialog(uid, dialogId)) {
-            boolean willEncrypt = isEncrypted(account, dialogId, topicId);
-            SpiderMarks.noteOutgoingEncryption(uid, randomId, willEncrypt);
+            long normTopic = normalizeTopic(account, dialogId, topicId);
+            boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+            boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
+            boolean explicitPlain = !configured
+                    || (!alwaysEnc && (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)
+                        || (normTopic != 0 && SpiderKeys.isTopicPlain(uid, dialogId, normTopic))
+                        || (SpiderAuto.hasAgreedPlain(uid, dialogId) && !SpiderKeys.hasSendableKeyForUid(uid, dialogId))));
+            SpiderMarks.noteOutgoingEncryption(uid, randomId, !explicitPlain);
         }
     }
 
@@ -2068,11 +2074,12 @@ public final class Spidergram {
 
         if (!isExplicitlyPlain(account, dialogId, replyTo, randomId)) {
             if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
-                if (SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
+                SpiderV2Manager.EpochSendReady ready = SpiderV2Manager.ensureEpochForSend(account, uid, dialogId);
+                if (ready == SpiderV2Manager.EpochSendReady.SENDABLE) {
                     s.v2 = true;
                     return s;
                 }
-                throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : "no_key");
             }
             s.key = keyFor(uid, dialogId);
             if (s.key != null) {

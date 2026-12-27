@@ -677,6 +677,30 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         }
     }
 
+    void deleteMeta(String key) {
+        if (key == null) return;
+        SpiderArchive.AccountDb adb = db();
+        if (adb == null) return;
+        adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> {
+            adb.db.delete("v2_meta", "k = ?", new String[]{key});
+            return Boolean.TRUE;
+        });
+    }
+
+    Map<String, String> listMetaByPrefix(String prefix) {
+        if (prefix == null || prefix.isEmpty()) return Collections.emptyMap();
+        SpiderArchive.AccountDb adb = db();
+        if (adb == null) return Collections.emptyMap();
+        Map<String, String> out = new HashMap<>();
+        try (Cursor c = adb.db.rawQuery("SELECT k, v FROM v2_meta WHERE k LIKE ?", new String[]{prefix + "%"})) {
+            while (c.moveToNext()) {
+                out.put(c.getString(0), c.getString(1));
+            }
+        } catch (Throwable ignore) {
+        }
+        return out;
+    }
+
     void rememberDialogMapping(long wireChatId, long dialogId) {
         if (wireChatId == 0 || dialogId == 0) return;
         String k = "dlg:" + wireChatId;

@@ -1902,6 +1902,13 @@ public final class SpiderV2Engine {
         return selectSendEpoch(chat(chatId), clock.nowSeconds(), true);
     }
 
+    /** True if this v2 chat currently has a clean epoch that is sendable now or awaiting key confirmation. */
+    public boolean hasSendableOrPendingCleanEpoch(long chatId) {
+        ChatState st = chat(chatId);
+        if (st.protocolVersion < 2) return false;
+        return selectSendEpoch(st, clock.nowSeconds(), false) != null;
+    }
+
     // ---- Internal helpers -----------------------------------------------------------------------
 
     private EpochState selectSendEpoch(ChatState st, long now, boolean requireConfirmedKeys) {

@@ -8141,6 +8141,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, newMsgObj.id);
                         processSentMessage(newMsgObj.id);
                         removeFromSendingMessages(newMsgObj.id, scheduled);
+                        if (error != null && "SPIDERGRAM_BLOCKED_keys_pending".equals(error.text)) {
+                            org.telegram.messenger.spidergram.SpiderV2Manager.rememberBlockedMessageForRetry(
+                                    currentAccount, newMsgObj.dialog_id, msgObj);
+                        }
                     }
                 }
             });
@@ -8692,6 +8696,10 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, newMsgObj.id);
                         processSentMessage(newMsgObj.id);
                         removeFromSendingMessages(newMsgObj.id, scheduled);
+                        if (error != null && "SPIDERGRAM_BLOCKED_keys_pending".equals(error.text)) {
+                            org.telegram.messenger.spidergram.SpiderV2Manager.rememberBlockedMessageForRetry(
+                                    currentAccount, newMsgObj.dialog_id, msgObj);
+                        }
                     }
                 });
             }

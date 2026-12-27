@@ -190,6 +190,8 @@ public final class SpiderAuto {
         long peerFreshAnnounceAt;
         /** The person agreed to write here without encryption until the key comes (see {@link SpiderGuard#ask}). */
         boolean plainOk;
+        /** Highest v2 epochSeq observed when {@link #plainOk} was granted (-1 for legacy saved state). */
+        int plainOkV2Seq = -1;
         /** userId -> latest leave/kick message timestamp. */
         final HashMap<Long, Long> removedAt = new HashMap<>();
         /** userId -> latest join/add/announce message timestamp. */
@@ -366,7 +368,7 @@ public final class SpiderAuto {
     /** Encryption is on in this chat, but its sendable key/epoch has not come yet and nobody agreed to write without it. */
     static boolean waitsForKey(long ownerUid, long dialogId) {
         return isAuto(ownerUid, dialogId) && !SpiderKeys.hasSendableKeyForUid(ownerUid, dialogId)
-                && !agreedChats.contains(SpiderKeys.chatKey(ownerUid, dialogId));
+                && !hasAgreedPlain(ownerUid, dialogId);
     }
 
     /** True if the user explicitly consented to send plaintext in this chat while waiting for a key. */
@@ -375,19 +377,76 @@ public final class SpiderAuto {
             return false;
         }
         ensureLoaded();
-        return any && agreedChats.contains(SpiderKeys.chatKey(ownerUid, dialogId));
+        String ck = SpiderKeys.chatKey(ownerUid, dialogId);
+        if (!any || !agreedChats.contains(ck)) {
+            return false;
+        }
+        boolean agreed;
+        int seq;
+        synchronized (lock) {
+            ChatState st = chats.get(ck);
+            agreed = st != null && st.enabled && st.plainOk;
+            seq = st != null ? st.plainOkV2Seq : -1;
+        }
+        if (!agreed) {
+            return false;
+        }
+        if (SpiderV2Manager.isPlainConsentInvalidated(ownerUid, dialogId, seq)) {
+            clearPlainOk(ownerUid, dialogId);
+            return false;
+        }
+        return true;
     }
 
     /** The person agreed to write here without encryption until the key comes. */
     static void agreePlain(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return;
+        }
         ensureLoaded();
+        if (SpiderKeys.hasSendableKeyForUid(ownerUid, dialogId)) {
+            return;
+        }
+        int v2Seq = SpiderV2Manager.currentEpochSeqForPlainConsent(ownerUid, dialogId);
+        boolean changed = false;
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
-            if (st != null && st.enabled && !st.plainOk && !SpiderKeys.hasSendableKeyForUid(ownerUid, dialogId)) {
+            if (st != null && st.enabled && !st.plainOk) {
                 st.plainOk = true;
+                st.plainOkV2Seq = v2Seq;
                 recomputeAnyLocked();
                 save();
+                changed = true;
             }
+        }
+        if (changed) {
+            Utilities.globalQueue.postRunnable(SpiderAuto::flushSave);
+        }
+    }
+
+    /** Clears temporary plaintext consent once a chat receives or confirms a sendable v2 epoch. */
+    static void clearPlainOk(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return;
+        }
+        ensureLoaded();
+        String ck = SpiderKeys.chatKey(ownerUid, dialogId);
+        if (!agreedChats.contains(ck)) {
+            return;
+        }
+        boolean changed = false;
+        synchronized (lock) {
+            ChatState st = chats.get(ck);
+            if (st != null && st.plainOk) {
+                st.plainOk = false;
+                st.plainOkV2Seq = -1;
+                recomputeAnyLocked();
+                save();
+                changed = true;
+            }
+        }
+        if (changed) {
+            Utilities.globalQueue.postRunnable(SpiderAuto::flushSave);
         }
     }
 
@@ -2785,6 +2844,7 @@ public final class SpiderAuto {
         cleanAskedKeysLocked(st);
         if (st.plainOk) {
             st.plainOk = false; // from here on messages are encrypted; should the key ever be lost, it asks again
+            st.plainOkV2Seq = -1;
             recomputeAnyLocked();
         }
         if (st.migratedTo != 0) {
@@ -4011,6 +4071,7 @@ public final class SpiderAuto {
                     }
                     st.unknownSeenAt = o.optLong("unk");
                     st.plainOk = o.optBoolean("plainOk");
+                    st.plainOkV2Seq = o.optInt("plainOkV2Seq", -1);
                     Object remObj = o.opt("removedAt");
                     if (remObj instanceof JSONObject) {
                         JSONObject rm = (JSONObject) remObj;
@@ -4193,6 +4254,7 @@ public final class SpiderAuto {
         final long announcedAt;
         final long unknownSeenAt;
         final boolean plainOk;
+        final int plainOkV2Seq;
         final Map<Long, Long> removedAt;
         final Map<Long, Long> rejoinedAt;
         final List<String> members;
@@ -4227,6 +4289,7 @@ public final class SpiderAuto {
             this.announcedAt = st.announcedAt;
             this.unknownSeenAt = st.unknownSeenAt;
             this.plainOk = st.plainOk;
+            this.plainOkV2Seq = st.plainOkV2Seq;
             this.removedAt = st.removedAt.isEmpty() ? Collections.<Long, Long>emptyMap() : new HashMap<>(st.removedAt);
             this.rejoinedAt = st.rejoinedAt.isEmpty() ? Collections.<Long, Long>emptyMap() : new HashMap<>(st.rejoinedAt);
             this.members = new ArrayList<>(st.members);
@@ -4352,6 +4415,9 @@ public final class SpiderAuto {
                 o.put("unk", st.unknownSeenAt);
                 if (st.plainOk) {
                     o.put("plainOk", true);
+                    if (st.plainOkV2Seq >= 0) {
+                        o.put("plainOkV2Seq", st.plainOkV2Seq);
+                    }
                 }
                 if (!st.removedAt.isEmpty()) {
                     JSONObject rm = new JSONObject();

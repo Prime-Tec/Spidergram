@@ -148,6 +148,7 @@ final class SpiderE2EV2 {
                 for (int i = 1; i <= limit && baseId - i > 0; i++) {
                     resp.messages.add(SpiderE2E.message(dialogId, PEER_CAROL, baseId - i, "Поток #" + (baseId - i), mockHugeVirtualDate));
                 }
+                return resp;
             } else if (all != null && !all.isEmpty()) {
                 // Sort descending by id (newest first, like Telegram messages.getHistory)
                 List<TLRPC.Message> sorted = new ArrayList<>(all);
@@ -1205,9 +1206,9 @@ final class SpiderE2EV2 {
         try {
             SpiderAuto.enable(0, GROUP_GUARD);
             SpiderKeys.generate(SpiderE2E.ME, GROUP_GUARD);
-            // Put chat on v2 with 0 epochs while legacy v1 key still sits in SpiderKeys (archive backfill incomplete)
+            // Put chat on v2 with 0 epochs (and no peer pre-key yet so 1a..1k stay strictly keyless)
             SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_GUARD,
-                    bob.uid, bob.deviceId(), bob.ed25519Pub(), bob.asControlBundle().x25519, bob.asControlBundle().mlkem);
+                    bob.uid, bob.deviceId(), bob.ed25519Pub(), null, null);
             TLRPC.InputPeer gPeer = MessagesController.getInstance(0).getInputPeer(GROUP_GUARD);
 
             // 1a. Plain text message (no recorded flag)
@@ -1366,7 +1367,9 @@ final class SpiderE2EV2 {
                             + " qr=" + quickReplyBlocked + " eph=" + ephemeralBlocked
                             + " drf=" + draftSafe + " call=" + callBlocked + " rel=" + relaySafe);
 
-            // 1l. Simulated restart recovery: v2 chat with 0 epochs and trusted v2 peer auto-creates epoch #1
+            // 1l. Simulated restart recovery: once trusted v2 peer has pre-key, restart + open auto-creates epoch #1
+            SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_GUARD,
+                    bob.uid, bob.deviceId(), bob.ed25519Pub(), bob.asControlBundle().x25519, bob.asControlBundle().mlkem);
             SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
             SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, GROUP_GUARD);
             SpiderE2E.await("B-Check1: v2 chat with 0 epochs auto-creates epoch #1 after restart", 6000,
@@ -2176,6 +2179,8 @@ final class SpiderE2EV2 {
             testSilent30DayAndPostRejectEpochRecovery();
             testPlainWaitConsentClearedOnV2Epoch();
             testDeepCatchupPast100PagesAndDeadline();
+            // Inject legacy saved plainOk=true (without plainOkV2Seq) AFTER all SpiderAuto writes settle, right before RESTART!
+            injectLegacyPlainConsentForRestart();
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -2189,7 +2194,6 @@ final class SpiderE2EV2 {
         long dialogId = -channelId;
         registerGroupInApp(channelId, title, peerUid, first, last);
         SpiderAuto.enable(0, dialogId);
-        SpiderKeys.removeAll(SpiderE2E.ME, dialogId);
         long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, dialogId);
         FictionalV2Peer peer = new FictionalV2Peer(peerUid, peerDid);
         peer.clockOverrideSec = day0;
@@ -2202,6 +2206,7 @@ final class SpiderE2EV2 {
                 wireChatId, (int) day0), (int) day0);
         SpiderAuto.onControl(SpiderE2E.ME, pinPeer, dialogId, peerUid);
         SpiderAuto.approve(0, dialogId, peer.key());
+        SpiderKeys.removeAll(SpiderE2E.ME, dialogId);
         SpiderV2Engine.RotateResult rot = peer.engine.rotateEpoch(wireChatId, true);
         confirmAll(peer.engine, wireChatId, rot.epochId, rot.packets);
         for (String p : rot.packets) {
@@ -2362,7 +2367,8 @@ final class SpiderE2EV2 {
                 carolExcluded = cr.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH;
             }
 
-            // No rotation loop check: make server fail KEYS_V2, expire again (+31d), poke open/connect/send 3x -> strictly 1 pending epoch!
+            // No rotation loop check: make server fail KEYS_V2, expire again (+31d), poke open/connect/send 3x -> strictly +1 pending epoch!
+            int pendingBeforeLoop = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_CRASH_REJ).size();
             mockSendFailAllControls = true;
             SpiderV2Manager.setTestClockOffsetSeconds(31L * 86400L);
             for (int i = 0; i < 3; i++) {
@@ -2379,10 +2385,10 @@ final class SpiderE2EV2 {
                 });
                 SpiderE2E.sleep(250);
             }
-            int pendingEpochsCount = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_CRASH_REJ).size();
+            int pendingAdded = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_CRASH_REJ).size() - pendingBeforeLoop;
             SpiderE2E.check("B-Step0-1c: post-reject recovery excludes Carol and never creates epochs in a loop",
-                    dirtyBeforeRecovery && bobCleanRead && carolExcluded && pendingEpochsCount == 1,
-                    "dirty=" + dirtyBeforeRecovery + " bob=" + bobCleanRead + " carolOut=" + carolExcluded + " pending=" + pendingEpochsCount);
+                    dirtyBeforeRecovery && bobCleanRead && carolExcluded && pendingAdded == 1,
+                    "dirty=" + dirtyBeforeRecovery + " bob=" + bobCleanRead + " carolOut=" + carolExcluded + " pendingAdded=" + pendingAdded);
         } finally {
             resetMockTelegram();
             SpiderE2E.connected = false;
@@ -2470,10 +2476,15 @@ final class SpiderE2EV2 {
                         + " oBefore=" + agreedOwnBefore + " oAfter=" + agreedOwnAfter
                         + " pBlk=" + peerBlockedAfterExpiry + " oBlk=" + ownBlockedAfterExpiry);
 
-        // 2c: Prepare a chat with an existing epoch AND legacy persisted plainOk=true in SharedPreferences for restart verification!
+        // 2c: Prepare a chat with an existing epoch for legacy plainOk:true restart verification
         setupPairedV2ChatWithEpoch(GROUP_PLAIN_LEGACY_ID, "Согласие из старого файла", PEER_BOB, 91203L, "Боб", "Наследство", day0);
-        // Wait for SpiderAuto's coalesced save to flush, then inject legacy plainOk:true (no new fields) into prefs
-        SpiderE2E.sleep(600);
+        SpiderE2E.prefs().edit().putBoolean("step0_consent_prepared", true).commit();
+    }
+
+    private static void injectLegacyPlainConsentForRestart() throws Exception {
+        SpiderAuto.flushSave();
+        SpiderE2E.sleep(300);
+        SpiderAuto.flushSave();
         String rawAuto = SpiderKeys.prefs().getString("auto", "{}");
         JSONObject autoJson = new JSONObject(rawAuto);
         String legKey = SpiderKeys.chatKey(SpiderE2E.ME, GROUP_PLAIN_LEGACY);
@@ -2484,7 +2495,6 @@ final class SpiderE2EV2 {
             autoJson.put(legKey, legObj);
             SpiderKeys.prefs().edit().putString("auto", autoJson.toString()).commit();
         }
-        SpiderE2E.prefs().edit().putBoolean("step0_consent_prepared", true).commit();
     }
 
     static void runStep0AfterRestart() throws Exception {
@@ -2646,6 +2656,7 @@ final class SpiderE2EV2 {
                         return c != null && c.get() >= 100;
                     },
                     () -> "calls=" + mockHistoryCallsByDialog.get(GROUP_HUGE_DEADLINE));
+            SpiderE2E.sleep(600);
 
             boolean heldAfterPass1 = !SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
                     && SpiderV2Manager.storeFor(SpiderE2E.ME).loadPreKey(pkBeforeHuge) != null;
