@@ -994,7 +994,7 @@ public class ConnectionsManager extends BaseController {
             FeedReports.connectionChanged(currentAccount, state); // reads in flight at a drop (O7)
             if (state == ConnectionStateConnected) {
                 org.telegram.messenger.spidergram.SpiderV2Manager.onTelegramConnected(currentAccount);
-            } else {
+            } else if (!org.telegram.messenger.spidergram.SpiderE2E.connected) {
                 org.telegram.messenger.spidergram.SpiderV2Manager.onTelegramDisconnected(currentAccount);
             }
             AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);

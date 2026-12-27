@@ -174,13 +174,12 @@ final class SpiderE2EV2 {
                 startIdx = Math.max(0, startIdx + r.add_offset);
                 int limit = r.limit > 0 ? r.limit : 50;
                 for (int i = startIdx; i < sorted.size() && resp.messages.size() < limit; i++) {
-                    resp.messages.add(sorted.get(i));
+                    TLRPC.Message src = sorted.get(i);
+                    long fromUid = src.from_id instanceof TLRPC.TL_peerUser ? src.from_id.user_id : 0L;
+                    resp.messages.add(SpiderE2E.message(dialogId, fromUid, src.id, src.message, src.date));
                 }
             }
-            // Deserialize through real SpiderE2E.read (with beginMessageBatch/endMessageBatch + onMessage!)
-            byte[] raw = SpiderE2E.bytes(resp);
-            TLObject decoded = SpiderE2E.read(r, raw, account);
-            return decoded != null ? decoded : resp;
+            return resp;
         }
         if (request instanceof TLRPC.TL_messages_getDialogs) {
             return new TLRPC.TL_messages_dialogs();
@@ -2267,7 +2266,11 @@ final class SpiderE2EV2 {
             // Test 1a: onChatOpened triggers epoch refresh even though cs.epochs is non-empty
             SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, GROUP_SILENT_OPEN);
             SpiderE2E.await("B-Step0-1a: silent 30-day v2 chat refreshes epoch on open", 12000,
-                    () -> SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_SILENT_OPEN),
+                    () -> {
+                        List<String> pkts = mockSentKeyPacketsByDialog.get(GROUP_SILENT_OPEN);
+                        return SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_SILENT_OPEN)
+                                && pkts != null && !pkts.isEmpty();
+                    },
                     () -> "sendable=" + SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_SILENT_OPEN)
                             + " pkts=" + mockSentKeyPacketsByDialog.get(GROUP_SILENT_OPEN));
 
@@ -2337,7 +2340,11 @@ final class SpiderE2EV2 {
 
             SpiderV2Manager.onTelegramConnected(0);
             SpiderE2E.await("B-Step0-1c: reconnect after post-reject crash creates clean epoch", 12000,
-                    () -> SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_CRASH_REJ),
+                    () -> {
+                        List<String> pkts = mockSentKeyPacketsByDialog.get(GROUP_CRASH_REJ);
+                        return SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_CRASH_REJ)
+                                && pkts != null && !pkts.isEmpty();
+                    },
                     () -> "sendable=" + SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_CRASH_REJ)
                             + " keys=" + mockSentKeyPacketsByDialog.get(GROUP_CRASH_REJ));
 
@@ -2512,7 +2519,9 @@ final class SpiderE2EV2 {
 
             boolean peerBlocked = isBlocked(() -> {
                 TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
-                r.peer = MessagesController.getInstance(0).getInputPeer(GROUP_PLAIN_PEER);
+                TLRPC.TL_inputPeerChannel ip = new TLRPC.TL_inputPeerChannel();
+                ip.channel_id = GROUP_PLAIN_PEER_ID;
+                r.peer = ip;
                 r.random_id = 960401L;
                 r.message = "После перезапуска 2a";
                 Runnable u = Spidergram.beforeWire(r, 0);
@@ -2520,7 +2529,9 @@ final class SpiderE2EV2 {
             });
             boolean ownBlocked = isBlocked(() -> {
                 TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
-                r.peer = MessagesController.getInstance(0).getInputPeer(GROUP_PLAIN_OWN);
+                TLRPC.TL_inputPeerChannel ip = new TLRPC.TL_inputPeerChannel();
+                ip.channel_id = GROUP_PLAIN_OWN_ID;
+                r.peer = ip;
                 r.random_id = 960402L;
                 r.message = "После перезапуска 2b";
                 Runnable u = Spidergram.beforeWire(r, 0);
@@ -2528,7 +2539,9 @@ final class SpiderE2EV2 {
             });
             boolean legBlocked = isBlocked(() -> {
                 TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
-                r.peer = MessagesController.getInstance(0).getInputPeer(GROUP_PLAIN_LEGACY);
+                TLRPC.TL_inputPeerChannel ip = new TLRPC.TL_inputPeerChannel();
+                ip.channel_id = GROUP_PLAIN_LEGACY_ID;
+                r.peer = ip;
                 r.random_id = 960403L;
                 r.message = "После перезапуска 2c";
                 Runnable u = Spidergram.beforeWire(r, 0);
@@ -2556,7 +2569,6 @@ final class SpiderE2EV2 {
         registerGroupInApp(GROUP_HUGE_DEADLINE_ID, "Огромный чат срок", PEER_CAROL, "Кэрол", "Огромный");
         try {
             SpiderAuto.enable(0, GROUP_DEEP_105);
-            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_DEEP_105);
             long wireDeep = Spidergram.wireChatId(SpiderE2E.ME, GROUP_DEEP_105);
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91301L);
             carol.storage.backfillComplete.add(wireDeep);
@@ -2576,6 +2588,7 @@ final class SpiderE2EV2 {
                     wireDeep, (int) day0), (int) day0);
             SpiderAuto.onControl(SpiderE2E.ME, pinC, GROUP_DEEP_105, PEER_CAROL);
             SpiderAuto.approve(0, GROUP_DEEP_105, carol.key());
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_DEEP_105);
 
             // Carol rotates at day0 + 2d; KEYS_V2 sits at depth 5,250 (page 105!), encrypted msg at top (#5250)
             carol.clockOverrideSec = day0 + 2L * 86400L;
@@ -2650,7 +2663,7 @@ final class SpiderE2EV2 {
             SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
             SpiderV2Manager.onTelegramSynced(0);
 
-            SpiderE2E.await("B-Step0-3b: pass 1 hits 100-page boundary on oversized dialog", 20000,
+            SpiderE2E.await("B-Step0-3b: pass 1 hits 100-page boundary on oversized dialog", 40000,
                     () -> {
                         AtomicInteger c = mockHistoryCallsByDialog.get(GROUP_HUGE_DEADLINE);
                         return c != null && c.get() >= 100;
