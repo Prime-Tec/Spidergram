@@ -223,10 +223,10 @@ final class SpiderE2EV2 {
         SpiderE2E.check("B-upgrade: PEER safety verification survives code format update", peerVerified, null);
 
         String myCode = SpiderAuto.myDeviceCode(0);
-        int digits = myCode == null ? 0 : myCode.replace(" ", "").length();
+        int digits = myCode == null ? 0 : myCode.replaceAll("[^0-9]", "").length();
         SpiderE2E.check("B-upgrade: device code updated to 24-digit Ed25519 format with 1-line notice",
                 digits == 24 && SpiderV2Manager.hasCodeFormatNotice(SpiderE2E.ME),
-                "code=" + myCode + " notice=" + SpiderV2Manager.hasCodeFormatNotice(SpiderE2E.ME));
+                "code=" + myCode + " digits=" + digits + " notice=" + SpiderV2Manager.hasCodeFormatNotice(SpiderE2E.ME));
 
         SpiderE2E.check("B-upgrade: zero new pending device decisions",
                 SpiderAuto.needsDecision(0, SpiderE2E.PEER).isEmpty()
@@ -290,20 +290,22 @@ final class SpiderE2EV2 {
             store.commitBatch("test_put", SpiderV2Engine.Durability.FULL,
                     Collections.singletonList(SpiderV2Engine.WriteOp.putEpochKey(row)));
 
-            Context ctx = ApplicationLoader.applicationContext;
-            File dbFile = ctx.getDatabasePath("spider_archive_" + testUid + ".db");
+            File dbFile = SpiderArchive.dbFile(testUid);
             File walFile = new File(dbFile.getAbsolutePath() + "-wal");
 
             int secureDelete = -1;
-            try (SQLiteDatabase ro = SQLiteDatabase.openDatabase(dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
-                 Cursor c = ro.rawQuery("PRAGMA secure_delete", null)) {
-                if (c.moveToFirst()) secureDelete = c.getInt(0);
+            SpiderArchive.AccountDb liveAdb = SpiderArchive.openAccountDb(testUid);
+            if (liveAdb != null) {
+                try (Cursor c = liveAdb.db.rawQuery("PRAGMA secure_delete", null)) {
+                    if (c.moveToFirst()) secureDelete = c.getInt(0);
+                }
             }
             boolean rawSecretInDbOrWal = fileContains(dbFile, secretKey) || fileContains(walFile, secretKey);
             boolean wirePresentBefore = fileContains(dbFile, wireHexAscii) || fileContains(walFile, wireHexAscii);
 
-            SpiderE2E.check("B-Step1: raw msgKey bytes never appear plaintext in .db or -wal",
-                    !rawSecretInDbOrWal, "dbExists=" + dbFile.exists() + " pragmaRead=" + secureDelete);
+            SpiderE2E.check("B-Step1: PRAGMA secure_delete=ON and raw msgKey never plaintext in .db/-wal",
+                    secureDelete == 1 && !rawSecretInDbOrWal,
+                    "dbExists=" + dbFile.exists() + " pragma=" + secureDelete + " rawFound=" + rawSecretInDbOrWal);
             SpiderE2E.check("B-Step1: row marker present in .db/-wal before delete",
                     wirePresentBefore, "dbLen=" + dbFile.length() + " walLen=" + walFile.length());
 
@@ -1060,8 +1062,9 @@ final class SpiderE2EV2 {
             SpiderE2E.setFontScale("1.0");
         }
 
-        // Complete B5 transition: disable silent >10d peer -> 7-day grace -> transitions to v2 -> post-v2 legacy v1 flagged!
+        // Complete B5 transition: disable silent >10d peer -> start 7-day grace -> +8d -> transitions to v2 -> post-v2 legacy v1 flagged!
         SpiderAuto.disableSilentDevice(0, GROUP_UPGRADE, oldId.bundle.key());
+        SpiderV2Manager.runCheckV2UpgradeForTest(0, SpiderE2E.ME, GROUP_UPGRADE);
         SpiderV2Manager.UpgradeStatus stAfterDisable = SpiderV2Manager.upgradeStatus(0, GROUP_UPGRADE);
         SpiderV2Manager.setTestClockOffsetSeconds(8L * 86400L);
         boolean upgradedNow = SpiderV2Manager.runCheckV2UpgradeForTest(0, SpiderE2E.ME, GROUP_UPGRADE);
@@ -1249,7 +1252,7 @@ final class SpiderE2EV2 {
     }
 
     static void verifyLogoutWipedV2() {
-        File dbMe = ApplicationLoader.applicationContext.getDatabasePath("spider_archive_" + SpiderE2E.ME + ".db");
+        File dbMe = SpiderArchive.dbFile(SpiderE2E.ME);
         SpiderE2E.check("B-Item10: real logout wiped account 0 v2 runtime and unified SQLite DB",
                 !SpiderV2Manager.hasAnyV2(SpiderE2E.ME) && !dbMe.exists(),
                 "hasV2=" + SpiderV2Manager.hasAnyV2(SpiderE2E.ME) + " dbExists=" + dbMe.exists());
