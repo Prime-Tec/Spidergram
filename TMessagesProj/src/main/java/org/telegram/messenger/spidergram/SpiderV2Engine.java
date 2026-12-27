@@ -624,7 +624,12 @@ public final class SpiderV2Engine {
             commitOrClearDevice("mark_synced", Durability.NORMAL,
                     Collections.singletonList(WriteOp.saveDeviceMeta(encodeDeviceState(d))));
         }
-        return pruneExpiredPreKeys(true);
+        maybeRotatePreKey(false);
+        int pruned = pruneExpiredPreKeys(true);
+        for (Long cid : new ArrayList<>(chats.keySet())) {
+            maintenance(cid);
+        }
+        return pruned;
     }
 
     public boolean maybeRotatePreKey(boolean force) {
@@ -1231,6 +1236,7 @@ public final class SpiderV2Engine {
             return SendResult.fail("chat_not_on_v2", false);
         }
         long now = clock.nowSeconds();
+        scrubExpiredServiceKeys(st, now);
         EpochState ep = selectSendEpoch(st, now, true);
         List<String> rotPackets = Collections.emptyList();
 
@@ -1827,8 +1833,16 @@ public final class SpiderV2Engine {
 
     private EpochState selectSendEpoch(ChatState st, long now, boolean requireConfirmedKeys) {
         DeviceState d = ensureInitialized(0L);
+        // Never roll back sending to an older superseded epoch once a higher non-readOnly epoch was confirmed!
+        int maxConfirmedSeq = 0;
+        for (EpochState ep : st.epochs.values()) {
+            if (!ep.readOnly && ep.pendingKeyPackets.isEmpty() && ep.epochSeq > maxConfirmedSeq) {
+                maxConfirmedSeq = ep.epochSeq;
+            }
+        }
         EpochState best = null;
         for (EpochState ep : st.epochs.values()) {
+            if (ep.epochSeq < maxConfirmedSeq) continue;
             if (!isEpochSendable(st, ep, d.ownerUid, d.deviceId, now, requireConfirmedKeys)) continue;
             if (best == null || compareEpochPrecedence(ep, best, now) > 0) {
                 best = ep;
@@ -1936,6 +1950,23 @@ public final class SpiderV2Engine {
     private static boolean isCallKeyExpired(EpochState ep, long now) {
         if (now - ep.createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) return true;
         return ep.supersededAt > 0L && now - ep.supersededAt >= CALL_KEY_KEEP_AFTER_SUPERSEDE_SECONDS;
+    }
+
+    private static boolean scrubExpiredServiceKeys(ChatState st, long now) {
+        boolean changed = false;
+        for (EpochState ep : st.epochs.values()) {
+            if (ep.draftKey != null && isDraftKeyExpired(ep, now)) {
+                Arrays.fill(ep.draftKey, (byte) 0);
+                ep.draftKey = null;
+                changed = true;
+            }
+            if (ep.callKey != null && isCallKeyExpired(ep, now)) {
+                Arrays.fill(ep.callKey, (byte) 0);
+                ep.callKey = null;
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private static boolean isEpochSendable(ChatState st, EpochState ep, long myUid, long myDid, long now, boolean requireConfirmedKeys) {
