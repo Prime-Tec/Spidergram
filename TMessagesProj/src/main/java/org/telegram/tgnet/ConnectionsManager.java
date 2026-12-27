@@ -495,6 +495,7 @@ public class ConnectionsManager extends BaseController {
                         responseSize = buff.limit();
                         int magic = buff.readInt32(true);
                         final int spiderPrevAccount = org.telegram.messenger.spidergram.Spidergram.pushAccount(currentAccount);
+                        org.telegram.messenger.spidergram.Spidergram.beginMessageBatch(currentAccount);
                         try {
                             resp = object.deserializeResponse(buff, magic, true);
                         } catch (Exception e2) {
@@ -504,6 +505,7 @@ public class ConnectionsManager extends BaseController {
                             FileLog.fatal(e2);
                             return;
                         } finally {
+                            org.telegram.messenger.spidergram.Spidergram.endMessageBatch(currentAccount);
                             org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
                         }
                     } else if (errorText != null) {
@@ -900,9 +902,11 @@ public class ConnectionsManager extends BaseController {
             int constructor = buff.readInt32(true);
             final TLRPC.Updates message;
             final int spiderPrevAccount = org.telegram.messenger.spidergram.Spidergram.pushAccount(currentAccount);
+            org.telegram.messenger.spidergram.Spidergram.beginMessageBatch(currentAccount);
             try {
                 message = TLRPC.Updates.TLdeserialize(buff, constructor, true);
             } finally {
+                org.telegram.messenger.spidergram.Spidergram.endMessageBatch(currentAccount);
                 org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
             }
             FileLog.dumpUnparsedMessage(message, messageId, currentAccount);
@@ -934,6 +938,9 @@ public class ConnectionsManager extends BaseController {
         AndroidUtilities.runOnUIThread(() -> {
             getInstance(currentAccount).connectionState = state;
             FeedReports.connectionChanged(currentAccount, state); // reads in flight at a drop (O7)
+            if (state == ConnectionStateConnected) {
+                org.telegram.messenger.spidergram.SpiderV2Manager.onTelegramConnected(currentAccount);
+            }
             AccountInstance.getInstance(currentAccount).getNotificationCenter().postNotificationName(NotificationCenter.didUpdateConnectionState);
         });
     }

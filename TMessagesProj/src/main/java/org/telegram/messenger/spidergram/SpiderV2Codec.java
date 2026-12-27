@@ -1280,6 +1280,36 @@ public final class SpiderV2Codec {
         return SpiderCodec.slice(raw, 2, EPOCH_ID_BYTES);
     }
 
+    /** True if {@code wire} is a v2 control packet ({@code 0x02 0x11..0x14}) with valid outer framing. */
+    public static boolean isV2Control(String wire) {
+        byte[] raw = SpiderCodec.unwrapBytes(wire);
+        if (raw == null || raw.length < 2 || raw[0] != SpiderCodec.CONTROL) {
+            return false;
+        }
+        byte t = raw[1];
+        return t == TYPE_ANNOUNCE_V2 || t == TYPE_KEYS_V2 || t == TYPE_VOUCH_V2 || t == TYPE_MEMBERS_V2;
+    }
+
+    /** Exact wire length (in UTF-16 chars) of a v2 service message (draft / call) carrying {@code body}. */
+    public static int serviceWireLengthV2(byte[] body, boolean canPack) {
+        if (body == null) {
+            return Integer.MAX_VALUE;
+        }
+        int bestLen = body.length;
+        byte[] compressed = deflateRaw(body);
+        if (compressed != null && compressed.length < bestLen) {
+            bestLen = compressed.length;
+        }
+        if (canPack && body.length >= 32) {
+            byte[] packed = SpiderPack.pack(body);
+            if (packed != null && packed.length < bestLen) {
+                bestLen = packed.length;
+            }
+        }
+        int rawBytes = SVC_HEADER_BYTES + SpiderCodec.paddedSize(3 + bestLen) + SpiderCrypto.TAG_BYTES;
+        return SpiderCodec.MARKER.length() + ((rawBytes * 8 + 13) / 14);
+    }
+
     // ---- Internal builders & compression helpers ------------------------------------------------
 
     private static byte[] buildMsgHeader(byte[] epochId, int senderIdx, int msgIndex) {

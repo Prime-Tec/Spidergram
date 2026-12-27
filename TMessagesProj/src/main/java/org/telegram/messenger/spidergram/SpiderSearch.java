@@ -228,7 +228,7 @@ public final class SpiderSearch {
         }
         long uid = SpiderKeys.uidOf(account);
         ArrayList<Long> dialogs = new ArrayList<>();
-        for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+        for (SpiderKeys.ChatRef ref : SpiderKeys.allEncryptedDialogs()) {
             if (ref.ownerUid != uid) {
                 continue;
             }
@@ -522,6 +522,9 @@ public final class SpiderSearch {
 
         private boolean fits(TLRPC.Message m) {
             if (m.action != null && !(m.action instanceof TLRPC.TL_messageActionEmpty)) {
+                return false;
+            }
+            if (SpiderCodec.looksEncrypted(m.message)) {
                 return false;
             }
             if (from != 0 && (m.from_id == null ? dialogId > 0 && !m.out ? dialogId : UserConfig.getInstance(account).getClientUserId() : MessageObject.getPeerId(m.from_id)) != from) {

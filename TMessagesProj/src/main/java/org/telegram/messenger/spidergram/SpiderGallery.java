@@ -579,7 +579,7 @@ public final class SpiderGallery {
                 return;
             }
             SpiderKeys.prefs().edit().putBoolean(PREF_RECOUNTED, true).apply();
-            for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+            for (SpiderKeys.ChatRef ref : SpiderKeys.allEncryptedDialogs()) {
                 SpiderAuto.Self self = SpiderAuto.self(ref.ownerUid, ref.dialogId);
                 if (self == null) {
                     continue;

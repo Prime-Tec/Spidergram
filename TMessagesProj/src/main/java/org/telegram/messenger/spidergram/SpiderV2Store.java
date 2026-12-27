@@ -60,6 +60,7 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         long relayObjectSize;
         boolean out;
         boolean forwarded;
+        boolean relayOnly;
         int channelState = -1;
         String replacesWireHex;
         /** Optional v2_sent_cache key written atomically in the same FULL pre_send_commit transaction. */
@@ -825,7 +826,7 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         if (ctx != null && ctx.out) flags |= SpiderArchiveCodec.FLAG_OUT;
         if (ctx != null && ctx.forwarded) flags |= SpiderArchiveCodec.FLAG_FORWARDED;
         if (e.isMedia) flags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
-        if (ctx != null && ctx.relayObjectId != null && rec.msgId == 0) flags |= SpiderArchiveCodec.FLAG_RELAY_ONLY;
+        if (ctx != null && (ctx.relayOnly || (ctx.relayObjectId != null && rec.msgId == 0))) flags |= SpiderArchiveCodec.FLAG_RELAY_ONLY;
         if (e.legacyFormat) flags |= SpiderArchiveCodec.FLAG_LEGACY_FORMAT;
         if (!e.trustedLock) flags |= SpiderArchiveCodec.FLAG_UNTRUSTED_LOCK;
         int chState = ctx != null ? ctx.channelState : (rec.dialogId > 0 ? 0 : -1);
@@ -833,6 +834,8 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         rec.flags = flags;
         if (ctx != null && ctx.forwarded) {
             rec.lockKind = SpiderArchiveCodec.LOCK_FORWARDED;
+        } else if (ctx != null && ctx.relayOnly) {
+            rec.lockKind = SpiderArchiveCodec.LOCK_RELAY_ONLY;
         } else if (e.v2Auth != null && e.v2Auth.length > 0 && e.trustedLock) {
             rec.lockKind = SpiderArchiveCodec.LOCK_V2_VERIFIED;
         } else {

@@ -148,7 +148,7 @@ final class SpiderServer {
         ArrayList<TLRPC.MessageEntity> entities = r.entities == null ? new ArrayList<>() : new ArrayList<>(r.entities);
         String wire;
         try {
-            wire = Spidergram.sealEdit(account, dialogId, text, entities, r.rich_message);
+            wire = Spidergram.sealEdit(account, dialogId, r.id, text, entities, r.rich_message);
         } catch (Spidergram.Blocked e) {
             Spidergram.notifyBlocked(e.getMessage());
             return error("SPIDERGRAM_BLOCKED_" + e.getMessage());

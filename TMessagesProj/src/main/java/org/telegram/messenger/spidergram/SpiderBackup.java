@@ -647,7 +647,7 @@ public final class SpiderBackup {
 
         // 2. Per-chat settings: keys + archive + explicit A5 overrides
         Set<Long> chatIds = new HashSet<>();
-        for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+        for (SpiderKeys.ChatRef ref : SpiderKeys.allEncryptedDialogs()) {
             if (ref.ownerUid == ownerUid && !s.excludedDialogs.contains(ref.dialogId)) {
                 chatIds.add(ref.dialogId);
             }

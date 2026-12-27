@@ -40,14 +40,18 @@ public final class SpiderCalls {
             return null;
         }
         ArrayList<TLRPC.TL_textWithEntities> out = new ArrayList<>();
-        SpiderKeys.Key key = SpiderKeys.currentForSending(uid, dialogId);
-        if (key == null) {
+        boolean v2 = SpiderV2Manager.isV2Chat(uid, dialogId);
+        SpiderKeys.Key key = v2 ? null : SpiderKeys.currentForSending(uid, dialogId);
+        if (v2 ? !SpiderKeys.canSendEncrypted(uid, dialogId, 0) : key == null) {
             // GroupCallActivity asks first; whatever comes here without that waits for the key.
             return SpiderGuard.waits(account, dialogId) ? out : null;
         }
         try {
-            int now = ConnectionsManager.getInstance(account).getCurrentTime();
-            if (!seal(out, uid, key, scope(uid, dialogId, callId), senderId, message, now, limit)) {
+            int now = (int) SpiderV2Manager.serverNowSeconds(account);
+            boolean ok = v2
+                    ? sealV2(out, uid, dialogId, scope(uid, dialogId, callId), senderId, message, now, limit)
+                    : seal(out, uid, key, scope(uid, dialogId, callId), senderId, message, now, limit);
+            if (!ok) {
                 out.clear();
             }
         } catch (Throwable e) {
@@ -55,6 +59,24 @@ public final class SpiderCalls {
             out.clear();
         }
         return out;
+    }
+
+    private static boolean sealV2(ArrayList<TLRPC.TL_textWithEntities> out, long uid, long dialogId, long scope, long senderId,
+                                  TLRPC.TL_textWithEntities message, int now, int limit) {
+        byte[] body = concat(Spidergram.Body.pack(uid, message.text, message.entities, null, null), timePart(now));
+        if (SpiderV2Codec.serviceWireLengthV2(body, true) <= limit) {
+            String sealed = SpiderV2Manager.sealCallMessage(uid, dialogId, scope, senderId, body);
+            if (sealed == null || sealed.length() > limit) {
+                return false;
+            }
+            TLRPC.TL_textWithEntities part = new TLRPC.TL_textWithEntities();
+            part.text = sealed;
+            out.add(part);
+            return out.size() <= MAX_PARTS;
+        }
+        int cut = cut(message);
+        return cut > 0 && sealV2(out, uid, dialogId, scope, senderId, part(uid, message, 0, cut), now, limit)
+                && sealV2(out, uid, dialogId, scope, senderId, part(uid, message, cut, message.text.length()), now, limit);
     }
 
     private static boolean seal(ArrayList<TLRPC.TL_textWithEntities> out, long uid, SpiderKeys.Key key, long scope, long senderId,
@@ -73,11 +95,38 @@ public final class SpiderCalls {
 
     /** What this message says. Null: it must not be shown. */
     public static TLRPC.TL_textWithEntities open(int account, long callId, long senderId, TLRPC.TL_textWithEntities message) {
-        if (message == null || SpiderCodec.kind(message.text) != SpiderCodec.VERSION) {
+        if (message == null) {
+            return null;
+        }
+        int kind = SpiderCodec.kind(message.text);
+        if (kind != SpiderCodec.VERSION && kind != SpiderV2Codec.VERSION_SVC_V2) {
             return message;
         }
-        int now = ConnectionsManager.getInstance(account).getCurrentTime();
+        int now = (int) SpiderV2Manager.serverNowSeconds(account);
         long uid = SpiderKeys.uidOf(account);
+        if (kind == SpiderV2Codec.VERSION_SVC_V2) {
+            long dialogId = dialogOf(account, callId);
+            if (uid != 0 && dialogId != 0) {
+                byte[] plain = SpiderV2Manager.openCallMessage(uid, dialogId, scope(uid, dialogId, callId), senderId, message.text);
+                if (plain != null) {
+                    try {
+                        Spidergram.Body body = Spidergram.Body.unpack(plain);
+                        if (Math.abs((long) now - body.sent) > MAX_AGE) {
+                            return null;
+                        }
+                        TLRPC.TL_textWithEntities text = new TLRPC.TL_textWithEntities();
+                        text.text = body.text;
+                        text.entities = body.entities;
+                        return text;
+                    } catch (Throwable e) {
+                        FileLog.e(e);
+                    }
+                }
+            }
+            TLRPC.TL_textWithEntities note = new TLRPC.TL_textWithEntities();
+            note.text = SpiderStrings.CALL_NO_KEY;
+            return note;
+        }
         SpiderCodec.Envelope envelope = SpiderCodec.parse(message.text);
         SpiderKeys.Key key = envelope == null || uid == 0 ? null : SpiderKeys.byId(uid, envelope.keyId);
         if (key != null) {
