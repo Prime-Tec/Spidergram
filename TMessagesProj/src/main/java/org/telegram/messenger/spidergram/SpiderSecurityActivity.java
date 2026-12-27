@@ -267,7 +267,11 @@ public class SpiderSecurityActivity extends UniversalFragment {
                 false,
                 () -> handleMyCodeClick(account)
         )));
-        items.add(UItem.asShadow("Нажмите, чтобы скопировать код этого телефона."));
+        String codeShadow = "Нажмите, чтобы скопировать код этого телефона.";
+        if (SpiderV2Manager.hasCodeFormatNotice(uid)) {
+            codeShadow = SpiderStrings.V2_CODE_UPDATED_NOTICE + "\n" + codeShadow;
+        }
+        items.add(UItem.asShadow(codeShadow));
 
         // 7. Encrypted chats
         items.add(UItem.asHeader(SpiderStrings.SECURITY_CHATS_LIST));

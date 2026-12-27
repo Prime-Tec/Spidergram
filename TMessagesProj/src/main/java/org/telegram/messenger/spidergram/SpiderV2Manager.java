@@ -410,11 +410,6 @@ public final class SpiderV2Manager {
         return SpiderV2Codec.fullSafetyCode24(ed25519Pub);
     }
 
-    public static String myShortCode(long ownerUid) {
-        SpiderV2Engine.DeviceState d = deviceState(ownerUid);
-        return d == null ? null : SpiderV2Codec.safetyCode16(d.ed25519Pub);
-    }
-
     public static String myFullCode(long ownerUid) {
         SpiderV2Engine.DeviceState d = deviceState(ownerUid);
         return d == null ? null : SpiderV2Codec.fullSafetyCode24(d.ed25519Pub);
@@ -423,13 +418,6 @@ public final class SpiderV2Manager {
     public static boolean hasCodeFormatNotice(long ownerUid) {
         AccountRuntime rt = runtime(ownerUid);
         return rt != null && rt.hasCodeNotice;
-    }
-
-    public static void dismissCodeFormatNotice(long ownerUid) {
-        AccountRuntime rt = runtime(ownerUid);
-        if (rt == null || !rt.hasCodeNotice) return;
-        rt.hasCodeNotice = false;
-        v2Queue.postRunnable(() -> rt.store.putMeta("code_notice", "0"));
     }
 
     // ---- Queries --------------------------------------------------------------------------------

@@ -10,7 +10,10 @@ import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.telegram.messenger.AndroidUtilities;
@@ -30,11 +33,13 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBarMenuItem;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.ChatActivityEnterView;
+import org.telegram.ui.Components.LayoutHelper;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -438,6 +443,20 @@ public final class SpidergramUi {
                 }
             }
         }
+        int flags = message != null && message.messageOwner != null && message.getId() != 0
+                ? SpiderMarks.flagsOf(message.currentAccount, message.getDialogId(), message.getId())
+                : 0;
+        String badge = null;
+        if ((flags & SpiderMarks.FLAG_AUTHOR_UNVERIFIED) != 0) {
+            badge = "⚠ " + SpiderStrings.BADGE_UNVERIFIED_AUTHOR;
+        } else if ((flags & SpiderMarks.FLAG_LEGACY_FORMAT) != 0) {
+            badge = SpiderStrings.BADGE_LEGACY_FORMAT;
+        } else if ((flags & SpiderMarks.FLAG_ADMIN_TRANSFERRED) != 0) {
+            badge = SpiderStrings.BADGE_ADMIN_TRANSFERRED;
+        }
+        if (badge != null) {
+            return badge + " · " + text;
+        }
         if (!wasEncrypted(message)) {
             return text;
         }
@@ -462,6 +481,9 @@ public final class SpidergramUi {
         int account = message.currentAccount;
         long dialogId = message.getDialogId();
         int id = message.getId();
+        if (id != 0 && SpiderMarks.hasUntrustedFlag(account, dialogId, id)) {
+            return false; // legacy post-v2, unverified author, or unsigned admin transfer: never show trusted lock
+        }
         if (id != 0 && SpiderMarks.isEncrypted(account, dialogId, id)) {
             return true; // also covers encrypted messages forwarded into Saved Messages or other chats
         }
@@ -471,11 +493,19 @@ public final class SpidergramUi {
         if (Spidergram.leftEncrypted(message.messageOwner)) {
             return true;
         }
+        if (!message.isOut()) {
+            return false;
+        }
+        // B4: match how this unsent message will actually leave the device (recorded at send time, unless alwaysEncrypt forces encryption).
+        Boolean recorded = message.messageOwner.random_id == 0L ? null
+                : SpiderMarks.outgoingEncryption(account, message.messageOwner.random_id);
+        if (recorded != null) {
+            return recorded || SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
+        }
         if (!Spidergram.isSupportedDialog(account, dialogId)) {
             return false;
         }
-        // Still being sent: it goes out the way this topic sends now.
-        return message.isOut() && Spidergram.isEncrypted(account, dialogId, message.getTopicId());
+        return Spidergram.isEncrypted(account, dialogId, message.getTopicId());
     }
 
     // ---- admins' menu ---------------------------------------------------------------------------
@@ -991,7 +1021,53 @@ public final class SpidergramUi {
         }
         AlertDialog.Builder builder = new AlertDialog.Builder(context, fragment.getResourceProvider());
         builder.setTitle(deviceName(account, d));
-        builder.setMessage(String.format(SpiderStrings.DEVICE_CODE, d.fullCode) + state + (decide || d.autoAccepted || SpiderAuto.isPrivateChat(dialogId) ? "" : SpiderStrings.DEVICE_ADMINS_DECIDE));
+        String bodyText = String.format(SpiderStrings.DEVICE_CODE, d.fullCode) + state
+                + (decide || d.autoAccepted || SpiderAuto.isPrivateChat(dialogId) ? "" : SpiderStrings.DEVICE_ADMINS_DECIDE);
+        boolean canOfferAdminHistory = !SpiderAuto.isPrivateChat(dialogId)
+                && canManage(account, dialogId)
+                && d.state == SpiderAuto.STATE_TRUSTED
+                && !d.left
+                && SpiderArchive.hasAnyRecords(SpiderKeys.uidOf(account));
+        final AlertDialog[] holder = new AlertDialog[1];
+        if (canOfferAdminHistory) {
+            ScrollView scroll = new ScrollView(context);
+            LinearLayout box = new LinearLayout(context);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(6), AndroidUtilities.dp(24), AndroidUtilities.dp(8));
+
+            TextView msgView = new TextView(context);
+            msgView.setText(bodyText);
+            msgView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            msgView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, fragment.getResourceProvider()));
+            msgView.setSingleLine(false);
+            box.addView(msgView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+            TextView histBtn = new TextView(context);
+            histBtn.setText(SpiderStrings.ADMIN_HISTORY_BTN);
+            histBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+            histBtn.setTypeface(AndroidUtilities.bold());
+            histBtn.setGravity(Gravity.CENTER);
+            histBtn.setSingleLine(false);
+            histBtn.setMinHeight(AndroidUtilities.dp(40));
+            histBtn.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(9), AndroidUtilities.dp(16), AndroidUtilities.dp(9));
+            histBtn.setTextColor(Theme.getColor(Theme.key_featuredStickers_buttonText, fragment.getResourceProvider()));
+            histBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(
+                    AndroidUtilities.dp(8),
+                    Theme.getColor(Theme.key_featuredStickers_addButton, fragment.getResourceProvider()),
+                    Theme.getColor(Theme.key_featuredStickers_addButtonPressed, fragment.getResourceProvider())));
+            histBtn.setOnClickListener(v -> {
+                if (holder[0] != null) {
+                    holder[0].dismiss();
+                }
+                askAdminHistory(fragment, account, dialogId, d);
+            });
+            box.addView(histBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 14, 0, 0));
+
+            scroll.addView(box, new ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+            builder.setView(scroll);
+        } else {
+            builder.setMessage(bodyText);
+        }
         if (canAct && d.state == SpiderAuto.STATE_PENDING) {
             builder.setPositiveButton(SpiderStrings.APPROVE, (dialog, which) -> askApprove(fragment, account, dialogId, d));
         } else if (d.state == SpiderAuto.STATE_TRUSTED) {
@@ -1006,7 +1082,27 @@ public final class SpidergramUi {
             builder.setNeutralButton(SpiderStrings.REJECT, (dialog, which) -> askReject(fragment, account, dialogId, d));
         }
         builder.setNegativeButton(canAct || canReject || d.state == SpiderAuto.STATE_TRUSTED ? SpiderStrings.CANCEL : SpiderStrings.OK, null);
-        fragment.showDialog(builder.create());
+        holder[0] = builder.create();
+        fragment.showDialog(holder[0]);
+    }
+
+    /** Explicit opt-in admin 30-day group history transfer confirmation (never sent automatically). */
+    static void askAdminHistory(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
+        if (fragment == null || d == null || SpiderAuto.isPrivateChat(dialogId) || !canManage(account, dialogId)) {
+            return;
+        }
+        String text = String.format(SpiderStrings.ADMIN_HISTORY_CONFIRM, deviceName(account, d), d.code);
+        confirm(fragment, SpiderStrings.ADMIN_HISTORY_TITLE, text, () -> {
+            Utilities.globalQueue.postRunnable(() -> {
+                int res = SpiderAuto.sendAdminHistoryToDevice(account, dialogId, d.key);
+                AndroidUtilities.runOnUIThread(() -> {
+                    String msg = res > 0 ? SpiderStrings.ADMIN_HISTORY_SENT
+                            : res == 0 ? SpiderStrings.ADMIN_HISTORY_EMPTY
+                            : SpiderStrings.ADMIN_HISTORY_FAILED;
+                    bulletin(fragment, msg);
+                });
+            });
+        });
     }
 
     static void askApprove(BaseFragment fragment, int account, long dialogId, SpiderAuto.Device d) {
@@ -1020,8 +1116,22 @@ public final class SpidergramUi {
         String result = SpiderAuto.approve(account, dialogId, d.key);
         refresh(fragment);
         if (result == null) {
-            rereadOpenChat(SpiderKeys.uidOf(account), dialogId); // the key that device sent may have been waiting for this
-            bulletin(fragment, SpiderStrings.APPROVED);
+            long uid = SpiderKeys.uidOf(account);
+            rereadOpenChat(uid, dialogId); // the key that device sent may have been waiting for this
+            if (!SpiderAuto.isPrivateChat(dialogId) && canManage(account, dialogId) && !d.left && SpiderArchive.hasAnyRecords(uid)) {
+                try {
+                    BulletinFactory.of(fragment).createSimpleBulletin(
+                            R.raw.contact_check,
+                            SpiderStrings.APPROVED,
+                            SpiderStrings.ADMIN_HISTORY_BTN,
+                            () -> askAdminHistory(fragment, account, dialogId, d)
+                    ).show();
+                } catch (Exception ignore) {
+                    bulletin(fragment, SpiderStrings.APPROVED);
+                }
+            } else {
+                bulletin(fragment, SpiderStrings.APPROVED);
+            }
         } else if ("admin".equals(result)) {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_ADMIN);
         } else if ("no_key".equals(result)) {

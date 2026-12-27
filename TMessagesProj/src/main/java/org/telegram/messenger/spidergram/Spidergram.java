@@ -628,9 +628,11 @@ public final class Spidergram {
                 SpiderArchiveCodec.Record arc = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(rawWire));
                 if (arc != null && arc.isAdminTransferred()) {
                     SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_ADMIN_TRANSFERRED);
+                } else if (arc != null && arc.isLegacyFormat()) {
+                    SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_LEGACY_FORMAT);
                 } else {
                     SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, 0);
-                    if (res.trustedLock) {
+                    if (res.trustedLock && (arc == null || arc.hasTrustedLock())) {
                         SpiderMarks.mark(ownerUid, dialogId, message.id);
                     }
                 }
