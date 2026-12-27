@@ -262,8 +262,8 @@ final class SpiderE2EV2 {
             testCrashAtEveryWritePoint();
             FictionalV2Peer bob = testTwoDevicesAndAllTenPoints();
             testOffline35Days();
-            testV1ToV2UpgradeAndScreenshots(bob);
             benchV2(bob);
+            testV1ToV2UpgradeAndScreenshots(bob);
             prepareRealSigkill();
         } finally {
             SpiderV2Manager.setTestClockOffsetSeconds(0L);
@@ -1148,6 +1148,7 @@ final class SpiderE2EV2 {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
         }
         if (bRot.ok && bRot.epochId != null) bob.engine.confirmEpochPacketsSent(wireChatId, bRot.epochId);
+        SpiderE2E.sleep(400);
 
         TLRPC.InputPeer inputPeer = MessagesController.getInstance(0).getInputPeer(GROUP_BENCH);
         String payload = "Тестовое сообщение для замера скорости шифрования отправки в чате Spidergram!";
@@ -1217,12 +1218,13 @@ final class SpiderE2EV2 {
         putMessagesSync(GROUP_BENCH, stored50);
 
         long openUiTotalNs = 0L;
+        String diag = null;
         for (int r = 0; r < 3; r++) {
             long tUi0 = System.nanoTime();
             SpiderE2E.ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(GROUP_BENCH)));
             long deadline = System.nanoTime() + 10_000_000_000L;
+            final boolean[] ready = new boolean[1];
             while (System.nanoTime() < deadline) {
-                final boolean[] ready = new boolean[1];
                 SpiderE2E.ui(() -> {
                     BaseFragment f = LaunchActivity.getLastFragment();
                     if (f instanceof ChatActivity) {
@@ -1234,6 +1236,20 @@ final class SpiderE2EV2 {
                 if (ready[0]) break;
                 SpiderE2E.sleep(15);
             }
+            if (!ready[0]) {
+                final String[] d = new String[1];
+                SpiderE2E.ui(() -> {
+                    BaseFragment f = LaunchActivity.getLastFragment();
+                    if (f instanceof ChatActivity) {
+                        ChatActivity c = (ChatActivity) f;
+                        d[0] = "ChatActivity did=" + c.getDialogId() + " msgs=" + c.messages.size()
+                                + " kids=" + (c.getChatListView() == null ? -1 : c.getChatListView().getChildCount());
+                    } else {
+                        d[0] = "frag=" + (f == null ? "null" : f.getClass().getSimpleName());
+                    }
+                });
+                diag = d[0] + " stored0=" + (stored50.isEmpty() ? "empty" : stored50.get(0).message);
+            }
             openUiTotalNs += (System.nanoTime() - tUi0);
             SpiderE2E.back();
             SpiderE2E.sleep(300);
@@ -1244,7 +1260,7 @@ final class SpiderE2EV2 {
                 sendTotalMs, sendAvgMs, sendP95Ms, recv50Ms, reopen50Ms, openUiAvgMs));
         SpiderE2E.check("B-Bench: v2 send & open benchmarks completed",
                 sendTotalMs > 0 && recv50Ms > 0 && openUiAvgMs > 0 && openUiAvgMs < 8000.0,
-                "open_ui_avg_ms=" + openUiAvgMs);
+                "open_ui_avg_ms=" + openUiAvgMs + (diag != null ? " " + diag : ""));
         SpiderV2Manager.forgetChatKeys(SpiderE2E.ME, GROUP_BENCH);
     }
 
