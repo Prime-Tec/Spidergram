@@ -1345,9 +1345,11 @@ public final class SpiderV2Manager {
                 return;
             }
             st.offsetId = minId;
-            if (st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
+            if (st.pagesFetched == 1 || st.pagesFetched % 10 == 0 || st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
                 CatchupCursor cur = new CatchupCursor(st.curTargetSinceUnix, st.offsetId, st.curStartedAtSec, st.curTotalPages);
                 rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
+            }
+            if (st.pagesFetched >= CATCHUP_PAGES_PER_PASS) {
                 st.anyIncomplete = true;
                 advanceCatchupDialog(st);
                 return;
