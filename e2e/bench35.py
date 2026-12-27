@@ -21,12 +21,12 @@ method = r'''
         // Use an isolated benchmark group so PEER/GROUP/FORUM state for post-upgrade checks stays untouched!
         final long benchChanId = 1999000099L;
         final long benchDid = -benchChanId;
+        final ArrayList<TLRPC.Chat> cs = new ArrayList<>();
         ui(() -> {
             TLRPC.TL_channel ch = group();
             ch.id = benchChanId;
             ch.title = "Бенчмарк 35";
             ch.creator = true;
-            ArrayList<TLRPC.Chat> cs = new ArrayList<>();
             cs.add(ch);
             MessagesController.getInstance(0).putChats(cs, false);
             TLRPC.TL_dialog d = new TLRPC.TL_dialog();
@@ -38,7 +38,13 @@ method = r'''
             d.top_message = 1;
             MessagesController.getInstance(0).dialogs_dict.put(benchDid, d);
         });
-        sleep(250);
+        CountDownLatch chLatch = new CountDownLatch(1);
+        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
+            try { MessagesStorage.getInstance(0).putUsersAndChats(new ArrayList<>(), cs, true, true); }
+            finally { chLatch.countDown(); }
+        });
+        chLatch.await(10, TimeUnit.SECONDS);
+        sleep(200);
         SpiderAuto.e2eJoin(benchDid, ME, peer.id.bundle);
 
         // 1. Send benchmark: 20 encrypted messages through Spidergram.beforeWire (warmup 3)

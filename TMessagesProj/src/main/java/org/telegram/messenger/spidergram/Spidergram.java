@@ -1978,8 +1978,10 @@ public final class Spidergram {
         Boolean recorded = randomId == 0 ? null : SpiderMarks.outgoingEncryption(uid, randomId);
         boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
         boolean plainByIntent = recorded != null && !recorded && !alwaysEnc;
+        boolean encryptByIntent = Boolean.TRUE.equals(recorded) || alwaysEnc;
 
-        if (!plainByIntent && isSupportedDialog(uid, dialogId) && !goesPlain(account, dialogId, replyTo, randomId)) {
+        if (!plainByIntent && isSupportedDialog(uid, dialogId)
+                && (encryptByIntent || !goesPlain(account, dialogId, replyTo, randomId))) {
             if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
                 if (hasAnySendChannel(uid, dialogId) && SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
                     s.v2 = true;

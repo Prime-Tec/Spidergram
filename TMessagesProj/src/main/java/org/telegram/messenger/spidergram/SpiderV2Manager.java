@@ -163,6 +163,7 @@ public final class SpiderV2Manager {
     private static volatile boolean hasFreshServerTime;
     private static volatile long persistedServerTimeSec;
     private static volatile long testClockOffsetSec;
+    private static volatile boolean testBlockServerTime;
 
     private SpiderV2Manager() {
     }
@@ -177,7 +178,7 @@ public final class SpiderV2Manager {
 
     /** Records an authoritative server timestamp (Telegram MTProto or Yandex Cloud HTTP Date). */
     public static void noteServerTime(long serverSec) {
-        if (serverSec < MIN_VALID_UNIX) {
+        if (testBlockServerTime || serverSec < MIN_VALID_UNIX) {
             return;
         }
         long el = elapsedSec();
@@ -365,21 +366,21 @@ public final class SpiderV2Manager {
         } else {
             for (int i = 0; i < v1Keys.size(); i++) {
                 SpiderKeys.Key k = v1Keys.get(i);
-                rt.engine.initV1Chat(wireChatId, k.keyId, k.secret, i == 0 ? peers : null, confirm);
+                rt.engine.initV1Chat(wireChatId, k.keyId, k.aeadKey, i == 0 ? peers : null, confirm);
             }
         }
     }
 
-    /** Syncs a newly received/generated v1 chat key into v2 engine's legacyV1Keys (never downgrades a v2 chat). */
-    static void noteV1ChatKey(long ownerUid, long dialogId, int keyId, byte[] secret) {
-        if (ownerUid == 0 || dialogId == 0 || secret == null) return;
+    /** Syncs a newly received/generated v1 chat AEAD key into v2 engine's legacyV1Keys (never downgrades a v2 chat). */
+    static void noteV1ChatKey(long ownerUid, long dialogId, int keyId, byte[] aeadKey) {
+        if (ownerUid == 0 || dialogId == 0 || aeadKey == null) return;
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
             boolean confirm = dialogId > 0 && SpiderSecurityPrefs.effectiveConfirmNewDevices(ownerUid, dialogId);
-            rt.engine.initV1Chat(wireChatId, keyId, secret, SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId), confirm);
+            rt.engine.initV1Chat(wireChatId, keyId, aeadKey, SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId), confirm);
         }
     }
 
@@ -1821,6 +1822,20 @@ public final class SpiderV2Manager {
         }
     }
 
+    static void setTestBlockServerTimeForTest(boolean block) {
+        testBlockServerTime = block;
+    }
+
+    static void completeTelegramSyncForTest(int account) {
+        long uid = SpiderKeys.uidOf(account);
+        if (uid == 0) return;
+        AccountRuntime rt = runtime(uid);
+        if (rt == null) return;
+        rt.telegramSynced = true;
+        rt.lastMarkSyncedMs = 0L;
+        maybeCompleteSync(account, rt);
+    }
+
     static void resetSyncFlagsForTest(long ownerUid) {
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
@@ -1831,7 +1846,7 @@ public final class SpiderV2Manager {
         }
     }
 
-    static void seedV1ChatForTest(long ownerUid, long dialogId, int keyId, byte[] secret,
+    static void seedV1ChatForTest(long ownerUid, long dialogId, int keyId, byte[] aeadKey,
                                   long v2Uid, long v2DevId, byte[] v2Ed, byte[] v2X, byte[] v2Kem,
                                   long oldUid, long oldDevId, byte[] oldEd, long oldFirstSeenSec) {
         AccountRuntime rt = runtime(ownerUid);
@@ -1840,14 +1855,22 @@ public final class SpiderV2Manager {
         long now = serverNowSeconds(0);
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
-            List<SpiderV2Engine.PeerDevice> peers = new ArrayList<>();
-            peers.add(new SpiderV2Engine.PeerDevice(
+            SpiderV2Engine.PeerDevice pV2 = new SpiderV2Engine.PeerDevice(
                     v2Uid, v2DevId, v2Ed.clone(), true, false, 0L, false,
-                    SpiderV2Codec.CAPS_LEVEL_V2, 1, now - 3600L, v2X.clone(), v2Kem.clone(), 0, now - 3600L));
-            peers.add(new SpiderV2Engine.PeerDevice(
+                    SpiderV2Codec.CAPS_LEVEL_V2, 1, now - 3600L, v2X.clone(), v2Kem.clone(), 0, now - 3600L);
+            SpiderV2Engine.PeerDevice pOld = new SpiderV2Engine.PeerDevice(
                     oldUid, oldDevId, oldEd.clone(), true, false, 0L, false,
-                    3, 0, 0L, null, null, 0, oldFirstSeenSec));
-            rt.engine.initV1Chat(wireChatId, keyId, secret, peers, false);
+                    3, 0, 0L, null, null, 0, oldFirstSeenSec);
+            List<SpiderV2Engine.PeerDevice> peers = new ArrayList<>();
+            peers.add(pV2);
+            peers.add(pOld);
+            rt.engine.initV1Chat(wireChatId, keyId, aeadKey, peers, false);
+            // Force exact test peer metadata (including 12-day old firstSeenAt) even if e2eJoin seeded it seconds ago
+            SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
+            cs.knownDevices.put(pV2.key(), pV2);
+            cs.knownDevices.put(pOld.key(), pOld);
+            rt.store.commitBatch("e2e_seed_v1", SpiderV2Engine.Durability.FULL,
+                    Collections.singletonList(SpiderV2Engine.WriteOp.saveChatMeta(wireChatId, SpiderV2Engine.encodeChatState(cs))));
         }
     }
 

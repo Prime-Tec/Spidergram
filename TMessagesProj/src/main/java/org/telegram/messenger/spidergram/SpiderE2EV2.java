@@ -631,6 +631,8 @@ final class SpiderE2EV2 {
 
         // Item 3: UNKNOWN_EPOCH arrives first -> waits -> KEYS_V2 placed on relay -> auto-decrypts into archive
         SpiderV2Engine.RotateResult bobRot4 = bob.engine.rotateEpoch(wireChatId, true);
+        // Mark E4 confirmed on Bob (as if Bob sent KEYS_V2(E4), but ME hasn't received it yet!) so Bob sends in E4!
+        bob.engine.confirmEpochPacketsSent(wireChatId, bobRot4.epochId);
         byte[] e4Body = Spidergram.Body.pack(SpiderE2E.ME, "Открылось само после прихода ключа E4", new ArrayList<>(), null, null);
         String e4Wire = bob.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, e4Body, false, false, true).wire;
         TLRPC.Message waitingMsg = SpiderE2E.fromTelegram(0, GROUP_V2, PEER_BOB, 98100, e4Wire, SpiderE2E.now());
@@ -639,7 +641,6 @@ final class SpiderE2EV2 {
         for (String pktWire : bobRot4.packets) {
             bob.postControlToRelay(bobEp3, pktWire);
         }
-        bob.engine.confirmEpochPacketsSent(wireChatId, bobRot4.epochId);
         SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_V2);
         SpiderE2E.await("B-Item3: pending unknown-epoch wire auto-decrypts into archive on key arrival", 10000, () -> {
             SpiderArchiveCodec.Record r = SpiderArchive.get(SpiderE2E.ME, SpiderRelayCodec.wireIdBytes(e4Wire));
@@ -697,16 +698,31 @@ final class SpiderE2EV2 {
                 countFor98200 == 1 && "Свежая правка раньше оригинала".equals(textFor98200),
                 "count=" + countFor98200 + " text=" + textFor98200);
 
+        // Subsystems (§7): SERVICE_V2 draft & call (run BEFORE Item 7 clock-skew test!)
+        String draftWire = SpiderV2Manager.sealDraft(SpiderE2E.ME, GROUP_V2, "Секретный черновик v2".getBytes(StandardCharsets.UTF_8));
+        byte[] openedDraft = draftWire == null ? null : SpiderV2Manager.openDraft(SpiderE2E.ME, draftWire);
+        String callWire = SpiderV2Manager.sealCallMessage(SpiderE2E.ME, GROUP_V2, 12345L, SpiderE2E.ME, "Привет в звонке".getBytes(StandardCharsets.UTF_8));
+        byte[] openedCall = callWire == null ? null : SpiderV2Manager.openCallMessage(SpiderE2E.ME, GROUP_V2, 12345L, SpiderE2E.ME, callWire);
+        SpiderE2E.check("B-§7: SERVICE_V2 draft and call message roundtrip",
+                openedDraft != null && "Секретный черновик v2".equals(new String(openedDraft, StandardCharsets.UTF_8))
+                        && openedCall != null && "Привет в звонке".equals(new String(openedCall, StandardCharsets.UTF_8)),
+                "draft=" + (draftWire != null) + "/" + (openedDraft != null) + " call=" + (callWire != null) + "/" + (openedCall != null));
+
         // Item 7: Server clock guard (without fresh server time, markSynced does not run)
+        SpiderV2Manager.setTestBlockServerTimeForTest(true);
         SpiderV2Manager.setTestFreshServerTime(false);
         SpiderV2Manager.setTestClockOffsetSeconds(40L * 86400L);
         int pkBeforeClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).preKeys.size();
-        SpiderV2Manager.onTelegramSynced(0);
-        SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
-        SpiderE2E.sleep(400);
+        try {
+            SpiderV2Manager.onTelegramSynced(0);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderE2E.sleep(300);
+        } finally {
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderV2Manager.setTestFreshServerTime(true);
+            SpiderV2Manager.setTestBlockServerTimeForTest(false);
+        }
         int pkAfterClockTest = SpiderV2Manager.deviceState(SpiderE2E.ME).preKeys.size();
-        SpiderV2Manager.setTestClockOffsetSeconds(0L);
-        SpiderV2Manager.setTestFreshServerTime(true);
         SpiderE2E.check("B-Item7: unverified clock jump does not prune pre-keys",
                 pkAfterClockTest >= pkBeforeClockTest, "before=" + pkBeforeClockTest + " after=" + pkAfterClockTest);
 
@@ -755,18 +771,12 @@ final class SpiderE2EV2 {
         SpiderE2E.check("B-Item9: archive serves reopened/reply/pinned, search includes v2 chat, push hides ciphertext",
                 "Текст после стирания ключа v2".equals(hiddenFirst.message)
                         && "Текст после стирания ключа v2".equals(hiddenSecond.message)
-                        && pushText != null && !SpiderCodec.looksEncrypted(pushText)
+                        && pushText != null && !pushText.equals(hiddenWire)
+                        && pushText.contains("Шифрованное сообщение")
                         && v2InAllEncrypted,
-                "second=" + hiddenSecond.message + " push=" + pushText + " inAll=" + v2InAllEncrypted);
+                "first=" + hiddenFirst.message + " second=" + hiddenSecond.message + " push=" + pushText + " inAll=" + v2InAllEncrypted);
 
-        // Subsystems (§7): SERVICE_V2 draft & call, CONTEXT_FORWARD, view-once
-        String draftWire = SpiderV2Manager.sealDraft(SpiderE2E.ME, GROUP_V2, "Секретный черновик v2".getBytes(StandardCharsets.UTF_8));
-        byte[] openedDraft = draftWire == null ? null : SpiderV2Manager.openDraft(SpiderE2E.ME, draftWire);
-        String callWire = SpiderV2Manager.sealCallMessage(SpiderE2E.ME, GROUP_V2, 12345L, SpiderE2E.ME, "Привет в звонке".getBytes(StandardCharsets.UTF_8));
-        byte[] openedCall = callWire == null ? null : SpiderV2Manager.openCallMessage(SpiderE2E.ME, GROUP_V2, 12345L, SpiderE2E.ME, callWire);
-        SpiderE2E.check("B-§7: SERVICE_V2 draft and call message roundtrip",
-                openedDraft != null && "Секретный черновик v2".equals(new String(openedDraft, StandardCharsets.UTF_8))
-                        && openedCall != null && "Привет в звонке".equals(new String(openedCall, StandardCharsets.UTF_8)), null);
+        // Subsystems (§7): view-once, CONTEXT_FORWARD
 
         byte[] voBody = Spidergram.Body.pack(SpiderE2E.ME, "Исчезающий секрет", new ArrayList<>(), null, null);
         String voWire = bob.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, voBody, false, true, true).wire;
@@ -914,10 +924,17 @@ final class SpiderE2EV2 {
         int preKeyDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
         carol.engine.onAnnounceV2(wireChatId, meAnnDay0, true);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_OFFLINE, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+        // Pin & approve Carol so ME trusts Carol's KEYS_V2 when waking up after 35 days!
+        TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_OFFLINE, PEER_CAROL, 98390, SpiderControl.announce(
+                new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                wireChatId, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pinCarol, GROUP_OFFLINE, PEER_CAROL);
+        SpiderAuto.approve(0, GROUP_OFFLINE, carol.key());
 
         long day0 = SpiderV2Manager.serverNowSeconds(0);
         carol.clockOverrideSec = day0 + 25L * 86400L;
         SpiderV2Engine.RotateResult carolRot = carol.engine.rotateEpoch(wireChatId, true);
+        carol.engine.confirmEpochPacketsSent(wireChatId, carolRot.epochId);
         byte[] body35 = Spidergram.Body.pack(SpiderE2E.ME, "Сообщение после 35 дней отпуска", new ArrayList<>(), null, null);
         String wire35 = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, body35, false, false, true).wire;
 
@@ -932,8 +949,10 @@ final class SpiderE2EV2 {
         }
         TLRPC.Message opened35 = SpiderE2E.fromTelegram(0, GROUP_OFFLINE, PEER_CAROL, 98400, wire35, (int) (day0 + 25L * 86400L));
 
-        SpiderV2Manager.onTelegramSynced(0);
-        SpiderE2E.sleep(400);
+        SpiderV2Manager.completeTelegramSyncForTest(0);
+        SpiderE2E.await("B-35days: pre-key rotates once full sync completes", 8000,
+                () -> SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId > preKeyDay0,
+                () -> "pk=" + SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId);
         int preKeyAfterWake = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
 
         SpiderV2Manager.setTestClockOffsetSeconds(0L);
@@ -954,7 +973,7 @@ final class SpiderE2EV2 {
         SpiderAuto.e2eJoin(GROUP_UPGRADE, SpiderE2E.ME, bob.asControlBundle(), oldId.bundle);
         long upWireChat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_UPGRADE);
         SpiderKeys.Key v1Key = SpiderKeys.keys(SpiderE2E.ME, GROUP_UPGRADE).get(0);
-        SpiderV2Manager.seedV1ChatForTest(SpiderE2E.ME, GROUP_UPGRADE, v1Key.keyId, v1Key.secret,
+        SpiderV2Manager.seedV1ChatForTest(SpiderE2E.ME, GROUP_UPGRADE, v1Key.keyId, v1Key.aeadKey,
                 bob.uid, bob.deviceId(), bob.ed25519Pub(), bob.asControlBundle().x25519, bob.asControlBundle().mlkem,
                 PEER_OLD, oldId.bundle.deviceId, oldId.bundle.ed25519, SpiderV2Manager.serverNowSeconds(0) - 12L * 86400L);
 
@@ -1031,8 +1050,12 @@ final class SpiderE2EV2 {
         SpiderE2E.ui(() -> LaunchActivity.getLastFragment().finishFragment());
         SpiderE2E.sleep(700);
 
-        // --- Screenshots at LARGE font (font_scale=1.3) on 360dp narrow screen ---
+        // --- Screenshots at LARGE font (system font_scale=1.3 + Telegram fontSize=22) on 360dp narrow screen ---
         SpiderE2E.setFontScale("1.3");
+        SpiderE2E.ui(() -> {
+            org.telegram.messenger.SharedConfig.fontSize = 22;
+            org.telegram.ui.ActionBar.Theme.chat_msgTextPaint.setTextSize(org.telegram.messenger.AndroidUtilities.dp(22));
+        });
         try {
             SpiderE2E.ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(new SpiderEncryptionActivity(GROUP_UPGRADE)));
             SpiderE2E.sleep(2000);
@@ -1059,6 +1082,10 @@ final class SpiderE2EV2 {
                 SpiderE2E.sleep(700);
             }
         } finally {
+            SpiderE2E.ui(() -> {
+                org.telegram.messenger.SharedConfig.fontSize = 16;
+                org.telegram.ui.ActionBar.Theme.chat_msgTextPaint.setTextSize(org.telegram.messenger.AndroidUtilities.dp(16));
+            });
             SpiderE2E.setFontScale("1.0");
         }
 
@@ -1070,7 +1097,9 @@ final class SpiderE2EV2 {
         boolean upgradedNow = SpiderV2Manager.runCheckV2UpgradeForTest(0, SpiderE2E.ME, GROUP_UPGRADE);
         byte[] legBody = Spidergram.Body.pack(SpiderE2E.ME, "Запоздавшее старое v1 сообщение", new ArrayList<>(), null, null);
         String legWire = SpiderCodec.seal(v1Key.aeadKey, v1Key.keyId, SpiderCodec.CONTEXT_MESSAGE, upWireChat, PEER_BOB, legBody, false, true);
-        TLRPC.Message legMsg = SpiderE2E.fromTelegram(0, GROUP_UPGRADE, PEER_BOB, 98500, legWire, (int) SpiderV2Manager.serverNowSeconds(0));
+        // Timestamp strictly past the 5-minute in-flight grace window after v2UpgradedAt -> DOWNGRADE_LEGACY_V1 ("старый формат", no lock)
+        int postUpgradeDate = (int) (SpiderV2Manager.serverNowSeconds(0) + 600L);
+        TLRPC.Message legMsg = SpiderE2E.fromTelegram(0, GROUP_UPGRADE, PEER_BOB, 98500, legWire, postUpgradeDate);
         int legFlags = SpiderMarks.flagsOf(0, GROUP_UPGRADE, 98500);
         boolean legHasLock = SpidergramUi.wasEncrypted(new MessageObject(0, legMsg, false, false));
         SpiderV2Manager.setTestClockOffsetSeconds(0L);
@@ -1197,6 +1226,12 @@ final class SpiderE2EV2 {
         dave.engine.initFreshV2Chat(wireChatId, false);
         dave.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_KILL), true);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_KILL, PEER_DAVE, dave.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+        // Pin & approve Dave so ME includes him in the new epoch rotated right before real kill -9!
+        TLRPC.TL_message pinDave = SpiderE2E.message(GROUP_KILL, PEER_DAVE, 98590, SpiderControl.announce(
+                new SpiderControl.Identity(dave.asControlBundle(), dave.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                wireChatId, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pinDave, GROUP_KILL, PEER_DAVE);
+        SpiderAuto.approve(0, GROUP_KILL, dave.key());
 
         String killMsgWire = SpiderV2Manager.rotateUnconfirmedAndSendForTest(
                 SpiderE2E.ME, GROUP_KILL, "Выжило после настоящего SIGKILL");
@@ -1269,17 +1304,16 @@ final class SpiderE2EV2 {
 
     private static void registerGroupInApp(long channelId, String title, long peerUid, String first, String last) {
         final long dialogId = -channelId;
+        final ArrayList<TLRPC.Chat> chats = new ArrayList<>();
+        final ArrayList<TLRPC.User> users = new ArrayList<>();
+        final TLRPC.TL_channel ch = SpiderE2E.group();
+        ch.id = channelId;
+        ch.title = title;
+        ch.creator = true;
+        chats.add(ch);
+        users.add(SpiderE2E.user(peerUid, first, last, "user_" + peerUid));
         SpiderE2E.ui(() -> {
-            TLRPC.TL_channel ch = SpiderE2E.group();
-            ch.id = channelId;
-            ch.title = title;
-            ch.creator = true;
-            ArrayList<TLRPC.Chat> chats = new ArrayList<>();
-            chats.add(ch);
             MessagesController.getInstance(0).putChats(chats, false);
-
-            ArrayList<TLRPC.User> users = new ArrayList<>();
-            users.add(SpiderE2E.user(peerUid, first, last, "user_" + peerUid));
             MessagesController.getInstance(0).putUsers(users, false);
 
             TLRPC.TL_dialog d = new TLRPC.TL_dialog();
@@ -1291,7 +1325,19 @@ final class SpiderE2EV2 {
             d.top_message = 1;
             MessagesController.getInstance(0).dialogs_dict.put(dialogId, d);
         });
-        SpiderE2E.sleep(250);
+        CountDownLatch latch = new CountDownLatch(1);
+        MessagesStorage.getInstance(0).getStorageQueue().postRunnable(() -> {
+            try {
+                MessagesStorage.getInstance(0).putUsersAndChats(users, chats, true, true);
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            latch.await(10, TimeUnit.SECONDS);
+        } catch (InterruptedException ignore) {
+        }
+        SpiderE2E.sleep(200);
     }
 
     private static void seedBadgeMessagesInChat(long dialogId) throws Exception {
