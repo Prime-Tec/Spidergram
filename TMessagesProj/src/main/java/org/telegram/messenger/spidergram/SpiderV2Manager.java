@@ -1914,4 +1914,83 @@ public final class SpiderV2Manager {
             }
         }
     }
+
+    static void seedV2WithoutEpochsForTest(long ownerUid, long dialogId,
+                                           long peerUid, long peerDevId, byte[] peerEd, byte[] peerX, byte[] peerKem) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        long now = serverNowSeconds(0);
+        synchronized (rt.engineLock) {
+            rt.store.rememberDialogMapping(wireChatId, dialogId);
+            SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
+            cs.protocolVersion = 2;
+            cs.v2UpgradedAt = now - 60L;
+            cs.epochs.clear();
+            if (peerUid > 0 && peerEd != null) {
+                SpiderV2Engine.PeerDevice p = new SpiderV2Engine.PeerDevice(
+                        peerUid, peerDevId, peerEd.clone(), true, false, 0L, false,
+                        SpiderV2Codec.CAPS_LEVEL_V2, 1, now - 3600L,
+                        peerX == null ? null : peerX.clone(),
+                        peerKem == null ? null : peerKem.clone(),
+                        0, now - 3600L);
+                cs.knownDevices.put(p.key(), p);
+            }
+            rt.store.commitBatch("e2e_v2_no_epoch", SpiderV2Engine.Durability.FULL,
+                    Collections.singletonList(SpiderV2Engine.WriteOp.saveChatMeta(wireChatId, SpiderV2Engine.encodeChatState(cs))));
+        }
+    }
+
+    static void dropRuntimeInMemoryForTest(long ownerUid) {
+        runtimes.remove(ownerUid);
+    }
+
+    static void setLastSyncedAtForTest(long ownerUid, long unixSec) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return;
+        synchronized (rt.engineLock) {
+            SpiderV2Engine.DeviceState d = rt.engine.deviceState();
+            d.lastSyncedAt = unixSec;
+            rt.store.commitBatch("e2e_set_last_sync", SpiderV2Engine.Durability.FULL,
+                    Collections.singletonList(SpiderV2Engine.WriteOp.saveDeviceMeta(SpiderV2Engine.encodeDeviceState(d))));
+        }
+    }
+
+    static boolean isTelegramSyncedForTest(long ownerUid) {
+        AccountRuntime rt = runtimes.get(ownerUid);
+        return rt != null && rt.telegramSynced;
+    }
+
+    static void clearMarkSyncedThrottleForTest(long ownerUid) {
+        AccountRuntime rt = runtimes.get(ownerUid);
+        if (rt != null) {
+            rt.lastMarkSyncedMs = 0L;
+        }
+    }
+
+    static boolean hasEpochInstalledForTest(long ownerUid, long dialogId, byte[] epochId) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null || epochId == null) return false;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            return rt.engine.chat(wireChatId).epochs.containsKey(SpiderControl.toHex(epochId));
+        }
+    }
+
+    static void forgetChatCompletelyForTest(long ownerUid, long dialogId) {
+        forgetChatKeys(ownerUid, dialogId);
+        AccountRuntime rt = runtimes.get(ownerUid);
+        if (rt == null) return;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            SpiderArchive.AccountDb adb = SpiderArchive.openAccountDb(ownerUid);
+            if (adb != null) {
+                adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> {
+                    adb.db.delete("v2_chats", "chat_id = ?", new String[]{Long.toString(wireChatId)});
+                    adb.db.delete("v2_meta", "k = ?", new String[]{"dlg:" + wireChatId});
+                    return Boolean.TRUE;
+                });
+            }
+        }
+    }
 }

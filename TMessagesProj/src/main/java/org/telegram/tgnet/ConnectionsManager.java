@@ -508,6 +508,15 @@ public class ConnectionsManager extends BaseController {
                         return;
                     }
                     final TLObject served = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
+                    if (served instanceof TLRPC.TL_error) {
+                        final TLRPC.TL_error err = (TLRPC.TL_error) served;
+                        if (onComplete != null) {
+                            onComplete.run(null, err);
+                        } else if (onCompleteTimestamp != null) {
+                            onCompleteTimestamp.run(null, err, 0);
+                        }
+                        return;
+                    }
                     org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, served, null);
                     final TLObject answer = org.telegram.messenger.spidergram.SpiderSold.onAnswered(currentAccount, object, served, null);
                     if (onComplete != null) {

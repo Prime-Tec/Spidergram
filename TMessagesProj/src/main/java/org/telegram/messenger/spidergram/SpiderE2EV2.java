@@ -16,7 +16,11 @@ import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
+import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_ephemeral;
+import org.telegram.tgnet.tl.TL_update;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.RecyclerListView;
@@ -54,11 +58,161 @@ final class SpiderE2EV2 {
     private static final long GROUP_KILL = -GROUP_KILL_ID;
     private static final long GROUP_BENCH_ID = 1999000114L;
     private static final long GROUP_BENCH = -GROUP_BENCH_ID;
+    private static final long GROUP_GUARD_ID = 1999000115L;
+    private static final long GROUP_GUARD = -GROUP_GUARD_ID;
+    private static final long GROUP_CATCHUP_ID = 1999000116L;
+    private static final long GROUP_CATCHUP = -GROUP_CATCHUP_ID;
+    private static final long GROUP_ERR_PERM_ID = 1999000117L;
+    private static final long GROUP_ERR_PERM = -GROUP_ERR_PERM_ID;
+    private static final long GROUP_ERR_GOOD_ID = 1999000118L;
+    private static final long GROUP_ERR_GOOD = -GROUP_ERR_GOOD_ID;
+    private static final long GROUP_ERR_TEMP_ID = 1999000119L;
+    private static final long GROUP_ERR_TEMP = -GROUP_ERR_TEMP_ID;
+    private static final long GROUP_ERR_NOPEER_ID = 1999000120L;
+    private static final long GROUP_ERR_NOPEER = -GROUP_ERR_NOPEER_ID;
+    private static final long GROUP_BIG_ID = 1999000121L;
+    private static final long GROUP_BIG = -GROUP_BIG_ID;
 
     private static final long PEER_BOB = 777055L;
     private static final long PEER_CAROL = 777056L;
     private static final long PEER_OLD = 777057L;
     private static final long PEER_DAVE = 777058L;
+
+    // ---- Mock Telegram server hooks (for real catchup, error handling & packet-confirm tests) ---
+    private static volatile boolean mockHistoryActive;
+    private static final Map<Long, List<TLRPC.Message>> mockHistoryByDialog = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Long, AtomicInteger> mockHistoryCallsByDialog = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Long, List<Integer>> mockHistoryOffsetDatesByDialog = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Long, TLRPC.TL_error> mockPermanentErrByDialog = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Long, AtomicInteger> mockTransientRemainingByDialog = Collections.synchronizedMap(new HashMap<>());
+    private static final Map<Long, String> mockTransientTextByDialog = Collections.synchronizedMap(new HashMap<>());
+
+    private static volatile boolean mockSendActive;
+    private static volatile long mockSendTargetDialog;
+    private static volatile int mockSendFailOnIndex = -1;
+    private static final AtomicInteger mockSendControlSeq = new AtomicInteger(0);
+    private static final AtomicInteger mockSendMsgIdGen = new AtomicInteger(700000);
+    private static final List<String> mockSendOrderLog = Collections.synchronizedList(new ArrayList<>());
+
+    static TLObject mockLocalAnswer(TLObject request, int account) {
+        if (!mockHistoryActive || account != 0) {
+            return null;
+        }
+        if (request instanceof TLRPC.TL_messages_getHistory) {
+            TLRPC.TL_messages_getHistory r = (TLRPC.TL_messages_getHistory) request;
+            long dialogId = Spidergram.DialogIdOf.input(r.peer);
+            mockHistoryCallsByDialog.computeIfAbsent(dialogId, k -> new AtomicInteger(0)).incrementAndGet();
+            if (r.offset_date > 0) {
+                mockHistoryOffsetDatesByDialog.computeIfAbsent(dialogId, k -> Collections.synchronizedList(new ArrayList<>())).add(r.offset_date);
+            }
+            TLRPC.TL_error perm = mockPermanentErrByDialog.get(dialogId);
+            if (perm != null) {
+                return perm;
+            }
+            AtomicInteger rem = mockTransientRemainingByDialog.get(dialogId);
+            if (rem != null && rem.getAndDecrement() > 0) {
+                TLRPC.TL_error terr = new TLRPC.TL_error();
+                terr.code = 420;
+                String txt = mockTransientTextByDialog.get(dialogId);
+                terr.text = txt != null ? txt : "FLOOD_WAIT_1";
+                return terr;
+            }
+            List<TLRPC.Message> all = mockHistoryByDialog.get(dialogId);
+            TLRPC.TL_messages_messages resp = new TLRPC.TL_messages_messages();
+            if (all != null && !all.isEmpty()) {
+                // Sort descending by id (newest first, like Telegram messages.getHistory)
+                List<TLRPC.Message> sorted = new ArrayList<>(all);
+                sorted.sort((a, b) -> Integer.compare(b.id, a.id));
+                int startIdx = 0;
+                if (r.offset_id > 0) {
+                    startIdx = sorted.size();
+                    for (int i = 0; i < sorted.size(); i++) {
+                        if (sorted.get(i).id < r.offset_id) {
+                            startIdx = i;
+                            break;
+                        }
+                    }
+                } else if (r.offset_date > 0) {
+                    startIdx = sorted.size();
+                    for (int i = 0; i < sorted.size(); i++) {
+                        if (sorted.get(i).date <= r.offset_date) {
+                            startIdx = i;
+                            break;
+                        }
+                    }
+                }
+                startIdx = Math.max(0, startIdx + r.add_offset);
+                int limit = r.limit > 0 ? r.limit : 50;
+                for (int i = startIdx; i < sorted.size() && resp.messages.size() < limit; i++) {
+                    resp.messages.add(sorted.get(i));
+                }
+            }
+            // Deserialize through real SpiderE2E.read (with beginMessageBatch/endMessageBatch + onMessage!)
+            byte[] raw = SpiderE2E.bytes(resp);
+            TLObject decoded = SpiderE2E.read(r, raw, account);
+            return decoded != null ? decoded : resp;
+        }
+        if (request instanceof TLRPC.TL_messages_getDialogs) {
+            return new TLRPC.TL_messages_dialogs();
+        }
+        if (request instanceof TLRPC.TL_messages_getChats || request instanceof TLRPC.TL_channels_getChannels) {
+            return new TLRPC.TL_messages_chats();
+        }
+        return null;
+    }
+
+    static byte[] mockServe(TLObject request, int account) {
+        if (!mockSendActive || account != 0) {
+            return null;
+        }
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            long dialogId = Spidergram.DialogIdOf.input(r.peer);
+            if (dialogId != mockSendTargetDialog) {
+                return null;
+            }
+            int kind = SpiderCodec.kind(r.message);
+            if (kind == SpiderCodec.CONTROL) {
+                int seq = mockSendControlSeq.incrementAndGet();
+                byte[] raw = SpiderCodec.unwrapBytes(r.message);
+                String tag = (raw != null && raw.length >= 2 && raw[1] == SpiderV2Codec.TYPE_MEMBERS_V2)
+                        ? "MEMBERS_V2" : "KEYS_V2";
+                if (mockSendFailOnIndex > 0 && seq == mockSendFailOnIndex) {
+                    mockSendOrderLog.add("FAIL:" + tag);
+                    TLRPC.TL_error err = new TLRPC.TL_error();
+                    err.code = 500;
+                    err.text = "INTERNAL";
+                    return SpiderE2E.bytes(err);
+                }
+                mockSendOrderLog.add("OK:" + tag);
+            } else {
+                mockSendOrderLog.add("OK:DATA:" + kind);
+            }
+            TLRPC.TL_updates u = new TLRPC.TL_updates();
+            u.date = SpiderE2E.now();
+            TL_update.TL_updateMessageID mid = new TL_update.TL_updateMessageID();
+            mid.id = mockSendMsgIdGen.incrementAndGet();
+            mid.random_id = r.random_id;
+            u.updates.add(mid);
+            return SpiderE2E.bytes(u);
+        }
+        return null;
+    }
+
+    private static void resetMockTelegram() {
+        mockHistoryActive = false;
+        mockHistoryByDialog.clear();
+        mockHistoryCallsByDialog.clear();
+        mockHistoryOffsetDatesByDialog.clear();
+        mockPermanentErrByDialog.clear();
+        mockTransientRemainingByDialog.clear();
+        mockTransientTextByDialog.clear();
+        mockSendActive = false;
+        mockSendTargetDialog = 0L;
+        mockSendFailOnIndex = -1;
+        mockSendControlSeq.set(0);
+        mockSendOrderLog.clear();
+    }
 
     private SpiderE2EV2() {
     }
@@ -262,10 +416,17 @@ final class SpiderE2EV2 {
             testCrashAtEveryWritePoint();
             FictionalV2Peer bob = testTwoDevicesAndAllTenPoints();
             testOffline35Days();
+            testV2NoEpochSendGuardAndRecovery(bob);
+            testCatchupDepth300AndUnknownSearchByDate();
+            testCatchupErrorsAndMissingPeer();
+            testSyncResetAfterReconnectInSameProcess();
+            testMultiPacketEpochConfirmAndOrder();
             benchV2(bob);
             testV1ToV2UpgradeAndScreenshots(bob);
             prepareRealSigkill();
         } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
             SpiderV2Manager.setTestClockOffsetSeconds(0L);
             SpiderV2Manager.setTestFreshServerTime(true);
         }
@@ -970,6 +1131,594 @@ final class SpiderE2EV2 {
                         && preKeyAfterWake > preKeyDay0
                         && syncedAfterWake >= day0 + 34L * 86400L,
                 "alive=" + preKeyAliveBeforeKeys + " text=" + opened35.message + " pk=" + preKeyDay0 + "->" + preKeyAfterWake);
+    }
+
+    // ---- Regression checks 1-5 (send guard, deep catchup, error handling, sync reset, per-packet confirm) ----
+
+    private static boolean isBlocked(RunnableThrows action) {
+        try {
+            action.run();
+            return false;
+        } catch (Spidergram.Blocked e) {
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private interface RunnableThrows {
+        void run() throws Exception;
+    }
+
+    /** Check 1: v2 chat with 0 epochs and lingering v1 keys never sends plaintext on any path; recovers epoch after restart. */
+    private static void testV2NoEpochSendGuardAndRecovery(FictionalV2Peer bob) throws Exception {
+        SpiderE2E.log("== B-Check1: v2 chat with no epoch + lingering v1 keys blocks all send paths and recovers epoch");
+        registerGroupInApp(GROUP_GUARD_ID, "Проверка отправки v2", PEER_BOB, "Боб", "Тестов");
+        try {
+            SpiderAuto.enable(0, GROUP_GUARD);
+            SpiderKeys.generate(SpiderE2E.ME, GROUP_GUARD);
+            // Put chat on v2 with 0 epochs while legacy v1 key still sits in SpiderKeys (archive backfill incomplete)
+            SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_GUARD,
+                    bob.uid, bob.deviceId(), bob.ed25519Pub(), bob.asControlBundle().x25519, bob.asControlBundle().mlkem);
+            TLRPC.InputPeer gPeer = MessagesController.getInstance(0).getInputPeer(GROUP_GUARD);
+
+            // 1a. Plain text message (no recorded flag)
+            boolean textBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
+                r.peer = gPeer;
+                r.random_id = 910001L;
+                r.message = "Не должно уйти открыто 1";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1b. Text message with B4 recorded==true (even if topic lock later toggled!)
+            long recRand = 910002L;
+            SpiderMarks.noteOutgoingEncryption(SpiderE2E.ME, recRand, true);
+            boolean recordedBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
+                r.peer = gPeer;
+                r.random_id = recRand;
+                r.message = "Не должно уйти открыто B4";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+            SpiderMarks.clearOutgoingEncryption(SpiderE2E.ME, recRand);
+
+            // 1c. Scheduled message
+            boolean schedBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
+                r.peer = gPeer;
+                r.random_id = 910003L;
+                r.schedule_date = SpiderE2E.now() + 3600;
+                r.message = "Отложенное без эпохи";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1d. Quick-reply from notification (bypasses UI ask, carries reply_to)
+            boolean notifReplyBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMessage r = new TLRPC.TL_messages_sendMessage();
+                r.peer = gPeer;
+                r.random_id = 910004L;
+                TLRPC.TL_inputReplyToMessage rep = new TLRPC.TL_inputReplyToMessage();
+                rep.reply_to_msg_id = 1;
+                r.reply_to = rep;
+                r.message = "Ответ из уведомления";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1e. Media & uploadMedia
+            boolean mediaBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMedia r = new TLRPC.TL_messages_sendMedia();
+                r.peer = gPeer;
+                r.random_id = 910005L;
+                r.media = new TLRPC.TL_inputMediaContact();
+                r.media.phone_number = "+10000000000";
+                r.media.first_name = "Test";
+                r.message = "Контакт без эпохи";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+            boolean uploadBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_uploadMedia r = new TLRPC.TL_messages_uploadMedia();
+                r.peer = gPeer;
+                r.media = new TLRPC.TL_inputMediaUploadedPhoto();
+                r.media.file = new TLRPC.TL_inputFile();
+                r.media.file.id = 9100055L;
+                r.media.file.name = "plain.jpg";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1f. Album (sendMultiMedia)
+            long albRand = 910006L;
+            SpiderMarks.noteOutgoingEncryption(SpiderE2E.ME, albRand, true);
+            boolean albumBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendMultiMedia r = new TLRPC.TL_messages_sendMultiMedia();
+                r.peer = gPeer;
+                TLRPC.TL_inputSingleMedia s1 = new TLRPC.TL_inputSingleMedia();
+                s1.random_id = albRand;
+                s1.message = "Подпись альбома";
+                s1.media = new TLRPC.TL_inputMediaUploadedPhoto();
+                r.multi_media.add(s1);
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+            SpiderMarks.clearOutgoingEncryption(SpiderE2E.ME, albRand);
+
+            // 1g. Edit message (must NOT leak plaintext AND must NOT downgrade to v1!)
+            boolean editBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_editMessage r = new TLRPC.TL_messages_editMessage();
+                r.peer = gPeer;
+                r.id = 10;
+                r.flags |= 2048;
+                r.message = "Правка без эпохи";
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1h. Inline, ephemeral, quick_reply, poll answer, todo
+            boolean inlineBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendInlineBotResult r = new TLRPC.TL_messages_sendInlineBotResult();
+                r.peer = gPeer;
+                r.random_id = 910007L;
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+            boolean quickReplyBlocked = isBlocked(() -> {
+                TLRPC.TL_messages_sendQuickReplyMessages r = new TLRPC.TL_messages_sendQuickReplyMessages();
+                r.peer = gPeer;
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+            boolean ephemeralBlocked = isBlocked(() -> {
+                TL_ephemeral.TL_sendMessage r = new TL_ephemeral.TL_sendMessage();
+                r.peer = gPeer;
+                r.random_id = 910008L;
+                Runnable u = Spidergram.beforeWire(r, 0);
+                if (u != null) u.run();
+            });
+
+            // 1i. Draft: must clear message to "" (never send plaintext draft!)
+            TLRPC.TL_messages_saveDraft draftReq = new TLRPC.TL_messages_saveDraft();
+            draftReq.peer = gPeer;
+            draftReq.message = "Секретный черновик без эпохи";
+            boolean draftSafe = false;
+            try {
+                Runnable du = Spidergram.beforeWire(draftReq, 0);
+                draftSafe = "".equals(draftReq.message);
+                if (du != null) du.run();
+            } catch (Spidergram.Blocked e) {
+                draftSafe = true;
+            }
+
+            // 1j. Voice chat (SpiderCalls.seal): must return non-null empty list (blocked), NOT null (plain)!
+            TLRPC.TL_textWithEntities callText = new TLRPC.TL_textWithEntities();
+            callText.text = "Сообщение в звонке без эпохи";
+            ArrayList<TLRPC.TL_textWithEntities> callOut = SpiderCalls.seal(0, GROUP_GUARD, 5555L, SpiderE2E.ME, callText, 128);
+            boolean callBlocked = callOut != null && callOut.isEmpty();
+
+            // 1k. Relay draft: must return null (not plaintext)
+            TLRPC.TL_messages_sendMessage relReq = new TLRPC.TL_messages_sendMessage();
+            relReq.peer = gPeer;
+            relReq.random_id = 910009L;
+            relReq.message = "Текст для релея без эпохи";
+            boolean relaySafe = Spidergram.draftForRelay(0, relReq) == null;
+
+            SpiderE2E.check("B-Check1: all send paths block when v2 chat has 0 epochs and lingering v1 keys",
+                    textBlocked && recordedBlocked && schedBlocked && notifReplyBlocked
+                            && mediaBlocked && uploadBlocked && albumBlocked && editBlocked
+                            && inlineBlocked && quickReplyBlocked && ephemeralBlocked
+                            && draftSafe && callBlocked && relaySafe,
+                    "txt=" + textBlocked + " rec=" + recordedBlocked + " sch=" + schedBlocked
+                            + " ntf=" + notifReplyBlocked + " med=" + mediaBlocked + " upl=" + uploadBlocked
+                            + " alb=" + albumBlocked + " edt=" + editBlocked + " inl=" + inlineBlocked
+                            + " qr=" + quickReplyBlocked + " eph=" + ephemeralBlocked
+                            + " drf=" + draftSafe + " call=" + callBlocked + " rel=" + relaySafe);
+
+            // 1l. Simulated restart recovery: v2 chat with 0 epochs and trusted v2 peer auto-creates epoch #1
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, GROUP_GUARD);
+            SpiderE2E.await("B-Check1: v2 chat with 0 epochs auto-creates epoch #1 after restart", 6000,
+                    () -> SpiderV2Manager.hasLiveV2Epochs(SpiderE2E.ME, GROUP_GUARD),
+                    () -> "hasLiveV2Epochs=" + SpiderV2Manager.hasLiveV2Epochs(SpiderE2E.ME, GROUP_GUARD));
+        } finally {
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_GUARD);
+            SpiderAuto.disable(0, GROUP_GUARD);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_GUARD);
+        }
+    }
+
+    /** Check 2: real catchupNextDialog pages 300 messages back to sinceUnix; unknown-epoch search uses message date. */
+    private static void testCatchupDepth300AndUnknownSearchByDate() throws Exception {
+        SpiderE2E.log("== B-Check2: real catchup pagination across 300 messages + date-anchored unknown-epoch search");
+        registerGroupInApp(GROUP_CATCHUP_ID, "Догрузка 300 сообщений", PEER_CAROL, "Кэрол", "Архив");
+        try {
+            SpiderAuto.enable(0, GROUP_CATCHUP);
+            long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_CATCHUP);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90201L);
+            carol.storage.backfillComplete.add(wireChatId);
+            carol.engine.initFreshV2Chat(wireChatId, false);
+
+            long day0 = SpiderV2Manager.serverNowSeconds(0);
+            int pkDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
+            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), (int) day0, false, null);
+            TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 50001, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    wireChatId, (int) day0), (int) day0);
+            SpiderAuto.onControl(SpiderE2E.ME, pinCarol, GROUP_CATCHUP, PEER_CAROL);
+            SpiderAuto.approve(0, GROUP_CATCHUP, carol.key());
+
+            // Carol rotates on day0 + 5d; KEYS_V2 sits at depth 300 (oldest of 300 messages!), encrypted msg at top (#300)
+            carol.clockOverrideSec = day0 + 5L * 86400L;
+            SpiderV2Engine.RotateResult deepRot = carol.engine.rotateEpoch(wireChatId, true);
+            carol.engine.confirmEpochPacketsSent(wireChatId, deepRot.epochId);
+            byte[] deepBody = Spidergram.Body.pack(SpiderE2E.ME, "Открылось на глубине 300 сообщений", new ArrayList<>(), null, null);
+            String deepMsgWire = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, deepBody, false, false, true).wire;
+
+            List<TLRPC.Message> hist300 = new ArrayList<>(305);
+            int curId = 1000;
+            for (String pkt : deepRot.packets) {
+                hist300.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, curId++, pkt, (int) (day0 + 5L * 86400L)));
+            }
+            for (int i = 1; i <= 298; i++) {
+                hist300.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, curId++, "Обычный флуд #" + i,
+                        (int) (day0 + 5L * 86400L + i * 3600L)));
+            }
+            int topMsgId = curId++;
+            hist300.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, topMsgId, deepMsgWire, (int) (day0 + 25L * 86400L)));
+
+            resetMockTelegram();
+            mockHistoryByDialog.put(GROUP_CATCHUP, hist300);
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, day0);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderV2Manager.setTestClockOffsetSeconds(35L * 86400L);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            // Exercise the REAL onTelegramSynced -> runTelegramControlCatchup -> catchupNextDialog!
+            SpiderV2Manager.onTelegramSynced(0);
+
+            SpiderE2E.await("B-Check2: real catchup completes 6+ pages and advances lastSyncedAt", 15000,
+                    () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
+                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 34L * 86400L,
+                    () -> "tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
+                            + " calls=" + (mockHistoryCallsByDialog.get(GROUP_CATCHUP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_CATCHUP).get()));
+
+            int catchupCalls = mockHistoryCallsByDialog.get(GROUP_CATCHUP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_CATCHUP).get();
+            boolean deepEpochInstalled = SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, deepRot.epochId);
+            TLRPC.Message openedDeep = SpiderE2E.fromTelegram(0, GROUP_CATCHUP, PEER_CAROL, topMsgId, deepMsgWire, (int) (day0 + 25L * 86400L));
+            int pkAfter = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
+
+            SpiderE2E.check("B-Check2: real catchupNextDialog fetched 6+ pages to depth 300, installed KEYS_V2, opened msg",
+                    catchupCalls >= 6 && deepEpochInstalled
+                            && "Открылось на глубине 300 сообщений".equals(openedDeep.message)
+                            && pkAfter > pkDay0,
+                    "calls=" + catchupCalls + " ep=" + deepEpochInstalled + " text=" + openedDeep.message + " pk=" + pkDay0 + "->" + pkAfter);
+
+            // Part 2b: searchEpochKeyBeforeAsking searches around message date (KEYS_V2 at depth 151 from tip!)
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            long nowNow = SpiderV2Manager.serverNowSeconds(0);
+            // Make Carol know our latest pre-key so her KEYS_V2 unwraps cleanly
+            carol.clockOverrideSec = nowNow - 10L * 86400L;
+            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            SpiderV2Engine.RotateResult midRot = carol.engine.rotateEpoch(wireChatId, true);
+            carol.engine.confirmEpochPacketsSent(wireChatId, midRot.epochId);
+            byte[] midBody = Spidergram.Body.pack(SpiderE2E.ME, "Найдено по дате на глубине 151", new ArrayList<>(), null, null);
+            String midWire = carol.engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, midBody, false, false, true).wire;
+
+            int midDate = (int) (nowNow - 10L * 86400L);
+            List<TLRPC.Message> histMid = new ArrayList<>(160);
+            int id2 = 2000;
+            for (String pkt : midRot.packets) {
+                histMid.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, id2++, pkt, midDate - 30));
+            }
+            int midMsgId = id2++;
+            histMid.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, midMsgId, midWire, midDate));
+            for (int i = 1; i <= 150; i++) {
+                histMid.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, id2++, "Новее #" + i, (int) (nowNow - 3600 + i * 10)));
+            }
+            mockHistoryByDialog.put(GROUP_CATCHUP, histMid);
+            mockHistoryOffsetDatesByDialog.remove(GROUP_CATCHUP);
+
+            // Deliver unknown-epoch message directly -> triggers searchEpochKeyBeforeAsking with midDate
+            TLRPC.Message unkMsg = SpiderE2E.fromTelegram(0, GROUP_CATCHUP, PEER_CAROL, midMsgId, midWire, midDate);
+            SpiderE2E.await("B-Check2b: unknown-epoch search around msgDate installs epoch and decrypts pending wire", 10000, () -> {
+                SpiderArchiveCodec.Record r = SpiderArchive.get(SpiderE2E.ME, SpiderRelayCodec.wireIdBytes(midWire));
+                if (r == null || r.body == null) return false;
+                Spidergram.Body b = Spidergram.Body.unpack(r.body);
+                return b != null && "Найдено по дате на глубине 151".equals(b.text);
+            }, () -> "epInstalled=" + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, midRot.epochId)
+                    + " offsetDates=" + mockHistoryOffsetDatesByDialog.get(GROUP_CATCHUP));
+
+            List<Integer> usedDates = mockHistoryOffsetDatesByDialog.get(GROUP_CATCHUP);
+            SpiderE2E.check("B-Check2b: searchEpochKeyBeforeAsking queried near message date",
+                    SpiderStrings.V2_WAITING_KEY.equals(unkMsg.message)
+                            && usedDates != null && !usedDates.isEmpty()
+                            && SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, midRot.epochId),
+                    "dates=" + usedDates);
+        } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_CATCHUP);
+            SpiderAuto.disable(0, GROUP_CATCHUP);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_CATCHUP);
+        }
+    }
+
+    /** Check 3: permanent error skips only broken chat; transient error retries; missing InputPeer loads peer first. */
+    private static void testCatchupErrorsAndMissingPeer() throws Exception {
+        SpiderE2E.log("== B-Check3: permanent error isolation, transient FLOOD_WAIT retry, missing InputPeer resolution");
+        registerGroupInApp(GROUP_ERR_PERM_ID, "Удалённый чат", PEER_CAROL, "Кэрол", "Тест");
+        registerGroupInApp(GROUP_ERR_GOOD_ID, "Хороший чат", PEER_CAROL, "Кэрол", "Тест");
+        registerGroupInApp(GROUP_ERR_TEMP_ID, "Временная ошибка", PEER_CAROL, "Кэрол", "Тест");
+        registerGroupInApp(GROUP_ERR_NOPEER_ID, "Чат без peer в памяти", PEER_CAROL, "Кэрол", "Тест");
+        try {
+            SpiderAuto.enable(0, GROUP_ERR_PERM);
+            SpiderAuto.enable(0, GROUP_ERR_GOOD);
+            SpiderAuto.enable(0, GROUP_ERR_TEMP);
+            SpiderAuto.enable(0, GROUP_ERR_NOPEER);
+
+            // Set up Carol on GROUP_ERR_GOOD so we verify real KEYS_V2 delivery despite GROUP_ERR_PERM failing
+            long goodWireChat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_ERR_GOOD);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90301L);
+            carol.storage.backfillComplete.add(goodWireChat);
+            carol.engine.initFreshV2Chat(goodWireChat, false);
+            carol.engine.onAnnounceV2(goodWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ERR_GOOD), true);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ERR_GOOD, PEER_CAROL, carol.announceWire(goodWireChat, false), SpiderE2E.now(), false, null);
+            TLRPC.TL_message pinC = SpiderE2E.message(GROUP_ERR_GOOD, PEER_CAROL, 51001, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    goodWireChat, SpiderE2E.now()), SpiderE2E.now());
+            SpiderAuto.onControl(SpiderE2E.ME, pinC, GROUP_ERR_GOOD, PEER_CAROL);
+            SpiderAuto.approve(0, GROUP_ERR_GOOD, carol.key());
+            SpiderV2Engine.RotateResult goodRot = carol.engine.rotateEpoch(goodWireChat, true);
+
+            // Evict GROUP_ERR_NOPEER from MessagesController in-memory cache so getInputPeer returns TL_inputPeerEmpty!
+            SpiderE2E.ui(() -> MessagesController.getInstance(0).getChats().remove(GROUP_ERR_NOPEER_ID));
+            TLRPC.InputPeer beforePeer = MessagesController.getInstance(0).getInputPeer(GROUP_ERR_NOPEER);
+
+            resetMockTelegram();
+            TLRPC.TL_error chanPriv = new TLRPC.TL_error();
+            chanPriv.code = 400;
+            chanPriv.text = "CHANNEL_PRIVATE";
+            mockPermanentErrByDialog.put(GROUP_ERR_PERM, chanPriv);
+            mockTransientRemainingByDialog.put(GROUP_ERR_TEMP, new AtomicInteger(1));
+            mockTransientTextByDialog.put(GROUP_ERR_TEMP, "FLOOD_WAIT_1");
+
+            List<TLRPC.Message> goodMsgs = new ArrayList<>();
+            int gid = 3000;
+            for (String pkt : goodRot.packets) {
+                goodMsgs.add(SpiderE2E.message(GROUP_ERR_GOOD, PEER_CAROL, gid++, pkt, SpiderE2E.now() - 10));
+            }
+            mockHistoryByDialog.put(GROUP_ERR_GOOD, goodMsgs);
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+
+            long now = SpiderV2Manager.serverNowSeconds(0);
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, now - 7200L);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderV2Manager.onTelegramSynced(0);
+
+            SpiderE2E.await("B-Check3: catchup recovers from CHANNEL_PRIVATE + FLOOD_WAIT_1 + missing InputPeer", 15000,
+                    () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
+                    () -> "perm=" + mockHistoryCallsByDialog.get(GROUP_ERR_PERM)
+                            + " good=" + mockHistoryCallsByDialog.get(GROUP_ERR_GOOD)
+                            + " temp=" + mockHistoryCallsByDialog.get(GROUP_ERR_TEMP)
+                            + " nopeer=" + mockHistoryCallsByDialog.get(GROUP_ERR_NOPEER));
+
+            int tempCalls = mockHistoryCallsByDialog.get(GROUP_ERR_TEMP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_ERR_TEMP).get();
+            int noPeerCalls = mockHistoryCallsByDialog.get(GROUP_ERR_NOPEER) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_ERR_NOPEER).get();
+            boolean goodEpochOk = SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ERR_GOOD, goodRot.epochId);
+            boolean peerWasEmpty = beforePeer == null || beforePeer instanceof TLRPC.TL_inputPeerEmpty;
+
+            SpiderE2E.check("B-Check3: permanent error isolated, FLOOD_WAIT retried, missing InputPeer loaded & fetched",
+                    peerWasEmpty && goodEpochOk && tempCalls >= 2 && noPeerCalls >= 1
+                            && SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
+                    "peerEmpty=" + peerWasEmpty + " goodEp=" + goodEpochOk + " tempCalls=" + tempCalls + " noPeerCalls=" + noPeerCalls);
+        } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            for (long d : new long[]{GROUP_ERR_PERM, GROUP_ERR_GOOD, GROUP_ERR_TEMP, GROUP_ERR_NOPEER}) {
+                SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, d);
+                SpiderAuto.disable(0, d);
+                SpiderKeys.removeAll(SpiderE2E.ME, d);
+            }
+        }
+    }
+
+    /** Check 4: telegramSynced and relaySynced reset across disconnect/offline within the same live process. */
+    private static void testSyncResetAfterReconnectInSameProcess() throws Exception {
+        SpiderE2E.log("== B-Check4: sync flags reset on disconnect/offline in same process (no logout)");
+        registerGroupInApp(GROUP_CATCHUP_ID, "Сброс синхронизации", PEER_CAROL, "Кэрол", "Сеть");
+        try {
+            SpiderAuto.enable(0, GROUP_CATCHUP);
+            long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_CATCHUP);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90401L);
+            carol.storage.backfillComplete.add(wireChatId);
+            carol.engine.initFreshV2Chat(wireChatId, false);
+            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+            TLRPC.TL_message pinC = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 52001, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    wireChatId, SpiderE2E.now()), SpiderE2E.now());
+            SpiderAuto.onControl(SpiderE2E.ME, pinC, GROUP_CATCHUP, PEER_CAROL);
+            SpiderAuto.approve(0, GROUP_CATCHUP, carol.key());
+            // Install initial epoch so hasAnyRelayBoxes() is true
+            SpiderV2Engine.RotateResult initRot = carol.engine.rotateEpoch(wireChatId, true);
+            for (String p : initRot.packets) {
+                SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, p, SpiderE2E.now(), false, null);
+            }
+
+            // Phase 1: Initial full sync completes in this live process (both flags become true)
+            resetMockTelegram();
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+            long day0 = SpiderV2Manager.serverNowSeconds(0);
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, day0 - 10L);
+            SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
+            SpiderV2Manager.onTelegramSynced(0);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderE2E.await("B-Check4: initial sync completes", 8000,
+                    () -> SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0,
+                    () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt);
+            long syncedDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt;
+
+            // Phase 2: Process survives 14 days offline (disconnect -> reconnect WITHOUT resetSyncFlagsForTest or logout!)
+            SpiderE2E.connected = false;
+            ConnectionsManager.onConnectionStateChanged(0, ConnectionsManager.ConnectionStateWaitingForNetwork);
+            SpiderE2E.sleep(200);
+
+            carol.clockOverrideSec = day0 + 10L * 86400L;
+            SpiderV2Engine.RotateResult laterRot = carol.engine.rotateEpoch(wireChatId, true);
+            List<TLRPC.Message> afterOfflineHist = new ArrayList<>();
+            int id = 4000;
+            for (String p : laterRot.packets) {
+                afterOfflineHist.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, id++, p, (int) (day0 + 10L * 86400L)));
+            }
+            for (int i = 0; i < 60; i++) {
+                afterOfflineHist.add(SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, id++, "Пост #" + i, (int) (day0 + 11L * 86400L + i * 60)));
+            }
+            mockHistoryByDialog.put(GROUP_CATCHUP, afterOfflineHist);
+            mockHistoryCallsByDialog.clear();
+
+            SpiderV2Manager.setTestClockOffsetSeconds(14L * 86400L);
+            SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
+            SpiderE2E.connected = true;
+            ConnectionsManager.onConnectionStateChanged(0, ConnectionsManager.ConnectionStateConnected);
+            SpiderE2E.sleep(800);
+
+            // Wait for Telegram catch-up to re-run and install Carol's new epoch!
+            SpiderE2E.await("B-Check4: reconnect runs fresh catchup without logout", 10000,
+                    () -> SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, laterRot.epochId),
+                    () -> "calls=" + mockHistoryCallsByDialog.get(GROUP_CATCHUP)
+                            + " tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME));
+
+            // BEFORE fresh relay poll: stale relaySynced from 14 days ago MUST NOT permit markSynced()!
+            SpiderE2E.sleep(400);
+            long syncedBeforeRelay = SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt;
+            boolean blockedUntilFreshRelay = syncedBeforeRelay <= syncedDay0 + 60L;
+
+            // Now complete fresh relay poll -> markSynced() runs and advances lastSyncedAt!
+            SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 8000,
+                    () -> SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 13L * 86400L,
+                    () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt);
+
+            int reconnectCalls = mockHistoryCallsByDialog.get(GROUP_CATCHUP) == null ? 0 : mockHistoryCallsByDialog.get(GROUP_CATCHUP).get();
+            SpiderE2E.check("B-Check4: disconnect/offline resets both flags, re-runs catchup, waits for fresh relay poll",
+                    reconnectCalls >= 2
+                            && SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_CATCHUP, laterRot.epochId)
+                            && blockedUntilFreshRelay
+                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 13L * 86400L,
+                    "calls=" + reconnectCalls + " blockedBeforeRelay=" + blockedUntilFreshRelay
+                            + " syncBefore=" + syncedBeforeRelay + " syncDay0=" + syncedDay0);
+        } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_CATCHUP);
+            SpiderAuto.disable(0, GROUP_CATCHUP);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_CATCHUP);
+        }
+    }
+
+    /** Check 5: multi-packet KEYS_V2 confirms per packet on real server ack and precedes first message of new epoch. */
+    private static void testMultiPacketEpochConfirmAndOrder() throws Exception {
+        SpiderE2E.log("== B-Check5: per-packet KEYS_V2 confirmation on server ack + ordering before first epoch message");
+        registerGroupInApp(GROUP_BIG_ID, "Большая группа v2", PEER_BOB, "Боб", "Большой");
+        try {
+            SpiderAuto.enable(0, GROUP_BIG);
+            long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_BIG);
+            // Put GROUP_BIG on v2 with 0 prior epochs (no prior relay box!) and 36 trusted v2 devices (> 32 inline limit => 3 packets)
+            SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_BIG, 0L, 0L, null, null, null);
+            for (int i = 0; i < 36; i++) {
+                long uid = 780000L + i;
+                long did = 880000L + i;
+                FictionalV2Peer p = new FictionalV2Peer(uid, did);
+                SpiderV2Manager.onControlV2(-1, SpiderE2E.ME, GROUP_BIG, uid, p.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+                SpiderV2Manager.approveDevice(-1, SpiderE2E.ME, GROUP_BIG, uid, did, p.ed25519Pub());
+            }
+
+            // Mock Telegram server: packets 1 & 2 succeed, packet 3 fails with 500 INTERNAL!
+            resetMockTelegram();
+            mockSendActive = true;
+            mockSendTargetDialog = GROUP_BIG;
+            mockSendFailOnIndex = 3;
+            SpiderE2E.connected = true;
+
+            boolean rotOk = SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_BIG, true, null);
+            SpiderE2E.await("B-Check5: server saw all 3 control packets (2 OK + 1 FAIL)", 8000,
+                    () -> mockSendOrderLog.size() >= 3,
+                    () -> "log=" + mockSendOrderLog);
+            SpiderE2E.sleep(400);
+
+            List<SpiderV2Engine.PendingEpochOutbox> afterPartial = SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG);
+            int remainingAfterPartial = afterPartial.isEmpty() ? 0 : afterPartial.get(0).packets.size();
+
+            // Attempt to send first message while packet 3 is still unconfirmed -> MUST NOT go ahead of unconfirmed KEYS_V2!
+            TLRPC.InputPeer bigPeer = MessagesController.getInstance(0).getInputPeer(GROUP_BIG);
+            boolean blockedWhileKeysPending = isBlocked(() -> {
+                TLRPC.TL_messages_sendMessage req = new TLRPC.TL_messages_sendMessage();
+                req.peer = bigPeer;
+                req.random_id = 950001L;
+                req.message = "Не должно уйти раньше 3-го пакета KEYS_V2";
+                Runnable u = Spidergram.beforeWire(req, 0);
+                if (u != null) u.run();
+            });
+
+            // Now allow packet 3 to succeed on server and retry pending outbox dispatch via onChatOpened
+            mockSendFailOnIndex = -1;
+            SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, GROUP_BIG);
+            SpiderE2E.await("B-Check5: remaining packet 3 confirmed by server and pending outbox becomes empty", 8000,
+                    () -> SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG).isEmpty(),
+                    () -> "rem=" + SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BIG).size()
+                            + " log=" + mockSendOrderLog);
+
+            // Now send first message of the new epoch through ConnectionsManager -> goes out encrypted AFTER all 3 key packets!
+            CountDownLatch sentLatch = new CountDownLatch(1);
+            final boolean[] sentOk = new boolean[1];
+            TLRPC.TL_messages_sendMessage dataReq = new TLRPC.TL_messages_sendMessage();
+            dataReq.peer = bigPeer;
+            dataReq.random_id = 950002L;
+            dataReq.message = "Первое сообщение после всех 3 пакетов KEYS_V2";
+            ConnectionsManager.getInstance(0).sendRequest(dataReq, (resp, err) -> {
+                sentOk[0] = err == null && resp != null;
+                sentLatch.countDown();
+            });
+            sentLatch.await(8, TimeUnit.SECONDS);
+
+            int okKeysCount = 0;
+            int firstDataIdx = -1;
+            int lastOkKeyIdx = -1;
+            for (int i = 0; i < mockSendOrderLog.size(); i++) {
+                String e = mockSendOrderLog.get(i);
+                if (e.startsWith("OK:MEMBERS_V2") || e.startsWith("OK:KEYS_V2")) {
+                    okKeysCount++;
+                    lastOkKeyIdx = i;
+                } else if (e.startsWith("OK:DATA:") && firstDataIdx < 0) {
+                    firstDataIdx = i;
+                }
+            }
+
+            SpiderE2E.check("B-Check5: partial failure keeps unsent packet, blocks early data, sends all 3 key packets before data",
+                    rotOk && remainingAfterPartial == 1 && blockedWhileKeysPending
+                            && sentOk[0] && okKeysCount >= 3 && firstDataIdx > lastOkKeyIdx && lastOkKeyIdx >= 0,
+                    "remAfterPartial=" + remainingAfterPartial + " blockedPending=" + blockedWhileKeysPending
+                            + " sentOk=" + sentOk[0] + " log=" + mockSendOrderLog);
+        } finally {
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_BIG);
+            SpiderAuto.disable(0, GROUP_BIG);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_BIG);
+        }
     }
 
     // ---- Step 3 & Step 4: v1 -> v2 upgrade with 1 un-updated peer + 360dp & font_scale=1.3 shots -

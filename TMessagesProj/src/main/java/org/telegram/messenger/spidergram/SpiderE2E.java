@@ -809,6 +809,12 @@ public final class SpiderE2E {
         if (!on) {
             return null;
         }
+        if (account == 0) {
+            TLObject v2Mock = SpiderE2EV2.mockLocalAnswer(request, account);
+            if (v2Mock != null) {
+                return v2Mock;
+            }
+        }
         if (telegramAnswers && account == 0) {
             TLObject plain = answerPlain(request);
             if (plain != null) {
@@ -3950,6 +3956,12 @@ public final class SpiderE2E {
 
     /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
     public static byte[] serve(TLObject request, int account) {
+        if (on && account == 0) {
+            byte[] v2Served = SpiderE2EV2.mockServe(request, account);
+            if (v2Served != null) {
+                return v2Served;
+            }
+        }
         // The effects are asked for once, soon after the start: without an answer they would never be asked for again.
         if ((sells || request instanceof TLRPC.TL_messages_getAvailableEffects) && account == 0) {
             try {
@@ -4015,23 +4027,28 @@ public final class SpiderE2E {
     /** ConnectionsManager (test branch): the answer, read the way everything from the network is. */
     public static TLObject read(TLObject request, byte[] b, int account) {
         int before = Spidergram.pushAccount(account);
+        Spidergram.beginMessageBatch(account);
         try {
             NativeByteBuffer in = new NativeByteBuffer(b.length);
             in.writeBytes(b);
             in.position(0);
             in.setDataSourceType(org.telegram.tgnet.TLDataSourceType.NETWORK);
-            TLObject answer = request.deserializeResponse(in, in.readInt32(true), true);
+            int magic = in.readInt32(true);
+            TLObject answer = magic == TLRPC.TL_error.constructor
+                    ? TLRPC.TL_error.TLdeserialize(in, magic, true)
+                    : request.deserializeResponse(in, magic, true);
             in.reuse();
             return answer;
         } catch (Exception e) {
             Log.e(TAG, "read", e);
             return null;
         } finally {
+            Spidergram.endMessageBatch(account);
             Spidergram.popAccount(before);
         }
     }
 
-    private static byte[] bytes(TLObject o) {
+    static byte[] bytes(TLObject o) {
         SerializedData out = new SerializedData();
         o.serializeToStream(out);
         return out.toByteArray();
