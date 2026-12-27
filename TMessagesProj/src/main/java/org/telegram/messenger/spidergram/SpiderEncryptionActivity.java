@@ -139,13 +139,19 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         final boolean dm = SpiderAuto.isPrivateChat(dialogId);
         final boolean canManage = SpidergramUi.canManage(account, dialogId);
         final SpiderAuto.Status status = SpiderAuto.status(account, dialogId);
-        final List<SpiderKeys.Key> keys = SpiderKeys.keysForAccount(account, dialogId);
+        final boolean hasAnyKeys = SpiderKeys.hasKeys(account, dialogId);
+        final SpiderV2Manager.UpgradeStatus v2 = SpiderV2Manager.upgradeStatus(account, dialogId);
 
         // 1. Top status card (status + device code + backup channel state)
         String title;
         String subtitle;
         int lock;
-        if (status.auto && !keys.isEmpty()) {
+        if (status.auto && v2.onV2) {
+            title = SpiderStrings.V2_ACTIVE_TITLE;
+            subtitle = String.format(SpiderStrings.V2_ACTIVE_SUB, status.devices, plural(status.devices, "устройство", "устройства", "устройств"))
+                    + "\n" + SpiderRelay.stateLine();
+            lock = SpiderLockDrawable.CLOSED;
+        } else if (status.auto && hasAnyKeys) {
             long left = Math.max(0, (status.keyCreated + SpiderAuto.ROTATE_AFTER - SpiderKeys.now() + 86399) / 86400);
             title = SpiderStrings.SCREEN_ON;
             subtitle = String.format(SpiderStrings.SCREEN_ON_SUB, left, status.devices, plural(status.devices, "устройство", "устройства", "устройств"))
@@ -155,7 +161,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             title = dm ? SpiderStrings.SCREEN_WAIT_DM : SpiderStrings.SCREEN_WAIT;
             subtitle = dm ? SpiderStrings.SCREEN_WAIT_SUB_DM : SpiderStrings.SCREEN_WAIT_SUB;
             lock = SpiderLockDrawable.WAITING;
-        } else if (!keys.isEmpty()) {
+        } else if (hasAnyKeys) {
             title = SpiderStrings.SCREEN_LEGACY;
             subtitle = SpiderStrings.SCREEN_LEGACY_SUB;
             lock = SpiderLockDrawable.CLOSED;
@@ -171,14 +177,31 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             if (canManage) {
                 items.add(UItem.asButton(ID_ENABLE, SpiderStrings.ENABLE_AUTO).accent());
             }
-            items.add(UItem.asShadow(keys.isEmpty() ? (dm ? SpiderStrings.SCREEN_OFF_INFO_DM : SpiderStrings.SCREEN_OFF_INFO) : SpiderStrings.STATUS_LEGACY));
-            if (!keys.isEmpty()) {
+            items.add(UItem.asShadow(!hasAnyKeys ? (dm ? SpiderStrings.SCREEN_OFF_INFO_DM : SpiderStrings.SCREEN_OFF_INFO) : SpiderStrings.STATUS_LEGACY));
+            if (hasAnyKeys) {
                 items.add(UItem.asButton(ID_DELETE, SpiderStrings.DELETE).red());
                 items.add(UItem.asShadow(null));
             }
             return;
         }
-        items.add(UItem.asShadow(status.peerOutdatedConfirmWarning ? SpiderStrings.SECURITY_PEER_OLD_CONFIRM : null));
+        String topShadow = status.peerOutdatedConfirmWarning ? SpiderStrings.SECURITY_PEER_OLD_CONFIRM : null;
+        if (!v2.onV2 && v2.waitingPeers.isEmpty() && v2.v2ReadySince > 0L) {
+            String readyMsg = v2.daysUntilV2 > 0
+                    ? String.format(SpiderStrings.V2_UPGRADE_READY_DAYS, v2.daysUntilV2)
+                    : SpiderStrings.V2_UPGRADE_READY_SOON;
+            topShadow = topShadow == null ? readyMsg : topShadow + "\n\n" + readyMsg;
+        }
+        items.add(UItem.asShadow(topShadow));
+
+        // 1b. B5: Devices holding back v1 -> v2 upgrade (and disable option if silent >10 days)
+        if (!v2.onV2 && !v2.waitingPeers.isEmpty()) {
+            items.add(UItem.asHeader(SpiderStrings.V2_UPGRADE_WAITING_HEADER));
+            for (SpiderV2Manager.WaitingPeer wp : v2.waitingPeers) {
+                boolean canDisable = canManage || dm || wp.userId == uid;
+                items.add(wrapCustomItem(0, waitingPeerRow(context, wp, canDisable)));
+            }
+            items.add(UItem.asShadow(SpiderStrings.V2_UPGRADE_WAITING_INFO));
+        }
 
         // 2. Pending 1-tap confirmations and own-device history transfer offers
         List<SpiderAuto.Device> devices = SpiderAuto.devices(account, dialogId);
@@ -267,7 +290,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                 : (maxOn ? SpiderStrings.SECURITY_MAX_FORCED_SUB : null)));
 
         // 4. Forbid copying (DM only, applies to both sides)
-        if (dm && (!keys.isEmpty() || SpiderNoCopy.byMe(account, dialogId))) {
+        if (dm && (hasAnyKeys || SpiderNoCopy.byMe(account, dialogId))) {
             items.add(UItem.asCheck(ID_NO_COPY, SpiderStrings.NO_COPY).setChecked(SpiderNoCopy.byMe(account, dialogId)));
             items.add(UItem.asShadow(SpiderNoCopy.byThem(account, dialogId) ? SpiderStrings.NO_COPY_THEIRS + ".\n\n" + SpiderNoCopy.note(account, dialogId) : SpiderNoCopy.note(account, dialogId)));
         }
@@ -313,19 +336,23 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             items.add(wrapCustomItem(0, deviceRow(context, user, name, sub, showCheck,
                     v -> SpidergramUi.showDevice(this, account, dialogId, d))));
         }
-        items.add(UItem.asShadow(shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null)));
+        String devInfo = shownDevices > 0 ? SpiderStrings.SCREEN_DEVICES_INFO : (devices.isEmpty() ? SpiderStrings.SCREEN_DEVICES_EMPTY : null);
+        if (v2.showCodeFormatNotice) {
+            devInfo = devInfo == null ? SpiderStrings.V2_CODE_UPDATED_NOTICE : SpiderStrings.V2_CODE_UPDATED_NOTICE + "\n\n" + devInfo;
+        }
+        items.add(UItem.asShadow(devInfo));
 
         // 6. Rare actions at bottom
         items.add(UItem.asHeader(SpiderStrings.SCREEN_MORE));
         if (canManage) {
-            if (keys.isEmpty()) {
+            if (!hasAnyKeys) {
                 items.add(UItem.asButton(ID_CREATE_KEY, dm ? SpiderStrings.CREATE_KEY_DM : SpiderStrings.CREATE_GROUP_KEY));
             } else {
                 items.add(UItem.asButton(ID_ROTATE, SpiderStrings.ROTATE_NOW));
             }
             items.add(UItem.asButton(ID_DISABLE, SpiderStrings.DISABLE_AUTO));
         }
-        if (!keys.isEmpty()) {
+        if (hasAnyKeys) {
             items.add(UItem.asButton(ID_DELETE, SpiderStrings.DELETE).red());
         }
         items.add(UItem.asShadow(SpiderStrings.SCREEN_KEEP));
@@ -380,6 +407,7 @@ public class SpiderEncryptionActivity extends UniversalFragment {
                         SpiderAuto.isPrivateChat(dialogId) ? SpiderStrings.DELETE_CONFIRM_DM : SpiderStrings.DELETE_CONFIRM, () -> {
                     SpiderAuto.disable(uid, dialogId);
                     SpiderKeys.removeAll(uid, dialogId);
+                    SpiderV2Manager.forgetChatKeys(uid, dialogId);
                     SpiderMarks.forget(uid, dialogId);
                     SpidergramUi.refresh(this);
                 });
@@ -604,15 +632,76 @@ public class SpiderEncryptionActivity extends UniversalFragment {
         titleView.setTypeface(AndroidUtilities.bold());
         titleView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
         titleView.setGravity(Gravity.CENTER);
-        card.addView(titleView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 24, 16, 24, 0));
+        titleView.setSingleLine(false);
+        card.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 24, 16, 24, 0));
 
         TextView subView = new TextView(context);
         subView.setText(subtitle);
         subView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         subView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteGrayText));
         subView.setGravity(Gravity.CENTER);
-        card.addView(subView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 24, 6, 24, 18));
+        subView.setSingleLine(false);
+        card.addView(subView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL, 24, 6, 24, 18));
         return card;
+    }
+
+    private View waitingPeerRow(Context context, SpiderV2Manager.WaitingPeer wp, boolean canDisable) {
+        final int account = currentAccount;
+        final long uid = SpiderKeys.uidOf(account);
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(12), AndroidUtilities.dp(16), AndroidUtilities.dp(12));
+        TLRPC.User user = MessagesController.getInstance(account).getUser(wp.userId);
+        row.addView(avatar(context, user), LayoutHelper.createLinear(42, 42, Gravity.LEFT | Gravity.TOP, 0, 0, 14, 0));
+
+        String peerName = wp.userId == uid ? SpiderStrings.DEVICE_MY_ACCOUNT : SpiderAuto.name(account, wp.userId);
+        String line;
+        if (wp.silentOver10Days) {
+            line = String.format(SpiderStrings.V2_UPGRADE_WAITING_SILENT, peerName, wp.code, wp.silentDays);
+        } else if (wp.missingPreKey) {
+            line = String.format(SpiderStrings.V2_UPGRADE_WAITING_NO_KEY, peerName, wp.code);
+        } else {
+            line = String.format(SpiderStrings.V2_UPGRADE_WAITING_DEVICE, peerName, wp.code);
+        }
+
+        LinearLayout content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        TextView descView = text(context, line, 14.5f, Theme.key_windowBackgroundWhiteBlackText, false);
+        descView.setSingleLine(false);
+        descView.setMaxLines(4);
+        descView.setEllipsize(null);
+        content.addView(descView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        if (wp.silentOver10Days && canDisable) {
+            TextView disableBtn = new TextView(context);
+            disableBtn.setText(SpiderStrings.V2_UPGRADE_DISABLE_BTN);
+            disableBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+            disableBtn.setTypeface(AndroidUtilities.bold());
+            disableBtn.setGravity(Gravity.CENTER);
+            disableBtn.setSingleLine(false);
+            disableBtn.setMinHeight(AndroidUtilities.dp(36));
+            disableBtn.setTextColor(getThemedColor(Theme.key_text_RedRegular));
+            disableBtn.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(6), AndroidUtilities.dp(14), AndroidUtilities.dp(6));
+            disableBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(
+                    AndroidUtilities.dp(8),
+                    Theme.multAlpha(getThemedColor(Theme.key_text_RedRegular), 0.10f),
+                    Theme.multAlpha(getThemedColor(Theme.key_text_RedRegular), 0.22f)));
+            disableBtn.setOnClickListener(v -> SpidergramUi.confirm(
+                    this,
+                    SpiderStrings.V2_UPGRADE_DISABLE_TITLE,
+                    String.format(SpiderStrings.V2_UPGRADE_DISABLE_CONFIRM, peerName, wp.code),
+                    () -> {
+                        SpiderAuto.disableSilentDevice(account, dialogId, wp.deviceKey);
+                        SpidergramUi.refresh(this);
+                        SpidergramUi.bulletin(this, SpiderStrings.V2_UPGRADE_DISABLED_DONE);
+                    }
+            ));
+            content.addView(disableBtn, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 8, 0, 0));
+        }
+
+        row.addView(content, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1.0f));
+        return row;
     }
 
     private View deviceRow(Context context, TLRPC.User user, String name, String sub, boolean trusted, View.OnClickListener onClick) {

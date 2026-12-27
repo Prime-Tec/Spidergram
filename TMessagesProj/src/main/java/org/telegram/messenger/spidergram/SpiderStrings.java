@@ -428,6 +428,43 @@ final class SpiderStrings {
     static final String POLL_NAMES = "Опрос и голоса зашифрованы, результаты считают телефоны участников. Поэтому и в анонимном опросе их телефоны технически знают, кто за что проголосовал.";
     static final String REPEATED = "⚠️ Spidergram: повтор, это сообщение уже приходило раньше";
     static final String CALL_NO_KEY = "🔒 Зашифровано, ключа к этому сообщению пока нет";
+
+    // ---- Release B (v2): badges, upgrade status, code notice, admin 30d transfer
+
+    static final String V2_UNAVAILABLE = "🔒 Сообщение недоступно на этом устройстве";
+    static final String V2_WAITING_KEY = "🔒 Ожидание ключа шифрования…";
+    static final String V2_AUTHOR_UNVERIFIED = "⚠ Автор не подтверждён";
+    static final String BADGE_LEGACY_FORMAT = "старый формат";
+    static final String BADGE_ADMIN_TRANSFERRED = "передано админом";
+    static final String BADGE_UNVERIFIED_AUTHOR = "автор не подтверждён";
+
+    static final String V2_CODE_UPDATED_NOTICE = "Код устройства обновился, прежние сверки сохранены.";
+    static final String V2_ACTIVE_TITLE = "Усиленная защита включена";
+    static final String V2_ACTIVE_SUB = "ключи обновляются сами · %d %s";
+    static final String V2_UPGRADE_WAITING_HEADER = "Ждём обновления для усиленной защиты";
+    static final String V2_UPGRADE_WAITING_DEVICE = "%1$s (код %2$s) — старая версия";
+    static final String V2_UPGRADE_WAITING_NO_KEY = "%1$s (код %2$s) — ещё не выходил на связь";
+    static final String V2_UPGRADE_WAITING_SILENT = "%1$s (код %2$s) — молчит %3$d дн.";
+    static final String V2_UPGRADE_WAITING_INFO = "Пока эти устройства не обновятся или не будут отключены, чат работает в прежнем режиме.";
+    static final String V2_UPGRADE_DISABLE_BTN = "Отключить";
+    static final String V2_UPGRADE_DISABLE_TITLE = "Отключить молчащее устройство?";
+    static final String V2_UPGRADE_DISABLE_CONFIRM = "Устройство %1$s (код %2$s) молчит больше 10 дней. Отключить его, чтобы чат перешёл на усиленную защиту?";
+    static final String V2_UPGRADE_DISABLED_DONE = "Устройство отключено";
+    static final String V2_UPGRADE_READY_DAYS = "Все устройства готовы. Усиленная защита включится через %d дн. — успейте сделать резервную копию.";
+    static final String V2_UPGRADE_READY_SOON = "Все устройства готовы. Усиленная защита включится совсем скоро.";
+
+    static final String ADMIN_HISTORY_BTN = "Отдать историю за 30 дней";
+    static final String ADMIN_HISTORY_TITLE = "Отдать историю за 30 дней?";
+    static final String ADMIN_HISTORY_CONFIRM = "Устройство %1$s (код %2$s) получит сообщения за последние 30 дней (кроме исчезающих). В чате появится строка о передаче истории, её увидят все участники.";
+    static final String ADMIN_HISTORY_SENT = "История за 30 дней отправлена в чат для этого устройства";
+    static final String ADMIN_HISTORY_FAILED = "Не удалось подготовить историю за 30 дней";
+    static final String ADMIN_HISTORY_EMPTY = "За последние 30 дней нет сохранённых сообщений для передачи";
+    static final String ADMIN_HISTORY_LINE = "🔑 Spidergram: %1$s передал(а) историю за 30 дней для %2$s (%3$s)";
+    static final String ADMIN_HISTORY_IMPORTED = "Получена история чата за 30 дней (%d сообщ.)";
+
+    static final String CONTROL_KEYS_V2 = "🔑 Spidergram: ключ чата обновлён";
+    static final String CONTROL_KEYS_V2_MEMBERS = "🔑 Spidergram: обновлён список устройств чата";
+    static final String V2_SCHEDULED_TOO_FAR = "Spidergram: отложенное сообщение дольше 25 дней может не открыться у получателей";
     // ---- what Telegram gives only with Premium, passed on between Spidergram phones ----
 
     static final String NOTES_FIRST = "Это видят те, у кого есть Spidergram. Telegram об этом не узнает";

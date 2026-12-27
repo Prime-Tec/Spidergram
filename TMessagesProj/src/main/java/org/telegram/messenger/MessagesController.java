@@ -12639,6 +12639,9 @@ public class MessagesController extends BaseController implements NotificationCe
         }
         arrayList.add(messageObject.getId());
         long dialogId = messageObject.getDialogId();
+        if (messageObject.messageOwner != null && messageObject.messageOwner.media != null && messageObject.messageOwner.media.ttl_seconds != 0) {
+            org.telegram.messenger.spidergram.SpiderV2Manager.consumeViewOnce(currentAccount, dialogId, messageObject.getId());
+        }
         getMessagesStorage().markMessagesContentAsRead(dialogId, arrayList, 0, 0);
         getNotificationCenter().postNotificationName(NotificationCenter.messagesReadContent, dialogId, arrayList);
         final boolean spiderRelay = org.telegram.messenger.spidergram.SpiderRelay.viaRelay(messageObject);
@@ -15388,6 +15391,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                 for (int a = 0; a < 3; a++) {
                                     processUpdatesQueue(a, 1);
                                 }
+                                org.telegram.messenger.spidergram.SpiderV2Manager.onTelegramSynced(currentAccount);
                             } else if (res instanceof TLRPC.TL_updates_differenceSlice) {
                                 getMessagesStorage().setLastDateValue(res.intermediate_state.date);
                                 getMessagesStorage().setLastPtsValue(res.intermediate_state.pts);
@@ -15401,6 +15405,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                 for (int a = 0; a < 3; a++) {
                                     processUpdatesQueue(a, 1);
                                 }
+                                org.telegram.messenger.spidergram.SpiderV2Manager.onTelegramSynced(currentAccount);
                             }
                             getMessagesStorage().saveDiffParams(getMessagesStorage().getLastSeqValue(), getMessagesStorage().getLastPtsValue(), getMessagesStorage().getLastDateValue(), getMessagesStorage().getLastQtsValue());
                             if (BuildVars.LOGS_ENABLED) {

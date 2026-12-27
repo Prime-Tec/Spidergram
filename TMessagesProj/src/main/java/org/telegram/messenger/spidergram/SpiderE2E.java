@@ -123,15 +123,15 @@ public final class SpiderE2E {
         }
     }
 
-    private static SharedPreferences prefs() {
+    static SharedPreferences prefs() {
         return ApplicationLoader.applicationContext.getSharedPreferences("e2e", Context.MODE_PRIVATE);
     }
 
-    private static void log(String s) {
+    static void log(String s) {
         Log.i(TAG, s);
     }
 
-    private static void check(String name, boolean ok, Object detail) {
+    static void check(String name, boolean ok, Object detail) {
         if (ok) {
             passed++;
             log("PASS " + name);
@@ -141,22 +141,22 @@ public final class SpiderE2E {
         }
     }
 
-    private static void sleep(long ms) {
+    static void sleep(long ms) {
         try {
             Thread.sleep(ms);
         } catch (InterruptedException ignore) {
         }
     }
 
-    private interface Test {
+    interface Test {
         boolean get() throws Exception;
     }
 
-    private interface Text {
+    interface Text {
         Object get() throws Exception;
     }
 
-    private static boolean await(String name, long ms, Test t, Text detail) {
+    static boolean await(String name, long ms, Test t, Text detail) {
         long end = System.currentTimeMillis() + ms;
         Throwable last = null;
         while (System.currentTimeMillis() < end) {
@@ -180,7 +180,7 @@ public final class SpiderE2E {
         return false;
     }
 
-    private static void ui(Runnable r) {
+    static void ui(Runnable r) {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             r.run(); // a helper inside a helper: it would wait for itself
             return;
@@ -205,7 +205,7 @@ public final class SpiderE2E {
     }
 
     /** The script outside takes a picture of the screen and says so in a property. */
-    private static void shot(String name) {
+    static void shot(String name) {
         sleep(1200);
         log("SHOT " + name);
         long end = System.currentTimeMillis() + 20000;
@@ -214,9 +214,18 @@ public final class SpiderE2E {
         }
     }
 
+    static void setFontScale(String scale) {
+        log("FONT " + scale);
+        long end = System.currentTimeMillis() + 15000;
+        while (System.currentTimeMillis() < end && !scale.equals(property("debug.spider.font"))) {
+            sleep(200);
+        }
+        sleep(1000);
+    }
+
     // ---- the account -----------------------------------------------------------------------------------------
 
-    private static TLRPC.TL_user user(long id, String first, String last, String username) {
+    static TLRPC.TL_user user(long id, String first, String last, String username) {
         TLRPC.TL_user u = new TLRPC.TL_user();
         u.id = id;
         u.access_hash = 1000 + id;
@@ -229,11 +238,11 @@ public final class SpiderE2E {
         return u;
     }
 
-    private static int now() {
+    static int now() {
         return (int) (System.currentTimeMillis() / 1000);
     }
 
-    private static TLRPC.TL_channel group() {
+    static TLRPC.TL_channel group() {
         TLRPC.TL_channel c = new TLRPC.TL_channel();
         c.id = GROUP_ID;
         c.title = "Паучий чат";
@@ -351,7 +360,7 @@ public final class SpiderE2E {
         log("logged in");
     }
 
-    private static TLRPC.TL_message message(long dialogId, long from, int id, String text, int date) {
+    static TLRPC.TL_message message(long dialogId, long from, int id, String text, int date) {
         return message(new TLRPC.TL_message(), dialogId, from, id, text, date);
     }
 
@@ -564,7 +573,7 @@ public final class SpiderE2E {
         return Base64.encodeToString(b, Base64.NO_WRAP);
     }
 
-    private static JSONObject http(JSONObject o) throws Exception {
+    static JSONObject http(JSONObject o) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(SpiderRelay.URL).openConnection();
         c.setRequestMethod("POST");
         c.setDoOutput(true);
@@ -660,7 +669,7 @@ public final class SpiderE2E {
         log("  topics id unread mentions top read:" + rows("SELECT topic_id, unread_count, unread_mentions, top_message, max_read_id FROM topics WHERE did = " + FORUM, 5));
     }
 
-    private static TLRPC.Message find(long dialogId, String text) {
+    static TLRPC.Message find(long dialogId, String text) {
         for (TLRPC.Message m : all(dialogId)) {
             if (text.equals(m.message)) {
                 return m;
@@ -669,7 +678,7 @@ public final class SpiderE2E {
         return null;
     }
 
-    private static String dump(long dialogId) {
+    static String dump(long dialogId) {
         StringBuilder sb = new StringBuilder();
         for (TLRPC.Message m : all(dialogId)) {
             sb.append("\n    ").append(m.id).append(m.out ? " out " : " in ").append(m.unread ? "unread " : "read ").append("st").append(m.send_state).append(" «")
@@ -703,13 +712,13 @@ public final class SpiderE2E {
         return s == null ? "null" : s.toString();
     }
 
-    private static void open(long dialogId) {
+    static void open(long dialogId) {
         ui(() -> LaunchActivity.instance.getActionBarLayout().presentFragment(ChatActivity.of(dialogId)));
         await("chat " + dialogId + " opened", 30000, () -> chat() != null && chat().getDialogId() == dialogId && !chat().messages.isEmpty(), () -> LaunchActivity.getLastFragment());
         sleep(1500);
     }
 
-    private static void back() {
+    static void back() {
         ui(() -> {
             ChatActivity c = chat();
             if (c != null) {
@@ -974,15 +983,15 @@ public final class SpiderE2E {
     }
 
     /** A message as it comes from Telegram's servers. */
-    private static TLRPC.Message fromTelegram(long dialogId, long from, int id, String text, int date) {
+    static TLRPC.Message fromTelegram(long dialogId, long from, int id, String text, int date) {
         return fromTelegram(0, dialogId, from, id, text, date);
     }
 
-    private static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date) {
+    static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date) {
         return fromTelegram(account, dialogId, from, id, text, date, 0);
     }
 
-    private static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date, int editDate) {
+    static TLRPC.Message fromTelegram(int account, long dialogId, long from, int id, String text, int date, int editDate) {
         TLRPC.TL_message raw = message(dialogId, from, id, text, date);
         raw.out = from == SpiderKeys.uidOf(account);
         if (editDate > 0) {
@@ -1058,6 +1067,19 @@ public final class SpiderE2E {
     }
 
     private static void run() throws Exception {
+        boolean afterSigkill = prefs().getBoolean("after_sigkill", false);
+        if (afterSigkill) {
+            passed = prefs().getInt("kill_passed", 0);
+            failed = prefs().getInt("kill_failed", 0);
+            prefs().edit().putBoolean("after_sigkill", false).commit();
+            await("chats are listed after SIGKILL", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
+            SpiderE2EV2.afterSigkill();
+            musicAfterRestart();
+            multiAccountAfterLogout();
+            SpiderE2EV2.verifyLogoutWipedV2();
+            log("END");
+            return;
+        }
         boolean second = prefs().getBoolean("second", false);
         await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
         await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);
@@ -1115,6 +1137,7 @@ public final class SpiderE2E {
         stage("ghost", () -> ghost(peer));
         stage("rich", SpiderE2E::richDraft);
         stage("release_a", () -> releaseA(peer));
+        stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
@@ -2126,7 +2149,7 @@ public final class SpiderE2E {
         sleep(1000);
     }
 
-    private static <T> void collect(View v, Class<T> type, List<T> out) {
+    static <T> void collect(View v, Class<T> type, List<T> out) {
         if (type.isInstance(v)) {
             out.add(type.cast(v));
         }
@@ -2155,7 +2178,7 @@ public final class SpiderE2E {
     }
 
     /** Everything written in all the windows of the app, popups included. */
-    private static ArrayList<String> windowTexts() {
+    static ArrayList<String> windowTexts() {
         ArrayList<String> out = new ArrayList<>();
         ui(() -> {
             for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
@@ -8028,8 +8051,17 @@ public final class SpiderE2E {
         }
         pinsAfterRestart();
         multiAccountBeforeLogout();
+        if (upgraded) {
+            SpiderE2EV2.verifyUpgradeFromSpider35(peer);
+            SpiderE2EV2.runAll(peer, true);
+            prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
+            log("SIGKILL_NOW");
+            sleep(60000);
+            return;
+        }
         musicAfterRestart();
         multiAccountAfterLogout();
+        SpiderE2EV2.verifyLogoutWipedV2();
         log("END");
     }
 

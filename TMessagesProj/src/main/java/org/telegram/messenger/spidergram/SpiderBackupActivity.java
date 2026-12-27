@@ -202,7 +202,8 @@ public class SpiderBackupActivity extends UniversalFragment {
         items.add(UItem.asHeader(SpiderStrings.BACKUP_MEDIA_HEADER));
         for (int i = 0; i < SpiderBackupCodec.MEDIA_CATEGORY_COUNT; i++) {
             int p = i < s.mediaPolicies.length ? s.mediaPolicies[i] : SpiderBackupCodec.FILE_POLICY_RELAY_ONLY;
-            items.add(UItem.asButton(ID_MEDIA_BASE + i, MEDIA_LABELS[i], policyLabel(p)));
+            final int cat = i;
+            items.add(UItem.asCustom(ID_MEDIA_BASE + i, mediaPolicyRow(context, MEDIA_LABELS[i], policyLabel(p), () -> pickMediaPolicy(uid, s, cat), i + 1 < SpiderBackupCodec.MEDIA_CATEGORY_COUNT)));
         }
         items.add(UItem.asShadow("По умолчанию сохраняются только файлы из запасного канала, которых нет на серверах Telegram."));
 
@@ -557,7 +558,7 @@ public class SpiderBackupActivity extends UniversalFragment {
         AlertDialog.Builder b = new AlertDialog.Builder(ctx, getResourceProvider());
         b.setTitle(MEDIA_LABELS[category]);
         b.setItems(new CharSequence[]{
-                "Только без Telegram",
+                "Только те, которых нет в Telegram",
                 "Сохранять все",
                 "Не сохранять"
         }, (d, w) -> {
@@ -626,10 +627,46 @@ public class SpiderBackupActivity extends UniversalFragment {
         return SpiderStrings.BACKUP_SCHED_OFF;
     }
 
+    private View mediaPolicyRow(Context context, String title, String value, Runnable onClick, boolean divider) {
+        LinearLayout outer = new LinearLayout(context);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(getThemedColor(Theme.key_windowBackgroundWhite));
+
+        LinearLayout col = new LinearLayout(context);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(AndroidUtilities.dp(20), AndroidUtilities.dp(11), AndroidUtilities.dp(20), AndroidUtilities.dp(11));
+        col.setBackground(Theme.getSelectorDrawable(false));
+        col.setOnClickListener(v -> onClick.run());
+
+        TextView titleView = new TextView(context);
+        titleView.setText(title);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        titleView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+        titleView.setSingleLine(false);
+        titleView.setMaxLines(2);
+        col.addView(titleView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        TextView valView = new TextView(context);
+        valView.setText(value);
+        valView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+        valView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlueText4));
+        valView.setSingleLine(false);
+        valView.setMaxLines(2);
+        col.addView(valView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+
+        outer.addView(col, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        if (divider) {
+            View div = new View(context);
+            div.setBackgroundColor(getThemedColor(Theme.key_divider));
+            outer.addView(div, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 1, 20, 0, 0, 0));
+        }
+        return outer;
+    }
+
     private static String policyLabel(int p) {
         if (p == SpiderBackupCodec.FILE_POLICY_ALL) return "Все файлы";
         if (p == SpiderBackupCodec.FILE_POLICY_NONE) return "Не сохранять";
-        return "Без Telegram";
+        return "Только те, которых нет в Telegram";
     }
 
     private static String maxFileSizeLabel(long bytes) {

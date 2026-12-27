@@ -267,11 +267,11 @@ public final class SpiderKeys {
 
     public static boolean hasAny() {
         ensureLoaded();
-        return anyKeys;
+        return anyKeys || SpiderV2Manager.hasAnyV2();
     }
 
     static boolean hasAny(long ownerUid) {
-        return !of(ownerUid).byId.isEmpty();
+        return !of(ownerUid).byId.isEmpty() || SpiderV2Manager.hasAnyV2(ownerUid);
     }
 
     public static Key byId(long ownerUid, int keyId) {
@@ -298,14 +298,70 @@ public final class SpiderKeys {
         return hasKeysForUid(uidOf(account), dialogId);
     }
 
-    public static boolean hasKeysForUid(long ownerUid, long dialogId) {
+    /** True if this chat still holds legacy v1 keys in SpiderKeys (does NOT query SpiderV2Manager). */
+    static boolean hasLegacyV1KeysForUid(long ownerUid, long dialogId) {
         Chat chat = of(ownerUid).chats.get(dialogId);
         return chat != null && !chat.keys.isEmpty();
     }
 
+    public static boolean hasKeysForUid(long ownerUid, long dialogId) {
+        return hasLegacyV1KeysForUid(ownerUid, dialogId) || SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
+    }
+
     public static boolean isSendEnabled(long ownerUid, long dialogId) {
         Chat chat = of(ownerUid).chats.get(dialogId);
-        return chat != null && chat.send && !chat.keys.isEmpty();
+        if (chat != null) {
+            return chat.send && (!chat.keys.isEmpty() || SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId));
+        }
+        return SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
+    }
+
+    /** True if this chat can currently send encrypted (via v2 epoch OR legacy v1 key) in the given topic. */
+    public static boolean canSendEncrypted(long ownerUid, long dialogId, long topicId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return false;
+        }
+        boolean alwaysEnc = SpiderSecurityPrefs.effective(ownerUid, dialogId).alwaysEncrypt;
+        if (!alwaysEnc && isTopicPlain(ownerUid, dialogId, topicId)) {
+            return false;
+        }
+        if (SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            Chat chat = of(ownerUid).chats.get(dialogId);
+            if (chat != null && !chat.send && !alwaysEnc) {
+                return false;
+            }
+            return SpiderV2Manager.hasSendableV2Epoch(ownerUid, dialogId);
+        }
+        return currentForSending(ownerUid, dialogId, topicId) != null;
+    }
+
+    /** Removes all legacy v1 keys for a chat that has migrated to v2 and finished archive backfill (keeps plainTopics/send flags). */
+    static synchronized void pruneAllForV2Chat(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return;
+        }
+        ensureLoaded();
+        AccountKeys ak = accounts.get(ownerUid);
+        Chat chat = ak == null ? null : ak.chats.get(dialogId);
+        if (chat == null || chat.keys.isEmpty()) {
+            return;
+        }
+        LinkedHashSet<Integer> nextPruned = new LinkedHashSet<>(ak.pruned);
+        Set<Integer> nextRo = new HashSet<>(ak.readOnly);
+        for (Key k : chat.keys) {
+            nextPruned.add(k.keyId);
+            nextRo.remove(k.keyId);
+        }
+        Iterator<Integer> it = nextPruned.iterator();
+        while (nextPruned.size() > MAX_PRUNED_IDS && it.hasNext()) {
+            it.next();
+            it.remove();
+        }
+        Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
+        nextChats.put(dialogId, new Chat(chat.send, Collections.<Key>emptyList()));
+        Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
+        nextAccounts.put(ownerUid, new AccountKeys(nextChats, nextPruned, ak.plainTopics, nextRo));
+        publish(nextAccounts);
     }
 
     /** The key outgoing messages of this chat are encrypted with, or null if sending is plain or only read-only epochs exist. */
@@ -389,7 +445,14 @@ public final class SpiderKeys {
         return keys(uidOf(account), dialogId);
     }
 
-    /** Chats that have at least one key across all accounts (the backup channel polls their mailboxes). */
+    /** Chats that have at least one key (v1 or v2) across all accounts (the backup channel polls their mailboxes). */
+    static List<ChatRef> allEncryptedDialogs() {
+        LinkedHashSet<ChatRef> out = new LinkedHashSet<>(dialogsWithKeys());
+        out.addAll(SpiderV2Manager.v2DialogsForRelay());
+        return new ArrayList<>(out);
+    }
+
+    /** Chats that have at least one legacy v1 key across all accounts. */
     static List<ChatRef> dialogsWithKeys() {
         ensureLoaded();
         List<ChatRef> out = new ArrayList<>();
@@ -436,6 +499,7 @@ public final class SpiderKeys {
         long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
         Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
         addKey(ownerUid, dialogId, key, true);
+        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.secret);
         return key;
     }
 
@@ -538,12 +602,13 @@ public final class SpiderKeys {
             return existing.dialogId == dialogId ? existing : null;
         }
         addKey(ownerUid, dialogId, key, false);
+        SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.secret);
         pruneLocked();
         return key;
     }
 
     public static long now() {
-        return System.currentTimeMillis() / 1000;
+        return SpiderV2Manager.serverNowSeconds(-1);
     }
 
     /** True if a key with this id was deleted because of its age for this account. */

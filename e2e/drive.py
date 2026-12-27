@@ -30,7 +30,7 @@ def launch():
     adb("shell", "am", "start", "-n", PKG + "/org.telegram.ui.LaunchActivity")
 
 
-state = {"done": 0, "failed": 0, "passed": 0, "restart": False, "crash": False}
+state = {"done": 0, "failed": 0, "passed": 0, "restart": False, "crash": False, "sigkill": False, "expect_kill_until": 0.0}
 tail = []
 
 
@@ -47,6 +47,14 @@ def follow():
                 name = text[5:].strip()
                 shot(name)
                 adb("shell", "setprop", "debug.spider.shot", name)
+            elif text.startswith("FONT "):
+                scale = text[5:].strip()
+                adb("shell", "settings", "put", "system", "font_scale", scale)
+                time.sleep(1.5)
+                adb("shell", "setprop", "debug.spider.font", scale)
+            elif text.startswith("SIGKILL_NOW"):
+                state["expect_kill_until"] = time.time() + 10.0
+                state["sigkill"] = True
             elif text.startswith("RESTART"):
                 state["restart"] = True
             elif text.startswith("DONE"):
@@ -56,7 +64,8 @@ def follow():
                 state["done"] += 1
         elif "FATAL EXCEPTION" in text or tag.endswith("/DEBUG") or tag.endswith("/libc"):
             crash = 60
-            state["crash"] = state["crash"] or "FATAL" in text or "signal" in text
+            if time.time() > state["expect_kill_until"]:
+                state["crash"] = state["crash"] or "FATAL" in text or "signal" in text
         if crash > 0 and not tag.endswith("/E2E"):
             crash -= 1
             print("   ", tag, text[:300], flush=True)
@@ -69,10 +78,18 @@ def follow():
 threading.Thread(target=follow, daemon=True).start()
 launch()
 UPDATE = os.environ.get("UPDATE")   # an APK that is put over the first one instead of a mere restart
-limit = time.time() + (36 if UPDATE else 27) * 60
+limit = time.time() + (48 if UPDATE else 30) * 60
 second = False
 while time.time() < limit and not state["crash"]:
     time.sleep(1)
+    if state["sigkill"]:
+        state["sigkill"] = False
+        pids = adb("shell", "pidof", PKG).stdout.decode("utf-8", "replace").strip()
+        print("== sending real SIGKILL (-9) to pids:", pids, flush=True)
+        for pid in pids.split():
+            adb("shell", "kill", "-9", pid)
+        time.sleep(2)
+        launch()
     if state["done"] == 1 and not second:
         if not state["restart"]:
             break  # it ended early

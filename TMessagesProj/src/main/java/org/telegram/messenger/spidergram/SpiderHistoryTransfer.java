@@ -92,6 +92,37 @@ public final class SpiderHistoryTransfer {
         return sealInternal(KIND_OWN_DEVICE, sender, target, dialogId, records, createdAt);
     }
 
+    /**
+     * Release B: admin explicit 30-day group history transfer ({@link #KIND_ADMIN_GROUP}).
+     * Only allowed for groups ({@code dialogId < 0}); filters strictly to records belonging to {@code dialogId}.
+     */
+    public static byte[] sealForAdminGroup(
+            SpiderControl.Identity sender,
+            SpiderControl.Bundle target,
+            long dialogId,
+            List<SpiderArchiveCodec.Record> records,
+            long createdAt
+    ) throws IOException {
+        if (sender == null || target == null) {
+            throw new IllegalArgumentException("sender/target null");
+        }
+        if (dialogId >= 0) {
+            throw new IllegalArgumentException("admin group transfer only allowed for groups");
+        }
+        if (sender.bundle.userId == target.userId && sender.bundle.deviceId == target.deviceId) {
+            throw new IllegalArgumentException("cannot transfer to self");
+        }
+        List<SpiderArchiveCodec.Record> filtered = new ArrayList<>();
+        if (records != null) {
+            for (SpiderArchiveCodec.Record r : records) {
+                if (r != null && r.dialogId == dialogId && r.body != null) {
+                    filtered.add(r);
+                }
+            }
+        }
+        return sealInternal(KIND_ADMIN_GROUP, sender, target, dialogId, filtered, createdAt);
+    }
+
     private static byte[] sealInternal(
             byte kind,
             SpiderControl.Identity sender,

@@ -25,7 +25,7 @@ echo "== gradle $(date +%T)"
 TASK=assembleAfatDebug
 # e2e/ONLY: just these stages of the walk ("boards,gifs"), in a build without the optimizer
 ONLY="$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')"
-if [ -f e2e/MINIFY ] && [ -z "$ONLY" ] && [ ! -f e2e/FROM ]; then
+if [ -f e2e/MINIFY ] && [ -z "$ONLY" ]; then
   # The same optimizer and settings as the release, signed with the debug key.
   sed -i 's/signingConfig signingConfigs.release/signingConfig signingConfigs.debug/' TMessagesProj_AppStandalone/build.gradle
   TASK=assembleAfatStandalone
@@ -45,6 +45,9 @@ if [ -f e2e/FROM ]; then
   git submodule sync -q
   git submodule update -q --init --recursive --force TMessagesProj/lib/jlatexmath TMessagesProj_Modules/media || exit 1
   python3 e2e/libs.py || exit 1
+  if [ -f /tmp/keep/e2e/bench35.py ]; then
+    python3 /tmp/keep/e2e/bench35.py || exit 1
+  fi
   ./gradlew.real --no-daemon :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
   APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
   rm -rf e2e relay-yc; cp -r /tmp/keep/e2e /tmp/keep/relay-yc .

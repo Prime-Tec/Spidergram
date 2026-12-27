@@ -283,7 +283,9 @@ public final class SpiderPush {
         if (mode == SpiderSecurityPrefs.NOTIFY_NOTHING) {
             return SpiderStrings.NOTIFY_NOTHING_TEXT;
         }
-        boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message) || isControl(messageObject);
+        boolean unreadable = SpiderCodec.looksEncrypted(messageObject.messageOwner.message)
+                || (messageObject.caption != null && SpiderCodec.looksEncrypted(messageObject.caption.toString()))
+                || isControl(messageObject);
         if (unreadable) {
             return SpiderStrings.NOTIFY_TEXT;
         }

@@ -33,8 +33,8 @@ final class SpiderCaps {
     static final int PARTS = 3;
     /** The same build: finds the effect of a message inside it. */
     static final int EFFECTS = 3;
-    /** What this build says of itself. */
-    static final int LEVEL = 3;
+    /** What this build says of itself (level 4 = Release B v2 protocol). */
+    static final int LEVEL = SpiderV2Codec.CAPS_LEVEL_V2;
     private static final long PATIENCE = 10L * 24 * 3600;
     private static final long CACHE_MS = 30_000;
     private static final String PREF_LEVELS = "caps";
@@ -124,6 +124,24 @@ final class SpiderCaps {
             cache.clear();
             save();
         }
+    }
+
+    /** Context-aware variant that also notifies v2 upgrade tracking for the given chat. */
+    static void note(long ownerUid, long dialogId, long userId, long deviceId, int level) {
+        note(userId, deviceId, level);
+        if (ownerUid != 0 && dialogId != 0) {
+            SpiderControl.Bundle pinned = SpiderAuto.pinned(userId, deviceId);
+            byte[] ed = pinned == null ? null : pinned.ed25519;
+            boolean trusted = SpiderAuto.isTrusted(ownerUid, dialogId, userId, deviceId);
+            SpiderV2Manager.notePeerCapsLevel(ownerUid, dialogId, userId, deviceId, level, ed, trusted);
+        }
+    }
+
+    /** Highest capability level observed for a device (0 if unknown). */
+    static synchronized int levelOf(long userId, long deviceId) {
+        load();
+        Integer v = levels.get(userId + ":" + deviceId);
+        return v == null ? 0 : v;
     }
 
     static synchronized void forgetAccount(long ownerUid) {

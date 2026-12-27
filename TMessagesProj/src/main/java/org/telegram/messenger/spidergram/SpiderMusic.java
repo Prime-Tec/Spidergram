@@ -28,6 +28,7 @@ public final class SpiderMusic {
     private SpiderMusic() {}
 
     private static final int MAX_SNAPSHOT_BYTES = 32 * 1024;
+    private static final String PLAYLIST_ARCHIVE_PREFIX = "sppl2:";
 
     public static final class Track {
         public final long dialogId;
@@ -129,9 +130,8 @@ public final class SpiderMusic {
         if (wire == null) return null;
         String snapshot = "";
         TLRPC.Document document = message.getDocument();
-        SpiderKeys.Key key = SpiderRelay.playlistKey(account, dialog, wire);
         long owner = UserConfig.getInstance(account).getClientUserId();
-        if (key != null && owner != 0 && document != null && SpiderMedia.relayObject(document) != null &&
+        if (owner != 0 && document != null && SpiderMedia.relayObject(document) != null &&
                 document.getObjectSize() <= MAX_SNAPSHOT_BYTES) {
             try {
                 SerializedData data = new SerializedData();
@@ -139,7 +139,15 @@ public final class SpiderMusic {
                 document.serializeToStream(data);
                 byte[] body = data.toByteArray();
                 data.cleanup();
-                snapshot = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_PLAYLIST, dialog, owner, body);
+                byte[] sealed = SpiderArchive.sealPlaylistMarker(owner, dialog, wire, body);
+                if (sealed != null) {
+                    snapshot = PLAYLIST_ARCHIVE_PREFIX + android.util.Base64.encodeToString(sealed, android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+                } else {
+                    SpiderKeys.Key key = SpiderRelay.playlistKey(account, dialog, wire);
+                    if (key != null) {
+                        snapshot = SpiderCodec.seal(key.aeadKey, key.keyId, SpiderCodec.CONTEXT_PLAYLIST, dialog, owner, body);
+                    }
+                }
             } catch (Exception e) {
                 FileLog.e(e);
             }
@@ -155,10 +163,18 @@ public final class SpiderMusic {
         String snapshot = ref.sealedDocument.isEmpty() ? relayPrefs(owner).getString(snapshotKey(ref), "") : ref.sealedDocument;
         if (snapshot.isEmpty()) return null;
         try {
-            SpiderCodec.Envelope envelope = SpiderCodec.parse(snapshot);
-            SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(owner, envelope.keyId);
-            if (key == null || key.dialogId != ref.dialogId) return null;
-            byte[] body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_PLAYLIST, ref.dialogId, owner);
+            byte[] body;
+            if (snapshot.startsWith(PLAYLIST_ARCHIVE_PREFIX)) {
+                byte[] blob = android.util.Base64.decode(snapshot.substring(PLAYLIST_ARCHIVE_PREFIX.length()),
+                        android.util.Base64.URL_SAFE | android.util.Base64.NO_PADDING | android.util.Base64.NO_WRAP);
+                body = SpiderArchive.openPlaylistMarker(owner, ref.dialogId, ref.relayWire, blob);
+                if (body == null) return null;
+            } else {
+                SpiderCodec.Envelope envelope = SpiderCodec.parse(snapshot);
+                SpiderKeys.Key key = envelope == null ? null : SpiderKeys.byId(owner, envelope.keyId);
+                if (key == null || key.dialogId != ref.dialogId) return null;
+                body = SpiderCodec.open(envelope, key.aeadKey, SpiderCodec.CONTEXT_PLAYLIST, ref.dialogId, owner);
+            }
             SerializedData data = new SerializedData(body);
             try {
                 if (!ref.relayWire.equals(data.readString(true))) return null;
