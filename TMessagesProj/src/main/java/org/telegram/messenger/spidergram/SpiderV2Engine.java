@@ -10,6 +10,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -229,6 +230,7 @@ public final class SpiderV2Engine {
         byte[] loadDeviceMeta();
         byte[] loadPreKey(int preKeyId);
         byte[] loadChatMeta(long chatId);
+        List<Long> listChatIds();
         EpochKeyRow getEpochKey(long chatId, byte[] epochId, byte kind, int senderIdx, int msgIndex);
         EpochKeyRow findEpochKeyByWireId(long chatId, byte kind, byte[] wireId);
         List<EpochKeyRow> listEpochKeys(long chatId, byte[] epochIdOrNull, byte kindOrZero);
@@ -625,11 +627,14 @@ public final class SpiderV2Engine {
                     Collections.singletonList(WriteOp.saveDeviceMeta(encodeDeviceState(d))));
         }
         maybeRotatePreKey(false);
-        int pruned = pruneExpiredPreKeys(true);
-        for (Long cid : new ArrayList<>(chats.keySet())) {
+        Set<Long> allChatIds = new LinkedHashSet<>();
+        List<Long> storedIds = storage.listChatIds();
+        if (storedIds != null) allChatIds.addAll(storedIds);
+        allChatIds.addAll(chats.keySet());
+        for (Long cid : allChatIds) {
             maintenance(cid);
         }
-        return pruned;
+        return pruneExpiredPreKeys(true);
     }
 
     public boolean maybeRotatePreKey(boolean force) {
@@ -698,7 +703,12 @@ public final class SpiderV2Engine {
 
     private boolean allActiveTrustedPeersAckedPreKey(int targetPreKeyId) {
         boolean sawAnyPeer = false;
-        for (ChatState st : chats.values()) {
+        Set<Long> allChatIds = new LinkedHashSet<>();
+        List<Long> storedIds = storage.listChatIds();
+        if (storedIds != null) allChatIds.addAll(storedIds);
+        allChatIds.addAll(chats.keySet());
+        for (Long cid : allChatIds) {
+            ChatState st = chat(cid);
             if (st.protocolVersion < 2) continue;
             for (PeerDevice p : st.knownDevices.values()) {
                 if (!p.trusted || p.rejected) continue;
@@ -1906,6 +1916,14 @@ public final class SpiderV2Engine {
         int myIdx = findMemberIndex(members, d.ownerUid, d.deviceId, d.ed25519Pub);
         if (myIdx < 0) throw new IllegalStateException("self missing in epoch members");
         SpiderV2Codec.ServiceKeys svc = SpiderV2Codec.deriveServiceKeys(epochSecret, chatId, epochId);
+        byte[] draftKey = svc.draftKey;
+        byte[] callKey = svc.callKey;
+        if (installedAt - createdAt >= SERVICE_KEY_MAX_LIFETIME_SECONDS) {
+            Arrays.fill(draftKey, (byte) 0);
+            Arrays.fill(callKey, (byte) 0);
+            draftKey = null;
+            callKey = null;
+        }
         ChainState sendChain = null;
         Map<Integer, ChainState> recvChains = new HashMap<>();
         for (int idx = 0; idx < members.size(); idx++) {
@@ -1920,7 +1938,7 @@ public final class SpiderV2Engine {
         EpochState ep = new EpochState(
                 epochId.clone(), epochSeq, createdAt, installedAt, 0L,
                 creatorUserId, creatorDeviceId, membersHash.clone(), members, readOnly, myIdx, sendChain,
-                svc.relayKey, svc.relayItemKey, svc.draftKey, svc.callKey, pendingKeyPackets);
+                svc.relayKey, svc.relayItemKey, draftKey, callKey, pendingKeyPackets);
         ep.recvChains.putAll(recvChains);
         return ep;
     }
@@ -1999,6 +2017,7 @@ public final class SpiderV2Engine {
                 cand.supersededAt = now;
             }
         }
+        scrubExpiredServiceKeys(st, now);
     }
 
     private static int compareEpochPrecedence(EpochState a, EpochState b, long now) {
