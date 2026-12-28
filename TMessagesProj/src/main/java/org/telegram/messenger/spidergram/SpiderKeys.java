@@ -933,6 +933,7 @@ public final class SpiderKeys {
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
         nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
+        SpiderLater.onNewKey(ownerUid, dialogId);
     }
 
     private static void publish(Map<Long, AccountKeys> next) {

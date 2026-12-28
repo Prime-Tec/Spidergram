@@ -839,6 +839,7 @@ public final class SpiderV2Manager {
     private static void onSendableEpochReady(final int account, final AccountRuntime rt, final long dialogId, int epochSeq) {
         if (rt == null || dialogId == 0 || rt.forgotten) return;
         SpiderAuto.clearPlainOk(rt.ownerUid, dialogId);
+        SpiderLater.onNewKey(rt.ownerUid, dialogId);
         List<MessageObject> toRetry;
         synchronized (rt.retryLock) {
             toRetry = rt.pendingSendRetries.remove(dialogId);
