@@ -1677,7 +1677,7 @@ final class SpiderE2EV2 {
             SpiderRelay.testRelayUnreachable = false;
             SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
             SpiderRelay.wake();
-            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 10000,
+            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 30000, // it tries again after 10 s
                     () -> SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 13L * 86400L,
                     () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt
                             + " relSynced=" + SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME));

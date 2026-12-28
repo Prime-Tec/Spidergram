@@ -8095,8 +8095,8 @@ public final class SpiderE2E {
             SpiderE2EV2.runAll(peer, true);
             SpiderE2EV2.runStep0Checks();
             stage("later", () -> SpiderE2ELater.run(peer));
-            SpiderE2EV2.prepareRealSigkill();
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
+            SpiderE2EV2.prepareRealSigkill(); // the last thing: the app would send these packets by and by
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
             log("SIGKILL_NOW");
             sleep(60000);
