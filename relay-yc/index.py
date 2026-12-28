@@ -54,6 +54,25 @@
 #   POST {"op":"note","h":hex,"dev":hex,"d":b64,"sig":b64}         -> {"seq":n}
 #   POST {"op":"poll",...,"notes":after}                           -> {...,"notes":{"last":n,"items":[...]}}
 #
+# Messages for later: the author leaves a sealed item here, and it goes into the box when its time comes, whether the
+# author's phone is on or not. Until then nobody gets it and nobody is told about it: there is no question whose answer
+# says that a box has something waiting. The author proves that a letter is theirs with a random secret of 32 bytes; the
+# letter is filed under the hash of it, so whoever does not have the secret cannot even name the letter. "v" counts the
+# author's changes: the newest one counts, in whatever order they arrive, and saying the same thing twice changes nothing.
+#
+#   POST {"op":"hold","own":b64,"v":n,"k":b64,"at":unix,"d":b64}   -> {"state":"held","v":n,"at":unix,"ok":bool}
+#        A new letter or another version of it (text, time, box). ok = what is kept now is exactly this. A time that has
+#        come = send it now. 400 "time" = too far ahead, 507 = too many are waiting, 503 "timer" = nothing is
+#        accepted, because the timer that would send it does not run.
+#   POST {"op":"drop","own":b64}                                   -> {"state":"gone"}   (for good, also if it comes only now)
+#   POST {"op":"held","own":[b64,...]}                             -> {"held":[{"state":...}|null,...]}
+#        All three say {"state":"sent","seq":n} once the letter is in its box under that number.
+#
+# A timer calls this function every minute (README.md). Most of the time it reads one row, the alarm: when the next
+# letter is due (it may ring too early, never too late). Then _release moves what is due into the boxes in one
+# transaction: the number, the item and "sent" are written together or not at all. Only then are the phones woken, and
+# only then is the letter ticked off, so a run that was cut off is taken up by the next one where it stopped.
+#
 # Attachments: an encrypted file (SpiderFile container) is cut into chunks of at most 2 MiB and kept
 # in a private Object Storage bucket for 14 days (bucket lifecycle rule; the bucket is capped at 1 GB).
 # The object id is 16 random bytes chosen by the sender and known only to the chat (it travels inside
@@ -131,6 +150,22 @@ NOTES_BOX = b"notes"      # so does this one
 NOTES_BACK = 3000         # how far back a phone may begin
 MAX_NOTE = 4096
 NOTES_A_MINUTE = 60       # from one person (as far as one instance of this function knows)
+
+OWN_BYTES = 32
+LATER_DAYS = 26           # the keys of an epoch live 30 days: the apps send at most 25 days ahead
+LATER_ALL = 3000          # letters waiting altogether (48 MB if all of them are as big as they can be). There is no limit per
+                          # box: with it the members of a chat could find out how many are waiting there
+LATER_KEEP = 40           # days for which "sent" and "gone" are remembered: longer than anything can wait
+LATER_ASK = 100           # letters per question
+LATER_BATCH = 20          # letters per transaction
+LATER_SECONDS = 10        # a run does not begin another transaction after this
+LATER_AGAIN = 300         # how long phones are tried again if none of them could be woken
+LATER_LATE = 180          # the timer should have been here: somebody else does its work ...
+LATER_CHECK = 8           # ... one message in so many looks
+ALARM = b"later"          # among the boxes: last = when the next letter is due (0 = none), live = when the timer was here
+WAITING = b"later-count"  # and how many are waiting
+TIMER_NOTE = 3600         # how often the timer writes down that it was here
+TIMER_GONE = 3 * 3600     # without a word from it for so long it does not run
 _TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{20,512}$")
 
 _pool = None
@@ -234,6 +269,11 @@ def _ensure_schema(pool):
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS people (h String NOT NULL, devs String, look String, ts Timestamp, "
         "PRIMARY KEY (h)) WITH (TTL = Interval(\"%s\") ON ts)" % PEOPLE_TTL
+    )
+    pool.execute_with_retries(
+        "CREATE TABLE IF NOT EXISTS later (id String NOT NULL, v Uint64, box String, at Uint64, made Uint64, d String, "
+        "seq Uint64, ts Timestamp, PRIMARY KEY (id), INDEX by_at GLOBAL ON (at, made)) "
+        "WITH (TTL = Interval(\"P%dD\") ON ts)" % LATER_KEEP
     )
     _schema_ready = True
 
@@ -345,6 +385,11 @@ def _put(pool, box, d, days):
         raise
     if random.randrange(TIDY_CHECK) == 0:
         _tidy(pool)
+    if random.randrange(LATER_CHECK) == 0:
+        try:
+            _tick(pool, LATER_LATE)
+        except Exception as e:
+            print("relay later: %r" % (e,))
     return 200, {"seq": seq}
 
 
@@ -793,18 +838,305 @@ def _wake(pool, req):
         "$dev": (dev.encode("ascii"), ydb.PrimitiveType.String),
         "$gap": (datetime.timedelta(seconds=WAKE_GAP), ydb.PrimitiveType.Interval),
     })
-    subs = [(row.dev, row.token.decode("ascii")) for row in rs[0].rows if row.token]
+    subs = [(box, row.dev, row.token.decode("ascii")) for row in rs[0].rows if row.token]
     if not subs:
         return 200, {"woken": 0}
-    with ThreadPoolExecutor(max_workers=min(16, len(subs))) as ex:
-        results = list(ex.map(_push, [t for _, t in subs]))
-    woken = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok]
-    gone = [{"box": box, "dev": d} for (d, _), ok in zip(subs, results) if ok is False]
+    return 200, {"woken": _push_all(pool, subs, 16)[0]}
+
+
+def _push_all(pool, subs, workers=MAX_WAKE):
+    """subs: [box, device, address]. Returns how many are woken now, and how many it did not work for this time."""
+    tokens = list(dict.fromkeys(token for _, _, token in subs))
+    with ThreadPoolExecutor(max_workers=min(workers, len(tokens))) as ex:
+        results = dict(zip(tokens, ex.map(_push, tokens)))
+    woken = [{"box": box, "dev": dev} for box, dev, token in subs if results[token]]
+    gone = [{"box": box, "dev": dev} for box, dev, token in subs if results[token] is False]
     if woken:
         _query(pool, WOKE, {"$rows": (woken, ydb.ListType(SUB_TYPE))})
     if gone:
         _query(pool, GONE, {"$rows": (gone, ydb.ListType(SUB_TYPE))})
-    return 200, {"woken": len(woken)}
+    return len(woken), len(subs) - len(woken) - len(gone)
+
+
+# ---- messages for later -----------------------------------------------------------------------------------
+#
+# A row of "later" is one of these:
+#   waiting   box, at, d
+#   sent      box, at, seq                phones still to be woken
+#   sent      seq, ts                     done; ts = when it was, the row goes LATER_KEEP days after it
+#   gone      ts                          the author took it back
+# The first two are in the index by time. Only the last two have a ts, so nothing that waits can expire.
+
+LATER_ROW = """
+DECLARE $id AS String;
+DECLARE $rows AS List<String>;
+SELECT v, box, at, made, d, seq, ts FROM later WHERE id = $id;
+SELECT box, last, live FROM boxes WHERE box IN $rows;
+"""
+
+LATER_SET = """
+DECLARE $id AS String;
+DECLARE $v AS Uint64;
+DECLARE $box AS String?;
+DECLARE $at AS Uint64?;
+DECLARE $made AS Uint64?;
+DECLARE $d AS String?;
+DECLARE $ts AS Timestamp?;
+DECLARE $boxes AS List<Struct<box: String, last: Uint64>>;
+UPSERT INTO later (id, v, box, at, made, d, ts) VALUES ($id, $v, $box, $at, $made, $d, $ts);
+UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
+"""
+
+LATER_DUE = """
+DECLARE $now AS Uint64;
+SELECT id, box, at, made, d, seq FROM later VIEW by_at WHERE at <= $now ORDER BY at, made LIMIT %d;
+""" % LATER_BATCH
+
+LATER_BOXES = """
+DECLARE $rows AS List<String>;
+SELECT box, last FROM boxes WHERE box IN $rows;
+"""
+
+LATER_SEND = """
+DECLARE $boxes AS List<Struct<box: String, last: Uint64>>;
+DECLARE $items AS List<Struct<box: String, seq: Uint64, d: String>>;
+DECLARE $sent AS List<Struct<id: String, seq: Uint64, d: String?>>;
+UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
+UPSERT INTO items (box, seq, ts, d) SELECT box, seq, CurrentUtcTimestamp() AS ts, d FROM AS_TABLE($items);
+UPSERT INTO later (id, seq, d) SELECT id, seq, d FROM AS_TABLE($sent);
+"""
+
+LATER_SUBS = """
+DECLARE $rows AS List<String>;
+DECLARE $gap AS Interval;
+SELECT box, dev, token FROM subs
+WHERE box IN $rows AND (woke IS NULL OR woke < CurrentUtcTimestamp() - $gap)
+LIMIT %d;
+""" % MAX_WAKE
+
+LATER_NEXT = """
+DECLARE $any AS Uint64;
+SELECT id, at, made FROM later VIEW by_at WHERE at >= $any ORDER BY at, made LIMIT %d;
+""" % (LATER_BATCH + 1)
+
+LATER_DONE = """
+DECLARE $done AS List<Struct<id: String, box: String?, at: Uint64?, ts: Timestamp?>>;
+DECLARE $boxes AS List<Struct<box: String, last: Uint64>>;
+UPSERT INTO later (id, box, at, ts) SELECT id, box, at, ts FROM AS_TABLE($done);
+UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
+"""
+
+STRING, UINT = ydb.PrimitiveType.String, ydb.PrimitiveType.Uint64
+STRING_OR, UINT_OR, TIME_OR = (ydb.OptionalType(t) for t in (STRING, UINT, ydb.PrimitiveType.Timestamp))
+LATER_KEY = STRUCT().add_member("id", STRING)
+LAST_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("last", UINT))
+ITEM_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("seq", UINT).add_member("d", STRING))
+SENT_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("seq", UINT).add_member("d", STRING_OR))
+DONE_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("box", STRING_OR).add_member("at", UINT_OR).add_member("ts", TIME_OR))
+STRINGS = ydb.ListType(STRING)
+# Every transaction here looks first and does nothing twice, so it may be repeated when nobody knows whether it went through.
+LATER_RETRIES = ydb.RetrySettings(max_retries=6, idempotent=True, backoff_slot_duration=0.1)
+
+
+def _ask(tx, text, params, sets=0):
+    """One query of a transaction: the rows of each of its result sets."""
+    stats = {} if _cost is None else {"stats_mode": ydb.QueryStatsMode.BASIC}
+    out = [[] for _ in range(sets)]
+    with tx.execute(text, params, **stats) as results:
+        for rs in results:   # they come in parts, and one without rows need not come at all
+            if rs.rows:
+                out[rs.index].extend(rs.rows)
+    if stats:
+        _cost.append(["query"] + _query_cost(tx.last_query_stats))
+    return out
+
+
+def _letter(own_b64):
+    own = base64.b64decode(own_b64, validate=True)
+    if len(own) != OWN_BYTES:
+        raise ValueError("own")
+    return hashlib.sha256(b"spidergram/later/1" + own).digest()
+
+
+def _state(row):
+    if row.seq is not None:
+        return {"state": "sent", "seq": int(row.seq)}
+    if row.at is None:
+        return {"state": "gone"}
+    return {"state": "held", "v": int(row.v), "at": int(row.at)}
+
+
+def _hold(pool, req):
+    lid, box = _letter(req["own"]), _box(req["k"])
+    v, at = int(req["v"]), int(req["at"])
+    d = base64.b64decode(req["d"], validate=True)
+    now = int(time.time())
+    if not 0 < v < 1 << 31:
+        return 400, {"error": "v"}
+    if not 0 < len(d) <= MAX_ITEM:
+        return 413, {"error": "size"}
+    if at > now + LATER_DAYS * 86400:
+        return 400, {"error": "time"}
+    at = max(1, at)
+
+    def callee(tx):
+        mine, rows = _ask(tx, LATER_ROW, {"$id": (lid, STRING), "$rows": ([ALARM, WAITING], STRINGS)}, 2)
+        rows = {row.box: row for row in rows}
+        alarm, count = (int((rows[name].last if name in rows else None) or 0) for name in (ALARM, WAITING))
+        old = mine[0] if mine else None
+        if old is not None:
+            state = _state(old)
+            if state["state"] != "held":
+                return 200, state
+            if v <= state["v"]:
+                state["ok"] = v == state["v"] and (old.box, int(old.at), old.d) == (box, at, d)
+                return 200, state
+        if old is None:
+            if count >= LATER_ALL:
+                return 507, {"error": "full"}
+            seen = int.from_bytes((rows[ALARM].live if ALARM in rows else None) or b"", "big")
+            if at > now and now - seen > TIMER_GONE:
+                return 503, {"error": "timer"}
+        boxes = [] if old is not None else [{"box": WAITING, "last": count + 1}]
+        if not alarm or at < alarm:
+            boxes.append({"box": ALARM, "last": at})
+        _ask(tx, LATER_SET, {
+            "$id": (lid, STRING), "$v": (v, UINT), "$box": (box, STRING_OR), "$at": (at, UINT_OR),
+            "$made": (int(time.time() * 1000000) if old is None else old.made, UINT_OR),   # those of one minute go in this order
+            "$d": (d, STRING_OR), "$ts": (None, TIME_OR), "$boxes": (boxes, LAST_ROWS)})
+        return 200, {"state": "held", "v": v, "at": at, "ok": True}
+
+    code, answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
+    if code == 200 and answer["state"] == "held" and answer["at"] <= now:
+        _release(pool)   # if that fails the timer does it
+        answer = dict(_held_states([lid])[0] or answer)
+        if answer["state"] == "held":
+            answer["ok"] = answer["v"] == v
+    return code, answer
+
+
+def _drop(pool, req):
+    lid = _letter(req["own"])
+
+    def callee(tx):
+        mine, rows = _ask(tx, LATER_ROW, {"$id": (lid, STRING), "$rows": ([WAITING], STRINGS)}, 2)
+        state = _state(mine[0]) if mine else None
+        if state is not None and state["state"] != "held":
+            return state
+        # One that never came is written down too: its letter may still be on the way.
+        boxes = [{"box": WAITING, "last": max(0, int(rows[0].last or 0) - 1)}] if state is not None and rows else []
+        _ask(tx, LATER_SET, {
+            "$id": (lid, STRING), "$v": (int(mine[0].v) if mine else 0, UINT), "$box": (None, STRING_OR), "$at": (None, UINT_OR),
+            "$made": (None, UINT_OR), "$d": (None, STRING_OR), "$ts": (_utc(time.time()), TIME_OR), "$boxes": (boxes, LAST_ROWS)})
+        return {"state": "gone"}
+
+    return 200, pool.retry_tx_sync(callee, None, LATER_RETRIES)
+
+
+def _held_states(ids):
+    rows = {row.id: row for row in _read("later", LATER_KEY, [{"id": lid} for lid in dict.fromkeys(ids)], ["id", "v", "at", "seq"])}
+    return [_state(rows[lid]) if lid in rows else None for lid in ids]
+
+
+def _held(pool, req):
+    own = req.get("own")
+    if not isinstance(own, list) or not 0 < len(own) <= LATER_ASK:
+        return 400, {"error": "own"}
+    return 200, {"held": _held_states([_letter(o) for o in own])}
+
+
+def _utc(t):
+    return datetime.datetime.fromtimestamp(int(t), datetime.timezone.utc).replace(tzinfo=None)
+
+
+def _move_due(pool, now):
+    """What is due goes into its boxes, all of it at once. Returns the letters whose phones have to be woken: [id, box, at]."""
+
+    def callee(tx):
+        due, = _ask(tx, LATER_DUE, {"$now": (now, UINT)}, 1)
+        due.sort(key=lambda row: (row.at, row.made))
+        new = [row for row in due if row.seq is None]
+        if new:
+            names = list(dict.fromkeys(row.box for row in new))
+            rows, = _ask(tx, LATER_BOXES, {"$rows": (names + [WAITING], STRINGS)}, 1)
+            last = {row.box: int(row.last or 0) for row in rows}
+            items, sent = [], []
+            for row in new:
+                last[row.box] = last.get(row.box, 0) + 1
+                items.append({"box": row.box, "seq": last[row.box], "d": row.d})
+                sent.append({"id": row.id, "seq": last[row.box], "d": None})
+            last[WAITING] = max(0, last.get(WAITING, 0) - len(new))
+            _ask(tx, LATER_SEND, {
+                "$boxes": ([{"box": box, "last": n} for box, n in last.items()], LAST_ROWS),
+                "$items": (items, ITEM_ROWS), "$sent": (sent, SENT_ROWS)})
+        return [[row.id, row.box, int(row.at)] for row in due]
+
+    return pool.retry_tx_sync(callee, None, LATER_RETRIES)
+
+
+def _tick_off(pool, ids):
+    """These are done; the alarm is set to the next one. Returns when that is."""
+
+    def callee(tx):
+        rows, = _ask(tx, LATER_NEXT, {"$any": (1, UINT)}, 1)
+        left = [int(row.at) for row in rows if row.id not in ids]
+        ts = _utc(time.time())
+        _ask(tx, LATER_DONE, {
+            "$done": ([{"id": lid, "box": None, "at": None, "ts": ts} for lid in sorted(ids)], DONE_ROWS),
+            "$boxes": ([{"box": ALARM, "last": min(left, default=0)}], LAST_ROWS)})
+        return min(left, default=0)
+
+    return pool.retry_tx_sync(callee, None, LATER_RETRIES)
+
+
+def _wake_for(pool, boxes):
+    """Wakes the phones of these boxes, each once. False if there are some and none could be reached."""
+    start = time.monotonic()
+    while time.monotonic() - start < 5:   # the function may run for 30 seconds, one push takes up to 8
+        rs = _query(pool, LATER_SUBS, {
+            "$rows": (boxes, STRINGS), "$gap": (datetime.timedelta(seconds=WAKE_GAP), ydb.PrimitiveType.Interval)})
+        subs = [(row.box, row.dev, row.token.decode("ascii")) for row in rs[0].rows if row.token]
+        if not subs:
+            break
+        woken, failed = _push_all(pool, subs)
+        if failed and not woken:
+            return False
+        if len(subs) < MAX_WAKE:
+            break
+    return True
+
+
+def _release(pool):
+    """Sends what is due, in portions. What it does not get done is still due for the next run."""
+    start = time.monotonic()
+    while time.monotonic() - start < LATER_SECONDS:
+        now = int(time.time())
+        due = _move_due(pool, now)
+        woken = True
+        if due:
+            try:
+                woken = _wake_for(pool, list(dict.fromkeys(box for _, box, _ in due)))
+            except Exception as e:
+                woken = False
+                print("relay later: not woken: %r" % (e,))
+        # If the push relay could not be reached the next runs try again, for some minutes and only if nothing else waits.
+        again = {lid for lid, _, at in due if not woken and now - at < LATER_AGAIN and len(due) < LATER_BATCH}
+        following = _tick_off(pool, {lid for lid, _, _ in due} - again)
+        if again or not following or following > int(time.time()):
+            return
+
+
+def _tick(pool, late=0):
+    """Every minute, from the timer: one row is read, unless something is due."""
+    now = int(time.time())
+    rows = _read("boxes", BOX_KEY, [{"box": ALARM}], ["last", "live"])
+    due = int((rows[0].last if rows else None) or 0)
+    if not late and now - int.from_bytes((rows[0].live if rows else None) or b"", "big") >= TIMER_NOTE:
+        row = {"box": ALARM, "live": now.to_bytes(4, "big")}
+        ydb.retry_operation_sync(lambda: _tables.bulk_upsert(_table("boxes"), [row], LIVE_ROW), KV_RETRIES)
+    if due and due <= now - late:
+        _release(pool)
+    return 200, {"ok": True}
 
 
 def _reply(code, obj):
@@ -940,6 +1272,9 @@ def _media(op, event, context, q):
 def handler(event, context):
     global _cost
     try:
+        if event.get("messages") and "body" not in event:   # the timer
+            _cost = None
+            return _reply(*_run(_get_pool(), lambda pool, _: _tick(pool), None))
         q = event.get("queryStringParameters") or {}
         if q.get("op") in ("put", "get"):
             return _media(q.get("op"), event, context, q)
@@ -953,7 +1288,8 @@ def handler(event, context):
         if op == "ping":
             return _reply(200, {"ok": True})
         ops = {"send": _send, "poll": _poll, "live": _live, "reg": _reg, "wake": _wake,
-               "join": _join, "look": _look, "leave": _leave, "who": _who, "note": _note}
+               "join": _join, "look": _look, "leave": _leave, "who": _who, "note": _note,
+               "hold": _hold, "drop": _drop, "held": _held}
         if op not in ops:
             return _reply(400, {"error": "op"})
         _cost = [] if req.get("cost") is True else None
