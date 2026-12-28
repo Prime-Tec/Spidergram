@@ -2,7 +2,6 @@
 # Test branch only: builds a debug APK with the native libraries of the last release, starts an Android
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
-# The mailbox server on a real database first. e2e/ONLY = "server": nothing but that.
 # e2e/ONLY = "server": the mailbox server on a real database and nothing else. It has a run of its own, because
 # together with the whole walk it does not fit into the hour that a run may take.
 [ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || { bash e2e/later.sh; exit $?; }
