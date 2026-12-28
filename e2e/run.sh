@@ -3,9 +3,9 @@
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
 # The mailbox server on a real database first. e2e/ONLY = "server": nothing but that.
+# e2e/ONLY = "server": the mailbox server on a real database and nothing else. It has a run of its own, because
+# together with the whole walk it does not fit into the hour that a run may take.
 [ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || { bash e2e/later.sh; exit $?; }
-# Beside the first build: an hour is all there is.
-bash e2e/later.sh > /tmp/later.log 2>&1 & LATER_PID=$!
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 # avdmanager and the emulator look for virtual phones in different places unless told
 export ANDROID_USER_HOME="$HOME/.android"
@@ -36,12 +36,9 @@ if [ -f e2e/MINIFY ] && [ -z "$ONLY" ]; then
   TASK=assembleAfatStandalone
 fi
 echo "== $TASK"
-./gradlew.real --no-daemon :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
+./gradlew.real --build-cache :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
 APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
-wait $LATER_PID; LATER=$?
-cat /tmp/later.log
-docker rm -f ydb0 ydb1 ydb2 > /dev/null 2>&1; docker image prune -af > /dev/null 2>&1
 if [ -f e2e/FROM ]; then
   # e2e/FROM: a commit of this branch with an older version. It does the walk, then this one is put over it.
   export UPDATE=/tmp/new.apk
@@ -56,11 +53,12 @@ if [ -f e2e/FROM ]; then
     python3 /tmp/keep/e2e/bench35.py || exit 1
     python3 /tmp/keep/e2e/later35.py || exit 1
   fi
-  ./gradlew.real --no-daemon :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
+  ./gradlew.real --build-cache :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
   APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
   rm -rf e2e relay-yc; cp -r /tmp/keep/e2e /tmp/keep/relay-yc .
   echo "== built the older one $(date +%T) $APK $(du -h "$APK" | cut -f1)"
 fi
+./gradlew.real --stop > /dev/null 2>&1 # its memory is for the emulator now
 wait $IMAGE
 tail -3 /tmp/avd.log
 CFG=$(find "$ANDROID_AVD_HOME" -name config.ini 2>/dev/null | head -1)
@@ -89,7 +87,6 @@ adb shell setprop debug.spider.e2e 1
 [ -z "$ONLY" ] || { adb shell setprop debug.spider.only "$ONLY"; echo "== only $ONLY"; }
 python3 e2e/drive.py
 CODE=$?
-[ $CODE != 0 ] || CODE=$LATER
 curl -s http://127.0.0.1:8099/; echo
 tail -5 /tmp/server.log
 sleep 3; tail -30 /tmp/pc.log

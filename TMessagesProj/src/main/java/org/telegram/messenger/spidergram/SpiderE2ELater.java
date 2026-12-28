@@ -771,7 +771,7 @@ final class SpiderE2ELater {
             }
             for (Runnable r : steps) {
                 r.run();
-                SpiderRelay.wake();
+                SpiderRelay.onPush();
                 SpiderE2E.sleep(3000);
             }
             only("later: of two versions the newest is shown, order " + way, PEER, is, was);
@@ -801,13 +801,13 @@ final class SpiderE2ELater {
         SpiderE2E.check("later: a message of mine is in the chat before that", count(PEER, mine) == 1, SpiderE2E.dump(PEER));
         mail(peer, peer.seal(PEER, "Будто бы вместо него", null, after(SpiderCrypto.randomBytes(32), id)), 1);
         peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(id));
-        SpiderRelay.wake();
+        SpiderRelay.onPush();
         SpiderE2E.await("later: the other message is here", 30000, () -> count(PEER, "Будто бы вместо него") == 1, () -> SpiderE2E.dump(PEER));
         only("later: a message cannot replace or hide one of another person", PEER, mine);
         // Taken back before Telegram brings it.
         String gone = peer.seal(PEER, "Отозвано до срока", null, after(SpiderCrypto.randomBytes(32)));
         peer.post(PEER, type == 0 ? type : SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(SpiderRelayCodec.wireId(gone)));
-        SpiderRelay.wake();
+        SpiderRelay.onPush();
         SpiderE2E.sleep(4000);
         arrives(PEER, PEER, 991_090, gone);
         SpiderE2E.sleep(4000);
@@ -1051,7 +1051,7 @@ final class SpiderE2ELater {
     }
 
     private static boolean came(String text) {
-        SpiderRelay.wake();
+        SpiderRelay.onPush();
         return count(PC, text) == 1;
     }
 
@@ -1082,8 +1082,9 @@ final class SpiderE2ELater {
         pc("online", "isOnline", false);
         pc("cancel");
         SpiderE2E.await("cross: taken back on the computer without Telegram", 30000, () -> waits(0, 0, 0), () -> look() + " " + waiting());
-        SpiderRelay.wake();
         SpiderE2E.sleep(5000);
+        SpiderRelay.onPush(); // another chat may be open: without a push the mailbox of this one is read only now and then
+        SpiderE2E.sleep(4000);
         pc("telegram sends");
         SpiderE2E.sleep(8000);
         SpiderE2E.check("cross: what the computer took back is not shown here", count(PC, no) == 0, SpiderE2E.dump(PC));
