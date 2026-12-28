@@ -515,19 +515,22 @@ public final class SpiderKeys {
 
     // ---- writes (UI / control threads) ----------------------------------------------------------
 
-    public static synchronized Key generate(long ownerUid, long dialogId) {
+    public static Key generate(long ownerUid, long dialogId) {
         return generate(ownerUid, dialogId, now());
     }
 
     /** A new key, made at this moment. It is newer than every other key of the chat, whatever the clocks of their makers said. */
-    static synchronized Key generate(long ownerUid, long dialogId, long now) {
+    static Key generate(long ownerUid, long dialogId, long now) {
         if (ownerUid == 0) {
             return null;
         }
-        List<Key> known = keys(ownerUid, dialogId);
-        long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
-        Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
-        addKey(ownerUid, dialogId, key, true);
+        Key key;
+        synchronized (SpiderKeys.class) {
+            List<Key> known = keys(ownerUid, dialogId);
+            long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
+            key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
+            addKey(ownerUid, dialogId, key, true);
+        }
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         return key;
     }
@@ -616,23 +619,25 @@ public final class SpiderKeys {
      * so a newer key becomes the sending key and an older one is kept only for reading.
      * Returns null if the key belongs to another chat of this account or was already deleted by age.
      */
-    static synchronized Key addEpoch(long ownerUid, long dialogId, byte[] secret, long created) {
+    static Key addEpoch(long ownerUid, long dialogId, byte[] secret, long created) {
         if (ownerUid == 0) {
             return null;
         }
-        ensureLoaded();
-        AccountKeys ak = accounts.get(ownerUid);
         Key key = new Key(ownerUid, dialogId, secret, created);
-        if (ak != null && ak.pruned.contains(key.keyId)) {
-            return null; // deleted on purpose: someone sending it again must not bring it back
+        synchronized (SpiderKeys.class) {
+            ensureLoaded();
+            AccountKeys ak = accounts.get(ownerUid);
+            if (ak != null && ak.pruned.contains(key.keyId)) {
+                return null; // deleted on purpose: someone sending it again must not bring it back
+            }
+            Key existing = ak == null ? null : ak.byId.get(key.keyId);
+            if (existing != null) {
+                return existing.dialogId == dialogId ? existing : null;
+            }
+            addKey(ownerUid, dialogId, key, false);
+            pruneLocked();
         }
-        Key existing = ak == null ? null : ak.byId.get(key.keyId);
-        if (existing != null) {
-            return existing.dialogId == dialogId ? existing : null;
-        }
-        addKey(ownerUid, dialogId, key, false);
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
-        pruneLocked();
         return key;
     }
 

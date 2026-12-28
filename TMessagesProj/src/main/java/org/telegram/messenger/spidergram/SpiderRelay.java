@@ -1773,7 +1773,16 @@ public final class SpiderRelay {
         if (item.type == SpiderRelayCodec.TYPE_CONTROL) {
             markHandled(ownerUid, id);
             if (kind == SpiderCodec.CONTROL) {
-                SpiderAuto.onRelayControl(ownerUid, dialogId, item.userId, wire, item.date, relayKey);
+                try {
+                    SpiderAuto.onRelayControl(ownerUid, dialogId, item.userId, wire, item.date, relayKey);
+                } catch (RuntimeException e) {
+                    // It could not be written down. The box is read once, so it waits here for another try.
+                    FileLog.e(e);
+                    synchronized (lock) {
+                        handled.remove(sid);
+                    }
+                    return false;
+                }
             }
             return true;
         }

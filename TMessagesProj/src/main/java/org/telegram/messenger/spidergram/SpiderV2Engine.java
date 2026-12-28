@@ -1020,6 +1020,9 @@ public final class SpiderV2Engine {
         return true;
     }
 
+    /** The packet is good, but it could not be written down: it has to be given again. */
+    static final String NOT_SAVED = "not_saved";
+
     public ControlResult onMembersV2(long chatId, String wire) {
         DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.MembersV2 pkt = SpiderV2Codec.parseMembersV2(wire);
@@ -1034,8 +1037,10 @@ public final class SpiderV2Engine {
             }
         }
         st.pendingMembers.put(SpiderControl.toHex(pkt.membersHash), pkt.members);
-        commitOrClearChat(chatId, "members_buffer", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        if (!commitOrClearChat(chatId, "members_buffer", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))))) {
+            return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
+        }
         return new ControlResult(true, "buffered", false, false, pkt.epochId);
     }
 
@@ -1293,8 +1298,10 @@ public final class SpiderV2Engine {
         }
         installEpochLocked(st, ep, now);
         st.pendingMembers.remove(SpiderControl.toHex(pkt.membersHash));
-        commitOrClearChat(chatId, "epoch_install", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        if (!commitOrClearChat(chatId, "epoch_install", Durability.NORMAL,
+                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))))) {
+            return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
+        }
         return new ControlResult(true, "installed", hasUnconfirmed, false, pkt.epochId);
     }
 

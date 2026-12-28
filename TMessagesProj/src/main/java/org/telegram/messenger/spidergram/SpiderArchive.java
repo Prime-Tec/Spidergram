@@ -1216,22 +1216,19 @@ public final class SpiderArchive {
 
     // ---- Logout wipe: erase database files, wrapped key, and Keystore entry ---------------------
 
-    public static synchronized void forgetAccount(long ownerUid) {
+    public static void forgetAccount(long ownerUid) {
         if (ownerUid == 0) {
             return;
         }
         backfillRunning.remove(ownerUid);
         keyErrors.remove(ownerUid);
-        forgotten.put(ownerUid, true);
-        AndroidUtilities.runOnUIThread(() -> { // the logout runs on this thread, so it is over by then
-            synchronized (SpiderArchive.class) {
-                if (forgotten.containsKey(ownerUid)) {
-                    forgotten.put(ownerUid, false);
-                }
-            }
-        });
-        AccountDb adb = openDbs.remove(ownerUid);
+        AccountDb adb;
+        synchronized (SpiderArchive.class) {
+            forgotten.put(ownerUid, true);
+            adb = openDbs.remove(ownerUid);
+        }
         if (adb != null) {
+            // Not under the monitor: what the writer is doing now may need it, and this waits for the writer.
             adb.queue.closeAndRun(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, () -> {
                 try {
                     adb.db.close();
@@ -1277,6 +1274,13 @@ public final class SpiderArchive {
         } catch (Throwable e) {
             FileLog.e(e);
         }
+        AndroidUtilities.runOnUIThread(() -> { // the logout runs on this thread, so it is over by then
+            synchronized (SpiderArchive.class) {
+                if (forgotten.containsKey(ownerUid)) {
+                    forgotten.put(ownerUid, false);
+                }
+            }
+        });
     }
 
     // ---- 90-day background backfill (strictly per-chat, resumable, paced) -----------------------

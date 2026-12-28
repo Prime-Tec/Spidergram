@@ -321,15 +321,17 @@ public final class SpiderV2Manager {
         if (rt != null) {
             return rt;
         }
-        synchronized (runtimes) {
-            rt = runtimes.get(ownerUid);
-            if (rt != null) {
+        synchronized (SpiderAuto.lock) { // the start reads what SpiderAuto knows, and its lock comes first
+            synchronized (runtimes) {
+                rt = runtimes.get(ownerUid);
+                if (rt != null) {
+                    return rt;
+                }
+                rt = new AccountRuntime(ownerUid);
+                initRuntimeLocked(rt);
+                runtimes.put(ownerUid, rt);
                 return rt;
             }
-            rt = new AccountRuntime(ownerUid);
-            initRuntimeLocked(rt);
-            runtimes.put(ownerUid, rt);
-            return rt;
         }
     }
 
@@ -447,10 +449,13 @@ public final class SpiderV2Manager {
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
-        synchronized (rt.engineLock) {
-            rt.store.rememberDialogMapping(wireChatId, dialogId);
-            boolean confirm = dialogId > 0 && SpiderSecurityPrefs.effectiveConfirmNewDevices(ownerUid, dialogId);
-            rt.engine.initV1Chat(wireChatId, keyId, aeadKey, SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId), confirm);
+        synchronized (SpiderAuto.lock) { // nobody is approved or rejected between the reading of the list and its use
+            List<SpiderV2Engine.PeerDevice> peers = SpiderAuto.exportV1PeersForMigration(ownerUid, dialogId);
+            synchronized (rt.engineLock) {
+                rt.store.rememberDialogMapping(wireChatId, dialogId);
+                boolean confirm = dialogId > 0 && SpiderSecurityPrefs.effectiveConfirmNewDevices(ownerUid, dialogId);
+                rt.engine.initV1Chat(wireChatId, keyId, aeadKey, peers, confirm);
+            }
         }
     }
 
@@ -1766,6 +1771,7 @@ public final class SpiderV2Manager {
         int preKeyAfter;
         List<Long> upgradedDialogs = new ArrayList<>();
         List<Long> pruneV1Dialogs = new ArrayList<>();
+        boolean eraseLegacyIdentity;
         List<PendingOutboxDispatch> outboxToSend = new ArrayList<>();
         long now = serverNowSeconds(account);
 
@@ -1794,7 +1800,10 @@ public final class SpiderV2Manager {
                     outboxToSend.add(new PendingOutboxDispatch(dialogId, wireChatId, ob.epochId, ob.packets));
                 }
             }
-            maybePruneLegacyIdentityLocked(rt, now);
+            eraseLegacyIdentity = isLegacyIdentityOverLocked(rt, now);
+        }
+        if (eraseLegacyIdentity) {
+            SpiderAuto.eraseLegacyV1StaticKemPair(rt.ownerUid);
         }
 
         for (long d : pruneV1Dialogs) {
@@ -1845,7 +1854,7 @@ public final class SpiderV2Manager {
         });
     }
 
-    private static void maybePruneLegacyIdentityLocked(AccountRuntime rt, long now) {
+    private static boolean isLegacyIdentityOverLocked(AccountRuntime rt, long now) {
         boolean anyV1Left = false;
         long latestUpgradeAt = 0L;
         for (Long cid : rt.store.listChatIds()) {
@@ -1858,9 +1867,7 @@ public final class SpiderV2Manager {
                 latestUpgradeAt = cs.v2UpgradedAt;
             }
         }
-        if (!anyV1Left && latestUpgradeAt > 0L && now - latestUpgradeAt >= LEGACY_IDENTITY_PRUNE_GRACE_SEC) {
-            SpiderAuto.eraseLegacyV1StaticKemPair(rt.ownerUid);
-        }
+        return !anyV1Left && latestUpgradeAt > 0L && now - latestUpgradeAt >= LEGACY_IDENTITY_PRUNE_GRACE_SEC;
     }
 
     private static final class PendingOutboxDispatch {
@@ -1970,6 +1977,7 @@ public final class SpiderV2Manager {
         String shown = null;
         List<PendingOutboxDispatch> immediateOutbox = new ArrayList<>();
         List<String> bufferedKeysToReplay = null;
+        SpiderV2Codec.AnnounceV2 announced = null;
 
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
@@ -1989,7 +1997,7 @@ public final class SpiderV2Manager {
                     }
                     return SpiderStrings.CONTROL_FORGED;
                 }
-                SpiderAuto.noteV2PeerDevice(ownerUid, dialogId, ann.userId, ann.deviceId, ann.ed25519Pub, ann.x25519Pub, ann.mlkemPub, ann.capsLevel);
+                announced = ann;
                 boolean self = "self".equals(res.reason);
                 boolean needsEp = ann.needsEpoch();
                 boolean wasV1 = rt.engine.canSendV1(wireChatId);
@@ -2031,6 +2039,9 @@ public final class SpiderV2Manager {
                         : String.format(SpiderStrings.CONTROL_REJECT_NO_CODE, SpiderAuto.name(account, v.targetUserId));
             } else if (type == SpiderV2Codec.TYPE_MEMBERS_V2) {
                 SpiderV2Engine.ControlResult res = rt.engine.onMembersV2(wireChatId, wire);
+                if (SpiderV2Engine.NOT_SAVED.equals(res.reason)) {
+                    return notSaved(fromRelay);
+                }
                 if (!res.accepted) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
@@ -2060,6 +2071,8 @@ public final class SpiderV2Manager {
                         pruneV1 = true;
                     }
                     shown = dm ? SpiderStrings.CONTROL_KEYS_MINE_DM : SpiderStrings.CONTROL_KEYS_MINE;
+                } else if (SpiderV2Engine.NOT_SAVED.equals(res.reason)) {
+                    return notSaved(fromRelay);
                 } else {
                     preKeyExpired = res.preKeyExpired;
                     if ("missing_members_list".equals(res.reason)) {
@@ -2084,6 +2097,9 @@ public final class SpiderV2Manager {
                     }
                 }
             }
+        }
+        if (announced != null) {
+            SpiderAuto.noteV2PeerDevice(ownerUid, dialogId, announced.userId, announced.deviceId, announced.ed25519Pub, announced.x25519Pub, announced.mlkemPub, announced.capsLevel);
         }
         if (pruneV1) {
             SpiderKeys.pruneAllForV2Chat(ownerUid, dialogId);
@@ -2126,6 +2142,14 @@ public final class SpiderV2Manager {
             }
         }
         return shown;
+    }
+
+    /** Telegram keeps the packet in the history, where it is looked for again. The mailbox gives it once: SpiderRelay keeps it. */
+    private static String notSaved(boolean fromRelay) {
+        if (fromRelay) {
+            throw new IllegalStateException("a key packet could not be written down");
+        }
+        return SpiderStrings.CONTROL_KEYS_V2;
     }
 
     /** Creates a new v2 epoch, persists its outbox atomically, sends packets via Telegram + Relay, and confirms sent. */
@@ -2601,6 +2625,11 @@ public final class SpiderV2Manager {
         if (rt == null) return;
         long nowSec = serverNowSeconds(account);
         rt.store.putPendingWire(dialogId, msgId, wireHex, epHex, senderId, msgDate, viewOnce, nowSec, wire);
+        if (hasEpochInstalled(rt, Spidergram.wireChatId(ownerUid, dialogId), epHex)) {
+            // The key came while this was being written down, and what it opened did not include this one.
+            v2Queue.postRunnable(() -> onEpochInstalled(account, ownerUid, dialogId, parsed.epochId));
+            return;
+        }
 
         String searchKey = dialogId + ":" + epHex;
         long nowMs = SystemClock.uptimeMillis();
@@ -2740,6 +2769,12 @@ public final class SpiderV2Manager {
             ctxMap.put(pw.wireHex, ctx);
         }
         List<SpiderV2Engine.RecvResult> results = receiveBatch(ownerUid, dialogId, batch, ctxMap);
+        for (int i = 0; i < pending.size() && i < results.size(); i++) {
+            if (results.get(i).status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH) { // not yet, so it goes on waiting
+                SpiderV2Store.PendingWire pw = pending.get(i);
+                rt.store.putPendingWire(dialogId, pw.msgId, pw.wireHex, epHex, pw.senderId, pw.date, pw.viewOnce, pw.createdAt, pw.wire);
+            }
+        }
         if (account < 0) return;
 
         final ArrayList<TLRPC.Message> updatedMsgs = new ArrayList<>();
