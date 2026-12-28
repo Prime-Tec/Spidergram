@@ -3933,6 +3933,9 @@ public final class SpiderE2E {
     private static volatile long quickFile;
 
     public static long delayOf(TLObject request) {
+        if (SpiderE2ELater.slow > 0 && SpiderE2ELater.isScheduling(request)) {
+            return SpiderE2ELater.slow;
+        }
         return request instanceof TLRPC.TL_upload_getFile && quickFile != 0 && ((TLRPC.TL_upload_getFile) request).location.id == quickFile ? 0 : serverDelay;
     }
     /** Requests the app does not want an answer to any more. */
@@ -4097,13 +4100,17 @@ public final class SpiderE2E {
         return d;
     }
 
-    private static TLRPC.TL_message fileMessage(long dialogId, long from, int id, String text, TLRPC.TL_document document) {
-        TLRPC.TL_message m = message(new TLRPC.TL_message() {
+    static TLRPC.TL_message onTheWire(long dialogId, long from, int id, String text, int date) {
+        return message(new TLRPC.TL_message() {
             @Override
             protected void writeAttachPath(org.telegram.tgnet.OutputSerializedData stream) {
                 // that tail is for the phone's own storage, the wire has none
             }
-        }, dialogId, from, id, text, now());
+        }, dialogId, from, id, text, date);
+    }
+
+    private static TLRPC.TL_message fileMessage(long dialogId, long from, int id, String text, TLRPC.TL_document document) {
+        TLRPC.TL_message m = onTheWire(dialogId, from, id, text, now());
         TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
         media.document = document;
         media.flags |= 1;

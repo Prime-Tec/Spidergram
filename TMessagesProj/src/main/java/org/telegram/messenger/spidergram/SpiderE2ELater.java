@@ -43,6 +43,10 @@ final class SpiderE2ELater {
     private static volatile boolean active;
     /** It answers every change with an error. */
     private static volatile boolean deaf;
+    /** It says so many milliseconds later that it has got a scheduled message, and what number that has. */
+    static volatile long slow;
+    /** Numbers of this phone's own that it was asked about: it knows none of them. */
+    private static final CopyOnWriteArrayList<String> strange = new CopyOnWriteArrayList<>();
     private static int numbers = 40;
     private static int sentNumbers = 990_000;
     /** What it was asked to do, in order. */
@@ -69,7 +73,26 @@ final class SpiderE2ELater {
         }
     }
 
+    static boolean isScheduling(TLObject request) {
+        return request instanceof TLRPC.TL_messages_sendMessage && ((TLRPC.TL_messages_sendMessage) request).schedule_date != 0;
+    }
+
+    private static void known(TLObject request, List<Integer> ids) {
+        for (int id : ids) {
+            if (id <= 0) {
+                strange.add(request.getClass().getSimpleName() + " " + id);
+            }
+        }
+    }
+
     private static TLObject answer(TLObject request) {
+        if (request instanceof TLRPC.TL_messages_editMessage) {
+            known(request, Collections.singletonList(((TLRPC.TL_messages_editMessage) request).id));
+        } else if (request instanceof TLRPC.TL_messages_deleteScheduledMessages) {
+            known(request, ((TLRPC.TL_messages_deleteScheduledMessages) request).id);
+        } else if (request instanceof TLRPC.TL_messages_sendScheduledMessages) {
+            known(request, ((TLRPC.TL_messages_sendScheduledMessages) request).id);
+        }
         TLRPC.TL_updates u = new TLRPC.TL_updates();
         u.date = SpiderE2E.now();
         synchronized (kept) {
@@ -167,7 +190,7 @@ final class SpiderE2ELater {
     }
 
     private static TLRPC.TL_message raw(long dialogId, int id, String wire, int date) {
-        TLRPC.TL_message m = SpiderE2E.message(dialogId, ME, id, wire, date);
+        TLRPC.TL_message m = SpiderE2E.onTheWire(dialogId, ME, id, wire, date);
         m.out = true;
         m.from_scheduled = true;
         return m;
@@ -346,6 +369,7 @@ final class SpiderE2ELater {
         try {
             away(peer);
             both(peer);
+            withoutNumber(peer);
             deafTelegram(peer);
             cancelWithoutTelegram(peer);
             cancelWithoutServer(peer);
@@ -353,7 +377,9 @@ final class SpiderE2ELater {
             deletedElsewhere(peer);
             received(peer);
             SpiderE2EV2.laterInNewEpoch();
+            SpiderE2E.check("later: Telegram was never asked about a number of this phone", strange.isEmpty(), strange);
         } finally {
+            slow = 0;
             SpiderE2E.telegramUp = false;
             active = false;
             deaf = false;
@@ -414,6 +440,59 @@ final class SpiderE2ELater {
         arrives(PEER, ME, ++sentNumbers, first);
         SpiderE2E.sleep(3500);
         only("later: an old copy after the new one is hidden", PEER, changed, text);
+    }
+
+    private static TLRPC.TL_messages_sendScheduledMessages now(long dialogId, int id) {
+        TLRPC.TL_messages_sendScheduledMessages req = new TLRPC.TL_messages_sendScheduledMessages();
+        req.peer = MessagesController.getInstance(0).getInputPeer(dialogId);
+        req.id.add(id);
+        return req;
+    }
+
+    /** Telegram has not said yet what number the message has: it can be changed, moved, sent and taken back all the same. */
+    private static void withoutNumber(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        slow = 15000;
+        final String text = "Ещё без номера", changed = "Без номера, но исправлено";
+        final int at = SpiderE2E.now() + 86400, sooner = at - 3600;
+        openList(PEER);
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: on the server before Telegram has said its number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(text) != null, () -> waiting() + " " + mark(text));
+        final MessageObject o = SpiderE2E.shown(text);
+        SpiderE2E.check("later: it can be changed", o.getId() < 0 && o.canEditMessage(null) && !o.canEditMedia(), o.getId());
+        edit(PEER, text, changed, at);
+        SpiderE2E.await("later: the list has the new text at once", 5000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(text) == null && SpiderE2E.shown(changed).getId() < 0, () -> mark(changed));
+        edit(PEER, changed, null, sooner);
+        SpiderE2E.await("later: the server has the text and the time", 6000, () -> waits(1, sooner, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: and the list the time", 5000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(changed).messageOwner.date == sooner, () -> mark(changed));
+        final int id = last();
+        final String first = at(id).wire;
+        SpiderE2E.check("later: Telegram has the first one so far", at(id).date == at, at(id).date);
+        SpiderE2E.await("later: once the number is known, Telegram gets both changes", 40000, () -> at(id).date == sooner && !first.equals(at(id).wire), () -> log);
+        SpiderE2E.await("later: and the list has that number", 10000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(changed).getId() == id, () -> mark(changed) + " " + log);
+        awaitMark("later: nothing is open any more", changed, SpiderStrings.LATER_ON_SERVER);
+        delete(PEER, id);
+        SpiderE2E.await("later: it is taken back everywhere", 30000, () -> waits(0, 0, 0) && at(id) == null && SpiderE2E.shown(changed) == null, () -> waiting() + " " + log);
+
+        final String second = "Отправить, пока нет номера";
+        schedule(PEER, second, at);
+        SpiderE2E.await("later: another one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(second) != null && last() > id, SpiderE2ELater::waiting);
+        final TLRPC.TL_messages_sendScheduledMessages req = now(PEER, SpiderE2E.shown(second).getId());
+        final boolean[] asked = new boolean[1];
+        boolean ours = SpiderLater.sendNow(0, PEER, req.id, () -> asked[0] = true);
+        SpiderRelayCodec.Item item = letter(peer, 20000);
+        SpiderE2E.check("later: sent from the server without Telegram", ours && !asked[0] && item != null && second.equals(peer.open(PEER, item).text), ours + " " + asked[0]);
+        SpiderE2E.await("later: it is taken out of Telegram's list, which had got it", 40000, () -> last() == 0, () -> log);
+        only("later: and it is in the chat once", PEER, second);
+
+        final String third = "Отменить, пока нет номера";
+        schedule(PEER, third, at);
+        SpiderE2E.await("later: a third one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(third) != null && last() != 0, SpiderE2ELater::waiting);
+        delete(PEER, SpiderE2E.shown(third).getId());
+        SpiderE2E.await("later: taken back, it is on neither side", 40000, () -> waits(0, 0, 0) && last() == 0 && SpiderE2E.shown(third) == null, () -> waiting() + " " + log);
+        SpiderE2E.check("later: and nobody got it", letter(peer, 3000) == null && count(PEER, third) == 0, SpiderE2E.dump(PEER));
+        slow = 0;
+        SpiderE2E.back();
     }
 
     /** The change does not reach Telegram: at the time it sends the old text, the server the new one. */
