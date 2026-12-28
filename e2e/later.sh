@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test branch only (e2e/ONLY = "server"): the messages for later of relay-yc/index.py on real local databases of YDB.
+# Test branch only: the messages for later of relay-yc/index.py on real local databases of YDB.
 # Three databases, so that the parts of the test run side by side.
 cd "$(dirname "$0")/.."
 python3 -m pip install -q --break-system-packages -r relay-yc/requirements.txt 2>&1 | tail -1

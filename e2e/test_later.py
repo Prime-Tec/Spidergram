@@ -381,7 +381,16 @@ def lastsecond():
     assert gone.drop() == {"state": "gone"} and stay.drop() == {"state": "sent", "seq": 2, "v": 1} and edit.change(text=b"too late").hold() == {"state": "sent", "seq": 3, "v": 2}
     w.now = at + 119; w.tick(); assert len(p.look()) == 4; w.now = at + 120; w.tick(1); assert p.look()[4:] == [move.text] and old not in p.got
     never = Letter(w, k, 0); assert never.hold() == {"state": "sent", "seq": 6, "v": 1}, "a new one whose time has come goes at once"
-    w.right(); print("taken back, changed, moved, sent now, moved to another box: in the last second too")
+    w.right()
+    # from the second it is due on: whatever is asked for, it goes out as it is
+    for n, ask in enumerate((lambda x: x.drop(), lambda x: x.change(text=b"other").hold(), lambda x: x.change(at=w.now + 500).hold(), lambda x: x.change(k=k2).hold(), lambda x: x.change(at=0).hold())):
+        k3 = newkey(); x = Letter(w, k3, w.now + 5, b"as it is"); x.hold(); w.now += 5
+        assert ask(x) == {"state": "sent", "seq": 1, "v": 1} and Phone(w, k3).look() == [b"as it is"], n
+        x = Letter(w, k3, w.now + 5); x.hold(); w.now += 5; w.i[0]._release, good = (lambda pool: None), w.i[0]._release
+        code, a = w.ask(**(x.change(text=b"o").req() if n else dict(op="drop", own=x.own))); w.i[0]._release = good
+        assert (code, a) == (503, {"error": "busy"}) and x.state()["v"] == 1, "it could not be sent off just now: nothing has changed"
+        w.tick(); assert len(Phone(w, k3).look()) == 2; w.right()
+    print("taken back, changed, moved, sent now, moved to another box: in the last second too, and not after it")
 
 
 def stranger():
@@ -505,18 +514,23 @@ def between():
         x = Letter(w, k, T0 + 100, b"the letter"); x.hold(); w.now = T0 + 160
         return w, x
     runs = 0
-    for first, second in itertools.product(acts, acts):
-        n = len(points_of(lambda w, x: acts[first](w, x, 0), make))
+    for early, first, second in itertools.product((False, True), acts, acts):   # early: a second before it is due, which then passes
+        def begin():
+            w, x = make()
+            if early: w.now = T0 + 99
+            return w, x
+        n = len(points_of(lambda w, x: acts[first](w, x, 0), begin))
         for stop in range(n) if not REAL or "release" in (first, second) else range(0, n, 3):
-            w, x = make(); said = {}
+            w, x = begin(); said = {}
             def hook(at, what):
-                if at == stop: w.i[0].points.hook = None; said[1] = acts[second](w, x, 1)
+                if at == stop: w.i[0].points.hook = None; w.now += early; said[1] = acts[second](w, x, 1)
             w.i[0].points.hook = hook; said[0] = acts[first](w, x, 0); w.i[0].points.hook = None
             w.right()
             drops = [said[i] for i, name in enumerate((first, second)) if name == "drop"]
             for _ in range(2): w.now += 60; w.tick()
             got = Phone(w, x.k).look(); mine = [t for t in got if t in (b"the letter", b"edited")]
-            where = (first, second, stop, said, got)
+            where = (early, first, second, stop, said, got)
+            if not early: assert mine == [b"the letter"], where   # it was due before anybody asked for something else
             if drops: assert all(d == drops[0] for d in drops) and len(mine) == (0 if drops[0]["state"] == "gone" else 1), where
             elif "move" in (first, second) and not mine: assert x.state() == {"state": "held", "v": 3, "at": T0 + 400}, where
             else: assert len(mine) == 1, where
