@@ -264,6 +264,8 @@ public final class SpiderLater {
     private static final Set<TLObject> ready = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     /** "ownerUid:dialogId" -> when Telegram's list was last asked for. */
     private static final HashMap<String, Long> listed = new HashMap<>();
+    /** Accounts that are being logged out at this moment. */
+    private static final HashSet<Long> leaving = new HashSet<>();
     private static final Runnable run = SpiderLater::run;
     private static long runAt;
 
@@ -284,9 +286,21 @@ public final class SpiderLater {
 
     // ---- what is kept -----------------------------------------------------------------------------
 
+    /** False during a logout and after it: to ask the archive of such an account would create it anew. */
+    private static boolean isHere(long uid) {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (SpiderKeys.uidOf(a) == uid) {
+                synchronized (lock) {
+                    return !leaving.contains(uid);
+                }
+            }
+        }
+        return false;
+    }
+
     /** Null if the archive cannot be opened (then Telegram alone has the scheduled messages). */
     private static LinkedHashMap<String, Entry> entriesOf(long uid) {
-        if (uid == 0) {
+        if (uid == 0 || !isHere(uid)) {
             return null;
         }
         synchronized (lock) {
@@ -308,6 +322,9 @@ public final class SpiderLater {
         synchronized (lock) {
             LinkedHashMap<String, Entry> all = accounts.get(uid);
             if (all == null) {
+                if (leaving.contains(uid)) {
+                    return null;
+                }
                 accounts.put(uid, all = new LinkedHashMap<>());
                 for (byte[] one : saved) {
                     try {
@@ -394,10 +411,16 @@ public final class SpiderLater {
 
     static void forgetAccount(long uid) {
         synchronized (lock) {
+            leaving.add(uid);
             accounts.remove(uid);
             String prefix = uid + ":";
             listed.keySet().removeIf(k -> k.startsWith(prefix));
         }
+        AndroidUtilities.runOnUIThread(() -> { // the logout, which runs on this thread, is over by then
+            synchronized (lock) {
+                leaving.remove(uid);
+            }
+        });
     }
 
     /** SpiderArchive: the wires of messages whose time has not come; they are not part of the history. */
