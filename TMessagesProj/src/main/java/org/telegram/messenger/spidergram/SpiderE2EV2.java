@@ -1822,13 +1822,17 @@ final class SpiderE2EV2 {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_UPGRADE, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
         }
         SpiderV2Manager.UpgradeStatus stBefore = SpiderV2Manager.upgradeStatus(0, GROUP_UPGRADE);
+        SpiderV2Manager.WaitingPeer wp0 = stBefore.waitingPeers.isEmpty() ? null : stBefore.waitingPeers.get(0);
         SpiderE2E.check("B-Item6/Upgrade: chat stays v1 with un-updated peer and lists silent >10d peer",
                 !SpiderV2Manager.isV2Chat(SpiderE2E.ME, GROUP_UPGRADE)
                         && !stBefore.onV2
                         && stBefore.waitingPeers.size() == 1
-                        && stBefore.waitingPeers.get(0).silentOver10Days
-                        && stBefore.waitingPeers.get(0).silentDays >= 12,
-                "onV2=" + stBefore.onV2 + " waiting=" + stBefore.waitingPeers.size());
+                        && wp0 != null
+                        && wp0.silentOver10Days
+                        && wp0.silentDays >= 12,
+                "onV2=" + stBefore.onV2 + " waiting=" + stBefore.waitingPeers.size()
+                        + " silent=" + (wp0 != null && wp0.silentOver10Days)
+                        + " days=" + (wp0 != null ? wp0.silentDays : -1));
 
         seedBadgeMessagesInChat(GROUP_V2);
 
@@ -2639,7 +2643,7 @@ final class SpiderE2EV2 {
             SpiderE2E.await("B-Step0-3a: catchup continues past 100 pages to install KEYS_V2 on page 105", 35000,
                     () -> SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_DEEP_105, deepRot.epochId)
                             && SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
-                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + wakeOffsetSec - 86400L,
+                            && SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= realDay0 + wakeOffsetSec - 86400L,
                     () -> "calls=" + mockHistoryCallsByDialog.get(GROUP_DEEP_105)
                             + " ep=" + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_DEEP_105, deepRot.epochId)
                             + " tgSynced=" + SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME)
