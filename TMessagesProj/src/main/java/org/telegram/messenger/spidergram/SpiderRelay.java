@@ -133,7 +133,8 @@ public final class SpiderRelay {
 
     private static final DispatchQueue queue = new DispatchQueue("spiderRelay");
     private static final Object lock = new Object();
-    private static boolean loaded;
+    private static final Object fileLock = new Object();
+    private static volatile boolean loaded;
     private static boolean saveQueued;
     private static boolean observing;
     private static volatile long lastActivity;
@@ -1131,42 +1132,18 @@ public final class SpiderRelay {
             if (posts.isEmpty()) {
                 return false;
             }
-            final boolean[] saved = new boolean[1];
-            if (Thread.currentThread() == queue) {
-                ensureLoaded();
-                synchronized (lock) {
-                    outbox.addAll(posts);
-                    while (outbox.size() > MAX_OUTBOX + posts.size()) {
-                        dropPending(outbox.remove(0));
-                    }
+            ensureLoaded();
+            synchronized (lock) {
+                outbox.addAll(posts);
+                while (outbox.size() > MAX_OUTBOX + posts.size()) {
+                    dropPending(outbox.remove(0));
                 }
-                saved[0] = saveSync();
-                queue.postRunnable(flush);
-                return saved[0];
             }
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            queue.postRunnable(() -> {
-                try {
-                    ensureLoaded();
-                    synchronized (lock) {
-                        outbox.addAll(posts);
-                        while (outbox.size() > MAX_OUTBOX + posts.size()) {
-                            dropPending(outbox.remove(0));
-                        }
-                    }
-                    saved[0] = saveSync();
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                    saved[0] = false;
-                } finally {
-                    latch.countDown();
-                }
-                if (saved[0]) {
-                    queue.postRunnable(flush);
-                }
-            });
-            boolean done = latch.await(5, java.util.concurrent.TimeUnit.SECONDS);
-            return done && saved[0];
+            boolean saved = saveSync();
+            if (saved) {
+                queue.postRunnable(flush);
+            }
+            return saved;
         } catch (Throwable e) {
             FileLog.e(e);
             return false;
@@ -4193,11 +4170,15 @@ public final class SpiderRelay {
     }
 
     private static void ensureLoaded() {
-        synchronized (lock) {
-            if (loaded || ApplicationLoader.applicationContext == null) {
-                return;
-            }
-            loaded = true;
+        if (loaded || ApplicationLoader.applicationContext == null) {
+            return;
+        }
+        synchronized (fileLock) {
+            synchronized (lock) {
+                if (loaded || ApplicationLoader.applicationContext == null) {
+                    return;
+                }
+                loaded = true;
             File f = file();
             if (!f.exists()) {
                 return;
@@ -4418,6 +4399,7 @@ public final class SpiderRelay {
             for (int account : accounts.keySet()) {
                 unreadChanged(account);
             }
+            }
         }
     }
 
@@ -4436,6 +4418,7 @@ public final class SpiderRelay {
     }
 
     private static boolean saveSync() {
+        synchronized (fileLock) {
         String text;
         synchronized (lock) {
             saveQueued = false;
@@ -4583,5 +4566,6 @@ public final class SpiderRelay {
             return false;
         }
         return true;
+        }
     }
 }
