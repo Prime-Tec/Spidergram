@@ -1109,6 +1109,18 @@ final class SpiderE2ELater {
         SpiderE2E.prefs().edit().putInt("later_at", at).commit();
     }
 
+    /** Whoever asks for the messages of an account that is gone gets none, and its archive is not made anew. */
+    static void afterLogout() {
+        java.io.File f = SpiderArchive.dbFile(ME);
+        boolean before = f.exists();
+        SpiderLater.onNewKey(ME, PEER);
+        int n = SpiderLater.snapshot(ME).size() + SpiderLater.waitingWires(ME).size();
+        SpiderArchive.removeLater(ME, "00");
+        boolean put = SpiderArchive.putLater(ME, "00", new byte[1]);
+        SpiderE2E.sleep(1000);
+        SpiderE2E.check("later: after a logout there is nothing, and nothing is made anew", n == 0 && !put && (before || !f.exists()), n + " " + put + " " + before + " " + f.exists());
+    }
+
     static void afterKill() throws Exception {
         SpiderE2E.Peer peer = new SpiderE2E.Peer(PEER);
         final int at = SpiderE2E.prefs().getInt("later_at", 0);

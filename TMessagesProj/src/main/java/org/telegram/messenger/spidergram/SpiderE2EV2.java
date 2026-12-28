@@ -2178,6 +2178,7 @@ final class SpiderE2EV2 {
     }
 
     static void verifyLogoutWipedV2() {
+        SpiderE2ELater.afterLogout();
         File dbMe = SpiderArchive.dbFile(SpiderE2E.ME);
         SpiderE2E.check("B-Item10: real logout wiped account 0 v2 runtime and unified SQLite DB",
                 !SpiderV2Manager.hasAnyV2(SpiderE2E.ME) && !dbMe.exists(),
