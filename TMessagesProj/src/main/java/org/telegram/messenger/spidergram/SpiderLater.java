@@ -1262,7 +1262,8 @@ public final class SpiderLater {
             e.asked = false;
             return again;
         }
-        if (e.askedItem == null || !e.wire.equals(e.askedWire) || e.askedAt != e.at || e.askedFlag != flag) {
+        // One that goes off at once may be out already: the same request once more tells which version that was.
+        if (e.askedItem == null || !e.wire.equals(e.askedWire) || e.askedAt != e.at || e.askedFlag != flag && !e.now) {
             String box = e.box != null ? e.box : SpiderRelay.sendBoxTag(e.uid, e.dialogId);
             byte[][] item = SpiderRelay.itemForLater(e.uid, e.dialogId, box, e.wire, flag != 0, e.at, e.topicId, e.replyTo, e.replyWire);
             if (item == null) {
