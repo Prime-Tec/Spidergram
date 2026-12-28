@@ -14,6 +14,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DispatchQueue;
@@ -233,6 +234,8 @@ public final class SpiderArchive {
     }
 
     private static final Map<Long, AccountDb> openDbs = new HashMap<>();
+    /** Accounts that were logged out. True while that logout is still going on. */
+    private static final Map<Long, Boolean> forgotten = new HashMap<>();
     private static final Set<Long> backfillRunning = Collections.synchronizedSet(new HashSet<>());
     private static final ConcurrentHashMap<Long, String> keyErrors = new ConcurrentHashMap<>();
     private static final DispatchQueue archiveWriteQueue = new DispatchQueue("spiderArchiveWrite");
@@ -425,6 +428,13 @@ public final class SpiderArchive {
         AccountDb existing = openDbs.get(ownerUid);
         if (existing != null && existing.db.isOpen()) {
             return existing;
+        }
+        if (forgotten.containsKey(ownerUid)) {
+            // Work that was under way at the logout must not make the archive anew. Another login may.
+            if (forgotten.get(ownerUid) || SpiderAuto.accountFor(ownerUid) < 0) {
+                return null;
+            }
+            forgotten.remove(ownerUid);
         }
         byte[] key = loadOrCreateArchiveKey(ownerUid);
         if (key == null) {
@@ -1212,6 +1222,14 @@ public final class SpiderArchive {
         }
         backfillRunning.remove(ownerUid);
         keyErrors.remove(ownerUid);
+        forgotten.put(ownerUid, true);
+        AndroidUtilities.runOnUIThread(() -> { // the logout runs on this thread, so it is over by then
+            synchronized (SpiderArchive.class) {
+                if (forgotten.containsKey(ownerUid)) {
+                    forgotten.put(ownerUid, false);
+                }
+            }
+        });
         AccountDb adb = openDbs.remove(ownerUid);
         if (adb != null) {
             adb.queue.closeAndRun(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, () -> {
