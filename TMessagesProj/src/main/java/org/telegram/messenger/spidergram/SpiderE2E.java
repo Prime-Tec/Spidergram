@@ -1150,6 +1150,7 @@ public final class SpiderE2E {
         if (!whole()) {
             stage("later", () -> SpiderE2ELater.run(peer));
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
+            stage("lab_cross", SpiderE2ELab::run);
         }
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
@@ -3967,6 +3968,10 @@ public final class SpiderE2E {
     /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
     public static byte[] serve(TLObject request, int account) {
         if (on && account == 0) {
+            byte[] lab = SpiderE2ELab.serve(request);
+            if (lab != null) {
+                return lab;
+            }
             byte[] later = SpiderE2ELater.serve(request);
             if (later != null) {
                 return later;
@@ -8012,6 +8017,7 @@ public final class SpiderE2E {
             stage("release_a", SpiderE2E::releaseAAfterRestart);
             stage("v2_step0", SpiderE2EV2::runStep0AfterRestart);
             stage("later", SpiderE2ELater::afterKill);
+            stage("lab_cross", SpiderE2ELab::afterRestart);
             log("END");
             return;
         }
