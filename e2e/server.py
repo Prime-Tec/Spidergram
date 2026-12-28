@@ -106,6 +106,7 @@ ITEMS = {}   # box -> [(ts, raw)]
 LIVE = {}    # box -> {dev: (time, raw)}
 FILES = {}   # (object, n) -> bytes
 OPS = {}
+BOARD = {}   # name -> [values]
 
 
 def pour():
@@ -202,6 +203,11 @@ class H(BaseHTTPRequestHandler):
                 if "fail" in r:
                     FAILS[0] = time.time() + r["fail"]
                 return self.reply(200, {"waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
+            if op == "test_add":   # what the phone and the app for Windows tell each other (pc.sh)
+                BOARD.setdefault(r["name"], []).append(r["value"])
+                return self.reply(200, {})
+            if op == "test_from":
+                return self.reply(200, {"values": BOARD.get(r["name"], [])[r["after"]:]})
             if op == "test_bot":
                 R.PROOF_BOT = "777888"
                 return self.reply(200, {})

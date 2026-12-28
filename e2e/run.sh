@@ -23,6 +23,7 @@ sudo chmod 666 /dev/kvm
   echo no | "$S/avdmanager" create avd --force -n e2e -k "$IMG" > /tmp/avd.log 2>&1
   echo "== emulator image ready $(date +%T)" ) &
 IMAGE=$!
+bash e2e/pc.sh get & PC=$!
 python3 -m pip install -q --break-system-packages pillow 2>&1 | tail -1
 python3 e2e/libs.py || exit 1
 echo "== gradle $(date +%T)"
@@ -64,6 +65,8 @@ echo "== virtual phone: $CFG"; ls "$ANDROID_AVD_HOME"
 [ -n "$CFG" ] || { cat /tmp/avd.log; exit 1; }
 { echo "hw.ramSize=4096"; echo "disk.dataPartition.size=6G"; echo "hw.keyboard=yes"; echo "hw.lcd.density=320"; echo "hw.lcd.width=720"; echo "hw.lcd.height=1480"; } >> "$CFG"
 python3 e2e/server.py 8099 > /tmp/server.log 2>&1 &
+wait $PC
+(sleep 5; bash e2e/pc.sh run > /tmp/pc.log 2>&1) &
 emulator -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -cores 4 -memory 4096 -skin 720x1480 > /tmp/emu.log 2>&1 &
 sleep 5
 kill -0 $! 2>/dev/null || { cat /tmp/emu.log; exit 1; }
@@ -86,5 +89,6 @@ CODE=$?
 [ $CODE != 0 ] || CODE=$LATER
 curl -s http://127.0.0.1:8099/; echo
 tail -5 /tmp/server.log
+sleep 3; tail -30 /tmp/pc.log
 adb emu kill > /dev/null 2>&1
 exit $CODE

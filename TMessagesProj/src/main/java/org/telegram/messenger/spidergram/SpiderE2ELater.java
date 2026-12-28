@@ -21,8 +21,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Test branch only: messages for later. The mailbox server is the real code of relay-yc with its database in memory;
@@ -32,6 +36,10 @@ final class SpiderE2ELater {
 
     private static final long ME = SpiderE2E.ME;
     private static final long PEER = SpiderE2E.PEER;
+    /** The app for Windows (e2e/pc.sh). */
+    private static final long PC = 777090L;
+    /** What is sent to them at once reaches Telegram. */
+    private static final Set<Long> reached = ConcurrentHashMap.newKeySet();
 
     private static final class Kept {
         long dialogId;
@@ -98,6 +106,24 @@ final class SpiderE2ELater {
         TLRPC.TL_updates u = new TLRPC.TL_updates();
         u.date = SpiderE2E.now();
         synchronized (kept) {
+            if (request instanceof TLRPC.TL_messages_sendMessage && !isScheduling(request)) {
+                TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+                long to = SpiderE2E.peerIdOf(r.peer);
+                if (!reached.contains(to)) {
+                    return null;
+                }
+                TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
+                id.id = ++sentNumbers;
+                id.random_id = r.random_id;
+                TLRPC.TL_message m = raw(to, sentNumbers, r.message, SpiderE2E.now());
+                m.from_scheduled = false;
+                u.updates.add(id);
+                u.updates.add(news(to, m));
+                if (to == PC) {
+                    toComputer(r.message);
+                }
+                return u;
+            }
             if (request instanceof TLRPC.TL_messages_sendMessage && ((TLRPC.TL_messages_sendMessage) request).schedule_date != 0) {
                 TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
                 Kept k = new Kept();
@@ -406,9 +432,11 @@ final class SpiderE2ELater {
             deletedElsewhere(peer);
             received(peer);
             SpiderE2EV2.laterInNewEpoch();
+            withComputer();
             SpiderE2E.check("later: Telegram was never asked about a number of this phone", strange.isEmpty(), strange);
         } finally {
             slow = 0;
+            reached.clear();
             SpiderE2E.telegramUp = false;
             active = false;
             deaf = false;
@@ -664,9 +692,9 @@ final class SpiderE2ELater {
     private static void deletedElsewhere(SpiderE2E.Peer peer) throws Exception {
         SpiderE2E.telegramUp = true;
         final String text = "Удалю в другом приложении";
-        final int at = SpiderE2E.now() + 3600;
+        final int at = SpiderE2E.now() + 3600, before = last();
         schedule(PEER, text, at);
-        SpiderE2E.await("later: scheduled for another app", 20000, () -> last() != 0, () -> log);
+        SpiderE2E.await("later: scheduled for another app", 20000, () -> last() > before, () -> log);
         final int id = last();
         SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         // The number that Telegram gave it is told once more, as it may be right after it has been sent.
@@ -725,12 +753,15 @@ final class SpiderE2ELater {
         }
         // Nobody can hide what somebody else has written.
         final String mine = "Моё нельзя спрятать";
+        reached.add(PEER);
+        SpiderE2E.telegramUp = true;
         SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(mine, PEER)));
         SpiderRelayCodec.Item item = letter(peer, 30000);
+        SpiderE2E.sleep(2000);
+        SpiderE2E.telegramUp = false;
+        reached.remove(PEER);
         SpiderE2E.check("later: a message of mine is out", item != null, null);
         String mineWire = SpiderCodec.wrapBytes(item.envelope), id = SpiderRelayCodec.wireId(mineWire);
-        arrives(PEER, ME, ++sentNumbers, mineWire); // in a private chat anybody may delete what only the mailbox has
-        SpiderE2E.sleep(2000);
         SpiderE2E.check("later: a message of mine is in the chat before that", count(PEER, mine) == 1, SpiderE2E.dump(PEER));
         mail(peer, peer.seal(PEER, "Будто бы вместо него", null, after(SpiderCrypto.randomBytes(32), id)), 1);
         peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(id));
@@ -779,6 +810,243 @@ final class SpiderE2ELater {
         only("later: the copy with the old key is hidden", dialogId, text);
         SpiderE2E.check("later: they are two ciphertexts", !SpiderRelayCodec.wireId(first).equals(SpiderRelayCodec.wireId(second)), null);
         SpiderE2E.await("later: the server has sent it", 30000, () -> waits(0, 0, 0), SpiderE2ELater::both);
+    }
+
+    // ---- beside the app for Windows (src/spidergram/runtime/cross.test.ts there) ---------------------------------
+
+    private static final ExecutorService letters = Executors.newSingleThreadExecutor();
+    private static volatile boolean pumping;
+    private static int asked;
+
+    private static JSONArray values(String name, int after) throws Exception {
+        return SpiderE2E.http(new JSONObject().put("op", "test_from").put("name", name).put("after", after)).getJSONArray("values");
+    }
+
+    private static void put(String name, Object value) throws Exception {
+        SpiderE2E.http(new JSONObject().put("op", "test_add").put("name", name).put("value", value));
+    }
+
+    /** Telegram brings it to the app for Windows, everything in its order. */
+    private static void toComputer(String wire) {
+        letters.execute(() -> {
+            try {
+                put("telegram " + PC, new JSONObject().put("from", String.valueOf(ME)).put("text", wire));
+            } catch (Exception e) {
+                SpiderE2E.check("cross: Telegram brings a message there", false, e);
+            }
+        });
+    }
+
+    /** What it sends through Telegram comes here. */
+    private static void pump() {
+        int taken = 0;
+        while (pumping) {
+            try {
+                JSONArray news = SpiderE2E.telegramUp ? values("telegram " + ME, taken) : new JSONArray();
+                for (int i = 0; i < news.length(); i++) {
+                    taken++;
+                    arrives(PC, PC, nextNumber(), news.getJSONObject(i).getString("text"));
+                }
+            } catch (Exception e) {
+                Log.e("E2E", "cross", e);
+            }
+            SpiderE2E.sleep(500);
+        }
+    }
+
+    private static int nextNumber() {
+        synchronized (kept) {
+            return ++sentNumbers;
+        }
+    }
+
+    /** The app for Windows does this. */
+    private static Object pc(String what, Object... more) throws Exception {
+        JSONObject o = new JSONObject().put("what", what);
+        for (int i = 0; i < more.length; i += 2) {
+            o.put((String) more[i], more[i + 1]);
+        }
+        int n = ++asked;
+        put("pc shall do", o);
+        for (long end = System.currentTimeMillis() + 60_000; System.currentTimeMillis() < end; SpiderE2E.sleep(300)) {
+            JSONArray a = values("pc has done", n);
+            if (a.length() > 0) {
+                String error = a.getJSONObject(0).optString("error");
+                if (!error.isEmpty()) {
+                    SpiderE2E.check("cross: the app for Windows can do this: " + what, false, error);
+                }
+                return a.getJSONObject(0).opt("value");
+            }
+        }
+        throw new IllegalStateException("the app for Windows does not answer: " + what);
+    }
+
+    private static JSONObject look() throws Exception {
+        return (JSONObject) pc("look");
+    }
+
+    private static int shows(String text) throws Exception {
+        JSONArray a = look().getJSONArray("texts");
+        int n = 0;
+        for (int i = 0; i < a.length(); i++) {
+            n += text.equals(a.optString(i)) ? 1 : 0;
+        }
+        return n;
+    }
+
+    private static void meet(long uid, String name) throws Exception {
+        TLRPC.TL_messages_dialogs pack = new TLRPC.TL_messages_dialogs();
+        TLRPC.TL_user user = SpiderE2E.user(uid, name, "", "user_" + uid);
+        int date = SpiderE2E.now() - 3600, id = nextNumber();
+        pack.users.add(user);
+        TLRPC.TL_dialog d = new TLRPC.TL_dialog();
+        d.id = uid;
+        d.peer = peer(uid);
+        d.top_message = id;
+        d.read_inbox_max_id = id;
+        d.read_outbox_max_id = id;
+        d.notify_settings = new TLRPC.TL_peerNotifySettings();
+        d.last_message_date = date;
+        pack.dialogs.add(d);
+        pack.messages.add(SpiderE2E.message(uid, uid, id, "Привет", date));
+        MessagesStorage.getInstance(0).putUsersAndChats(pack.users, pack.chats, true, true);
+        SpiderE2E.ui(() -> {
+            MessagesController.getInstance(0).putUsers(pack.users, false);
+            MessagesController.getInstance(0).dialogs_dict.put(uid, d);
+        });
+        MessagesStorage.getInstance(0).putDialogs(pack, 0);
+        SpiderE2E.sleep(1500);
+    }
+
+    private static void withComputer() throws Exception {
+        SpiderE2E.log("== beside the app for Windows");
+        SpiderE2E.await("cross: the app for Windows is there", 60000, () -> values("pc has done", 0).length() > 0, null);
+        if (values("pc has done", 0).length() == 0) {
+            return;
+        }
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
+        SpiderE2E.telegramUp = true;
+        meet(PC, "Компьютер");
+        reached.add(PC);
+        pumping = true;
+        new Thread(SpiderE2ELater::pump).start();
+        try {
+            SpiderAuto.enable(0, PC);
+            pc("open", "me", String.valueOf(PC), "other", String.valueOf(ME));
+            final long[] tried = {System.currentTimeMillis()};
+            SpiderE2E.await("cross: both have a key of the chat", 120000, () -> {
+                for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, PC)) {
+                    SpiderAuto.approve(0, PC, d.key);
+                }
+                boolean here = SpiderV2Manager.hasSendableV2Epoch(ME, PC), there = look().getBoolean("hasKey");
+                if (System.currentTimeMillis() - tried[0] > 15_000) {
+                    tried[0] = System.currentTimeMillis();
+                    if (!there) {
+                        pc("key");
+                    } else if (!here) {
+                        SpiderV2Manager.rotateEpoch(0, ME, PC, true, null);
+                    }
+                }
+                return here && there;
+            }, () -> "v2 " + SpiderV2Manager.isV2Chat(ME, PC) + " key " + SpiderV2Manager.hasSendableV2Epoch(ME, PC) + " there " + look() + " here " + SpiderE2E.dump(PC));
+            fromPhone();
+            fromComputer();
+        } finally {
+            pc("close");
+            pumping = false;
+        }
+    }
+
+    private static void both(boolean isOnline) throws Exception {
+        SpiderE2E.telegramUp = isOnline;
+        pc("online", "isOnline", isOnline);
+    }
+
+    private static void fromPhone() throws Exception {
+        both(false);
+        final String away = "С телефона, Telegram нет";
+        int at = SpiderE2E.now() + 30;
+        schedule(PC, away, at);
+        final int first = at;
+        SpiderE2E.await("cross: the server has it from the phone", 30000, () -> waits(1, first, 1), SpiderE2ELater::both);
+        SpiderE2E.await("cross: from the phone at its time without Telegram", 120000, () -> shows(away) == 1, () -> look() + " " + both());
+
+        both(true);
+        final String was = "С телефона, было", is = "С телефона, стало";
+        final int before = last(), due = SpiderE2E.now() + 60;
+        schedule(PC, was, due);
+        SpiderE2E.await("cross: from the phone both ways", 40000, () -> last() > before && waits(1, due, 1) && look().getBoolean("hasKey"), SpiderE2ELater::both);
+        final int id = last(), v = version();
+        final String old = at(id).wire;
+        openList(PC);
+        SpiderE2E.telegramUp = false;
+        edit(PC, was, is, due);
+        SpiderE2E.await("cross: changed on the phone without Telegram", 30000, () -> waits(1, due, v + 1), SpiderE2ELater::both);
+        SpiderE2E.back();
+        SpiderE2E.await("cross: the new text of the phone comes", 120000, () -> shows(is) == 1, () -> look() + " " + both());
+        telegramSends(id);
+        SpiderE2E.telegramUp = true;
+        toComputer(old);
+        SpiderE2E.sleep(6000);
+        SpiderE2E.check("cross: the old text of the phone is not shown there", shows(is) == 1 && shows(was) == 0, look());
+
+        final String no = "С телефона, отменено";
+        final int last = last(), end = SpiderE2E.now() + 60;
+        schedule(PC, no, end);
+        SpiderE2E.await("cross: one more from the phone", 40000, () -> last() > last && waits(1, end, 1), SpiderE2ELater::both);
+        final int gone = last();
+        final String wire = at(gone).wire;
+        openList(PC);
+        SpiderE2E.telegramUp = false;
+        delete(PC, gone);
+        SpiderE2E.await("cross: taken back on the phone without Telegram", 30000, () -> waits(0, 0, 0), SpiderE2ELater::both);
+        SpiderE2E.back();
+        SpiderE2E.sleep(4000);
+        telegramSends(gone);
+        SpiderE2E.telegramUp = true;
+        toComputer(wire);
+        SpiderE2E.sleep(6000);
+        SpiderE2E.check("cross: what the phone took back is not shown there", shows(no) == 0, look());
+    }
+
+    private static boolean came(String text) {
+        SpiderRelay.wake();
+        return count(PC, text) == 1;
+    }
+
+    private static void fromComputer() throws Exception {
+        both(false);
+        final String away = "С компьютера, Telegram нет";
+        pc("schedule", "text", away, "at", SpiderE2E.now() + 30);
+        SpiderE2E.await("cross: the server has it from the computer", 30000, () -> waiting().length() == 1, SpiderE2ELater::both);
+        SpiderE2E.await("cross: from the computer at its time without Telegram", 120000, () -> came(away), () -> SpiderE2E.dump(PC));
+
+        both(true);
+        final String was = "С компьютера, было", is = "С компьютера, стало";
+        pc("schedule", "text", was, "at", SpiderE2E.now() + 60);
+        SpiderE2E.await("cross: from the computer both ways", 40000, () -> waiting().length() == 1 && look().getInt("inTelegram") == 1, () -> look() + " " + waiting());
+        final int v = version();
+        pc("online", "isOnline", false);
+        pc("edit", "text", is);
+        SpiderE2E.await("cross: changed on the computer without Telegram", 30000, () -> version() > v, () -> look() + " " + waiting());
+        SpiderE2E.await("cross: the new text of the computer comes", 120000, () -> came(is), () -> SpiderE2E.dump(PC));
+        pc("telegram sends");
+        SpiderE2E.sleep(5000);
+        only("cross: the old text of the computer is not shown here", PC, is, was);
+
+        pc("online", "isOnline", true);
+        final String no = "С компьютера, отменено";
+        pc("schedule", "text", no, "at", SpiderE2E.now() + 60);
+        SpiderE2E.await("cross: one more from the computer", 40000, () -> waiting().length() == 1 && look().getInt("inTelegram") == 1, () -> look() + " " + waiting());
+        pc("online", "isOnline", false);
+        pc("cancel");
+        SpiderE2E.await("cross: taken back on the computer without Telegram", 30000, () -> waits(0, 0, 0), () -> look() + " " + waiting());
+        SpiderRelay.wake();
+        SpiderE2E.sleep(5000);
+        pc("telegram sends");
+        SpiderE2E.sleep(8000);
+        SpiderE2E.check("cross: what the computer took back is not shown here", count(PC, no) == 0, SpiderE2E.dump(PC));
     }
 
     // ---- killed in the middle ---------------------------------------------------------------------------------
