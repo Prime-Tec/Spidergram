@@ -2866,7 +2866,7 @@ final class SpiderE2EV2 {
         SpiderV2Manager.setTestFreshServerTime(true);
         SpiderV2Manager.setTestClockOffsetSeconds(0L);
         registerGroupInApp(GROUP_LATER_ID, "Тест отложенных v2", PEER_LATER, "Ева", "Тестова");
-        SpiderAuto.enable(0, GROUP_LATER);
+        SpiderE2E.ui(() -> SpiderAuto.enable(0, GROUP_LATER));
         long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_LATER);
         FictionalV2Peer eve = new FictionalV2Peer(PEER_LATER, 90044L);
         eve.storage.backfillComplete.add(wireChatId);

@@ -932,12 +932,12 @@ final class SpiderE2ELater {
         pumping = true;
         new Thread(SpiderE2ELater::pump).start();
         try {
-            SpiderAuto.enable(0, PC);
+            SpiderE2E.ui(() -> SpiderAuto.enable(0, PC));
             pc("open", "me", String.valueOf(PC), "other", String.valueOf(ME));
             final long[] tried = {System.currentTimeMillis()};
             SpiderE2E.await("cross: both have a key of the chat", 120000, () -> {
                 for (SpiderAuto.Device d : SpiderAuto.needsDecision(0, PC)) {
-                    SpiderAuto.approve(0, PC, d.key);
+                    SpiderE2E.ui(() -> SpiderAuto.approve(0, PC, d.key));
                 }
                 boolean here = SpiderV2Manager.hasSendableV2Epoch(ME, PC), there = look().getBoolean("hasKey");
                 if (System.currentTimeMillis() - tried[0] > 15_000) {
