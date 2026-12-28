@@ -760,12 +760,16 @@ public final class SpiderArchiveQueue {
     private boolean runExclusiveOp(Op op) {
         ExclusiveHandle h = op.exclusiveHandle;
         if (h != null) {
+            boolean isPending;
             synchronized (h.lock) {
-                if (h.state != ExclusiveHandle.STATE_PENDING) {
-                    removeSeqs(Collections.singleton(op.seq));
-                    return true;
+                isPending = h.state == ExclusiveHandle.STATE_PENDING;
+                if (isPending) {
+                    h.state = ExclusiveHandle.STATE_RUNNING;
                 }
-                h.state = ExclusiveHandle.STATE_RUNNING;
+            }
+            if (!isPending) {
+                removeSeqs(Collections.singleton(op.seq));
+                return true;
             }
         }
         if (closed || !backend.isOpen()) {

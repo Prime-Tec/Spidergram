@@ -1030,6 +1030,10 @@ public final class SpiderE2E {
         return s == null ? "" : s.trim();
     }
 
+    static boolean isWhole() {
+        return whole();
+    }
+
     private static boolean whole() {
         return only().isEmpty();
     }

@@ -1528,6 +1528,11 @@ public final class SpiderRelay {
     }
 
     /** Item 3: immediate single-dialog mailbox search (with old boxes & chain-hopping) before sending NEED_EPOCH. */
+    /** Test branch only. */
+    static String lastErrorForTest() {
+        return lastError;
+    }
+
     static void pollDialogForKeys(long ownerUid, long dialogId) {
         if (ownerUid == 0 || dialogId == 0) {
             return;
@@ -1785,7 +1790,16 @@ public final class SpiderRelay {
             }
             markHandled(ownerUid, id);
             if (kind == SpiderCodec.CONTROL) {
-                SpiderAuto.onRelayControl(ownerUid, dialogId, item.userId, wire, item.date, relayKey);
+                try {
+                    SpiderAuto.onRelayControl(ownerUid, dialogId, item.userId, wire, item.date, relayKey);
+                } catch (RuntimeException e) {
+                    // It could not be written down. The box is read once, so it waits here for another try.
+                    FileLog.e(e);
+                    synchronized (lock) {
+                        handled.remove(sid);
+                    }
+                    return false;
+                }
             }
             return true;
         }

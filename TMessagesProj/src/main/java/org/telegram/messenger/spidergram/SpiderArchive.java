@@ -1216,18 +1216,23 @@ public final class SpiderArchive {
 
     // ---- Logout wipe: erase database files, wrapped key, and Keystore entry ---------------------
 
-    /** Test branch only: closes and drops in-memory DB handle without deleting files on disk. */
     /** Made-up accounts are not logged in anywhere, and the tests go on using them after this. */
-    static synchronized void wipeForTest(long ownerUid) {
+    static void wipeForTest(long ownerUid) {
         forgetAccount(ownerUid);
-        forgotten.remove(ownerUid);
+        synchronized (SpiderArchive.class) {
+            forgotten.remove(ownerUid);
+        }
     }
 
-    static synchronized void forgetInMemoryOnlyForTest(long ownerUid) {
+    /** Test branch only: closes and drops in-memory DB handle without deleting files on disk. */
+    static void forgetInMemoryOnlyForTest(long ownerUid) {
         if (ownerUid == 0) {
             return;
         }
-        AccountDb adb = openDbs.remove(ownerUid);
+        AccountDb adb;
+        synchronized (SpiderArchive.class) {
+            adb = openDbs.remove(ownerUid);
+        }
         if (adb != null) {
             adb.queue.closeAndRun(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, () -> {
                 try {
@@ -1240,22 +1245,19 @@ public final class SpiderArchive {
         }
     }
 
-    public static synchronized void forgetAccount(long ownerUid) {
+    public static void forgetAccount(long ownerUid) {
         if (ownerUid == 0) {
             return;
         }
         backfillRunning.remove(ownerUid);
         keyErrors.remove(ownerUid);
-        forgotten.put(ownerUid, true);
-        AndroidUtilities.runOnUIThread(() -> { // the logout runs on this thread, so it is over by then
-            synchronized (SpiderArchive.class) {
-                if (forgotten.containsKey(ownerUid)) {
-                    forgotten.put(ownerUid, false);
-                }
-            }
-        });
-        AccountDb adb = openDbs.remove(ownerUid);
+        AccountDb adb;
+        synchronized (SpiderArchive.class) {
+            forgotten.put(ownerUid, true);
+            adb = openDbs.remove(ownerUid);
+        }
         if (adb != null) {
+            // Not under the monitor: what the writer is doing now may need it, and this waits for the writer.
             adb.queue.closeAndRun(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, () -> {
                 try {
                     adb.db.close();
@@ -1301,6 +1303,13 @@ public final class SpiderArchive {
         } catch (Throwable e) {
             FileLog.e(e);
         }
+        AndroidUtilities.runOnUIThread(() -> { // the logout runs on this thread, so it is over by then
+            synchronized (SpiderArchive.class) {
+                if (forgotten.containsKey(ownerUid)) {
+                    forgotten.put(ownerUid, false);
+                }
+            }
+        });
     }
 
     // ---- 90-day background backfill (strictly per-chat, resumable, paced) -----------------------

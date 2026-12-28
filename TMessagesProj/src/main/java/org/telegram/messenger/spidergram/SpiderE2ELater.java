@@ -969,7 +969,6 @@ final class SpiderE2ELater {
         pumping = true;
         new Thread(SpiderE2ELater::pump).start();
         try {
-            SpiderE2E.serverDelay = 1500; // no Telegram answers before the button is let go
             SpiderE2E.ui(() -> SpiderAuto.enable(0, PC));
             pc("open", "me", String.valueOf(PC), "other", String.valueOf(ME));
             final long[] tried = {System.currentTimeMillis()};
@@ -988,11 +987,9 @@ final class SpiderE2ELater {
                 }
                 return here && there;
             }, () -> "v2 " + SpiderV2Manager.isV2Chat(ME, PC) + " key " + SpiderV2Manager.hasSendableV2Epoch(ME, PC) + " there " + look() + " here " + SpiderE2E.dump(PC));
-            SpiderE2E.serverDelay = 0;
             fromPhone();
             fromComputer();
         } finally {
-            SpiderE2E.serverDelay = 0;
             pc("close");
             pumping = false;
         }

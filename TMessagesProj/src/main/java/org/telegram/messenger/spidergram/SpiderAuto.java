@@ -108,7 +108,11 @@ public final class SpiderAuto {
     public static final int JOINED = 1;
     public static final int JOIN_LATER = 2;
 
-    private static final Object lock = new Object();
+    /**
+     * The order in which these are taken: this one, SpiderKeys.class, SpiderV2Manager.runtimes, engineLock of a runtime.
+     * Whoever holds a later one does not call what takes an earlier one, unless it already has that one too.
+     */
+    static final Object lock = new Object();
     private static final Random jitter = new Random();
     private static volatile boolean loaded;
     private static final Map<Long, SpiderControl.Identity> identities = new HashMap<>();

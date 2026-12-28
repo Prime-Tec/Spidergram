@@ -467,6 +467,8 @@ final class SpiderE2EV2 {
             testStorageSecureDeleteAndWal();
             testCrashAtEveryWritePoint();
             FictionalV2Peer bob = testTwoDevicesAndAllTenPoints();
+            testKeysInAnyOrder();
+            testLogoutWhileWriting();
             testOffline35Days();
             testV2NoEpochSendGuardAndRecovery(bob);
             testCatchupDepth300AndUnknownSearchByDate();
@@ -2856,6 +2858,174 @@ final class SpiderE2EV2 {
         m.random_id = randomId;
         m.out = true;
         Spidergram.onSent(0, null, m);
+    }
+
+    // ---- A key and what it opens, in any order ---------------------------------------------------
+
+    private static final long GROUP_ORDER_ID = 1999000141L;
+    private static final long GROUP_ORDER = -GROUP_ORDER_ID;
+    private static final long GROUP_LOCKS_ID = 1999000142L;
+    private static final long GROUP_LOCKS = -GROUP_LOCKS_ID;
+    private static final long PEER_ORDER = 777060L;
+
+    private static boolean opened(String wire, String text) {
+        SpiderArchiveCodec.Record r = SpiderArchive.get(SpiderE2E.ME, SpiderRelayCodec.wireIdBytes(wire));
+        Spidergram.Body b = r == null || r.body == null ? null : Spidergram.Body.unpack(r.body);
+        return b != null && text.equals(b.text);
+    }
+
+    private static void testKeysInAnyOrder() throws Exception {
+        SpiderE2E.log("== B-Keys: a key and its letter in any order");
+        registerGroupInApp(GROUP_ORDER_ID, "Ключ и письмо", PEER_ORDER, "Эрин", "Тестова");
+        SpiderAuto.enable(0, GROUP_ORDER);
+        final long chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_ORDER);
+        final FictionalV2Peer erin = new FictionalV2Peer(PEER_ORDER, 90055L);
+        erin.storage.backfillComplete.add(chat);
+        erin.engine.initFreshV2Chat(chat, false);
+        erin.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ORDER), true);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, erin.announceWire(chat, false), SpiderE2E.now(), false, null);
+        TLRPC.TL_message pin = SpiderE2E.message(GROUP_ORDER, PEER_ORDER, 97001, SpiderControl.announce(
+                new SpiderControl.Identity(erin.asControlBundle(), erin.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                chat, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_ORDER, PEER_ORDER);
+        SpiderAuto.approve(0, GROUP_ORDER, erin.key());
+        SpiderV2Engine.RotateResult rot = erin.engine.rotateEpoch(chat, true);
+        for (String packet : rot.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+        }
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        SpiderE2E.check("B-Keys: the chat has its first key", SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, rot.epochId), rot.reason);
+
+        // The letter is found unreadable, then its key comes, and only then the letter is put among those that wait.
+        rot = erin.engine.rotateEpoch(chat, true);
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        final String late = say(erin, chat, "Записано после ключа");
+        for (String packet : rot.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+        }
+        SpiderE2E.sleep(500);
+        SpiderV2Manager.onUnknownEpoch(0, SpiderE2E.ME, GROUP_ORDER, late, 97002, PEER_ORDER, SpiderE2E.now(), false);
+        SpiderE2E.await("B-Keys: a letter that began to wait after its key had come is opened", 10000, () -> opened(late, "Записано после ключа"), null);
+
+        // The key is in the mailbox, but the database does not take it at first.
+        SpiderV2Engine.EpochState before = erin.engine.activeSendEpoch(chat);
+        rot = erin.engine.rotateEpoch(chat, true);
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        final String kept = say(erin, chat, "Ключ не записался с первого раза");
+        final byte[] keptEpoch = rot.epochId;
+        SpiderV2Store.refuseForTest = "epoch_install";
+        try {
+            SpiderE2E.fromTelegram(0, GROUP_ORDER, PEER_ORDER, 97003, kept, SpiderE2E.now());
+            for (String packet : rot.packets) {
+                erin.postControlToRelay(before, packet);
+            }
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+            SpiderE2E.sleep(1500);
+            SpiderE2E.check("B-Keys: a key that was not written down does not count as taken",
+                    !SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, keptEpoch) && !opened(kept, "Ключ не записался с первого раза"), null);
+        } finally {
+            SpiderV2Store.refuseForTest = null;
+        }
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+        SpiderE2E.await("B-Keys: it is taken later, and the letter is opened", 10000, () -> opened(kept, "Ключ не записался с первого раза"),
+                () -> "installed " + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, keptEpoch));
+
+        // Many times, with the letter and the key on their way at the same moment.
+        StringBuilder bad = new StringBuilder();
+        long slowest = 0;
+        final int times = SpiderE2E.isWhole() ? 15 : 80;
+        for (int i = 0; i < times; i++) {
+            final SpiderV2Engine.EpochState box = erin.engine.activeSendEpoch(chat);
+            final SpiderV2Engine.RotateResult r = erin.engine.rotateEpoch(chat, true);
+            confirmAll(erin.engine, chat, r.epochId, r.packets);
+            final String text = "Вперегонки " + i, wire = say(erin, chat, text);
+            final Throwable[] failed = new Throwable[1];
+            final int pause = i % 5 * 20;
+            Thread keys = new Thread(() -> {
+                try {
+                    for (String packet : r.packets) {
+                        erin.postControlToRelay(box, packet);
+                    }
+                    SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                } catch (Throwable e) {
+                    failed[0] = e;
+                }
+            });
+            keys.start();
+            SpiderE2E.sleep(pause);
+            SpiderE2E.fromTelegram(0, GROUP_ORDER, PEER_ORDER, 97100 + i, wire, SpiderE2E.now());
+            keys.join(20000);
+            long from = System.currentTimeMillis();
+            while (!opened(wire, text) && System.currentTimeMillis() - from < 5000) {
+                SpiderE2E.sleep(50);
+            }
+            slowest = Math.max(slowest, System.currentTimeMillis() - from);
+            if (!opened(wire, text)) {
+                bad.append(i).append(": key ").append(SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, r.epochId)).append(' ').append(failed[0])
+                        .append(' ').append(SpiderRelay.lastErrorForTest()).append("; ");
+            }
+        }
+        SpiderE2E.log("B-Keys: " + times + " times, the slowest " + slowest + " ms");
+        SpiderE2E.check("B-Keys: the letter opens every time when it and its key come together", bad.length() == 0, bad);
+        SpiderAuto.disable(0, GROUP_ORDER);
+        SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_ORDER);
+
+        // An announcement comes at the moment when the protection is turned on and the first key is made.
+        registerGroupInApp(GROUP_LOCKS_ID, "Включение защиты", PEER_ORDER, "Эрин", "Тестова");
+        SpiderAuto.enable(0, GROUP_LOCKS);
+        final String mine = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LOCKS);
+        final java.util.concurrent.CountDownLatch end = new java.util.concurrent.CountDownLatch(3);
+        final int rounds = 60;
+        final Runnable[] sides = {
+                () -> {
+                    synchronized (SpiderAuto.lock) { // as SpiderAuto does it
+                        SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
+                    }
+                },
+                () -> SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LOCKS, SpiderE2E.ME, mine, SpiderE2E.now(), false, null),
+                () -> {
+                    SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
+                    SpiderCaps.everybodyHas(SpiderE2E.ME, GROUP_LOCKS, 1);
+                },
+        };
+        for (Runnable side : sides) {
+            new Thread(() -> {
+                for (int i = 0; i < rounds; i++) {
+                    side.run();
+                }
+                end.countDown();
+            }).start();
+        }
+        SpiderE2E.check("B-Keys: an announcement and the first key at the same moment do not stop each other",
+                end.await(60, java.util.concurrent.TimeUnit.SECONDS), "still busy: " + end.getCount());
+        SpiderAuto.disable(0, GROUP_LOCKS);
+        SpiderKeys.removeAll(SpiderE2E.ME, GROUP_LOCKS);
+        SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_LOCKS);
+    }
+
+    private static String say(FictionalV2Peer who, long chat, String text) {
+        return who.engine.sendMessage(chat, SpiderCodec.CONTEXT_MESSAGE, Spidergram.Body.pack(SpiderE2E.ME, text, new ArrayList<>(), null, null), false, false, true).wire;
+    }
+
+    /** The end of an account while its database is being tidied: nobody waits, and no file comes back. */
+    private static void testLogoutWhileWriting() throws Exception {
+        final long uid = 888777104L;
+        long slowest = 0;
+        int back = 0;
+        for (int i = 0; i < 12; i++) {
+            SpiderV2Store store = new SpiderV2Store(uid);
+            SpiderV2Engine engine = new SpiderV2Engine(uid, store, () -> SpiderV2Manager.serverNowSeconds(0));
+            engine.ensureInitialized(5000L + i);
+            engine.initFreshV2Chat(-1999111333L, false); // this asks for the tidying in 250 ms
+            SpiderE2E.sleep(235 + i * 3);
+            long from = System.currentTimeMillis();
+            SpiderArchive.forgetAccount(uid);
+            slowest = Math.max(slowest, System.currentTimeMillis() - from);
+            SpiderE2E.sleep(400);
+            back += SpiderArchive.dbFile(uid).exists() ? 1 : 0;
+            SpiderArchive.wipeForTest(uid);
+        }
+        SpiderE2E.check("B-logout: the end of an account does not wait for its database, and no file comes back", slowest < 3000 && back == 0, slowest + " ms, came back " + back);
     }
 
     private static final long GROUP_LATER_ID = 1999000140L;

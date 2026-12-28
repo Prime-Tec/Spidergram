@@ -105,6 +105,8 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
     private final ThreadLocal<ArchiveContext> singleContext = new ThreadLocal<>();
     private final AtomicBoolean checkpointScheduled = new AtomicBoolean(false);
     private volatile CrashHook crashHook;
+    /** Test branch only: the database takes no writes of this kind, as when the disk is full. */
+    static volatile String refuseForTest;
 
     SpiderV2Store(long ownerUid) {
         this.ownerUid = ownerUid;
@@ -316,6 +318,9 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         CrashHook hook = crashHook;
         if (hook != null) {
             hook.onStage(stage, false);
+        }
+        if (stage != null && stage.equals(refuseForTest)) {
+            return false;
         }
 
         // Snapshot archive contexts on the calling thread BEFORE crossing onto archiveWriteQueue
