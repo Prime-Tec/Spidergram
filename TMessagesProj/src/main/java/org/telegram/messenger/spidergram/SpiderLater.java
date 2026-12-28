@@ -322,7 +322,7 @@ public final class SpiderLater {
         }
     }
 
-    private static ArrayList<Entry> snapshot(long uid) {
+    static ArrayList<Entry> snapshot(long uid) { // test branch: SpiderE2ELater looks at them
         LinkedHashMap<String, Entry> all = entriesOf(uid);
         synchronized (lock) {
             return all == null ? new ArrayList<>() : new ArrayList<>(all.values());

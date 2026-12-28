@@ -334,6 +334,22 @@ final class SpiderE2ELater {
         return a.length() == n && (n == 0 || a.getJSONObject(n - 1).getLong("at") == at && a.getJSONObject(n - 1).getInt("v") >= least);
     }
 
+    /**
+     * The server has the last version, and that one says that Telegram has it as well. It may be the first version already:
+     * that depends on who answers first.
+     */
+    private static boolean told(long at) throws Exception {
+        if (!waits(1, at, 1)) {
+            return false;
+        }
+        for (SpiderLater.Entry e : SpiderLater.snapshot(ME)) {
+            if (e.done == 0 && e.okAt == at && e.okV == version() && e.okFlag == 0 && !e.asked) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static int version() throws Exception {
         JSONArray a = waiting();
         return a.length() == 0 ? 0 : a.getJSONObject(a.length() - 1).getInt("v");
@@ -475,7 +491,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: Telegram has it too", 20000, () -> last() != 0 && SpiderCodec.looksEncrypted(at(last()).wire), () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server is told that Telegram has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: the server is told that Telegram has it", 30000, () -> told(at), SpiderE2ELater::both);
         openList(PEER);
         awaitMark("later: the mark with Telegram", text, SpiderStrings.LATER_ON_SERVER);
         final String first = at(id).wire;
@@ -560,7 +576,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: on the server", 30000, () -> told(at), SpiderE2ELater::both);
         final int v = version();
         openList(PEER);
         deaf = true;
@@ -587,7 +603,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled to be taken back", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has it as well", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: the server has it as well", 30000, () -> told(at), SpiderE2ELater::both);
         final String wire = at(id).wire;
         openList(PEER);
         SpiderE2E.telegramUp = false;
@@ -619,7 +635,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled once more", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has this one", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: the server has this one", 30000, () -> told(at), SpiderE2ELater::both);
         openList(PEER);
         serverFails(12);
         delete(PEER, id);
@@ -637,14 +653,14 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled for tomorrow", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server for tomorrow", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: on the server for tomorrow", 30000, () -> told(at), SpiderE2ELater::both);
         openList(PEER);
         log.clear();
         serverFails(3);
         edit(PEER, text, null, sooner);
         SpiderE2E.sleep(1500);
         SpiderE2E.check("later: Telegram is not asked to move it before the server has answered", log.isEmpty(), log);
-        SpiderE2E.await("later: both have the new time", 40000, () -> waits(1, sooner, 3) && at(id).date == sooner, () -> both() + " " + at(id).date + " " + log);
+        SpiderE2E.await("later: both have the new time", 40000, () -> told(sooner) && at(id).date == sooner, () -> both() + " " + at(id).date + " " + log);
         log.clear();
         final TLRPC.TL_messages_sendScheduledMessages req = new TLRPC.TL_messages_sendScheduledMessages();
         req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
@@ -674,7 +690,7 @@ final class SpiderE2ELater {
         final String text = "Сейчас, хотя Telegram нет";
         final int at = SpiderE2E.now() + 1800;
         schedule(PEER, text, at);
-        SpiderE2E.await("later: scheduled to be sent without Telegram", 30000, () -> waits(1, at, 2) && last() != 0, SpiderE2ELater::both);
+        SpiderE2E.await("later: scheduled to be sent without Telegram", 30000, () -> told(at) && last() != 0, SpiderE2ELater::both);
         final int id = last();
         openList(PEER);
         SpiderE2E.telegramUp = false;
@@ -696,7 +712,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled for another app", 20000, () -> last() > before, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: on the server too", 30000, () -> told(at), SpiderE2ELater::both);
         // The number that Telegram gave it is told once more, as it may be right after it has been sent.
         TL_update.TL_updateMessageID again = new TL_update.TL_updateMessageID();
         again.id = id;
@@ -706,7 +722,7 @@ final class SpiderE2ELater {
         u.updates.add(again);
         Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(u, false));
         SpiderE2E.sleep(13000);
-        SpiderE2E.check("later: a number told twice is not taken for a deletion", waits(1, at, 2) && at(id) != null, both());
+        SpiderE2E.check("later: a number told twice is not taken for a deletion", told(at) && at(id) != null, both());
         synchronized (kept) {
             kept.remove(id);
         }
@@ -794,7 +810,7 @@ final class SpiderE2ELater {
         schedule(dialogId, text, at);
         SpiderE2E.await("later: scheduled in a chat with epochs", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        SpiderE2E.await("later: the server has it", 30000, () -> told(at), SpiderE2ELater::both);
         final String first = at(id).wire;
         final int v = version();
         rotate.run();
@@ -845,7 +861,8 @@ final class SpiderE2ELater {
                 JSONArray news = SpiderE2E.telegramUp ? values("telegram " + ME, taken) : new JSONArray();
                 for (int i = 0; i < news.length(); i++) {
                     taken++;
-                    arrives(PC, PC, nextNumber(), news.getJSONObject(i).getString("text"));
+                    final String text = news.getJSONObject(i).getString("text");
+                    SpiderE2E.ui(() -> arrives(PC, PC, nextNumber(), text)); // one thing after another
                 }
             } catch (Exception e) {
                 Log.e("E2E", "cross", e);
@@ -932,6 +949,7 @@ final class SpiderE2ELater {
         pumping = true;
         new Thread(SpiderE2ELater::pump).start();
         try {
+            SpiderE2E.serverDelay = 1500; // no Telegram answers before the button is let go
             SpiderE2E.ui(() -> SpiderAuto.enable(0, PC));
             pc("open", "me", String.valueOf(PC), "other", String.valueOf(ME));
             final long[] tried = {System.currentTimeMillis()};
@@ -950,9 +968,11 @@ final class SpiderE2ELater {
                 }
                 return here && there;
             }, () -> "v2 " + SpiderV2Manager.isV2Chat(ME, PC) + " key " + SpiderV2Manager.hasSendableV2Epoch(ME, PC) + " there " + look() + " here " + SpiderE2E.dump(PC));
+            SpiderE2E.serverDelay = 0;
             fromPhone();
             fromComputer();
         } finally {
+            SpiderE2E.serverDelay = 0;
             pc("close");
             pumping = false;
         }
