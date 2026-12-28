@@ -743,6 +743,7 @@ public final class SpiderLater {
                         e.now = true;
                         e.asked = true;
                         e.at = now(account);
+                        e.telegramMs = 0;
                     }
                     save(e);
                     ours.add(e);
@@ -792,6 +793,7 @@ public final class SpiderLater {
             }
             synchronized (lock) {
                 e.cancel = CANCEL_ALL;
+                e.telegramMs = 0; // Telegram is asked at once, also if it has just been asked for a change
             }
             save(e);
             SpiderRelay.takeBack(e.uid, account, dialogId, e.versions());
