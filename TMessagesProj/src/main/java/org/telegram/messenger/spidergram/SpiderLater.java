@@ -818,7 +818,7 @@ public final class SpiderLater {
         final Runnable once = () -> {
             if (!gone[0]) {
                 gone[0] = true;
-                if (!SpiderRelay.telegramDown(account)) {
+                if (e.mid > 0 && !SpiderRelay.telegramDown(account)) { // without a number it is not asked yet
                     e.telegramMs = System.currentTimeMillis();
                 }
                 go.run();
@@ -1084,6 +1084,17 @@ public final class SpiderLater {
                 }
             }
             run();
+        }, 0);
+    }
+
+    /** The chat has a new key: what waits is sealed again at once. */
+    static void onNewKey(final long uid, final long dialogId) {
+        SpiderRelay.post(() -> {
+            for (Entry e : snapshot(uid)) {
+                if (e.dialogId == dialogId && e.done == 0 && e.made) {
+                    soon(e);
+                }
+            }
         }, 0);
     }
 
