@@ -2,6 +2,8 @@
 # Test branch only: builds a debug APK with the native libraries of the last release, starts an Android
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
+# "server": only the mailbox server, on a real database, without a phone
+[ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || exec bash e2e/later.sh
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 # avdmanager and the emulator look for virtual phones in different places unless told
 export ANDROID_USER_HOME="$HOME/.android"
