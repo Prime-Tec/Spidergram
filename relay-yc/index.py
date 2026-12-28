@@ -66,7 +66,8 @@
 #        accepted, because the timer that would send it does not run.
 #   POST {"op":"drop","own":b64}                                   -> {"state":"gone"}   (for good, also if it comes only now)
 #   POST {"op":"held","own":[b64,...]}                             -> {"held":[{"state":...}|null,...]}
-#        All three say {"state":"sent","seq":n} once the letter is in its box under that number.
+#        All three say {"state":"sent","seq":n,"v":n} once the letter is in its box under that number: v = the version
+#        that went out, so an author whose change crossed with the timer knows which one people got.
 #
 # A timer calls this function every minute (README.md). Most of the time it reads one row, the alarm: when the next
 # letter is due (it may ring too early, never too late). Then _release moves what is due into the boxes in one
@@ -874,6 +875,11 @@ SELECT v, box, at, made, d, seq, ts FROM later WHERE id = $id;
 SELECT box, last, live FROM boxes WHERE box IN $rows;
 """
 
+LATER_HELD = """
+DECLARE $rows AS List<String>;
+SELECT id, v, at, seq FROM later WHERE id IN $rows;
+"""
+
 LATER_SET = """
 DECLARE $id AS String;
 DECLARE $v AS Uint64;
@@ -928,7 +934,6 @@ UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
 
 STRING, UINT = ydb.PrimitiveType.String, ydb.PrimitiveType.Uint64
 STRING_OR, UINT_OR, TIME_OR = (ydb.OptionalType(t) for t in (STRING, UINT, ydb.PrimitiveType.Timestamp))
-LATER_KEY = STRUCT().add_member("id", STRING)
 LAST_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("last", UINT))
 ITEM_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("seq", UINT).add_member("d", STRING))
 SENT_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("seq", UINT).add_member("d", STRING_OR))
@@ -960,7 +965,7 @@ def _letter(own_b64):
 
 def _state(row):
     if row.seq is not None:
-        return {"state": "sent", "seq": int(row.seq)}
+        return {"state": "sent", "seq": int(row.seq), "v": int(row.v)}
     if row.at is None:
         return {"state": "gone"}
     return {"state": "held", "v": int(row.v), "at": int(row.at)}
@@ -1008,10 +1013,13 @@ def _hold(pool, req):
 
     code, answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
     if code == 200 and answer["state"] == "held" and answer["at"] <= now:
-        _release(pool)   # if that fails the timer does it
-        answer = dict(_held_states([lid])[0] or answer)
-        if answer["state"] == "held":
-            answer["ok"] = answer["v"] == v
+        try:
+            _release(pool)
+            answer = _held_states(pool, [lid])[0] or answer
+            if answer["state"] == "held":
+                answer["ok"] = answer["v"] == v
+        except Exception as e:   # it is kept, and the timer sends it
+            print("relay later: not sent yet: %r" % (e,))
     return code, answer
 
 
@@ -1033,8 +1041,9 @@ def _drop(pool, req):
     return 200, pool.retry_tx_sync(callee, None, LATER_RETRIES)
 
 
-def _held_states(ids):
-    rows = {row.id: row for row in _read("later", LATER_KEY, [{"id": lid} for lid in dict.fromkeys(ids)], ["id", "v", "at", "seq"])}
+def _held_states(pool, ids):
+    # A query, though it costs more than a key-value read: YDB has no such read for a table with an index.
+    rows = {row.id: row for row in _query(pool, LATER_HELD, {"$rows": (list(dict.fromkeys(ids)), STRINGS)})[0].rows}
     return [_state(rows[lid]) if lid in rows else None for lid in ids]
 
 
@@ -1042,7 +1051,7 @@ def _held(pool, req):
     own = req.get("own")
     if not isinstance(own, list) or not 0 < len(own) <= LATER_ASK:
         return 400, {"error": "own"}
-    return 200, {"held": _held_states([_letter(o) for o in own])}
+    return 200, {"held": _held_states(pool, [_letter(o) for o in own])}
 
 
 def _utc(t):
