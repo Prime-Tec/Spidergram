@@ -12019,7 +12019,7 @@ public class MessageObject {
     }
 
     public boolean canEditMedia() {
-        if (isSecretMedia() || isEphemeralAndNotWelcome() || messageOwner.id < 0 && org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this)) {
+        if (isSecretMedia() || isEphemeralAndNotWelcome() || messageOwner.id < 0 && (scheduled || org.telegram.messenger.spidergram.SpiderRelay.viaRelay(this))) {
             return false; // Spidergram: without a Telegram id only the text can be changed
         } else if (getMedia(messageOwner) instanceof TLRPC.TL_messageMediaPhoto) {
             return true;

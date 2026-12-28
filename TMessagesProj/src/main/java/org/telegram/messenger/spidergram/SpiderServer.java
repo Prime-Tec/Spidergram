@@ -39,6 +39,14 @@ final class SpiderServer {
             return react(account, (TLRPC.TL_messages_sendReaction) request);
         } else if (request instanceof TLRPC.TL_messages_editMessage) {
             return edit(account, (TLRPC.TL_messages_editMessage) request);
+        } else if (request instanceof TLRPC.TL_messages_sendScheduledMessages) {
+            TLRPC.TL_messages_sendScheduledMessages r = (TLRPC.TL_messages_sendScheduledMessages) request;
+            SpiderLater.numbers(account, org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.id);
+            return r.id.isEmpty() ? done(account) : null;
+        } else if (request instanceof TLRPC.TL_messages_deleteScheduledMessages) {
+            TLRPC.TL_messages_deleteScheduledMessages r = (TLRPC.TL_messages_deleteScheduledMessages) request;
+            SpiderLater.numbers(account, org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r.id);
+            return r.id.isEmpty() ? done(account) : null;
         } else if (request instanceof TLRPC.TL_messages_getMessageEditData) {
             TLRPC.TL_messages_getMessageEditData r = (TLRPC.TL_messages_getMessageEditData) request;
             return isOurs(account, r.peer, r.id) ? new TLRPC.TL_messages_messageEditData() : null;
@@ -72,7 +80,7 @@ final class SpiderServer {
         return new TLRPC.TL_updates(); // what changed is applied by SpiderChanges
     }
 
-    private static TLRPC.TL_error error(String text) {
+    static TLRPC.TL_error error(String text) {
         TLRPC.TL_error e = new TLRPC.TL_error();
         e.code = 400;
         e.text = text;
@@ -132,6 +140,9 @@ final class SpiderServer {
     }
 
     private static TLObject edit(int account, TLRPC.TL_messages_editMessage r) {
+        if ((r.flags & 32768) != 0 && r.id < 0) {
+            return SpiderLater.answerEdit(account, org.telegram.messenger.DialogObject.getPeerDialogId(r.peer), r);
+        }
         if ((r.flags & (32768 | 131072)) != 0 || !isOurs(account, r.peer, r.id)) {
             return null; // Telegram edits it, with a copy for the others (Spidergram.wireEditMessage)
         }

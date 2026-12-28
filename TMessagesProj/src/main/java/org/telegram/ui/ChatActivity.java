@@ -20391,7 +20391,8 @@ public class ChatActivity extends BaseFragment implements
         if (currentEncryptedChat == null) {
             if (messageObject.isEditing()) {
                 return -1;
-            } else if (messageObject.getId() <= 0 && messageObject.isOut() && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(messageObject)) {
+            } else if (messageObject.getId() <= 0 && messageObject.isOut() && !org.telegram.messenger.spidergram.SpiderRelay.isMessage(messageObject)
+                    && !(messageObject.scheduled && org.telegram.messenger.spidergram.SpiderLater.canChange(currentAccount, messageObject.messageOwner))) {
                 if (messageObject.isSendError()) {
                     if (!messageObject.isMediaEmpty()) {
                         return 0;

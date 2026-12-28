@@ -96,6 +96,8 @@ public final class SpiderLater {
         boolean made;
         /** Its number in the list of scheduled messages: this phone's own (< 0) until Telegram has it. */
         int mid;
+        /** The number it had here before that: the screen may know it by this one a little longer. */
+        int local;
         /** What Telegram has, null if it has not said so. */
         String tgWire;
         long tgAt;
@@ -126,6 +128,8 @@ public final class SpiderLater {
         boolean tgGone;
         /** The others have been told not to show it. */
         boolean told;
+        /** The server has sent it. */
+        boolean out;
         /** It is over; only remembered until then. */
         long done;
 
@@ -177,7 +181,7 @@ public final class SpiderLater {
             JSONObject o = new JSONObject();
             o.put("own", own).put("dl", dialogId).put("tp", topicId).put("rt", replyTo).put("r", randomId).put("at", at).put("mid", mid)
                     .put("made", made).put("tga", tgAt).put("mv", moved).put("v", v).put("unk", unknown).put("ask", asked).put("now", now)
-                    .put("cn", cancel).put("gone", gone).put("tgn", tgGone).put("told", told).put("done", done).put("md", media);
+                    .put("cn", cancel).put("gone", gone).put("tgn", tgGone).put("told", told).put("done", done).put("md", media).put("lm", local).put("out", out);
             putIf(o, "rw", replyWire);
             putIf(o, "w", wire);
             putIf(o, "bx", box);
@@ -221,6 +225,8 @@ public final class SpiderLater {
             e.told = o.optBoolean("told");
             e.done = o.optLong("done");
             e.media = o.optBoolean("md");
+            e.local = o.optInt("lm");
+            e.out = o.optBoolean("out");
             e.replyWire = text(o, "rw");
             e.wire = text(o, "w");
             e.box = text(o, "bx");
@@ -329,7 +335,7 @@ public final class SpiderLater {
             LinkedHashMap<String, Entry> all = accounts.get(uid);
             if (all != null && mid != 0) {
                 for (Entry e : all.values()) {
-                    if (e.mid == mid && e.dialogId == dialogId && e.done == 0 && e.cancel != CANCEL_SERVER) {
+                    if ((e.mid == mid || mid < 0 && e.local == mid) && e.dialogId == dialogId && e.done == 0 && e.cancel != CANCEL_SERVER) {
                         return e;
                     }
                 }
@@ -448,6 +454,9 @@ public final class SpiderLater {
                     if (e.done != 0 || e.cancel == CANCEL_ALL) {
                         throw new Spidergram.Blocked("later_over"); // Telegram's queue had kept it
                     }
+                    if (mid != null && e.mid <= 0) {
+                        e.mid = e.local = mid;
+                    }
                     return e.cancel == NOT_CANCELLED ? e : null;
                 }
                 if (e.dialogId == dialogId && e.done == 0) {
@@ -469,7 +478,7 @@ public final class SpiderLater {
         e.randomId = randomId;
         e.own = SpiderControl.toHex(SpiderCrypto.randomBytes(SpiderExtras.Later.OWN_BYTES));
         e.at = at;
-        e.mid = mid == null ? 0 : mid;
+        e.mid = e.local = mid == null ? 0 : mid;
         return e;
     }
 
@@ -562,6 +571,10 @@ public final class SpiderLater {
                 return false;
             }
             if (repeat != 0 || at == WHEN_ONLINE) {
+                if (e.mid <= 0) {
+                    Spidergram.toast(SpiderStrings.LATER_NO_NUMBER); // only Telegram can do that, and it has not got it yet
+                    return true;
+                }
                 leave(e);
                 return false;
             }
@@ -569,7 +582,7 @@ public final class SpiderLater {
                 return false;
             }
             if (at - now(account) > AHEAD && (e.v > 0 || e.unknown)) {
-                return renew(account, e, at);
+                return renew(account, e, at) || e.mid <= 0;
             }
             synchronized (lock) {
                 e.at = at;
@@ -578,12 +591,92 @@ public final class SpiderLater {
                 e.changedMs = System.currentTimeMillis();
             }
             save(e);
+            show(account, e);
             first(e, go);
             return true;
         } catch (Throwable t) {
             FileLog.e(t);
             return false;
         }
+    }
+
+    /**
+     * SpiderServer: a scheduled message is being changed. Telegram may not have said yet by which number it knows this
+     * one: then it changes here and on our server, and Telegram gets the change as soon as the number is known (step).
+     * Null if the request can go to Telegram.
+     */
+    static TLObject answerEdit(int account, long dialogId, TLRPC.TL_messages_editMessage r) {
+        final Entry e = byNumber(SpiderKeys.uidOf(account), dialogId, r.id);
+        if (e == null || e.cancel != NOT_CANCELLED) {
+            return SpiderServer.error("MESSAGE_ID_INVALID");
+        }
+        synchronized (lock) {
+            if (e.mid > 0) {
+                r.id = e.mid;
+                return null;
+            }
+        }
+        if (e.at <= now(account) + DUE) {
+            return SpiderServer.error("MESSAGE_ID_INVALID");
+        }
+        boolean text = (r.flags & 2048) != 0 || r.rich_message != null;
+        if (r.media != null && !(r.media instanceof TLRPC.TL_inputMediaEmpty) && !(r.media instanceof TLRPC.TL_inputMediaWebPage) || text && e.media) {
+            return SpiderServer.error("SPIDERGRAM_BLOCKED_relay_media");
+        }
+        if (text) {
+            try {
+                sealed(e, Spidergram.sealAgain(e, account, r.message == null ? "" : r.message, r.entities, r.rich_message));
+            } catch (Spidergram.Blocked b) {
+                Spidergram.notifyBlocked(b.getMessage());
+                return SpiderServer.error("SPIDERGRAM_BLOCKED_" + b.getMessage());
+            }
+        }
+        synchronized (lock) {
+            e.changedMs = 0; // nobody else tells Telegram
+        }
+        show(account, e);
+        soon(e);
+        return new TLRPC.TL_updates();
+    }
+
+    /** SpiderServer: numbers of this phone are never sent to Telegram; those that it has given meanwhile take their place. */
+    static void numbers(int account, long dialogId, List<Integer> ids) {
+        for (int i = ids.size() - 1; i >= 0; i--) {
+            if (ids.get(i) < 0) {
+                Entry e = byNumber(SpiderKeys.uidOf(account), dialogId, ids.get(i));
+                if (e != null && e.mid > 0) {
+                    ids.set(i, e.mid);
+                } else {
+                    ids.remove(i);
+                }
+            }
+        }
+    }
+
+    /** MessageObject, ChatActivity: Telegram has not got it yet, and it can be changed all the same. */
+    public static boolean canChange(int account, TLRPC.Message message) {
+        if (message == null || message.id >= 0 || !message.out || message.send_state == MessageObject.MESSAGE_SEND_STATE_SEND_ERROR) {
+            return false;
+        }
+        Entry e = shown(SpiderKeys.uidOf(account), MessageObject.getDialogId(message), message.id);
+        return e != null && e.made && e.cancel == NOT_CANCELLED && !e.now && e.at > now(account) + DUE;
+    }
+
+    /** The list on the screen says what is wanted, whether Telegram has heard of it or not. */
+    static void show(int account, final Entry e) {
+        final byte[] plain = e.plain;
+        final boolean media = e.media;
+        final long at = e.at;
+        if (plain == null || e.mid == 0) {
+            return;
+        }
+        SpiderChanges.applyWaiting(account, e.dialogId, e.mid, e.local, m -> {
+            if (!media) {
+                Spidergram.Body b = Spidergram.Body.unpack(plain);
+                SpiderChanges.setWaiting(m, b.text, b.entities, b.extras.rich);
+            }
+            m.date = (int) at;
+        });
     }
 
     /**
@@ -601,6 +694,7 @@ public final class SpiderLater {
         n.topicId = e.topicId;
         n.replyTo = e.replyTo;
         n.replyWire = e.replyWire;
+        n.local = e.local;
         n.own = SpiderControl.toHex(SpiderCrypto.randomBytes(SpiderExtras.Later.OWN_BYTES));
         n.at = at;
         n.plain = e.plain;
@@ -616,14 +710,24 @@ public final class SpiderLater {
         } catch (Spidergram.Blocked b) {
             FileLog.e(b);
         }
+        if (wire == null && e.mid <= 0) {
+            Spidergram.toast(SpiderStrings.LATER_NO_NUMBER); // it stays as it is
+            return false;
+        }
         leave(e);
         if (wire == null) {
             return false;
         }
+        synchronized (lock) {
+            n.randomId = e.randomId; // Telegram's queue asks by it
+            e.randomId = 0;
+        }
+        save(e);
         sealed(n, wire);
         synchronized (lock) {
             n.changedMs = 0; // Telegram gets this version from here
         }
+        show(account, n);
         soon(n);
         return true;
     }
@@ -646,6 +750,13 @@ public final class SpiderLater {
             }
             if (ours.isEmpty()) {
                 return false;
+            }
+            numbers(account, dialogId, ids);
+            if (ids.isEmpty()) {
+                for (Entry e : ours) {
+                    soon(e); // Telegram has none of them: there is nothing to ask it for
+                }
+                return true;
             }
             final int[] left = {ours.size()};
             for (Entry e : ours) {
@@ -740,6 +851,14 @@ public final class SpiderLater {
         final int mid = message.id;
         final long date = message.date;
         final boolean ours = message.schedule_repeat_period == 0 && message.date != WHEN_ONLINE;
+        synchronized (lock) {
+            // At once: the screen is about to use this number, and the queue may be waiting for the server.
+            LinkedHashMap<String, Entry> all = accounts.get(uid);
+            Entry e = all == null ? null : all.get(SpiderControl.toHex(later.own));
+            if (e != null && e.done == 0 && e.cancel != CANCEL_SERVER && e.mid <= 0) {
+                e.mid = mid;
+            }
+        }
         SpiderRelay.post(() -> {
             try {
                 listed(account, uid, dialogId, mid, date, wire, later, ours);
@@ -757,8 +876,22 @@ public final class SpiderLater {
         String own = SpiderControl.toHex(later.own);
         String got = id(wire);
         Entry e;
+        boolean late = false;
         synchronized (lock) {
             e = all.get(own);
+            if (e != null && (e.done != 0 || e.cancel == CANCEL_SERVER)) {
+                // Moved far away, under a new name, before Telegram had said its number?
+                for (Entry n : all.values()) {
+                    if (n != e && n.done == 0 && n.dialogId == dialogId && n.mid <= 0 && n.before.contains(got)) {
+                        e = n;
+                        break;
+                    }
+                }
+            }
+            if (e != null && e.done != 0 && (e.out || e.cancel == CANCEL_ALL) && date > now(account) + DUE) {
+                late = System.currentTimeMillis() - e.telegramMs > TELEGRAM_AGAIN_MS;
+                e.mid = mid;
+            }
             if (e == null) {
                 if (!ours) {
                     return;
@@ -782,7 +915,10 @@ public final class SpiderLater {
                 }
                 all.put(own, e);
             } else if (e.done != 0 || e.cancel == CANCEL_SERVER) {
-                return;
+                if (!late) {
+                    return;
+                }
+                e.telegramMs = System.currentTimeMillis();
             } else {
                 e.missingMs = 0;
                 e.mid = mid;
@@ -811,6 +947,10 @@ public final class SpiderLater {
                 }
             }
         }
+        if (late) {
+            deleteInTelegram(account, e); // it had got it after all, when it was gone or taken back already
+            return;
+        }
         if (!ours && e.cancel == NOT_CANCELLED) {
             leave(e); // made into a repeated one, or one for «when online»: only Telegram can do that
             return;
@@ -818,6 +958,10 @@ public final class SpiderLater {
         save(e);
         redraw(account, e);
         soon(e);
+        if (e.cancel == NOT_CANCELLED && e.made && (!got.equals(id(e.wire)) || date != e.at)) {
+            final Entry changed = e;
+            SpiderRelay.post(() -> show(account, changed), 1500); // after what Telegram has just said is on the screen
+        }
     }
 
     /** Spidergram.applyDecrypted: my own message is in the chat, Telegram has brought it. */
@@ -975,12 +1119,12 @@ public final class SpiderLater {
                     }
                 }
                 next = Math.min(next, wait);
-                if (e.done == 0) {
-                    dialogs.add(e.dialogId);
+                if (e.done == 0 || e.local < 0 && e.mid <= 0) {
+                    dialogs.add(e.dialogId); // the second: Telegram never said whether it has got it
                 }
             }
             for (long dialogId : dialogs) {
-                look(a, uid, dialogId);
+                next = Math.min(next, look(a, uid, dialogId));
             }
         }
         runAt = next == Long.MAX_VALUE ? 0 : System.currentTimeMillis() + next;
@@ -989,17 +1133,24 @@ public final class SpiderLater {
         }
     }
 
-    /** Telegram's list is looked through after a start and once an hour: it may have been changed in another app. */
-    private static void look(int account, long uid, long dialogId) {
+    /** A request for Telegram has been stopped, and it may have got it all the same: its list is asked for in a moment. */
+    private static void lookSoon(Entry e) {
+        synchronized (lock) {
+            listed.put(e.uid + ":" + e.dialogId, System.currentTimeMillis() - LIST_EVERY_MS + 5_000);
+        }
+    }
+
+    /** Telegram's list is looked through after a start and once an hour: it may have been changed in another app. Returns when next. */
+    private static long look(int account, long uid, long dialogId) {
         if (SpiderRelay.telegramDown(account)) {
-            return;
+            return Long.MAX_VALUE;
         }
         long nowMs = System.currentTimeMillis();
         String k = uid + ":" + dialogId;
         synchronized (lock) {
             Long last = listed.get(k);
             if (last != null && nowMs - last < LIST_EVERY_MS) {
-                return;
+                return LIST_EVERY_MS - (nowMs - last) + 100;
             }
             listed.put(k, nowMs);
         }
@@ -1014,6 +1165,7 @@ public final class SpiderLater {
                 }
             });
         });
+        return LIST_EVERY_MS;
     }
 
     /** Does the next thing for this message. Returns in how many milliseconds to look at it again. */
@@ -1353,6 +1505,7 @@ public final class SpiderLater {
 
     /** This version of it has gone out from the server. */
     private static long went(final int account, final Entry e, int v, long now) {
+        e.out = true;
         if (e.cancel == CANCEL_ALL) {
             // Too late to take it back. It is a message like any other now, and can be deleted in the chat.
             synchronized (lock) {
@@ -1399,6 +1552,9 @@ public final class SpiderLater {
                 }
             }
             return 5_000;
+        }
+        if (mid < 0) {
+            lookSoon(e);
         }
         if (mid != 0) {
             AndroidUtilities.runOnUIThread(() -> {
@@ -1477,6 +1633,7 @@ public final class SpiderLater {
             if (e.mid <= 0) {
                 final int local = e.mid;
                 if (local != 0) {
+                    lookSoon(e);
                     AndroidUtilities.runOnUIThread(() -> SendMessagesHelper.getInstance(account).spiderTakeLater(local));
                 }
                 e.tgGone = true; // out of Telegram's queue; its list is watched until the time has passed
