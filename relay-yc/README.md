@@ -59,6 +59,8 @@ with their usual `poll`. Until then no answer to anybody says that something is 
   (when it was first put, for the order), `d` (the sealed item), `seq` (its number once it is in the box), `ts` (when it was
   sent or taken back; 40 days later the row is deleted). Two rows of `boxes` belong to it: `later` (when the next letter is
   due, and when the timer was here) and `later-count` (how many are waiting).
+- **From the second it is due** a letter cannot be changed or taken back any more, even if the timer has not been here yet:
+  `hold` and `drop` send it off then and answer `sent`.
 - **Timer**: every minute it calls the function, which reads one row and does nothing more unless something is due. What is
   due moves into the boxes in one transaction, then the phones are woken as with `wake`, then the letter is ticked off.
   The next run takes up whatever was left. If the timer is not heard of for 3 hours, new letters are refused (503 `timer`);
