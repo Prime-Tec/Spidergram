@@ -349,8 +349,14 @@ public final class SpiderArchive {
 
     // ---- messages for later ({@link SpiderLater}): sealed with the archive's key, gone with it at logout
 
+    /** They have been read from it, so it is open, unless the account is gone: then it is not created anew. */
+    private static synchronized AccountDb openForLater(long ownerUid) {
+        AccountDb adb = openDbs.get(ownerUid);
+        return adb != null && adb.db.isOpen() ? adb : null;
+    }
+
     static boolean putLater(long ownerUid, String ownHex, byte[] plain) {
-        AccountDb adb = open(ownerUid);
+        AccountDb adb = openForLater(ownerUid);
         if (adb == null) {
             return false;
         }
@@ -364,7 +370,7 @@ public final class SpiderArchive {
     }
 
     static void removeLater(long ownerUid, String ownHex) {
-        AccountDb adb = open(ownerUid);
+        AccountDb adb = openForLater(ownerUid);
         if (adb != null) {
             adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> adb.db.delete("later", "own_hex = ?", new String[]{ownHex}) > 0);
         }
