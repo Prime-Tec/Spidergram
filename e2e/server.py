@@ -14,6 +14,19 @@ from urllib.parse import parse_qs, quote, urlencode, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+# The messages for later: the real code of the server on the database in memory of its own test.
+sys.path.insert(0, HERE)
+import test_later as T
+
+
+class Later(T.World):
+    now = property(lambda self: time.time(), lambda self, value: None)
+
+
+LATER = Later(instances=1)
+FAILS = [0]   # until then it says that it is busy
+
+
 class Anything:
     """In place of the package for the database, which is not needed here."""
     def __getattr__(self, name):
@@ -95,6 +108,22 @@ FILES = {}   # (object, n) -> bytes
 OPS = {}
 
 
+def pour():
+    """What has gone out is in the boxes like everything else."""
+    items = LATER.db.t["items"]
+    for (b, _), row in sorted(items.items(), key=lambda x: x[0]):
+        ITEMS.setdefault(b.hex(), []).append((time.time(), row["d"]))
+    items.clear()
+
+
+def timer():
+    while True:
+        time.sleep(3)
+        with LOCK:
+            LATER.tick()
+            pour()
+
+
 def box(k):
     return hashlib.sha256(b"spidergram/relay-box/1" + base64.b64decode(k)).hexdigest()
 
@@ -163,6 +192,16 @@ class H(BaseHTTPRequestHandler):
                 return self.reply(200, answer)
             if op in ("join", "look", "leave", "who", "note"):
                 return self.reply(*{"join": R._join, "look": R._look, "leave": R._leave, "who": R._who, "note": R._note}[op](None, r))
+            if op in ("hold", "drop", "held"):
+                if time.time() < FAILS[0]:
+                    return self.reply(503, {"error": "busy"})
+                code, answer = LATER.ask(**r)
+                pour()
+                return self.reply(code, answer)
+            if op == "test_later":
+                if "fail" in r:
+                    FAILS[0] = time.time() + r["fail"]
+                return self.reply(200, {"waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
             if op == "test_bot":
                 R.PROOF_BOT = "777888"
                 return self.reply(200, {})
@@ -176,4 +215,5 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    threading.Thread(target=timer, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(sys.argv[1]) if len(sys.argv) > 1 else 8099), H).serve_forever()

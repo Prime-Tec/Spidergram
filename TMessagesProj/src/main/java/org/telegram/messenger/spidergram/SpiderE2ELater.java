@@ -1,0 +1,681 @@
+package org.telegram.messenger.spidergram;
+
+import android.os.Bundle;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.telegram.messenger.MessageObject;
+import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.MessagesStorage;
+import org.telegram.messenger.SendMessagesHelper;
+import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.TLObject;
+import org.telegram.tgnet.TLRPC;
+import org.telegram.tgnet.tl.TL_update;
+import org.telegram.ui.ChatActivity;
+import org.telegram.ui.LaunchActivity;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+/**
+ * Test branch only: messages for later. The mailbox server is the real code of relay-yc with its database in memory;
+ * Telegram is made up here and can be told to be away, to be deaf to changes, or to send what it has.
+ */
+final class SpiderE2ELater {
+
+    private static final long ME = SpiderE2E.ME;
+    private static final long PEER = SpiderE2E.PEER;
+
+    private static final class Kept {
+        long dialogId;
+        String wire;
+        int date;
+    }
+
+    /** This Telegram's list of scheduled messages. */
+    private static final TreeMap<Integer, Kept> kept = new TreeMap<>();
+    private static volatile boolean active;
+    /** It answers every change with an error. */
+    private static volatile boolean deaf;
+    private static int numbers = 40;
+    private static int sentNumbers = 990_000;
+    /** What it was asked to do, in order. */
+    private static final CopyOnWriteArrayList<String> log = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<Integer> revoked = new CopyOnWriteArrayList<>();
+
+    private SpiderE2ELater() {
+    }
+
+    // ---- Telegram ---------------------------------------------------------------------------------------
+
+    /** SpiderE2E.serve: the request as it leaves the phone. */
+    static byte[] serve(TLObject request) {
+        if (!active || !SpiderE2E.telegramUp) {
+            return null;
+        }
+        try {
+            TLObject a = answer(request);
+            return a == null ? null : SpiderE2E.bytes(a);
+        } catch (Throwable e) {
+            Log.e("E2E", "later", e);
+            SpiderE2E.check("this Telegram understands the request", false, request.getClass().getSimpleName() + " " + e);
+            return null;
+        }
+    }
+
+    private static TLObject answer(TLObject request) {
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = SpiderE2E.now();
+        synchronized (kept) {
+            if (request instanceof TLRPC.TL_messages_sendMessage && ((TLRPC.TL_messages_sendMessage) request).schedule_date != 0) {
+                TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+                Kept k = new Kept();
+                k.dialogId = SpiderE2E.peerIdOf(r.peer);
+                k.wire = r.message;
+                k.date = r.schedule_date;
+                kept.put(++numbers, k);
+                log.add("schedule " + numbers);
+                TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
+                id.id = numbers;
+                id.random_id = r.random_id;
+                u.updates.add(id);
+                u.updates.add(scheduled(numbers, k));
+                return u;
+            }
+            if (request instanceof TLRPC.TL_messages_editMessage && ((TLRPC.TL_messages_editMessage) request).schedule_date != 0) {
+                TLRPC.TL_messages_editMessage r = (TLRPC.TL_messages_editMessage) request;
+                Kept k = kept.get(r.id);
+                if (deaf || k == null) {
+                    log.add("refused edit " + r.id);
+                    return error(k == null ? "MESSAGE_ID_INVALID" : "CHAT_WRITE_FORBIDDEN");
+                }
+                if ((r.flags & 2048) != 0) {
+                    k.wire = r.message;
+                }
+                k.date = r.schedule_date;
+                log.add("edit " + r.id);
+                u.updates.add(scheduled(r.id, k));
+                return u;
+            }
+            if (request instanceof TLRPC.TL_messages_deleteScheduledMessages) {
+                TLRPC.TL_messages_deleteScheduledMessages r = (TLRPC.TL_messages_deleteScheduledMessages) request;
+                TL_update.TL_updateDeleteScheduledMessages d = new TL_update.TL_updateDeleteScheduledMessages();
+                d.peer = peer(SpiderE2E.peerIdOf(r.peer));
+                for (int id : r.id) {
+                    kept.remove(id);
+                    d.messages.add(id);
+                    log.add("unschedule " + id);
+                }
+                u.updates.add(d);
+                return u;
+            }
+            if (request instanceof TLRPC.TL_messages_sendScheduledMessages) {
+                TLRPC.TL_messages_sendScheduledMessages r = (TLRPC.TL_messages_sendScheduledMessages) request;
+                for (int id : r.id) {
+                    log.add("send now " + id);
+                    if (!kept.containsKey(id)) {
+                        return error("MESSAGE_ID_INVALID");
+                    }
+                    u.updates.addAll(sent(id));
+                }
+                return u;
+            }
+            if (request instanceof TLRPC.TL_messages_getScheduledHistory) {
+                TLRPC.TL_messages_messages m = new TLRPC.TL_messages_messages();
+                long dialogId = SpiderE2E.peerIdOf(((TLRPC.TL_messages_getScheduledHistory) request).peer);
+                for (Map.Entry<Integer, Kept> e : kept.entrySet()) {
+                    if (e.getValue().dialogId == dialogId) {
+                        m.messages.add(raw(dialogId, e.getKey(), e.getValue().wire, e.getValue().date));
+                    }
+                }
+                return m;
+            }
+            if (request instanceof TLRPC.TL_messages_deleteMessages && ((TLRPC.TL_messages_deleteMessages) request).revoke) {
+                revoked.addAll(((TLRPC.TL_messages_deleteMessages) request).id);
+                TLRPC.TL_messages_affectedMessages a = new TLRPC.TL_messages_affectedMessages();
+                a.pts = MessagesStorage.getInstance(0).getLastPtsValue();
+                return a;
+            }
+            if (request instanceof TLRPC.TL_channels_deleteMessages) {
+                revoked.addAll(((TLRPC.TL_channels_deleteMessages) request).id);
+                TLRPC.TL_messages_affectedMessages a = new TLRPC.TL_messages_affectedMessages();
+                a.pts = Math.max(1, MessagesStorage.getInstance(0).getChannelPtsSync(((TLRPC.TL_channels_deleteMessages) request).channel.channel_id));
+                return a;
+            }
+        }
+        return null;
+    }
+
+    private static TLRPC.TL_error error(String text) {
+        TLRPC.TL_error e = new TLRPC.TL_error();
+        e.code = 400;
+        e.text = text;
+        return e;
+    }
+
+    private static TLRPC.Peer peer(long dialogId) {
+        TLRPC.Peer p = dialogId > 0 ? new TLRPC.TL_peerUser() : new TLRPC.TL_peerChannel();
+        p.user_id = Math.max(0, dialogId);
+        p.channel_id = Math.max(0, -dialogId);
+        return p;
+    }
+
+    private static TLRPC.TL_message raw(long dialogId, int id, String wire, int date) {
+        TLRPC.TL_message m = SpiderE2E.message(dialogId, ME, id, wire, date);
+        m.out = true;
+        m.from_scheduled = true;
+        return m;
+    }
+
+    private static TLRPC.Update scheduled(int id, Kept k) {
+        TL_update.TL_updateNewScheduledMessage n = new TL_update.TL_updateNewScheduledMessage();
+        n.message = raw(k.dialogId, id, k.wire, k.date);
+        return n;
+    }
+
+    /** What everybody gets when Telegram sends a scheduled message. */
+    private static ArrayList<TLRPC.Update> sent(int id) {
+        Kept k = kept.remove(id);
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        TL_update.TL_updateDeleteScheduledMessages gone = new TL_update.TL_updateDeleteScheduledMessages();
+        gone.flags |= 1;
+        gone.peer = peer(k.dialogId);
+        gone.messages.add(id);
+        gone.sent_messages.add(++sentNumbers);
+        list.add(gone);
+        list.add(news(k.dialogId, raw(k.dialogId, sentNumbers, k.wire, SpiderE2E.now())));
+        return list;
+    }
+
+    private static TLRPC.Update news(long dialogId, TLRPC.Message m) {
+        if (dialogId < 0) {
+            TL_update.TL_updateNewChannelMessage n = new TL_update.TL_updateNewChannelMessage();
+            n.message = m;
+            n.pts = Math.max(1, MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId)) + 1;
+            n.pts_count = 1;
+            return n;
+        }
+        TL_update.TL_updateNewMessage n = new TL_update.TL_updateNewMessage();
+        n.message = m;
+        n.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
+        n.pts_count = 1;
+        return n;
+    }
+
+    /** Its time has come at Telegram: the message goes into the chat with the text that Telegram has. */
+    private static int telegramSends(int id) {
+        ArrayList<TLRPC.Update> list;
+        synchronized (kept) {
+            list = sent(id);
+        }
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = SpiderE2E.now();
+        u.updates.addAll(list);
+        TLRPC.TL_updates read = (TLRPC.TL_updates) SpiderE2E.read(new TLRPC.TL_messages_sendMessage(), SpiderE2E.bytes(u), 0);
+        SpiderRelay.apply(0, read.updates);
+        return sentNumbers;
+    }
+
+    /** A message of another person comes from Telegram. */
+    private static void arrives(long dialogId, long from, int id, String wire) {
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        list.add(news(dialogId, SpiderE2E.fromTelegram(dialogId, from, id, wire, SpiderE2E.now())));
+        SpiderRelay.apply(0, list);
+    }
+
+    private static Kept at(int id) {
+        synchronized (kept) {
+            return kept.get(id);
+        }
+    }
+
+    private static int last() {
+        synchronized (kept) {
+            return kept.isEmpty() ? 0 : kept.lastKey();
+        }
+    }
+
+    // ---- our server ----------------------------------------------------------------------------------------
+
+    private static JSONArray waiting() throws Exception {
+        return SpiderE2E.http(new JSONObject().put("op", "test_later")).getJSONArray("waiting");
+    }
+
+    /** For so many seconds it answers that it is busy. */
+    private static void serverFails(int seconds) throws Exception {
+        SpiderE2E.http(new JSONObject().put("op", "test_later").put("fail", seconds));
+    }
+
+    private static boolean waits(int n, long at, int least) throws Exception {
+        JSONArray a = waiting();
+        return a.length() == n && (n == 0 || a.getJSONObject(n - 1).getLong("at") == at && a.getJSONObject(n - 1).getInt("v") >= least);
+    }
+
+    private static int version() throws Exception {
+        JSONArray a = waiting();
+        return a.length() == 0 ? 0 : a.getJSONObject(a.length() - 1).getInt("v");
+    }
+
+    // ---- the app -------------------------------------------------------------------------------------------
+
+    private static void schedule(long dialogId, String text, int at) {
+        SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(
+                SendMessagesHelper.SendMessageParams.of(text, dialogId, null, null, null, true, null, null, null, true, at, 0, null, false)));
+    }
+
+    private static void openList(long dialogId) {
+        SpiderE2E.ui(() -> {
+            Bundle b = new Bundle();
+            b.putLong(dialogId > 0 ? "user_id" : "chat_id", Math.abs(dialogId));
+            b.putInt("chatMode", ChatActivity.MODE_SCHEDULED);
+            LaunchActivity.instance.getActionBarLayout().presentFragment(new ChatActivity(b));
+        });
+        SpiderE2E.await("the list of scheduled messages opens", 20000, () -> SpiderE2E.chat() != null && SpiderE2E.chat().isInScheduleMode(), null);
+        SpiderE2E.sleep(1500);
+    }
+
+    private static String mark(String text) {
+        MessageObject o = SpiderE2E.shown(text);
+        return o == null ? "not in the list" : String.valueOf(SpiderLater.mark(o));
+    }
+
+    private static void awaitMark(String name, String text, String want) {
+        SpiderE2E.await(name, 40000, () -> want.equals(mark(text)), () -> mark(text) + ", on the server " + waiting() + ", Telegram " + log);
+    }
+
+    private static int count(long dialogId, String text) {
+        int n = 0;
+        for (TLRPC.Message m : SpiderE2E.all(dialogId)) {
+            if (text.equals(m.message)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void delete(long dialogId, int mid) {
+        SpiderE2E.ui(() -> MessagesController.getInstance(0).deleteMessages(new ArrayList<>(Collections.singletonList(mid)), null, null, dialogId, 0, false, ChatActivity.MODE_SCHEDULED));
+    }
+
+    private static void edit(long dialogId, String old, String text, int at) {
+        SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).editMessage(SpiderE2E.shown(old), text, false, SpiderE2E.chat(), null, at, 0));
+    }
+
+    /** The next message of mine in the mailbox, or null after so many milliseconds. */
+    private static SpiderRelayCodec.Item letter(SpiderE2E.Peer peer, long ms) throws Exception {
+        long end = System.currentTimeMillis() + ms;
+        do {
+            SpiderRelayCodec.Item item = peer.next(PEER, SpiderRelayCodec.TYPE_MESSAGE);
+            if (item != null) {
+                return item;
+            }
+            SpiderE2E.sleep(700);
+        } while (System.currentTimeMillis() < end);
+        return null;
+    }
+
+    private static void only(String name, long dialogId, String text, String... gone) {
+        SpiderE2E.await(name, 30000, () -> {
+            for (String s : gone) {
+                if (count(dialogId, s) != 0) {
+                    return false;
+                }
+            }
+            return count(dialogId, text) == 1;
+        }, () -> SpiderE2E.dump(dialogId));
+        SpiderE2E.sleep(2500);
+        boolean ok = count(dialogId, text) == 1;
+        for (String s : gone) {
+            ok &= count(dialogId, s) == 0;
+        }
+        SpiderE2E.check(name + ", and it stays so", ok, SpiderE2E.dump(dialogId));
+    }
+
+    // ---- the walk --------------------------------------------------------------------------------------------
+
+    static void run(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.log("== messages for later");
+        peer.skip(PEER);
+        active = true;
+        try {
+            away(peer);
+            both(peer);
+            deafTelegram(peer);
+            cancelWithoutTelegram(peer);
+            cancelWithoutServer(peer);
+            movedAndNow(peer);
+            deletedElsewhere(peer);
+            received(peer);
+            SpiderE2EV2.laterInNewEpoch();
+        } finally {
+            SpiderE2E.telegramUp = false;
+            active = false;
+            deaf = false;
+            serverFails(0);
+        }
+    }
+
+    /** Telegram cannot be reached from the beginning to the end. */
+    private static void away(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = false;
+        final String text = "Отложено без Telegram";
+        final int at = SpiderE2E.now() + 45;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: the server has it at once", 30000, () -> waits(1, at, 1), SpiderE2ELater::waiting);
+        openList(PEER);
+        awaitMark("later: the list says so", text, SpiderStrings.LATER_ON_SERVER);
+        SpiderE2E.shot("80-later-on-server");
+        SpiderE2E.check("later: nobody has it before its time", letter(peer, 2000) == null && count(PEER, text) == 0, SpiderE2E.dump(PEER));
+        SpiderE2E.check("later: logging out would warn", SpiderLater.logoutNote(0).contains("1"), SpiderLater.logoutNote(0));
+        SpiderE2E.back();
+        SpiderRelayCodec.Item item = letter(peer, 60000);
+        SpiderE2E.check("later: at its time the other phone gets it from the mailbox", item != null && text.equals(peer.open(PEER, item).text) && item.date == at && item.relayOnly()
+                && SpiderE2E.now() >= at, item == null ? "nothing" : item.date + " " + at + " flags " + item.flags);
+        only("later: it is in my chat once", PEER, text);
+        openList(PEER);
+        SpiderE2E.await("later: it has left the list", 15000, () -> SpiderE2E.shown(text) == null, null);
+        SpiderE2E.back();
+        SpiderE2E.check("later: the other phone gets it once", letter(peer, 6000) == null, null);
+    }
+
+    /** Both have it; its text is changed. */
+    private static void both(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Отложено в обоих местах", changed = "Отложено и исправлено";
+        final int at = SpiderE2E.now() + 60;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: Telegram has it too", 20000, () -> last() != 0 && SpiderCodec.looksEncrypted(at(last()).wire), () -> log);
+        final int id = last();
+        SpiderE2E.await("later: the server is told that Telegram has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        openList(PEER);
+        awaitMark("later: the mark with Telegram", text, SpiderStrings.LATER_ON_SERVER);
+        final String first = at(id).wire;
+        final int v = version();
+        edit(PEER, text, changed, at);
+        SpiderE2E.await("later: both get the new text", 40000, () -> waits(1, at, v + 1) && !first.equals(at(id).wire), () -> waiting() + " " + log);
+        awaitMark("later: the mark after a change", changed, SpiderStrings.LATER_ON_SERVER);
+        SpiderE2E.shot("81-later-changed");
+        SpiderE2E.back();
+        SpiderRelayCodec.Item item = letter(peer, 80000);
+        SpiderE2E.check("later: the new text goes out, and it says that Telegram has it", item != null && changed.equals(peer.open(PEER, item).text) && !item.relayOnly(), item == null ? "nothing" : peer.open(PEER, item).text + " flags " + item.flags);
+        SpiderE2E.check("later: it is the same ciphertext as Telegram's", item != null && SpiderCodec.wrapBytes(item.envelope).equals(at(id).wire), null);
+        SpiderExtras.Later says = item == null ? null : peer.open(PEER, item).extras.later;
+        SpiderE2E.check("later: it names the one before it", says != null && says.before.contains(SpiderRelayCodec.wireId(first)), says == null ? null : says.before);
+        telegramSends(id);
+        only("later: one message with Telegram's copy", PEER, changed, text);
+        SpiderE2E.check("later: the other phone gets it once here too", letter(peer, 4000) == null, null);
+        // and if Telegram brings the old one, wherever it comes from
+        arrives(PEER, ME, ++sentNumbers, first);
+        SpiderE2E.sleep(3500);
+        only("later: an old copy after the new one is hidden", PEER, changed, text);
+    }
+
+    /** The change does not reach Telegram: at the time it sends the old text, the server the new one. */
+    private static void deafTelegram(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Старый вариант", changed = "Новый вариант";
+        final int at = SpiderE2E.now() + 50;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: on the server", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        final int v = version();
+        openList(PEER);
+        deaf = true;
+        edit(PEER, text, changed, at);
+        SpiderE2E.await("later: the server has the change, Telegram has not", 30000, () -> waits(1, at, v + 1), SpiderE2ELater::waiting);
+        SpiderE2E.back();
+        while (SpiderE2E.now() < at) {
+            SpiderE2E.sleep(300);
+        }
+        revoked.clear();
+        int old = telegramSends(id);
+        SpiderRelayCodec.Item item = letter(peer, 60000);
+        SpiderE2E.check("later: the server sends the new text", item != null && changed.equals(peer.open(PEER, item).text), item == null ? "nothing" : peer.open(PEER, item).text);
+        SpiderE2E.await("later: Telegram is asked to delete its old copy for everyone", 40000, () -> revoked.contains(old), () -> revoked + " " + old);
+        only("later: of the two only the new one is shown", PEER, changed, text);
+        deaf = false;
+    }
+
+    /** Taken back while Telegram is away; later Telegram sends its copy all the same. */
+    private static void cancelWithoutTelegram(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Передумал без Telegram";
+        final int at = SpiderE2E.now() + 45;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled to be taken back", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: the server has it as well", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        final String wire = at(id).wire;
+        openList(PEER);
+        SpiderE2E.telegramUp = false;
+        delete(PEER, id);
+        SpiderE2E.await("later: it has left the server", 30000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        awaitMark("later: the list says that Telegram still has it", text, SpiderStrings.LATER_CANCELLING_TELEGRAM);
+        SpiderE2E.shot("82-later-taken-back");
+        SpiderRelayCodec.Item note = peer.await(PEER, SpiderRelayCodec.TYPE_DELETE, "later: the others are told to hide it");
+        SpiderE2E.check("later: the note names it", note != null && note.contentRead() && SpiderControl.toHex(note.envelope).contains(SpiderRelayCodec.wireId(wire)), note);
+        SpiderE2E.back();
+        while (SpiderE2E.now() < at) {
+            SpiderE2E.sleep(300);
+        }
+        revoked.clear();
+        SpiderE2E.telegramUp = true;
+        int came = telegramSends(id);
+        SpiderE2E.await("later: Telegram's copy is deleted for everyone", 30000, () -> revoked.contains(came), () -> revoked + " " + came);
+        SpiderE2E.await("later: and is not in my chat", 20000, () -> count(PEER, text) == 0, () -> SpiderE2E.dump(PEER));
+        SpiderE2E.check("later: nothing comes from the mailbox", letter(peer, 5000) == null, null);
+    }
+
+    private static void cancelWithoutServer(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Передумал без сервера";
+        final int at = SpiderE2E.now() + 70;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled once more", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: the server has this one", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        openList(PEER);
+        serverFails(12);
+        delete(PEER, id);
+        awaitMark("later: it is said that it may still go out", text, SpiderStrings.LATER_CANCELLING);
+        SpiderE2E.shot("83-later-may-go-out");
+        SpiderE2E.await("later: then it leaves the server by itself", 60000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: and Telegram's list, and the one on the screen", 30000, () -> at(id) == null && SpiderE2E.shown(text) == null, () -> log + " " + mark(text));
+        SpiderE2E.back();
+    }
+
+    private static void movedAndNow(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Сначала на завтра";
+        final int at = SpiderE2E.now() + 86400, sooner = at - 7200;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled for tomorrow", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: on the server for tomorrow", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        openList(PEER);
+        log.clear();
+        serverFails(3);
+        edit(PEER, text, null, sooner);
+        SpiderE2E.sleep(1500);
+        SpiderE2E.check("later: Telegram is not asked to move it before the server has answered", log.isEmpty(), log);
+        SpiderE2E.await("later: both have the new time", 40000, () -> waits(1, sooner, 3) && at(id).date == sooner, () -> waiting() + " " + at(id).date + " " + log);
+        log.clear();
+        final TLRPC.TL_messages_sendScheduledMessages req = new TLRPC.TL_messages_sendScheduledMessages();
+        req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
+        req.id.add(id);
+        final boolean[] inMailbox = new boolean[1];
+        boolean ours = SpiderLater.sendNow(0, PEER, req.id, () -> new Thread(() -> {
+            try {
+                inMailbox[0] = waiting().length() == 0;
+            } catch (Exception ignore) {
+            }
+            ConnectionsManager.getInstance(0).sendRequest(req, (response, error) -> {
+                if (error == null) {
+                    MessagesController.getInstance(0).processUpdates((TLRPC.Updates) response, false);
+                }
+            });
+        }).start());
+        SpiderRelayCodec.Item item = letter(peer, 20000);
+        SpiderE2E.check("later: «send now» sends it from the server first", ours && inMailbox[0] && item != null && text.equals(peer.open(PEER, item).text), ours + " " + inMailbox[0]);
+        only("later: sent now, it is in the chat once", PEER, text);
+        SpiderE2E.await("later: and nothing is left", 20000, () -> waits(0, 0, 0) && at(id) == null, SpiderE2ELater::waiting);
+        SpiderE2E.back();
+    }
+
+    /** In another app, which knows nothing about our server. */
+    private static void deletedElsewhere(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Удалю в другом приложении";
+        final int at = SpiderE2E.now() + 3600;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled for another app", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        synchronized (kept) {
+            kept.remove(id);
+        }
+        TL_update.TL_updateDeleteScheduledMessages d = new TL_update.TL_updateDeleteScheduledMessages();
+        d.peer = peer(PEER);
+        d.messages.add(id);
+        ArrayList<TLRPC.Update> list = new ArrayList<>();
+        list.add(d);
+        SpiderRelay.apply(0, list);
+        SpiderE2E.await("later: deleted in another app, it leaves the server", 40000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+    }
+
+    private static SpiderExtras after(byte[] own, String... before) {
+        SpiderExtras x = new SpiderExtras();
+        x.later = new SpiderExtras.Later();
+        x.later.own = own;
+        Collections.addAll(x.later.before, before);
+        return x;
+    }
+
+    /** Two versions by the other person, in every order and by both ways. */
+    private static void received(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = false;
+        byte type = SpiderRelayCodec.TYPE_MESSAGE;
+        for (int way = 0; way < 4; way++) {
+            byte[] own = SpiderCrypto.randomBytes(32);
+            String was = "Было " + way, is = "Стало " + way;
+            String a = peer.seal(PEER, was, null, after(own)), b = peer.seal(PEER, is, null, after(own, SpiderRelayCodec.wireId(a)));
+            List<Runnable> steps = new ArrayList<>();
+            Runnable oldByMail = () -> mail(peer, a, 1), newByMail = () -> mail(peer, b, 1);
+            int number = 991_000 + way * 10;
+            Runnable oldByTelegram = () -> arrives(PEER, PEER, number, a), newByTelegram = () -> arrives(PEER, PEER, number + 1, b);
+            steps.add(way == 0 ? oldByMail : way == 1 ? newByMail : way == 2 ? oldByTelegram : newByMail);
+            steps.add(way == 0 ? newByMail : way == 1 ? oldByTelegram : way == 2 ? newByMail : oldByMail);
+            if (way == 1) {
+                steps.add(newByTelegram);
+            }
+            for (Runnable r : steps) {
+                r.run();
+                SpiderRelay.wake();
+                SpiderE2E.sleep(3000);
+            }
+            only("later: of two versions the newest is shown, order " + way, PEER, is, was);
+        }
+        // Nobody can hide what somebody else has written.
+        final String mine = "Моё нельзя спрятать";
+        SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(mine, PEER)));
+        SpiderRelayCodec.Item item = letter(peer, 30000);
+        String id = item == null ? "00000000000000000000000000000000" : SpiderRelayCodec.wireId(SpiderCodec.wrapBytes(item.envelope));
+        mail(peer, peer.seal(PEER, "Будто бы вместо него", null, after(SpiderCrypto.randomBytes(32), id)), 1);
+        peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(id));
+        SpiderRelay.wake();
+        SpiderE2E.await("later: the other message is here", 30000, () -> count(PEER, "Будто бы вместо него") == 1, () -> SpiderE2E.dump(PEER));
+        only("later: a message cannot replace or hide one of another person", PEER, mine);
+        // Taken back before Telegram brings it.
+        String gone = peer.seal(PEER, "Отозвано до срока", null, after(SpiderCrypto.randomBytes(32)));
+        peer.post(PEER, type == 0 ? type : SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(SpiderRelayCodec.wireId(gone)));
+        SpiderRelay.wake();
+        SpiderE2E.sleep(4000);
+        arrives(PEER, PEER, 991_090, gone);
+        SpiderE2E.sleep(4000);
+        SpiderE2E.await("later: what its author took back is not shown when Telegram brings it", 15000, () -> count(PEER, "Отозвано до срока") == 0, () -> SpiderE2E.dump(PEER));
+    }
+
+    private static void mail(SpiderE2E.Peer peer, String wire, int flags) {
+        try {
+            peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, flags, null, SpiderCodec.unwrapBytes(wire));
+        } catch (Exception e) {
+            SpiderE2E.check("the letter is in the mailbox", false, e);
+        }
+    }
+
+    /** SpiderE2EV2: a chat with changing keys; "rotate" makes a new one. */
+    static void inNewEpoch(long dialogId, Runnable rotate) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Переживёт смену ключа";
+        final int at = SpiderE2E.now() + 100;
+        schedule(dialogId, text, at);
+        SpiderE2E.await("later: scheduled in a chat with epochs", 20000, () -> last() != 0, () -> log);
+        final int id = last();
+        SpiderE2E.await("later: the server has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        final String first = at(id).wire;
+        final int v = version();
+        rotate.run();
+        SpiderE2E.await("later: with a new key it is sealed again on both sides", 60000, () -> !first.equals(at(id).wire) && waits(1, at, v + 1), () -> waiting() + " " + log);
+        final String second = at(id).wire;
+        while (SpiderE2E.now() < at) {
+            SpiderE2E.sleep(300);
+        }
+        telegramSends(id);
+        only("later: after the new key one message", dialogId, text);
+        arrives(dialogId, ME, ++sentNumbers, first);
+        SpiderE2E.sleep(3500);
+        only("later: the copy with the old key is hidden", dialogId, text);
+        SpiderE2E.check("later: they are two ciphertexts", !SpiderRelayCodec.wireId(first).equals(SpiderRelayCodec.wireId(second)), null);
+        SpiderE2E.await("later: the server has sent it", 30000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+    }
+
+    // ---- killed in the middle ---------------------------------------------------------------------------------
+
+    static void beforeKill(SpiderE2E.Peer peer) throws Exception {
+        active = true;
+        SpiderE2E.telegramUp = false;
+        peer.skip(PEER);
+        final int at = SpiderE2E.now() + 150;
+        schedule(PEER, "Переживёт: сервер его принял", at);
+        SpiderE2E.await("later: one is on the server before the end", 30000, () -> waits(1, at, 1), SpiderE2ELater::waiting);
+        schedule(PEER, "Переживёт: отменено", at + 1);
+        SpiderE2E.await("later: and another", 30000, () -> waits(2, at + 1, 1), SpiderE2ELater::waiting);
+        openList(PEER);
+        serverFails(15);
+        delete(PEER, SpiderE2E.shown("Переживёт: отменено").getId());
+        schedule(PEER, "Переживёт: ещё не на сервере", at + 2);
+        SpiderE2E.sleep(1500);
+        SpiderE2E.prefs().edit().putInt("later_at", at).commit();
+    }
+
+    static void afterKill() throws Exception {
+        SpiderE2E.Peer peer = new SpiderE2E.Peer(PEER);
+        final int at = SpiderE2E.prefs().getInt("later_at", 0);
+        SpiderE2E.await("later: after a kill it goes on: one is put, one is taken back", 60000, () -> {
+            JSONArray a = waiting();
+            return a.length() == 2 && a.getJSONObject(0).getLong("at") == at && a.getJSONObject(1).getLong("at") == at + 2;
+        }, SpiderE2ELater::waiting);
+        SpiderE2E.await("later: both are in the chat", 200000, () -> count(PEER, "Переживёт: сервер его принял") == 1 && count(PEER, "Переживёт: ещё не на сервере") == 1, () -> SpiderE2E.dump(PEER));
+        SpiderE2E.sleep(4000);
+        SpiderE2E.check("later: the one that was taken back is not", count(PEER, "Переживёт: отменено") == 0, SpiderE2E.dump(PEER));
+        ArrayList<String> got = new ArrayList<>();
+        for (SpiderRelayCodec.Item i = letter(peer, 5000); i != null; i = letter(peer, 3000)) {
+            String text = null;
+            try {
+                text = peer.open(PEER, i).text;
+            } catch (Exception ignore) {
+            }
+            if (text != null && text.startsWith("Переживёт")) {
+                got.add(text);
+            }
+        }
+        SpiderE2E.check("later: the other phone gets each of them once", got.size() == 2 && got.contains("Переживёт: сервер его принял") && got.contains("Переживёт: ещё не на сервере"), got);
+    }
+}

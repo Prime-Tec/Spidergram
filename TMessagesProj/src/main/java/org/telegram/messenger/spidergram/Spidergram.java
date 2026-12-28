@@ -425,7 +425,7 @@ public final class Spidergram {
             senders[i] = from;
             rawWires[i] = m.message;
             SpiderPush.noteEncrypted(ownerUid, dialogId, m.id);
-            repeatedFlags[i] = SpiderRelay.onTelegramCopy(ownerUid, m.message, dialogId, m.id,
+            repeatedFlags[i] = !SpiderLater.isWaiting(account, m) && SpiderRelay.onTelegramCopy(ownerUid, m.message, dialogId, m.id,
                     m.fwd_from == null && isSomebodyElse(ownerUid, from));
             noteChatTraffic(ownerUid, dialogId, from, SpiderCodec.kind(m.message), m.message, m.fwd_from, m.date);
             boolean viewOnce = m.media != null && m.media.ttl_seconds != 0;
@@ -449,7 +449,7 @@ public final class Spidergram {
         SpiderV2Store.ArchiveContext ctx = new SpiderV2Store.ArchiveContext();
         ctx.dialogId = dialogId;
         ctx.topicId = topicOfMessage(account, dialogId, m);
-        ctx.msgId = Math.max(0, m.id);
+        ctx.msgId = SpiderLater.isWaiting(account, m) ? 0 : Math.max(0, m.id); // scheduled messages are numbered apart
         ctx.date = m.date > 0 ? m.date : (int) SpiderKeys.now();
         ctx.editDate = m.edit_date;
         ctx.replyToMsgId = m.reply_to != null ? m.reply_to.reply_to_msg_id : 0;
@@ -516,7 +516,8 @@ public final class Spidergram {
         // Encrypted on the wire: whatever it turns into below, it must not ring.
         SpiderPush.noteEncrypted(ownerUid, dialogId, message.id);
         // The Telegram copy is here: a copy shown from the backup channel can go.
-        boolean repeated = SpiderRelay.onTelegramCopy(ownerUid, message.message, dialogId, message.id, message.fwd_from == null && isSomebodyElse(ownerUid, from));
+        boolean repeated = !SpiderLater.isWaiting(account, message)
+                && SpiderRelay.onTelegramCopy(ownerUid, message.message, dialogId, message.id, message.fwd_from == null && isSomebodyElse(ownerUid, from));
         int kind = SpiderCodec.kind(message.message);
         noteChatTraffic(ownerUid, dialogId, from, kind, message.message, message.fwd_from, message.date);
         if (ownerUid == 0 || !SpiderKeys.hasAny(ownerUid) && !SpiderAuto.hasAny()) {
@@ -562,7 +563,7 @@ public final class Spidergram {
             message.flags |= TLRPC.MESSAGE_FLAG_REPLY;
         }
         applyDecrypted(ownerUid, message, decrypted, dialogId);
-        if (!viewOnce && !decrypted.expired && decrypted.rawBody != null) {
+        if (!viewOnce && !decrypted.expired && decrypted.rawBody != null && !SpiderLater.isWaiting(account, message)) {
             archiveMessage(ownerUid, dialogId, message, rawWire, decrypted, false);
         }
         SpiderChanges.merge(ownerUid, message, dialogId);
@@ -589,7 +590,7 @@ public final class Spidergram {
             if (applyForwarded(ownerUid, message, dialogId, from)) {
                 return;
             }
-            if (message.fwd_from == null) {
+            if (message.fwd_from == null && !SpiderLater.isWaiting(account, message)) {
                 SpiderV2Manager.onUnknownEpoch(account, ownerUid, dialogId, rawWire, message.id, from, message.date, viewOnce);
             }
             message.message = SpiderStrings.V2_WAITING_KEY;
@@ -783,6 +784,17 @@ public final class Spidergram {
     /** Puts what was inside the ciphertext into the message: text, formatting, attachment, quote, forward header. */
     private static void applyDecrypted(long ownerUid, TLRPC.Message message, Decrypted decrypted, long dialogId) {
         SpiderExtras extras = decrypted.extras();
+        if (message.fwd_from == null && SpiderCodec.looksEncrypted(message.message)) {
+            int account = deserializingAccount();
+            if (SpiderLater.isWaiting(account, message)) {
+                SpiderLater.onListed(account, ownerUid, dialogId, message, message.message, extras.later);
+            } else {
+                SpiderRelay.onOpened(ownerUid, account, dialogId, message.id, decrypted.sender, message.message, extras.later);
+                if (message.out) {
+                    SpiderLater.onWent(ownerUid, dialogId, message.message);
+                }
+            }
+        }
         // Before the header inside is applied: this one is Telegram's, and says when the message was sent to its own chat.
         int date = message.fwd_from != null ? message.fwd_from.date : message.date;
         boolean asChat = message.out && message.fwd_from == null;
@@ -1035,6 +1047,7 @@ public final class Spidergram {
             m.fwd_from = update.fwd_from;
             m.mentioned = update.mentioned;
             m.media_unread = update.media_unread;
+            m.message = rawWire;
             Decrypted d = new Decrypted();
             d.body = b;
             d.sender = res.senderUserId;
@@ -1105,6 +1118,7 @@ public final class Spidergram {
         m.fwd_from = update.fwd_from;
         m.mentioned = update.mentioned;
         m.media_unread = update.media_unread;
+        m.message = rawWire;
         applyDecrypted(ownerUid, m, d, dialogId);
         if (!d.expired && d.rawBody != null) {
             archiveMessage(ownerUid, dialogId, m, rawWire, d, forwarded);
@@ -1939,6 +1953,10 @@ public final class Spidergram {
         long groupedId;
         byte context = SpiderCodec.CONTEXT_MESSAGE;
         SpiderForward.Info forward;
+        /** Set for a message that also waits on our server until its time. */
+        SpiderLater.Entry later;
+        /** When a message for later is to go (0 = now). Its number in the list of scheduled ones is not one of the chat's. */
+        int waitsUntil;
 
         /** Sealed for the chat it goes to (not a copy for the members of another chat). */
         boolean here() {
@@ -2205,14 +2223,28 @@ public final class Spidergram {
         }
         final SpiderKeys.Key key = sealing.key;
         long sender = outgoingSender(account, dialogId, r.send_as);
+        sealing.waitsUntil = r.schedule_date;
+        final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 ? null
+                : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
         // Sent again (a retry, or after a restart): the same ciphertext as before, so the copy in
         // the backup channel and the one on Telegram are recognised as one message (and v2 sendChain never advances).
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         String wire = sealing.v2
                 ? SpiderV2Manager.lookupCachedSentWire(sealing.uid(), "send:" + r.random_id)
                 : (relay ? SpiderRelay.reuse(r.random_id, key) : null);
+        if (later != null && later.wire != null) {
+            wire = later.wire;
+        }
         if (wire == null) {
-            wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, replyRefs.get(r.random_id), extrasFor(account, dialogId, sealing, r.reply_to, r.random_id), maxMessageChars(account));
+            SpiderExtras extras = extrasFor(account, dialogId, sealing, r.reply_to, r.random_id);
+            if (later != null) {
+                sealing.later = later;
+                extras.later = later.tag();
+            }
+            wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, replyRefs.get(r.random_id), extras, maxMessageChars(account));
+            if (later != null) {
+                SpiderLater.sealed(later, wire);
+            }
         }
         noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
         if (relay) {
@@ -2278,10 +2310,16 @@ public final class Spidergram {
         }
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
         sealing.viewOnce = r.media != null && r.media.ttl_seconds != 0;
+        sealing.waitsUntil = r.schedule_date;
         if (isInlineMedia(r.media) || SpiderBoards.isBoard(r.media)) {
+            final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 || SpiderBoards.isBoard(r.media) ? null
+                    : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
             String wire = sealing.v2
                     ? SpiderV2Manager.lookupCachedSentWire(sealing.uid(), "send:" + r.random_id)
                     : (relay ? SpiderRelay.reuse(r.random_id, key) : null); // the same ciphertext if it is sent again
+            if (later != null && later.wire != null) {
+                wire = later.wire;
+            }
             if (SpiderBoards.isBoard(r.media)) {
                 wire = sealBoard(sealing, sender, r.media, r.message, r.entities, r.random_id, ref, extras, wire, maxMessageChars(account));
             } else if (wire == null) {
@@ -2290,7 +2328,14 @@ public final class Spidergram {
                 d.entities = r.entities == null ? new ArrayList<>() : r.entities;
                 d.ref = ref;
                 d.extras = extras;
+                if (later != null) {
+                    sealing.later = later;
+                    extras.later = later.tag();
+                }
                 wire = sealMedia(sealing, sender, d, maxMessageChars(account));
+                if (later != null) {
+                    SpiderLater.sealed(later, wire);
+                }
             }
             noteWire(r.random_id, r.schedule_date == 0 && r.quick_reply_shortcut == null ? wire : null);
             if (relay) {
@@ -2483,6 +2528,10 @@ public final class Spidergram {
     private static Runnable wireEditMessage(final TLRPC.TL_messages_editMessage r, int account) throws Blocked {
         final long dialogId = DialogIdOf.input(r.peer);
         final long uid = SpiderKeys.uidOf(account);
+        if (SpiderLater.isReady(r)) {
+            return null; // sealed already
+        }
+        final boolean waits = r.schedule_date != 0; // its number is one of the scheduled ones, not of the chat's
         if (r.media instanceof TLRPC.TL_inputMediaPoll && ((TLRPC.TL_inputMediaPoll) r.media).poll.closed
                 && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
                 && (r.flags & 2048) == 0 && r.rich_message == null) {
@@ -2496,6 +2545,8 @@ public final class Spidergram {
         final SpiderExtras extras = editExtras(account, dialogId, r.id, sealing);
         long sender = outgoingSender(account, dialogId, null);
         Restore restore = new Restore();
+        sealing.waitsUntil = r.schedule_date;
+        final SpiderLater.Entry later = waits ? SpiderLater.forEdit(account, dialogId, r) : null;
         if (r.media instanceof TLRPC.TL_inputMediaPoll && ((TLRPC.TL_inputMediaPoll) r.media).poll.closed && !SpiderMarks.isEncrypted(uid, dialogId, r.id)) {
             return null; // an ordinary poll from before the encryption is being stopped: there is nothing new in it
         }
@@ -2524,7 +2575,7 @@ public final class Spidergram {
             a.descriptor.ref = editRef(uid, dialogId, r.id);
             a.descriptor.extras = extras;
             String wire = sealMedia(sealing, sender, a.descriptor, maxCaptionChars(account));
-            if (!sealing.v2) {
+            if (!sealing.v2 && !waits) {
                 archiveEdited(account, uid, dialogId, r.id, sender, wire, a.descriptor.pack(), true);
             }
             final TLRPC.InputMedia media = r.media;
@@ -2557,10 +2608,10 @@ public final class Spidergram {
             attachment.ref = editRef(uid, dialogId, r.id);
             attachment.extras = extras;
             String wire = sealMedia(sealing, sender, attachment, maxCaptionChars(account));
-            if (!sealing.v2) {
+            if (!sealing.v2 && !waits) {
                 archiveEdited(account, uid, dialogId, r.id, sender, wire, attachment.pack(), true);
             }
-            if (sealing.here()) {
+            if (sealing.here() && !waits) {
                 SpiderRelay.onEdited(uid, dialogId, r.id, wire);
             }
             final String message = r.message;
@@ -2578,12 +2629,19 @@ public final class Spidergram {
         if (TextUtils.isEmpty(r.message) && r.rich_message == null) {
             return null;
         }
+        if (later != null && sealing.here() && sender > 0) {
+            sealing.later = later;
+            extras.later = later.nextTag();
+        }
         String wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, editRef(uid, dialogId, r.id), extras, maxMessageChars(account));
-        if (wire != null && !sealing.v2) {
+        if (sealing.later != null) {
+            SpiderLater.sealed(later, wire);
+        }
+        if (wire != null && !sealing.v2 && !waits) {
             byte[] rawEdited = Body.pack(uid, r.message == null ? "" : r.message, r.entities, editRef(uid, dialogId, r.id), extras);
             archiveEdited(account, uid, dialogId, r.id, sender, wire, rawEdited, false);
         }
-        if (sealing.here()) {
+        if (sealing.here() && !waits) {
             SpiderRelay.onEdited(uid, dialogId, r.id, wire);
         }
         final String message = r.message;
@@ -3026,6 +3084,59 @@ public final class Spidergram {
         return d;
     }
 
+    /**
+     * SpiderLater: a waiting message once more, with the key that is in use now. The same rules as for a new one: it
+     * is never sealed for a chat or topic that does not encrypt, and never goes out readable.
+     */
+    static String sealAgain(SpiderLater.Entry later, int account) throws Blocked {
+        TLRPC.TL_inputReplyToMessage where = null;
+        if (later.topicId > 1) {
+            where = new TLRPC.TL_inputReplyToMessage();
+            where.reply_to_msg_id = (int) later.topicId;
+            where.top_msg_id = (int) later.topicId;
+            where.flags |= 1;
+        }
+        Sealing s = sealingFor(account, later.dialogId, where, 0);
+        if (s == null) {
+            throw new Blocked("no_key");
+        }
+        s.later = later;
+        s.topicId = later.topicId;
+        s.replyToMsgId = later.replyTo;
+        s.waitsUntil = (int) later.at;
+        if (later.media) {
+            SpiderMedia.Descriptor d = SpiderMedia.Descriptor.unpack(later.plain);
+            d.extras.later = later.nextTag();
+            return sealMedia(s, later.uid, d, maxMessageChars(account));
+        }
+        Body b = Body.unpack(later.plain);
+        b.extras.later = later.nextTag();
+        return seal(s, later.uid, b.text, b.entities, b.ref, b.extras, maxMessageChars(account));
+    }
+
+    /** SpiderLater: what is inside, without what is said about the waiting. */
+    static byte[] withoutLater(long uid, byte[] body, boolean media) {
+        if (media) {
+            SpiderMedia.Descriptor d = SpiderMedia.Descriptor.unpack(body);
+            d.extras.later = null;
+            return d.pack();
+        }
+        Body b = Body.unpack(body);
+        b.extras.later = null;
+        return Body.pack(uid, b.text, b.entities, b.ref, b.extras);
+    }
+
+    /** SpiderRelay: a text that I have sealed myself. */
+    static Body openMine(long ownerUid, long dialogId, String wire) {
+        Decrypted d = openFromArchive(ownerUid, wire, dialogId);
+        return d != null ? d.body : openRelay(ownerUid, dialogId, ownerUid, wire);
+    }
+
+    static SpiderMedia.Descriptor openMyMedia(long ownerUid, long dialogId, String wire) {
+        Decrypted d = openFromArchive(ownerUid, wire, dialogId);
+        return d != null ? d.media : openRelayMedia(ownerUid, dialogId, ownerUid, wire);
+    }
+
     /** SpiderServer: the new text of a message, for the backup channel alone. */
     static String sealEdit(int account, long dialogId, int msgId, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.TL_inputRichMessage rich) throws Blocked {
         long uid = SpiderKeys.uidOf(account);
@@ -3284,17 +3395,18 @@ public final class Spidergram {
         SpiderV2Store.ArchiveContext ctx = new SpiderV2Store.ArchiveContext();
         ctx.dialogId = s.targetDialogId;
         ctx.topicId = s.topicId;
-        ctx.msgId = s.editMsgId > 0 ? s.editMsgId : 0;
+        boolean edits = s.editMsgId > 0 && s.waitsUntil == 0;
+        ctx.msgId = edits ? s.editMsgId : 0;
         int now = (int) SpiderKeys.now();
-        ctx.date = now;
-        ctx.editDate = s.editMsgId > 0 ? now : 0;
+        ctx.date = Math.max(now, s.waitsUntil);
+        ctx.editDate = edits ? now : 0;
         ctx.replyToMsgId = s.replyToMsgId;
         ctx.replyWire = ref == null ? null : ref.wireId;
         ctx.groupedId = s.groupedId;
         ctx.out = true;
         ctx.forwarded = !s.here();
         ctx.channelState = SpiderArchive.channelStateOf(s.account, s.targetDialogId, null);
-        if (s.editMsgId > 0) {
+        if (edits) {
             SpiderArchiveCodec.Record prev = SpiderArchive.getByDialogMsg(s.uid(), s.targetDialogId, s.editMsgId);
             if (prev != null) {
                 if (prev.date > 0) ctx.date = prev.date;
@@ -3310,6 +3422,9 @@ public final class Spidergram {
     }
 
     private static String cacheKeyFor(Sealing s, byte[] body) {
+        if (s.later != null && s.randomId == 0) {
+            return null; // SpiderLater keeps the ciphertext itself
+        }
         if (s.editMsgId != 0) {
             String hash = SpiderControl.toHex(SpiderControl.sha256(body));
             return "edit:" + s.targetDialogId + ":" + s.editMsgId + ":" + hash.substring(0, 16);
@@ -3322,6 +3437,12 @@ public final class Spidergram {
         byte[] body = Body.pack(uid, text, entities, ref, extras);
         if (body.length > SpiderCodec.MAX_BODY_BYTES) {
             throw new Blocked("too_long");
+        }
+        if (s.later != null) {
+            String same = SpiderLater.sealing(s.later, body, false);
+            if (same != null) {
+                return same;
+            }
         }
         if (s.v2) {
             if (SpiderV2Codec.wireLengthV2(body, false, true) > maxChars) {
@@ -3396,6 +3517,12 @@ public final class Spidergram {
     /** Seals an attachment descriptor; the preview is dropped first if the caption would not fit. */
     private static String sealMedia(Sealing s, long senderId, SpiderMedia.Descriptor d, int maxChars) throws Blocked {
         long uid = s.uid();
+        if (s.later != null) {
+            String same = SpiderLater.sealing(s.later, d.pack(), true);
+            if (same != null) {
+                return same;
+            }
+        }
         if (s.v2) {
             for (int attempt = 0; attempt < 2; attempt++) {
                 byte[] body = d.pack();

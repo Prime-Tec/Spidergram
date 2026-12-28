@@ -1423,6 +1423,10 @@ public final class SpiderGhost {
         return message != null && message.messageOwner != null && later.containsKey(message.getDialogId() + ":" + message.messageOwner.date);
     }
 
+    static boolean isPutOff(long dialogId, int date) {
+        return later.containsKey(dialogId + ":" + date);
+    }
+
     /** The file took longer to upload than the message was put off for: it is put off again. */
     private static void putOffAgain(int account, TLObject request) {
         if (later.isEmpty()) {

@@ -49,6 +49,7 @@ final class SpiderExtras {
     private static final int TAG_RICH = 11;
     private static final int TAG_EFFECT = 12;
     private static final int TAG_CONFIRM_DEVICES = 13;
+    private static final int TAG_LATER = 14;
 
     private static final int MAX_TEXT = 8192;
     private static final int MAX_NAME = 256;
@@ -76,6 +77,43 @@ final class SpiderExtras {
     long effect;
     /** Private chats: whether the sender requires confirmation for new devices (A5), null if never touched. */
     SpiderNoCopy.Rule confirmDevices;
+    /** It was written for a set time ({@link SpiderLater}), null for all others. */
+    Later later;
+
+    /** What a message for later says about itself. */
+    static final class Later {
+        static final int OWN_BYTES = 32;
+        /** Older versions named by one message (the newest are kept). */
+        static final int MAX_BEFORE = 32;
+        /** What the author's devices name it with on the server while it waits there. Once it has gone out it opens nothing. */
+        byte[] own;
+        /** Wire ids (hex) of the versions of this message that came before this one: of all of them only this one is shown. */
+        ArrayList<String> before = new ArrayList<>();
+
+        byte[] pack() {
+            int n = Math.min(MAX_BEFORE, before.size());
+            java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(4 + OWN_BYTES + n * SpiderRelayCodec.WIRE_ID_BYTES);
+            b.putInt(0).put(own); // the number is reserved for flags
+            for (int i = before.size() - n; i < before.size(); i++) {
+                b.put(SpiderRelay.fromHex(before.get(i)));
+            }
+            return b.array();
+        }
+
+        /** Null if malformed. */
+        static Later unpack(byte[] value) {
+            int rest = value.length - 4 - OWN_BYTES;
+            if (rest < 0 || rest % SpiderRelayCodec.WIRE_ID_BYTES != 0 || rest / SpiderRelayCodec.WIRE_ID_BYTES > MAX_BEFORE) {
+                return null;
+            }
+            Later l = new Later();
+            l.own = SpiderCodec.slice(value, 4, OWN_BYTES);
+            for (int at = 4 + OWN_BYTES; at < value.length; at += SpiderRelayCodec.WIRE_ID_BYTES) {
+                l.before.add(SpiderControl.toHex(SpiderCodec.slice(value, at, SpiderRelayCodec.WIRE_ID_BYTES)));
+            }
+            return l;
+        }
+    }
 
     /** The piece of the answered message that was chosen to be quoted. */
     static final class Quote {
@@ -113,7 +151,7 @@ final class SpiderExtras {
     }
 
     boolean isEmpty() {
-        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && confirmDevices == null && part == null && rich == null && effect == 0 && !hasBoard() && !hasReplyItem();
+        return quote == null && forward == null && replyFrom == null && groupId == 0 && sticker == null && noCopy == null && confirmDevices == null && part == null && rich == null && effect == 0 && later == null && !hasBoard() && !hasReplyItem();
     }
 
     boolean hasBoard() {
@@ -206,6 +244,10 @@ final class SpiderExtras {
                 v.writeInt64(effect);
                 put(out, TAG_EFFECT, v);
             }
+            if (later != null) {
+                out.writeInt32(TAG_LATER);
+                out.writeByteArray(later.pack());
+            }
             if (poll != null) {
                 out.writeInt32(TAG_POLL);
                 out.writeByteArray(poll.pack());
@@ -269,6 +311,9 @@ final class SpiderExtras {
             return;
         } else if (tag == TAG_RICH) {
             rich = SpiderRich.unpack(value);
+            return;
+        } else if (tag == TAG_LATER) {
+            later = Later.unpack(value);
             return;
         }
         SerializedData v = new SerializedData(value);

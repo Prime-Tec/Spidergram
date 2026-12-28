@@ -105,12 +105,15 @@ public final class SpiderRelay {
     /** Failed calls in a row after which the channel counts as unreachable. */
     private static final int MAX_FAILURES = 3;
     private static final int KEYS_PER_CHAT = 2;
+    /** Mailboxes of older epochs that are read now and then and that wake the phone: a message for later may have been put there weeks ago. */
+    private static final int LIVE_BOXES = 12;
     /** Mailboxes in one call (a call costs the server one unit per box, and the phone one trip). */
     private static final int MAX_BOXES = 24;
     private static final int MAX_SEEN = 4000;
     private static final int MAX_HANDLED = 4000;
     private static final int MAX_VERSIONS = 1000;
     private static final int MAX_UNWANTED = 500;
+    private static final int MAX_OUTDATED = 2000;
     private static final int MAX_LOCALS = 5000;
     private static final int MAX_REDIRECTS = 2000;
     private static final int MAX_SEALED = 100;
@@ -185,6 +188,8 @@ public final class SpiderRelay {
     private static final LinkedHashMap<String, String> versions = lru(MAX_VERSIONS);
     /** Copies deleted here before their Telegram twin came: "ownerUid:wireId" -> whether Telegram has to delete it too. */
     private static final LinkedHashMap<String, Boolean> unwanted = lru(MAX_UNWANTED);
+    /** Messages for later that gave way to a newer version or were taken back, by "ownerUid:wireId". */
+    private static final LinkedHashMap<String, Outdated> outdated = lru(MAX_OUTDATED);
     /** "ownerUid:wireId" of mailbox items already acted on. */
     private static final LinkedHashMap<String, Boolean> handled = lru(MAX_HANDLED);
     /** Messages this device knows only through the mailbox (shown copies and our own), by "ownerUid:wireId". */
@@ -328,6 +333,17 @@ public final class SpiderRelay {
             this.ownerUid = ownerUid;
             this.dialogId = dialogId;
             this.msgId = msgId;
+        }
+    }
+
+    /** Whoever wrote a message for later may replace it or take it back, nobody else. */
+    private static final class Outdated {
+        final long author;
+        final long dialogId;
+
+        Outdated(long author, long dialogId) {
+            this.author = author;
+            this.dialogId = dialogId;
         }
     }
 
@@ -503,12 +519,16 @@ public final class SpiderRelay {
             if (!observing) {
                 observing = true;
                 for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
-                    NotificationCenter.getInstance(a).addObserver((id, account, args) -> wake(), NotificationCenter.didUpdateConnectionState);
+                    NotificationCenter.getInstance(a).addObserver((id, account, args) -> {
+                        SpiderLater.poke();
+                        wake();
+                    }, NotificationCenter.didUpdateConnectionState);
                 }
             }
             lastStart = System.currentTimeMillis();
             SpiderPush.releaseWakeLock();
             sweepNow = true;
+            SpiderLater.poke();
             wake();
             if (SpiderKeys.hasAny()) {
                 SpiderPack.warmUp();
@@ -559,6 +579,7 @@ public final class SpiderRelay {
     private static void tickInternal() {
         ensureLoaded();
         flushOutbox();
+        SpiderLater.wake();
         boolean down = telegramDown();
         if (down) {
             reroute();
@@ -610,7 +631,7 @@ public final class SpiderRelay {
             if (testRelayUnreachable) {
                 throw new java.io.IOException("test relay unreachable");
             }
-            more = poll(sweep ? dialogs : Collections.singletonList(open), sweep && pollCount++ % OLD_BOX_EVERY == 0, !sweep);
+            more = poll(sweep ? dialogs : Collections.singletonList(open), sweep && (pollCount++ % OLD_BOX_EVERY == 0 || background), !sweep);
             answered = true;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -750,6 +771,9 @@ public final class SpiderRelay {
     public static boolean sendInstead(int account, TLObject req, MessageObject msgObj, boolean scheduled) {
         try {
             SpiderBoards.prepare(req, msgObj == null ? null : msgObj.messageOwner);
+            if (scheduled && msgObj != null) {
+                SpiderLater.noteLocal(req, msgObj.getId());
+            }
             if (scheduled || msgObj == null || msgObj.messageOwner == null) {
                 return false;
             }
@@ -1332,7 +1356,7 @@ public final class SpiderRelay {
                 if (signer == null) {
                     continue;
                 }
-                for (BoxSpec box : boxesForDialog(ref.ownerUid, ref.dialogId, KEYS_PER_CHAT, KEYS_PER_CHAT)) {
+                for (BoxSpec box : boxesForDialog(ref.ownerUid, ref.dialogId, LIVE_BOXES, KEYS_PER_CHAT)) {
                     boxes.add(b64(box.relayKey));
                     devs.add(SpiderRelayCodec.deviceName(signer.deviceId, box.relayKey));
                     all.append(' ').append(devs.get(devs.size() - 1));
@@ -1456,7 +1480,7 @@ public final class SpiderRelay {
                     continue;
                 }
                 List<BoxSpec> allBoxes = boxesForDialog(ref.ownerUid, ref.dialogId,
-                        withOldKeys ? 6 : KEYS_PER_CHAT, KEYS_PER_CHAT);
+                        withOldKeys ? LIVE_BOXES : KEYS_PER_CHAT, KEYS_PER_CHAT);
                 for (int i = 0; i < allBoxes.size(); i++) {
                     BoxSpec bs = allBoxes.get(i);
                     // On hop 0: read older boxes periodically or right after a change; on subsequent hops only newly installed v2 boxes
@@ -1745,6 +1769,10 @@ public final class SpiderRelay {
         String id = SpiderRelayCodec.wireId(wire);
         String sid = scoped(ownerUid, id);
         boolean relayOnly = item.relayOnly();
+        if (item.type == SpiderRelayCodec.TYPE_MESSAGE && isOutdated(ownerUid, dialogId, id, item.userId)) {
+            markHandled(ownerUid, id);
+            return true; // a newer version of it is here, or its author took it back
+        }
         synchronized (lock) {
             if (seen.containsKey(scoped(ownerUid, rootOf(id))) || handled.containsKey(sid) || locals.containsKey(sid)) {
                 return true;
@@ -1806,7 +1834,11 @@ public final class SpiderRelay {
         noteActivity();
         // What was already here when this phone got the key is history, not news.
         boolean news = !firstRead || item.date > now - 24 * 3600;
-        showLocal(ownerUid, self.account, dialogId, item, body, media, wire, id, mine, relayOnly, news);
+        boolean shown = showLocal(ownerUid, self.account, dialogId, item, body, media, wire, id, mine, relayOnly, news);
+        SpiderExtras extras = body != null ? body.extras : media.extras;
+        if (shown && extras != null && extras.later != null) {
+            replaceOlder(ownerUid, self.account, dialogId, item.userId, id, extras.later.before);
+        }
         return true;
     }
 
@@ -3016,6 +3048,17 @@ public final class SpiderRelay {
                 local = l != null && l.ownerUid == ownerUid && l.dialogId == dialogId ? l : null;
                 Seen s = seen.get(sid);
                 telegram = local == null && s != null && s.dialogId == dialogId && s.msgId > 0 ? s : null;
+                if (local == null && telegram == null) {
+                    noteOutdated(ownerUid, dialogId, id, item.userId); // Telegram may still bring it, at its time
+                }
+            }
+            if (local == null && telegram != null && item.contentRead()) {
+                // Telegram could not be asked to delete it: whoever has it hides it.
+                if (authorOfTelegram(account, dialogId, telegram.msgId) == item.userId) {
+                    noteOutdated(ownerUid, dialogId, id, item.userId);
+                    hide(account, dialogId, telegram.msgId);
+                }
+                continue;
             }
             if (local == null && (telegram == null || !telegramDown(account))) {
                 continue; // deleted here already, never came (the box is read in order), or Telegram deletes it
@@ -3051,6 +3094,248 @@ public final class SpiderRelay {
             SpiderArchive.onDeletedWireIds(ownerUid, Collections.singletonList(fromHex(id)));
             scheduleSave();
             AndroidUtilities.runOnUIThread(() -> removeLocal(local));
+        }
+    }
+
+    // ---- messages for later: of several versions only the newest is shown ---------------------------
+
+    private static long authorOfTelegram(int account, long dialogId, int msgId) {
+        TLRPC.Message m = MessagesStorage.getInstance(account).getMessage(dialogId, msgId);
+        return m == null ? 0 : authorOf(account, dialogId, m);
+    }
+
+    private static void noteOutdated(long ownerUid, long dialogId, String id, long author) {
+        synchronized (lock) {
+            outdated.put(scoped(ownerUid, id), new Outdated(author, dialogId));
+        }
+        scheduleSave();
+    }
+
+    private static boolean isOutdated(long ownerUid, long dialogId, String id, long author) {
+        synchronized (lock) {
+            Outdated o = outdated.get(scoped(ownerUid, id));
+            return o != null && o.author == author && o.dialogId == dialogId;
+        }
+    }
+
+    /**
+     * The version "id" of a message for later is here, and it names the ones before it. Those of them that are shown go,
+     * the others will not be shown when they come. Only their own author can do that (the caller has checked who wrote
+     * this one).
+     */
+    private static void replaceOlder(long ownerUid, final int account, final long dialogId, long author, String id, List<String> before) {
+        int newer;
+        synchronized (lock) {
+            Local l = locals.get(scoped(ownerUid, id));
+            Seen s = seen.get(scoped(ownerUid, id));
+            newer = l != null ? l.msgId : s != null ? s.msgId : 0;
+        }
+        for (String old : before) {
+            if (old.equals(id)) {
+                continue;
+            }
+            String sid = scoped(ownerUid, old);
+            final Local shown;
+            Seen telegram;
+            synchronized (lock) {
+                Local l = locals.get(sid);
+                if (l != null && (l.dialogId != dialogId || l.author != author)) {
+                    continue; // somebody else's
+                }
+                shown = l;
+                Seen s = seen.get(sid);
+                telegram = s != null && s.dialogId == dialogId && s.msgId > 0 && s.msgId != newer ? s : null;
+            }
+            if (telegram != null && authorOfTelegram(account, dialogId, telegram.msgId) != author) {
+                continue;
+            }
+            noteOutdated(ownerUid, dialogId, old, author);
+            if (telegram != null) {
+                hide(account, dialogId, telegram.msgId);
+            }
+            if (shown == null) {
+                continue;
+            }
+            synchronized (lock) {
+                locals.remove(sid);
+                localWire.remove(msgKey(ownerUid, dialogId, shown.msgId));
+                handled.put(sid, true);
+                if (newer != 0) {
+                    redirects.put(msgKey(ownerUid, dialogId, shown.msgId), newer);
+                }
+                if (shown.unread) {
+                    countUnread();
+                    unreadChanged(account);
+                }
+            }
+            SpiderArchive.onDeletedWireIds(ownerUid, Collections.singletonList(fromHex(old)));
+            scheduleSave();
+            AndroidUtilities.runOnUIThread(() -> removeLocal(shown));
+        }
+    }
+
+    /**
+     * Spidergram.applyDecrypted: a message from Telegram has been opened, "author" is whose signature (or whose name at
+     * Telegram) it has. A version that is out of date is hidden again, one that names older versions takes their place.
+     */
+    static void onOpened(final long ownerUid, final int account, final long dialogId, final int msgId, final long author, String wire, final SpiderExtras.Later later) {
+        if (ownerUid == 0 || msgId <= 0 || author <= 0) {
+            return;
+        }
+        ensureLoaded();
+        final String id = SpiderRelayCodec.wireId(wire);
+        if (isOutdated(ownerUid, dialogId, id, author)) {
+            synchronized (lock) {
+                twins.put(msgKey(ownerUid, dialogId, msgId), true); // no news
+            }
+            hide(account, dialogId, msgId);
+            return;
+        }
+        if (later != null && !later.before.isEmpty()) {
+            // Not on this thread: it may be the database's own.
+            queue.postRunnable(() -> replaceOlder(ownerUid, account, dialogId, author, id, later.before));
+        }
+    }
+
+    /** SpiderLater: Telegram may bring these versions of my message although I do not want them any more: they go for everyone. */
+    static void takeBack(long ownerUid, final int account, final long dialogId, List<String> wireIds) {
+        ensureLoaded();
+        final ArrayList<Integer> here = new ArrayList<>();
+        synchronized (lock) {
+            for (String id : wireIds) {
+                Seen s = seen.get(scoped(ownerUid, id));
+                if (s != null && s.dialogId == dialogId && s.msgId > 0) {
+                    here.add(s.msgId);
+                } else {
+                    unwanted.put(scoped(ownerUid, id), true);
+                }
+            }
+        }
+        scheduleSave();
+        if (!here.isEmpty()) {
+            AndroidUtilities.runOnUIThread(() -> MessagesController.getInstance(account).deleteMessages(here, null, null, dialogId, 0, true, 0));
+        }
+    }
+
+    /** SpiderLater: it was too late, the message is out: Telegram's copy of it is welcome after all. */
+    static void keep(long ownerUid, List<String> wireIds) {
+        synchronized (lock) {
+            for (String id : wireIds) {
+                unwanted.remove(scoped(ownerUid, id));
+            }
+        }
+        scheduleSave();
+    }
+
+    /** SpiderLater: how what it answers is named to the others: {number or 0, wire id or null}, as for any message of mine. */
+    static Object[] replyForLater(long ownerUid, int account, long dialogId, int replyTo) {
+        if (replyTo < 0) {
+            return new Object[]{0, wireOfLocal(ownerUid, dialogId, replyTo)};
+        }
+        return new Object[]{sharedIds(account, dialogId) ? replyTo : 0, null};
+    }
+
+    /**
+     * SpiderLater: the same said to the others, when Telegram cannot be asked: their phones hide what it brings. Builds
+     * before spider.36 ignore this about messages that they have not seen.
+     */
+    static void tellTakenBack(long ownerUid, long dialogId, List<String> wireIds) {
+        ByteArrayOutputStream wires = new ByteArrayOutputStream();
+        for (int i = Math.max(0, wireIds.size() - MAX_DELETE); i < wireIds.size(); i++) {
+            byte[] id = fromHex(wireIds.get(i));
+            wires.write(id, 0, id.length);
+        }
+        List<BoxSpec> boxes = boxesForDialog(ownerUid, dialogId, KEYS_PER_CHAT, KEYS_PER_CHAT);
+        if (wires.size() > 0 && !boxes.isEmpty()) {
+            postToBoxes(ownerUid, dialogId, boxes, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT,
+                    0, 0, null, wires.toByteArray(), 0, SpiderKeys.now(), null, 0, 0);
+        }
+    }
+
+    /** The name of the mailbox that what is sealed now goes to, or null. */
+    static String sendBoxTag(long ownerUid, long dialogId) {
+        BoxSpec box = activeSendBox(ownerUid, dialogId, SpiderKeys.currentForSending(ownerUid, dialogId));
+        return box == null ? null : box.idTag;
+    }
+
+    /** What the server keeps until its time: {the mailbox's key, the item}, or null if the mailbox or the device's signature is gone. */
+    static byte[][] itemForLater(long ownerUid, long dialogId, String boxTag, String wire, boolean relayOnly, long at, long topicId, int replyTo, String replyWire) {
+        Signer signer = signerFor(ownerUid, dialogId);
+        if (signer == null) {
+            return null;
+        }
+        for (BoxSpec box : boxesForDialog(ownerUid, dialogId, Integer.MAX_VALUE, Integer.MAX_VALUE)) {
+            if (!box.idTag.equals(boxTag)) {
+                continue;
+            }
+            SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+            item.type = SpiderRelayCodec.TYPE_MESSAGE;
+            item.flags = relayOnly ? SpiderRelayCodec.FLAG_RELAY_ONLY : 0;
+            item.userId = signer.uid;
+            item.deviceId = signer.deviceId;
+            item.date = at;
+            item.topicId = topicId;
+            item.replyTo = replyTo;
+            item.replyWire = replyWire == null ? null : fromHex(replyWire);
+            item.envelope = SpiderCodec.unwrapBytes(wire);
+            byte[] raw = SpiderRelayCodec.seal(item, box.relayKey, signer.ed25519Priv);
+            return new byte[][]{box.relayKey, SpiderRelayCodec.hide(raw, box.relayKey, box.itemKey)};
+        }
+        return null;
+    }
+
+    /** My message went out from the server, and Telegram has not brought it here: it is shown in its chat. */
+    static boolean showMine(long ownerUid, int account, long dialogId, String wire, boolean relayOnly, long at, long topicId, int replyTo, String replyWire) {
+        ensureLoaded();
+        String id = SpiderRelayCodec.wireId(wire);
+        synchronized (lock) {
+            if (seen.containsKey(scoped(ownerUid, id)) || locals.containsKey(scoped(ownerUid, id)) || handled.containsKey(scoped(ownerUid, id))) {
+                return false;
+            }
+        }
+        SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+        item.type = SpiderRelayCodec.TYPE_MESSAGE;
+        item.flags = relayOnly ? SpiderRelayCodec.FLAG_RELAY_ONLY : 0;
+        item.userId = ownerUid;
+        item.date = at;
+        item.topicId = topicId;
+        item.replyTo = replyTo;
+        item.replyWire = replyWire == null ? null : fromHex(replyWire);
+        Spidergram.Body body = Spidergram.openMine(ownerUid, dialogId, wire);
+        SpiderMedia.Descriptor media = body != null ? null : Spidergram.openMyMedia(ownerUid, dialogId, wire);
+        if (body != null || media != null) {
+            markHandled(ownerUid, id); // the mailbox gives this device its own letters too
+        }
+        return (body != null || media != null) && showLocal(ownerUid, account, dialogId, item, body, media, wire, id, true, relayOnly, true);
+    }
+
+    static boolean isShown(long ownerUid, long dialogId, String wireId) {
+        ensureLoaded();
+        synchronized (lock) {
+            Seen s = seen.get(scoped(ownerUid, wireId));
+            return s != null && s.dialogId == dialogId && s.msgId > 0;
+        }
+    }
+
+    /** SpiderLater works on this thread: its requests go one after another with those of the mailboxes. */
+    static void post(Runnable what, long delayMs) {
+        queue.postRunnable(what, delayMs);
+    }
+
+    static void cancel(Runnable what) {
+        queue.cancelRunnable(what);
+    }
+
+    /** SpiderLater: one request; null without an answer. "error" gets the server's reason if it refused. */
+    static JSONObject ask(JSONObject request, String[] error) {
+        try {
+            int[] status = new int[1];
+            JSONObject answer = exchange(request, status, error);
+            noteHealth(answer != null || status[0] == 503 || status[0] == 507 || status[0] == 400 || status[0] == 413);
+            return answer;
+        } catch (Throwable e) {
+            noteHealth(false);
+            return null;
         }
     }
 
@@ -4037,6 +4322,10 @@ public final class SpiderRelay {
 
     /** One question to our server, also of {@link SpiderCircle}. Null if there is no answer to it; status[0] says why. */
     static JSONObject exchange(JSONObject request, int[] status) throws Exception {
+        return exchange(request, status, null);
+    }
+
+    private static JSONObject exchange(JSONObject request, int[] status, String[] error) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(URL).openConnection();
         try {
             c.setConnectTimeout(8000);
@@ -4056,6 +4345,18 @@ public final class SpiderRelay {
                 SpiderV2Manager.noteServerTime(hdrDateMs / 1000L);
             }
             if (status[0] != 200) {
+                if (error != null) {
+                    error[0] = "HTTP " + status[0];
+                    try (InputStream in = c.getErrorStream()) {
+                        byte[] chunk = new byte[512];
+                        int n = in == null ? 0 : in.read(chunk);
+                        String reason = n <= 0 ? "" : new JSONObject(new String(chunk, 0, n, StandardCharsets.UTF_8)).optString("error");
+                        if (!reason.isEmpty()) {
+                            error[0] = reason;
+                        }
+                    } catch (Throwable ignore) {
+                    }
+                }
                 return null;
             }
             try (InputStream in = c.getInputStream()) {
@@ -4149,6 +4450,7 @@ public final class SpiderRelay {
             twins.keySet().removeIf(k -> k.startsWith(prefix));
             handled.keySet().removeIf(k -> k.startsWith(prefix));
             unwanted.keySet().removeIf(k -> k.startsWith(prefix));
+            outdated.keySet().removeIf(k -> k.startsWith(prefix));
             seenIds.keySet().removeIf(k -> k.startsWith(prefix));
             seenSecretly.keySet().removeIf(k -> k.startsWith(prefix));
             hellos.keySet().removeIf(k -> k.startsWith(prefix));
@@ -4317,6 +4619,11 @@ public final class SpiderRelay {
                 for (Iterator<String> it = un == null ? null : un.keys(); it != null && it.hasNext(); ) {
                     String k = it.next();
                     unwanted.put(k.indexOf(':') > 0 ? k : (defUid != 0 ? scoped(defUid, k) : k), un.optBoolean(k));
+                }
+                a = o.optJSONArray("outdated");
+                for (int i = 0; a != null && i < a.length(); i++) {
+                    JSONArray x = a.getJSONArray(i);
+                    outdated.put(x.getString(0), new Outdated(x.getLong(1), x.getLong(2)));
                 }
                 a = o.optJSONArray("handled");
                 for (int i = 0; a != null && i < a.length(); i++) {
@@ -4509,6 +4816,11 @@ public final class SpiderRelay {
                 o.put("seen", a);
                 o.put("versions", new JSONObject(versions));
                 o.put("unwanted", new JSONObject(unwanted));
+                a = new JSONArray();
+                for (Map.Entry<String, Outdated> e : outdated.entrySet()) {
+                    a.put(new JSONArray().put(e.getKey()).put(e.getValue().author).put(e.getValue().dialogId));
+                }
+                o.put("outdated", a);
                 a = new JSONArray();
                 for (String id : handled.keySet()) {
                     a.put(id);

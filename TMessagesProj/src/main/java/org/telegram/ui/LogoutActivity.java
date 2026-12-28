@@ -227,6 +227,7 @@ public class LogoutActivity extends BaseFragment {
             .setMessage(AndroidUtilities.replaceTags(
                 (grams > 0 ? formatString(R.string.AreYouSureLogoutGrams, GramWallet.formatGramsWithUnit(grams)) : getString(R.string.AreYouSureLogout))
                 + (hasSpiderArchive ? "\n\nЗашифрованные сообщения и ключи Spidergram будут удалены с этого устройства. Рекомендуем сначала сделать резервную копию." : "")
+                + org.telegram.messenger.spidergram.SpiderLater.logoutNote(currentAccount)
             ))
             .setPositiveButton(getString(R.string.LogOut), (dialogInterface, i) -> {
                 MessagesController.getInstance(currentAccount).performLogout(1);

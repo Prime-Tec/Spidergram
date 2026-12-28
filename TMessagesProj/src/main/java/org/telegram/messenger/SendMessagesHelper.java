@@ -3645,13 +3645,17 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 req.flags |= TLObject.FLAG_18;
             }
         }
-        return getConnectionsManager().sendRequest(req, (response, error) -> {
+        final RequestDelegate spiderDone = (response, error) -> {
             if (error == null) {
                 getMessagesController().processUpdates((TLRPC.Updates) response, false);
             } else {
                 AndroidUtilities.runOnUIThread(() -> AlertsCreator.processError(currentAccount, error, fragment, req));
             }
-        });
+        };
+        if (message == null && org.telegram.messenger.spidergram.SpiderLater.move(currentAccount, messageObject, scheduleDate, scheduleRepeatPeriod, () -> getConnectionsManager().sendRequest(req, spiderDone))) {
+            return 0; // Spidergram: the copy on our server is moved first
+        }
+        return getConnectionsManager().sendRequest(req, spiderDone);
     }
 
     public int editRichMessage(MessageObject messageObject, TL_iv.RichMessage rich, ArrayList<TLRPC.InputUser> users, final BaseFragment fragment, boolean onlyCheckbox) {
@@ -7781,6 +7785,18 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             return spiderSentElsewhere(mid) ? mid : 0;
         }
         return 0;
+    }
+
+    /** Spidergram: a message for later has gone out from the server before Telegram got it: it is not sent to Telegram any more. */
+    public void spiderTakeLater(int mid) {
+        TLRPC.Message m = sendingMessages.get(mid);
+        if (m != null) {
+            if (m.reqId != 0) {
+                getConnectionsManager().cancelRequest(m.reqId, true);
+            }
+            processSentMessage(mid);
+            removeFromSendingMessages(mid, true);
+        }
     }
 
     /** Spidergram: the backup channel could not deliver this message; it shows the error mark. */

@@ -510,6 +510,7 @@ public class ConnectionsManager extends BaseController {
                     final TLObject served = org.telegram.messenger.spidergram.SpiderE2E.read(object, e2eServed, currentAccount);
                     if (served instanceof TLRPC.TL_error) {
                         final TLRPC.TL_error err = (TLRPC.TL_error) served;
+                        org.telegram.messenger.spidergram.SpiderLater.onAnswered(currentAccount, object, null, err);
                         if (onComplete != null) {
                             onComplete.run(null, err);
                         } else if (onCompleteTimestamp != null) {
@@ -518,6 +519,7 @@ public class ConnectionsManager extends BaseController {
                         return;
                     }
                     org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, served, null);
+                    org.telegram.messenger.spidergram.SpiderLater.onAnswered(currentAccount, object, served, null);
                     final TLObject answer = org.telegram.messenger.spidergram.SpiderSold.onAnswered(currentAccount, object, served, null);
                     if (onComplete != null) {
                         onComplete.run(answer, null);
@@ -555,6 +557,7 @@ public class ConnectionsManager extends BaseController {
                             FileLog.fatal(e2);
                             return;
                         } finally {
+                            org.telegram.messenger.spidergram.SpiderLater.onRead(object, resp);
                             org.telegram.messenger.spidergram.Spidergram.endMessageBatch(currentAccount);
                             org.telegram.messenger.spidergram.Spidergram.popAccount(spiderPrevAccount);
                         }
@@ -590,6 +593,7 @@ public class ConnectionsManager extends BaseController {
                     final TLObject finalResponse = resp;
                     final TLRPC.TL_error finalError = error;
                     org.telegram.messenger.spidergram.SpiderGhost.onAnswered(currentAccount, object, finalResponse, finalError);
+                    org.telegram.messenger.spidergram.SpiderLater.onAnswered(currentAccount, object, finalResponse, finalError);
                     Utilities.stageQueue.postRunnable(() -> {
                         // Spidergram: a message gets back the emoji that Telegram has not been told of.
                         final TLObject spiderResponse = org.telegram.messenger.spidergram.SpiderSold.onAnswered(currentAccount, object, finalResponse, finalError);

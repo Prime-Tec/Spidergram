@@ -591,7 +591,7 @@ public final class SpiderE2E {
 
     // ---- looking into the app --------------------------------------------------------------------------------------
 
-    private static TLRPC.Message[] all(long dialogId) {
+    static TLRPC.Message[] all(long dialogId) {
         ArrayList<TLRPC.Message> out = new ArrayList<>();
         CountDownLatch done = new CountDownLatch(1);
         MessagesStorage storage = MessagesStorage.getInstance(0);
@@ -687,12 +687,12 @@ public final class SpiderE2E {
         return sb.toString();
     }
 
-    private static ChatActivity chat() {
+    static ChatActivity chat() {
         BaseFragment f = LaunchActivity.getLastFragment();
         return f instanceof ChatActivity ? (ChatActivity) f : null;
     }
 
-    private static MessageObject shown(String text) {
+    static MessageObject shown(String text) {
         ChatActivity c = chat();
         if (c == null) {
             return null;
@@ -791,7 +791,7 @@ public final class SpiderE2E {
     private static volatile String lastPinError;
     private static volatile int reorderCalls;
 
-    private static long peerIdOf(TLRPC.InputPeer p) {
+    static long peerIdOf(TLRPC.InputPeer p) {
         if (p instanceof TLRPC.TL_inputPeerUser) {
             return p.user_id;
         } else if (p instanceof TLRPC.TL_inputPeerChat) {
@@ -1080,6 +1080,7 @@ public final class SpiderE2E {
             prefs().edit().putBoolean("after_sigkill", false).commit();
             await("chats are listed after SIGKILL", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
             SpiderE2EV2.afterSigkill();
+            stage("later", SpiderE2ELater::afterKill);
             SpiderE2EV2.runStep0AfterRestart();
             musicAfterRestart();
             multiAccountAfterLogout();
@@ -1146,6 +1147,10 @@ public final class SpiderE2E {
         stage("release_a", () -> releaseA(peer));
         stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
         stage("v2_step0", SpiderE2EV2::runStep0Checks);
+        if (!whole()) {
+            stage("later", () -> SpiderE2ELater.run(peer));
+            stage("later", () -> SpiderE2ELater.beforeKill(peer));
+        }
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
         prefs().edit().putBoolean("second", true).putInt("read", read == null ? 0 : read).commit();
@@ -3959,6 +3964,10 @@ public final class SpiderE2E {
     /** What Telegram's servers say to this request as it leaves the phone; null: they cannot be reached. */
     public static byte[] serve(TLObject request, int account) {
         if (on && account == 0) {
+            byte[] later = SpiderE2ELater.serve(request);
+            if (later != null) {
+                return later;
+            }
             byte[] v2Served = SpiderE2EV2.mockServe(request, account);
             if (v2Served != null) {
                 return v2Served;
@@ -4030,13 +4039,14 @@ public final class SpiderE2E {
     public static TLObject read(TLObject request, byte[] b, int account) {
         int before = Spidergram.pushAccount(account);
         Spidergram.beginMessageBatch(account);
+        TLObject answer = null;
         try {
             NativeByteBuffer in = new NativeByteBuffer(b.length);
             in.writeBytes(b);
             in.position(0);
             in.setDataSourceType(org.telegram.tgnet.TLDataSourceType.NETWORK);
             int magic = in.readInt32(true);
-            TLObject answer = magic == TLRPC.TL_error.constructor
+            answer = magic == TLRPC.TL_error.constructor
                     ? TLRPC.TL_error.TLdeserialize(in, magic, true)
                     : request.deserializeResponse(in, magic, true);
             in.reuse();
@@ -4045,6 +4055,7 @@ public final class SpiderE2E {
             Log.e(TAG, "read", e);
             return null;
         } finally {
+            SpiderLater.onRead(request, answer);
             Spidergram.endMessageBatch(account);
             Spidergram.popAccount(before);
         }
@@ -7993,6 +8004,7 @@ public final class SpiderE2E {
             stage("boards", () -> boardsAfterRestart(peer));
             stage("release_a", SpiderE2E::releaseAAfterRestart);
             stage("v2_step0", SpiderE2EV2::runStep0AfterRestart);
+            stage("later", SpiderE2ELater::afterKill);
             log("END");
             return;
         }
@@ -8075,7 +8087,9 @@ public final class SpiderE2E {
             SpiderE2EV2.verifyUpgradeFromSpider35(peer);
             SpiderE2EV2.runAll(peer, true);
             SpiderE2EV2.runStep0Checks();
+            stage("later", () -> SpiderE2ELater.run(peer));
             SpiderE2EV2.prepareRealSigkill();
+            stage("later", () -> SpiderE2ELater.beforeKill(peer));
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
             log("SIGKILL_NOW");
             sleep(60000);

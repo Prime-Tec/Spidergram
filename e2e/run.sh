@@ -50,6 +50,7 @@ if [ -f e2e/FROM ]; then
   python3 e2e/libs.py || exit 1
   if [ -f /tmp/keep/e2e/bench35.py ]; then
     python3 /tmp/keep/e2e/bench35.py || exit 1
+    python3 /tmp/keep/e2e/later35.py || exit 1
   fi
   ./gradlew.real --no-daemon :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
   APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)

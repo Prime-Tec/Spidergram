@@ -347,6 +347,47 @@ public final class SpiderArchive {
         return new File(ApplicationLoader.applicationContext.getFilesDir(), "spider_archive_" + ownerUid + ".db");
     }
 
+    // ---- messages for later ({@link SpiderLater}): sealed with the archive's key, gone with it at logout
+
+    static boolean putLater(long ownerUid, String ownHex, byte[] plain) {
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return false;
+        }
+        byte[] blob = SpiderArchiveCodec.sealStoreBlob(adb.archiveKey, "later", ownerUid, ownHex.getBytes(java.nio.charset.StandardCharsets.US_ASCII), plain);
+        return adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> {
+            ContentValues cv = new ContentValues();
+            cv.put("own_hex", ownHex);
+            cv.put("blob", blob);
+            return adb.db.insertWithOnConflict("later", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L;
+        });
+    }
+
+    static void removeLater(long ownerUid, String ownHex) {
+        AccountDb adb = open(ownerUid);
+        if (adb != null) {
+            adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> adb.db.delete("later", "own_hex = ?", new String[]{ownHex}) > 0);
+        }
+    }
+
+    /** Null if the archive cannot be opened now. */
+    static List<byte[]> allLater(long ownerUid) {
+        AccountDb adb = open(ownerUid);
+        if (adb == null) {
+            return null;
+        }
+        List<byte[]> out = new ArrayList<>();
+        try (Cursor c = adb.db.rawQuery("SELECT own_hex, blob FROM later", null)) {
+            while (c.moveToNext()) {
+                byte[] plain = SpiderArchiveCodec.openStoreBlob(adb.archiveKey, "later", ownerUid, c.getString(0).getBytes(java.nio.charset.StandardCharsets.US_ASCII), c.getBlob(1));
+                if (plain != null) {
+                    out.add(plain);
+                }
+            }
+        }
+        return out;
+    }
+
     static synchronized AccountDb openAccountDb(long ownerUid) {
         return open(ownerUid);
     }
@@ -420,6 +461,9 @@ public final class SpiderArchive {
             db.execSQL("CREATE TABLE IF NOT EXISTS placed_relay ("
                     + "wire_hex TEXT PRIMARY KEY, "
                     + "local_mid INTEGER NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS later ("
+                    + "own_hex TEXT PRIMARY KEY, "
+                    + "blob BLOB NOT NULL)");
             db.execSQL("CREATE TABLE IF NOT EXISTS media_paths ("
                     + "wire_hex TEXT PRIMARY KEY, "
                     + "local_path TEXT NOT NULL)");
@@ -905,6 +949,7 @@ public final class SpiderArchive {
             return Collections.emptyList();
         }
         List<SpiderArchiveCodec.Record> out = new ArrayList<>();
+        Set<String> waiting = SpiderLater.waitingWires(ownerUid); // nobody gets to read a message before its time
         String sql;
         String[] args;
         if (onlyDialogId != 0) {
@@ -921,7 +966,7 @@ public final class SpiderArchive {
                     continue;
                 }
                 String hex = c.getString(0);
-                byte[] wid = hex == null ? null : SpiderArchiveCodec.fromHex(hex);
+                byte[] wid = hex == null || waiting.contains(hex) ? null : SpiderArchiveCodec.fromHex(hex);
                 byte[] blob = c.getBlob(2);
                 if (wid == null || wid.length != SpiderArchiveCodec.WIRE_ID_BYTES) {
                     continue;

@@ -68,6 +68,7 @@
 #   POST {"op":"held","own":[b64,...]}                             -> {"held":[{"state":...}|null,...]}
 #        All three say {"state":"sent","seq":n,"v":n} once the letter is in its box under that number: v = the version
 #        that went out, so an author whose change crossed with the timer knows which one people got.
+#        From the second it is due a letter cannot be changed or taken back any more: hold and drop send it off then.
 #
 # A timer calls this function every minute (README.md). Most of the time it reads one row, the alarm: when the next
 # letter is due (it may ring too early, never too late). Then _release moves what is due into the boxes in one
@@ -971,6 +972,18 @@ def _state(row):
     return {"state": "held", "v": int(row.v), "at": int(row.at)}
 
 
+def _is_due(row):
+    """Its time has come and it is not in its box yet: it goes there as it is, whatever is asked for now."""
+    return row.seq is None and row.at is not None and int(row.at) <= int(time.time())
+
+
+def _send_off(pool, lid):
+    """For a letter that is due: what became of it."""
+    _release(pool)
+    state = _held_states(pool, [lid])[0]
+    return (503, {"error": "busy"}) if state is None or state["state"] == "held" else (200, state)
+
+
 def _hold(pool, req):
     lid, box = _letter(req["own"]), _box(req["k"])
     v, at = int(req["v"]), int(req["at"])
@@ -996,6 +1009,8 @@ def _hold(pool, req):
             if v <= state["v"]:
                 state["ok"] = v == state["v"] and (old.box, int(old.at), old.d) == (box, at, d)
                 return 200, state
+            if _is_due(old):
+                return 0, None
         if old is None:
             if count >= LATER_ALL:
                 return 507, {"error": "full"}
@@ -1012,6 +1027,8 @@ def _hold(pool, req):
         return 200, {"state": "held", "v": v, "at": at, "ok": True}
 
     code, answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
+    if code == 0:
+        return _send_off(pool, lid)
     if code == 200 and answer["state"] == "held" and answer["at"] <= now:
         try:
             _release(pool)
@@ -1031,6 +1048,8 @@ def _drop(pool, req):
         state = _state(mine[0]) if mine else None
         if state is not None and state["state"] != "held":
             return state
+        if state is not None and _is_due(mine[0]):
+            return None
         # One that never came is written down too: its letter may still be on the way.
         boxes = [{"box": WAITING, "last": max(0, int(rows[0].last or 0) - 1)}] if state is not None and rows else []
         _ask(tx, LATER_SET, {
@@ -1038,7 +1057,8 @@ def _drop(pool, req):
             "$made": (None, UINT_OR), "$d": (None, STRING_OR), "$ts": (_utc(time.time()), TIME_OR), "$boxes": (boxes, LAST_ROWS)})
         return {"state": "gone"}
 
-    return 200, pool.retry_tx_sync(callee, None, LATER_RETRIES)
+    answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
+    return (200, answer) if answer is not None else _send_off(pool, lid)
 
 
 def _held_states(pool, ids):

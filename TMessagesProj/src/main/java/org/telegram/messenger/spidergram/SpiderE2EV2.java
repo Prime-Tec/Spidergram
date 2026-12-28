@@ -2857,6 +2857,38 @@ final class SpiderE2EV2 {
         Spidergram.onSent(0, null, m);
     }
 
+    private static final long GROUP_LATER_ID = 1999000140L;
+    private static final long GROUP_LATER = -GROUP_LATER_ID;
+    private static final long PEER_LATER = 777059L;
+
+    /** SpiderE2ELater: a chat of its own, whose key changes while a message waits. */
+    static void laterInNewEpoch() throws Exception {
+        registerGroupInApp(GROUP_LATER_ID, "Тест отложенных v2", PEER_LATER, "Ева", "Тестова");
+        SpiderAuto.enable(0, GROUP_LATER);
+        long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_LATER);
+        FictionalV2Peer eve = new FictionalV2Peer(PEER_LATER, 90044L);
+        eve.storage.backfillComplete.add(wireChatId);
+        eve.engine.initFreshV2Chat(wireChatId, false);
+        eve.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LATER), true);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LATER, PEER_LATER, eve.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
+        TLRPC.TL_message pin = SpiderE2E.message(GROUP_LATER, PEER_LATER, 98790, SpiderControl.announce(
+                new SpiderControl.Identity(eve.asControlBundle(), eve.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                wireChatId, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_LATER, PEER_LATER);
+        SpiderAuto.approve(0, GROUP_LATER, eve.key());
+        mockSendActive = true;
+        mockSendTargetDialogs.add(GROUP_LATER);
+        try {
+            SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_LATER, true, null);
+            SpiderE2E.await("later: the chat has a key", 30000, () -> SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_LATER), null);
+            SpiderE2E.sleep(1500);
+            SpiderE2ELater.inNewEpoch(GROUP_LATER, () -> SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_LATER, true, null));
+        } finally {
+            mockSendTargetDialogs.remove(GROUP_LATER);
+            mockSendActive = false;
+        }
+    }
+
     private static void registerGroupInApp(long channelId, String title, long peerUid, String first, String last) {
         final long dialogId = -channelId;
         final int seedDate = SpiderE2E.now() - 3600;
