@@ -1262,7 +1262,8 @@ public final class SpiderLater {
             e.asked = false;
             return again;
         }
-        if (e.askedItem == null || !e.wire.equals(e.askedWire) || e.askedAt != e.at || e.askedFlag != flag) {
+        // One that goes off at once may be out already: the same request once more tells which version that was.
+        if (e.askedItem == null || !e.wire.equals(e.askedWire) || e.askedAt != e.at || e.askedFlag != flag && !e.now) {
             String box = e.box != null ? e.box : SpiderRelay.sendBoxTag(e.uid, e.dialogId);
             byte[][] item = SpiderRelay.itemForLater(e.uid, e.dialogId, box, e.wire, flag != 0, e.at, e.topicId, e.replyTo, e.replyWire);
             if (item == null) {
@@ -1284,7 +1285,7 @@ public final class SpiderLater {
         }
         String[] error = new String[1];
         JSONObject answer = SpiderRelay.ask(new JSONObject().put("op", "hold").put("own", b64(SpiderRelay.fromHex(e.own))).put("v", e.askedV)
-                .put("k", e.askedKey).put("at", e.askedAt).put("d", e.askedItem), error);
+                .put("k", e.askedKey).put("at", e.now ? 1 : e.askedAt).put("d", e.askedItem), error); // 1: at once, whatever its clock says
         if (answer == null) {
             if (error[0] == null || "busy".equals(error[0])) {
                 return backOff(e);

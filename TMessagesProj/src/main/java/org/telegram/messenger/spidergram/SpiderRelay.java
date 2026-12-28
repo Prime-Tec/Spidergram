@@ -3106,15 +3106,15 @@ public final class SpiderRelay {
 
     private static void noteOutdated(long ownerUid, long dialogId, String id, long author) {
         synchronized (lock) {
-            outdated.put(scoped(ownerUid, id), new Outdated(author, dialogId));
+            outdated.put(scoped(ownerUid, id) + ":" + author, new Outdated(author, dialogId)); // each author apart
         }
         scheduleSave();
     }
 
     private static boolean isOutdated(long ownerUid, long dialogId, String id, long author) {
         synchronized (lock) {
-            Outdated o = outdated.get(scoped(ownerUid, id));
-            return o != null && o.author == author && o.dialogId == dialogId;
+            Outdated o = outdated.get(scoped(ownerUid, id) + ":" + author);
+            return o != null && o.dialogId == dialogId;
         }
     }
 
