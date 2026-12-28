@@ -23,7 +23,11 @@ sudo chmod 666 /dev/kvm
   echo "== emulator image ready $(date +%T)" ) &
 IMAGE=$!
 bash e2e/pc.sh get & PC=$!
-python3 -m pip install -q --break-system-packages pillow 2>&1 | tail -1
+python3 -m pip install -q --break-system-packages pillow -r relay-yc/requirements.txt 2>&1 | tail -1
+# Does the server start at all? Better known now than after the builds.
+python3 e2e/server.py 8099 > /tmp/server.log 2>&1 & SERVER=$!
+sleep 4; curl -sf http://127.0.0.1:8099/ > /dev/null || { cat /tmp/server.log; exit 1; }
+kill $SERVER; wait $SERVER 2>/dev/null
 python3 e2e/libs.py || exit 1
 echo "== gradle $(date +%T)"
 TASK=assembleAfatDebug
