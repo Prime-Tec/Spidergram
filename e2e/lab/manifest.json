@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "maxPartTimeoutMinutes": 45,
+  "profiles": {
+    "all": [
+      "walk",
+      "update",
+      "later",
+      "server",
+      "lab-pc-core",
+      "lab-pc-critical",
+      "lab-interop",
+      "lab-cross-chat",
+      "lab-pc-win"
+    ],
+    "lab": [
+      "lab-pc-core",
+      "lab-pc-critical",
+      "lab-interop",
+      "lab-cross-chat",
+      "lab-pc-win"
+    ],
+    "android-existing": [
+      "walk",
+      "update",
+      "later",
+      "server"
+    ],
+    "android-lab": [
+      "lab-cross-chat",
+      "lab-interop"
+    ]
+  },
+  "parts": {
+    "walk": {
+      "owner": "existing-e2e",
+      "repo": "Spidergram",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 45,
+      "expectedMin": 120,
+      "description": "Main Android emulator walk without FROM"
+    },
+    "update": {
+      "owner": "existing-e2e",
+      "repo": "Spidergram",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 45,
+      "expectedMin": 40,
+      "description": "Upgrade over spider.35 (FROM + MINIFY R8)"
+    },
+    "later": {
+      "owner": "existing-e2e",
+      "repo": "Spidergram",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 35,
+      "expectedMin": 140,
+      "description": "Scheduled messages on Android emulator + PC cross.test.ts"
+    },
+    "server": {
+      "owner": "existing-e2e",
+      "repo": "Spidergram",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 25,
+      "expectedMin": 1,
+      "description": "relay-yc/index.py on 3 local YDB containers (e2e/later.sh)"
+    },
+    "lab-pc-core": {
+      "owner": "test-lab",
+      "repo": "Spidergram-Desktop",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 15,
+      "expectedMin": 140,
+      "description": "Desktop vitest core/engine/v2/later/multi_window + tsc"
+    },
+    "lab-pc-critical": {
+      "owner": "test-lab",
+      "repo": "Spidergram-Desktop",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 10,
+      "expectedMin": 9,
+      "description": "Desktop real-path continuity, forum, clock skew and rollback suite"
+    },
+    "lab-interop": {
+      "owner": "test-lab",
+      "repo": "Spidergram+Spidergram-Desktop",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 15,
+      "expectedMin": 5,
+      "description": "Live Java <-> TypeScript v2 and backup interop vectors"
+    },
+    "lab-cross-chat": {
+      "owner": "test-lab",
+      "repo": "Spidergram+Spidergram-Desktop",
+      "runner": "ubuntu-latest",
+      "timeoutMinutes": 40,
+      "expectedMin": 14,
+      "description": "Android emulator <-> Desktop runtime chat (online, offline relay, rekey, forward, board, restart)"
+    },
+    "lab-pc-win": {
+      "owner": "test-lab",
+      "repo": "Spidergram-Desktop",
+      "runner": "windows-latest",
+      "timeoutMinutes": 25,
+      "expectedMin": 2,
+      "description": "Windows Rust cargo check + dpapi/updater unit tests"
+    }
+  }
+}
