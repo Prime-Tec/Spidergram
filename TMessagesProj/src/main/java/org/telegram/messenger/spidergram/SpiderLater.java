@@ -592,7 +592,7 @@ public final class SpiderLater {
             }
             save(e);
             show(account, e);
-            first(e, go);
+            first(account, e, go);
             return true;
         } catch (Throwable t) {
             FileLog.e(t);
@@ -761,7 +761,7 @@ public final class SpiderLater {
             }
             final int[] left = {ours.size()};
             for (Entry e : ours) {
-                first(e, () -> {
+                first(account, e, () -> {
                     if (--left[0] == 0) {
                         go.run();
                     }
@@ -813,16 +813,20 @@ public final class SpiderLater {
     }
 
     /** "go" runs once (UI thread) the server has answered about this one, or cannot be reached. */
-    private static void first(Entry e, final Runnable go) {
+    private static void first(int account, Entry e, final Runnable go) {
         final boolean[] gone = new boolean[1];
         final Runnable once = () -> {
             if (!gone[0]) {
                 gone[0] = true;
+                if (!SpiderRelay.telegramDown(account)) {
+                    e.telegramMs = System.currentTimeMillis();
+                }
                 go.run();
             }
         };
         synchronized (lock) {
             e.after.add(once);
+            e.kicked = true;
         }
         AndroidUtilities.runOnUIThread(once, SERVER_FIRST_MS);
         soon(e);
@@ -1344,6 +1348,9 @@ public final class SpiderLater {
     private static void goAfter(Entry e) {
         ArrayList<Runnable> go;
         synchronized (lock) {
+            if (e.kicked) {
+                return; // the server has answered about what was there before
+            }
             go = e.after;
             e.after = new ArrayList<>();
         }
@@ -1528,7 +1535,8 @@ public final class SpiderLater {
         ArrayList<String> all = e.versions();
         int place = all.indexOf(sent);
         boolean shown = SpiderRelay.isShown(e.uid, e.dialogId, sent);
-        if (!shown && e.mid > 0 && !down && sent.equals(e.tgWire) && now - e.at < TELEGRAM_COPY) {
+        if (!shown && e.mid > 0 && !down && sent.equals(e.tgWire)
+                && (e.tgAt <= now + DUE ? now - e.at < TELEGRAM_COPY : System.currentTimeMillis() - e.telegramMs < TELEGRAM_AGAIN_MS)) {
             return 3_000; // Telegram sends it as well, and is here
         }
         final int mid = e.mid;
