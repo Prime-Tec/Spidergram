@@ -436,7 +436,13 @@ final class SpiderE2ELater {
         SpiderE2E.log("== messages for later");
         peer.skip(PEER);
         active = true;
+        // The stages before this one may have left the app connected.
+        boolean wasConnected = SpiderE2E.connected || !SpiderRelay.telegramDown(0);
+        SpiderE2E.connected = false;
+        org.telegram.tgnet.ConnectionsManager.onConnectionStateChanged(org.telegram.tgnet.ConnectionsManager.ConnectionStateWaitingForNetwork, 0);
         try {
+            SpiderE2E.telegramUp = false;
+            SpiderE2E.await("later: the app sees that Telegram is out of reach", 10000, () -> SpiderRelay.telegramDown(0), null);
             away(peer);
             both(peer);
             withoutNumber(peer);
@@ -453,6 +459,9 @@ final class SpiderE2ELater {
         } finally {
             slow = 0;
             reached.clear();
+            if (wasConnected) {
+                org.telegram.tgnet.ConnectionsManager.onConnectionStateChanged(org.telegram.tgnet.ConnectionsManager.ConnectionStateConnected, 0);
+            }
             SpiderE2E.telegramUp = false;
             active = false;
             deaf = false;
@@ -767,6 +776,17 @@ final class SpiderE2ELater {
             }
             only("later: of two versions the newest is shown, order " + way, PEER, is, was);
         }
+        // The same for somebody whose Telegram works; a push says that there is mail.
+        SpiderE2E.telegramUp = true;
+        String was = "Было при Telegram", is = "Стало при Telegram";
+        byte[] own = SpiderCrypto.randomBytes(32);
+        String a = peer.seal(PEER, was, null, after(own)), b = peer.seal(PEER, is, null, after(own, SpiderRelayCodec.wireId(a)));
+        arrives(PEER, PEER, 991_080, a);
+        SpiderE2E.await("later: with Telegram the old one is there first", 10000, () -> count(PEER, was) == 1, () -> SpiderE2E.dump(PEER));
+        mail(peer, b, 1);
+        SpiderRelay.onPush();
+        only("later: with Telegram the newest takes its place", PEER, is, was);
+        SpiderE2E.telegramUp = false;
         // Nobody can hide what somebody else has written.
         final String mine = "Моё нельзя спрятать";
         reached.add(PEER);

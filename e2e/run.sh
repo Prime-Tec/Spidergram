@@ -3,9 +3,9 @@
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
 # The mailbox server on a real database first. e2e/ONLY = "server": nothing but that.
-bash e2e/later.sh; LATER=$?
-docker rm -f ydb0 ydb1 ydb2 > /dev/null 2>&1; docker image prune -af > /dev/null 2>&1
-[ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || exit $LATER
+[ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || { bash e2e/later.sh; exit $?; }
+# Beside the first build: an hour is all there is.
+bash e2e/later.sh > /tmp/later.log 2>&1 & LATER_PID=$!
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 # avdmanager and the emulator look for virtual phones in different places unless told
 export ANDROID_USER_HOME="$HOME/.android"
@@ -39,6 +39,9 @@ echo "== $TASK"
 ./gradlew.real --no-daemon :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
 APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
+wait $LATER_PID; LATER=$?
+cat /tmp/later.log
+docker rm -f ydb0 ydb1 ydb2 > /dev/null 2>&1; docker image prune -af > /dev/null 2>&1
 if [ -f e2e/FROM ]; then
   # e2e/FROM: a commit of this branch with an older version. It does the walk, then this one is put over it.
   export UPDATE=/tmp/new.apk
