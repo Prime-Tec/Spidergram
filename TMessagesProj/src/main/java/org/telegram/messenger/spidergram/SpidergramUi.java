@@ -457,6 +457,10 @@ public final class SpidergramUi {
         if (badge != null) {
             return badge + " · " + text;
         }
+        String later = SpiderLater.mark(message);
+        if (later != null) {
+            return later + " · " + text;
+        }
         if (!wasEncrypted(message)) {
             return text;
         }
@@ -630,6 +634,15 @@ public final class SpidergramUi {
     }
 
     /** The chat on screen (null if none): the backup channel polls faster while one is open. */
+    static void redrawLater(final int account, final long dialogId, final int msgId) {
+        AndroidUtilities.runOnUIThread(() -> {
+            ChatActivity chat = resumed.get();
+            if (chat != null && chat.getCurrentAccount() == account && chat.getDialogId() == dialogId) {
+                chat.updateVisibleRows(m -> m != null && m.scheduled && m.getId() == msgId);
+            }
+        });
+    }
+
     static SpiderKeys.ChatRef openChatRef() {
         try {
             ChatActivity fragment = current.get();

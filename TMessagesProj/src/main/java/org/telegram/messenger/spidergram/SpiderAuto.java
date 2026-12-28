@@ -910,6 +910,7 @@ public final class SpiderAuto {
         Spidergram.forgetAccount(userId);
         SpidergramUi.forgetAccount(userId);
         SpiderRelay.forgetAccount(userId);
+        SpiderLater.forgetAccount(userId);
         SpiderCaps.forgetAccount(userId);
         SpiderGhost.forgetAccount(userId);
         SpiderGifs.forgetAccount(userId);

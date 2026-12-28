@@ -36188,7 +36188,7 @@ public class ChatActivity extends BaseFragment implements
                         } else {
                             req.id.add(selectedObject.getId());
                         }
-                        ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
+                        final Runnable spiderSend = () -> ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> {
                             if (error == null) {
                                 TLRPC.Updates updates = (TLRPC.Updates) response;
                                 getMessagesController().processUpdates(updates, false);
@@ -36205,6 +36205,10 @@ public class ChatActivity extends BaseFragment implements
                                 });
                             }
                         });
+                        // Spidergram: the copy on our server goes first.
+                        if (!org.telegram.messenger.spidergram.SpiderLater.sendNow(currentAccount, dialog_id, req.id, spiderSend)) {
+                            spiderSend.run();
+                        }
                     }
                 };
                 if (selectedObject != null && selectedObject.messageOwner != null && selectedObject.messageOwner.video_processing_pending) {
@@ -36935,7 +36939,7 @@ public class ChatActivity extends BaseFragment implements
         }
     }
 
-    private void updateVisibleRows(Utilities.CallbackReturn<MessageObject, Boolean> condition) {
+    public void updateVisibleRows(Utilities.CallbackReturn<MessageObject, Boolean> condition) {
         if (chatListView == null) {
             return;
         }

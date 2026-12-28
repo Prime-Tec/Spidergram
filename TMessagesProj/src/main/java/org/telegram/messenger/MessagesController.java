@@ -7461,6 +7461,16 @@ public class MessagesController extends BaseController implements NotificationCe
         if ((messages == null || messages.isEmpty()) && taskId == 0) {
             return;
         }
+        if (scheduled && taskId == 0 && !cacheOnly) {
+            // Spidergram: what also waits on our server stays in the list until it is certain that it will not go out.
+            final ArrayList<Integer> rest = org.telegram.messenger.spidergram.SpiderLater.takeBack(currentAccount, dialogId, messages);
+            if (rest.size() != messages.size()) {
+                if (!rest.isEmpty()) {
+                    deleteMessages(rest, randoms, encryptedChat, dialogId, forAll, mode, false, 0, null, topicId, movedToScheduled, movedToScheduledMessageId);
+                }
+                return;
+            }
+        }
         ArrayList<Integer> toSend = null;
         long channelId;
         if (taskId == 0) {
@@ -17207,6 +17217,7 @@ public class MessagesController extends BaseController implements NotificationCe
                     scheduledDeletedMessages = new LongSparseArray<>();
                 }
                 long id = MessageObject.getPeerId(update.peer);
+                org.telegram.messenger.spidergram.SpiderLater.onUnlisted(currentAccount, id, update.messages, update.sent_messages);
                 ArrayList<Integer> arrayList = scheduledDeletedMessages.get(id);
                 if (arrayList == null) {
                     arrayList = new ArrayList<>();

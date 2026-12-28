@@ -464,6 +464,18 @@ final class SpiderStrings {
 
     static final String CONTROL_KEYS_V2 = "🔑 Spidergram: ключ чата обновлён";
     static final String CONTROL_KEYS_V2_MEMBERS = "🔑 Spidergram: обновлён список устройств чата";
+    static final String LATER_ON_SERVER = "на сервере";
+    static final String LATER_WAITS = "ждёт отправки на сервер";
+    static final String LATER_OLD_THERE = "на сервере прежний вариант";
+    static final String LATER_FAR = "на сервер – за 25 дней до срока";
+    static final String LATER_REFUSED = "сервер не принимает, уйдёт через Telegram";
+    static final String LATER_NOWHERE = "НЕ поставлено";
+    static final String LATER_OLD_KEY = "на сервере, старый ключ";
+    static final String LATER_CANCELLING = "отменяется…, ещё может уйти";
+    static final String LATER_CANCELLING_TELEGRAM = "в Telegram ещё не отменено";
+    static final String LATER_TOO_LATE = "Отложенное сообщение уже ушло, отменить его не успели. Его можно удалить в чате";
+    static final String LATER_OLD_TEXT = "Правка не успела: отложенное сообщение ушло с прежним текстом. Его можно изменить в чате";
+    static final String LATER_LOGOUT = "\n\nОтложенных сообщений, которые ждут на сервере Spidergram: %d. Они уйдут в срок и после выхода, а отменить или изменить их с этого устройства будет уже нельзя. Лишние отмените до выхода.";
     static final String V2_SCHEDULED_TOO_FAR = "Spidergram: отложенное сообщение дольше 25 дней может не открыться у получателей";
     // ---- what Telegram gives only with Premium, passed on between Spidergram phones ----
 
@@ -502,6 +514,8 @@ final class SpiderStrings {
             return "Spidergram: трансляцию геопозиции нельзя зашифровать, отправьте обычную геометку";
         } else if ("spider_elsewhere".equals(reason)) {
             return "Spidergram: это зашифрованное вложение из другого чата, здесь его не прочитают. Сохраните файл и отправьте заново";
+        } else if ("later_over".equals(reason)) {
+            return "Spidergram: это отложенное сообщение уже ушло или отменено, второй раз оно не отправлено";
         } else if ("too_long_caption".equals(reason)) {
             return "Spidergram: подпись не помещается рядом с ключом файла, сократите её";
         } else if ("rich".equals(reason)) {

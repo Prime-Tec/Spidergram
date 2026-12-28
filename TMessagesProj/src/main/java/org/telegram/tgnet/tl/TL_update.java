@@ -2693,6 +2693,9 @@ public class TL_update {
 
         public void readParams(InputSerializedData stream, boolean exception) {
             message = TLRPC.Message.TLdeserialize(stream, stream.readInt32(exception), exception);
+            if (message != null) {
+                message.spiderScheduled = true;
+            }
         }
 
         public void serializeToStream(OutputSerializedData stream) {
