@@ -2878,11 +2878,15 @@ final class SpiderE2EV2 {
                 wireChatId, SpiderE2E.now()), SpiderE2E.now());
         SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_LATER, PEER_LATER);
         SpiderAuto.approve(0, GROUP_LATER, eve.key());
+        SpiderV2Engine.RotateResult first = eve.engine.rotateEpoch(wireChatId, true); // hers is what moves the chat to epochs
+        for (String packet : first.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LATER, PEER_LATER, packet, SpiderE2E.now(), false, null);
+        }
         mockSendActive = true;
         mockSendTargetDialogs.add(GROUP_LATER);
         try {
             SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_LATER, true, null);
-            SpiderE2E.await("later: the chat has a key", 30000, () -> SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_LATER), null);
+            SpiderE2E.await("later: the chat has a key", 30000, () -> SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_LATER), () -> first.reason + " v2 " + SpiderV2Manager.isV2Chat(SpiderE2E.ME, GROUP_LATER));
             SpiderE2E.sleep(1500);
             SpiderE2ELater.inNewEpoch(GROUP_LATER, () -> SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_LATER, true, null));
         } finally {

@@ -36,6 +36,7 @@ final class SpiderE2ELater {
         long dialogId;
         String wire;
         int date;
+        long randomId;
     }
 
     /** This Telegram's list of scheduled messages. */
@@ -102,6 +103,7 @@ final class SpiderE2ELater {
                 k.dialogId = SpiderE2E.peerIdOf(r.peer);
                 k.wire = r.message;
                 k.date = r.schedule_date;
+                k.randomId = r.random_id;
                 kept.put(++numbers, k);
                 log.add("schedule " + numbers);
                 TL_update.TL_updateMessageID id = new TL_update.TL_updateMessageID();
@@ -399,6 +401,7 @@ final class SpiderE2ELater {
             cancelWithoutTelegram(peer);
             cancelWithoutServer(peer);
             movedAndNow(peer);
+            nowWithoutTelegram(peer);
             deletedElsewhere(peer);
             received(peer);
             SpiderE2EV2.laterInNewEpoch();
@@ -636,6 +639,26 @@ final class SpiderE2ELater {
         SpiderE2E.back();
     }
 
+    /** Telegram is away when it is sent at once: its copy leaves the list as soon as it is back. */
+    private static void nowWithoutTelegram(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Сейчас, хотя Telegram нет";
+        final int at = SpiderE2E.now() + 1800;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled to be sent without Telegram", 30000, () -> waits(1, at, 2) && last() != 0, SpiderE2ELater::both);
+        final int id = last();
+        openList(PEER);
+        SpiderE2E.telegramUp = false;
+        ArrayList<Integer> ids = new ArrayList<>(Collections.singletonList(id));
+        boolean ours = SpiderLater.sendNow(0, PEER, ids, () -> { });
+        SpiderRelayCodec.Item item = letter(peer, 20000);
+        SpiderE2E.check("later: the server sends it at once", ours && item != null && text.equals(peer.open(PEER, item).text), both());
+        SpiderE2E.telegramUp = true;
+        SpiderE2E.await("later: Telegram does not keep it until its old time", 60000, () -> at(id) == null, () -> both() + " " + log);
+        only("later: sent without Telegram, it is in the chat once", PEER, text);
+        SpiderE2E.back();
+    }
+
     /** In another app, which knows nothing about our server. */
     private static void deletedElsewhere(SpiderE2E.Peer peer) throws Exception {
         SpiderE2E.telegramUp = true;
@@ -645,6 +668,16 @@ final class SpiderE2ELater {
         SpiderE2E.await("later: scheduled for another app", 20000, () -> last() != 0, () -> log);
         final int id = last();
         SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
+        // The number that Telegram gave it is told once more, as it may be right after it has been sent.
+        TL_update.TL_updateMessageID again = new TL_update.TL_updateMessageID();
+        again.id = id;
+        again.random_id = at(id).randomId;
+        TLRPC.TL_updates u = new TLRPC.TL_updates();
+        u.date = SpiderE2E.now();
+        u.updates.add(again);
+        Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(u, false));
+        SpiderE2E.sleep(13000);
+        SpiderE2E.check("later: a number told twice is not taken for a deletion", waits(1, at, 2) && at(id) != null, both());
         synchronized (kept) {
             kept.remove(id);
         }
@@ -697,6 +730,7 @@ final class SpiderE2ELater {
         String mineWire = SpiderCodec.wrapBytes(item.envelope), id = SpiderRelayCodec.wireId(mineWire);
         arrives(PEER, ME, ++sentNumbers, mineWire); // in a private chat anybody may delete what only the mailbox has
         SpiderE2E.sleep(2000);
+        SpiderE2E.check("later: a message of mine is in the chat before that", count(PEER, mine) == 1, SpiderE2E.dump(PEER));
         mail(peer, peer.seal(PEER, "Будто бы вместо него", null, after(SpiderCrypto.randomBytes(32), id)), 1);
         peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(id));
         SpiderRelay.wake();
