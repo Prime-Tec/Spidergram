@@ -15078,6 +15078,9 @@ public class MessagesStorage extends BaseController {
                 }
             }
         } else if (_oldId > 0) {
+            if (_oldId == newId) {
+                return null; // Spidergram: the scheduled message has just been given this number, it has not been sent
+            }
             TL_update.TL_updateDeleteScheduledMessages update = new TL_update.TL_updateDeleteScheduledMessages();
             update.messages.add(oldMessageId);
             if (DialogObject.isChatDialog(dialogId)) {

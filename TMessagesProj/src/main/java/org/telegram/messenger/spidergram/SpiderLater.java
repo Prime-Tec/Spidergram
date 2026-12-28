@@ -1285,7 +1285,7 @@ public final class SpiderLater {
         }
         String[] error = new String[1];
         JSONObject answer = SpiderRelay.ask(new JSONObject().put("op", "hold").put("own", b64(SpiderRelay.fromHex(e.own))).put("v", e.askedV)
-                .put("k", e.askedKey).put("at", e.askedAt).put("d", e.askedItem), error);
+                .put("k", e.askedKey).put("at", e.now ? 1 : e.askedAt).put("d", e.askedItem), error); // 1: at once, whatever its clock says
         if (answer == null) {
             if (error[0] == null || "busy".equals(error[0])) {
                 return backOff(e);
