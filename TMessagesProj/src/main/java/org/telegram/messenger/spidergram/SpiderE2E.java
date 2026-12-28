@@ -8144,7 +8144,7 @@ public final class SpiderE2E {
 
         // 2b. A3 Benchmark (Item 15): 100 encrypted messages putSync vs putBatched + flush on Android SQLite
         final long benchUid = 999888777L;
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
         byte[] sampleBody = Spidergram.Body.pack(benchUid, "Бенчмарк архива 100 сообщений", new ArrayList<>(), null, null);
         long tSync0 = System.currentTimeMillis();
         for (int i = 0; i < 100; i++) {
@@ -8159,7 +8159,7 @@ public final class SpiderE2E {
             SpiderArchive.putSync(benchUid, br);
         }
         long sync100Ms = System.currentTimeMillis() - tSync0;
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
 
         long tBatch0 = System.currentTimeMillis();
         for (int i = 0; i < 100; i++) {
@@ -8178,7 +8178,7 @@ public final class SpiderE2E {
         long batchTotalMs = System.currentTimeMillis() - tBatch0;
         log("== A3 Benchmark 100 encrypted msgs: putSync=" + sync100Ms + "ms putBatched_enqueue=" + batchEnqueueMs + "ms putBatched_total=" + batchTotalMs + "ms");
         check("A3 batched 100 writes stored all 100 records", SpiderArchive.count(benchUid) == 100, SpiderArchive.count(benchUid));
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
 
         // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + full E2E streaming backup/restore
         String code30 = SpiderBackupCodec.generateRecoveryCode();
@@ -8287,7 +8287,7 @@ public final class SpiderE2E {
             check("A4 E2E streaming backup captured all 3 files", bRes.ok && bRes.recordsCount == 3 && bRes.filesCount == 3 && bRes.writtenFiles.size() == 1, bRes.error + " r=" + bRes.recordsCount + " f=" + bRes.filesCount);
 
             // Simulate clean install / logout wipe & check Item 14 directories removed
-            SpiderArchive.forgetAccount(benchUid);
+            SpiderArchive.wipeForTest(benchUid);
             SpiderBackup.forgetAccount(benchUid);
             SpiderSecurityPrefs.forgetAccount(benchUid);
             java.io.File wipedRestored = new java.io.File(ApplicationLoader.applicationContext.getFilesDir(), "spider_restored_" + benchUid);
@@ -8319,7 +8319,7 @@ public final class SpiderE2E {
             SpiderBackup.RestoreResult r2 = SpiderBackup.restoreFromFileListSync(0, benchUid, bRes.writtenFiles, e2eCode);
             check("A4 E2E repeat restore creates zero duplicates", r2.ok && r2.recordsImported == 0 && r2.relayMessagesPlaced == 0, "r=" + r2.recordsImported + " rel=" + r2.relayMessagesPlaced);
         } finally {
-            SpiderArchive.forgetAccount(benchUid);
+            SpiderArchive.wipeForTest(benchUid);
             SpiderBackup.forgetAccount(benchUid);
             SpiderSecurityPrefs.forgetAccount(benchUid);
             java.io.File[] fs = e2eBkDir.listFiles();

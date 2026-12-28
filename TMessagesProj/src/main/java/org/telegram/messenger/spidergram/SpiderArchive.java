@@ -1217,6 +1217,12 @@ public final class SpiderArchive {
     // ---- Logout wipe: erase database files, wrapped key, and Keystore entry ---------------------
 
     /** Test branch only: closes and drops in-memory DB handle without deleting files on disk. */
+    /** Made-up accounts are not logged in anywhere, and the tests go on using them after this. */
+    static synchronized void wipeForTest(long ownerUid) {
+        forgetAccount(ownerUid);
+        forgotten.remove(ownerUid);
+    }
+
     static synchronized void forgetInMemoryOnlyForTest(long ownerUid) {
         if (ownerUid == 0) {
             return;

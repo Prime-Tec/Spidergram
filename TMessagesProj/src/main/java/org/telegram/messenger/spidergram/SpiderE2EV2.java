@@ -491,7 +491,7 @@ final class SpiderE2EV2 {
     private static void testStorageSecureDeleteAndWal() throws Exception {
         SpiderE2E.log("== B-Step1: SQLite secure_delete=ON + WAL byte-scan on Android");
         final long testUid = 888777101L;
-        SpiderArchive.forgetAccount(testUid);
+        SpiderArchive.wipeForTest(testUid);
         try {
             SpiderV2Store store = new SpiderV2Store(testUid);
             byte[] epochId = new byte[16];
@@ -557,7 +557,7 @@ final class SpiderE2EV2 {
             SpiderE2E.check("B-Step1: deleted pre-key removed from SQLite and Keystore",
                     store.loadPreKey(42) == null && !aliasStillInKs, "aliasStill=" + aliasStillInKs);
         } finally {
-            SpiderArchive.forgetAccount(testUid);
+            SpiderArchive.wipeForTest(testUid);
         }
     }
 
@@ -568,7 +568,7 @@ final class SpiderE2EV2 {
         final long aliceUid = 888777102L;
         final long bobUid = 888777103L;
         final long chatId = -1999111222L;
-        SpiderArchive.forgetAccount(aliceUid);
+        SpiderArchive.wipeForTest(aliceUid);
         try {
             final long[] clk = new long[]{1800000000L};
             FictionalV2Peer bob = new FictionalV2Peer(bobUid, 2002L);
@@ -740,7 +740,7 @@ final class SpiderE2EV2 {
                             && "Проверка recv_commit".equals(new String(fromArc.body, StandardCharsets.UTF_8)),
                     fromArc.status);
         } finally {
-            SpiderArchive.forgetAccount(aliceUid);
+            SpiderArchive.wipeForTest(aliceUid);
         }
     }
 
