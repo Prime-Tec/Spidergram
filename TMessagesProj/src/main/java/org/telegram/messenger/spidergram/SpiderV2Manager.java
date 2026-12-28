@@ -228,6 +228,13 @@ public final class SpiderV2Manager {
         long el = elapsedSec();
         boolean persist = false;
         synchronized (clockLock) {
+            if (anchoredServerTimeSec >= MIN_VALID_UNIX) {
+                long currentAnchoredNow = anchoredServerTimeSec + Math.max(0L, el - anchoredElapsedSec);
+                if (serverSec < currentAnchoredNow && currentAnchoredNow - serverSec <= SpiderV2Engine.MAX_CLOCK_SKEW_SECONDS) {
+                    hasFreshServerTime = true;
+                    return;
+                }
+            }
             long prev = persistedServerTimeSec;
             anchoredServerTimeSec = serverSec;
             anchoredElapsedSec = el;
@@ -381,7 +388,7 @@ public final class SpiderV2Manager {
                     }
                 }
             }
-            if (hasAnyEp && !rt.forgotten && runtimes.get(rt.ownerUid) == rt) {
+            if (hasAnyEp && !rt.forgotten) {
                 accountsWithV2.put(rt.ownerUid, Boolean.TRUE);
                 anyV2 = true;
             }
@@ -1809,8 +1816,9 @@ public final class SpiderV2Manager {
             AndroidUtilities.runOnUIThread(() -> SpiderAuto.onV2StateChanged(rt.ownerUid, dialogId));
         }
 
-        rt.store.pruneSentCache(now - SENT_CACHE_TTL_SEC);
-        rt.store.prunePendingWires(now - PENDING_WIRE_TTL_SEC);
+        long pruneNow = serverNowSeconds(account);
+        rt.store.pruneSentCache(pruneNow - SENT_CACHE_TTL_SEC);
+        rt.store.prunePendingWires(pruneNow - PENDING_WIRE_TTL_SEC);
     }
 
     /** Safe maintenance when only one channel is reachable: rotates pre-key (keeping old one) & scrubs draftKey/callKey. */
@@ -2607,20 +2615,26 @@ public final class SpiderV2Manager {
     private static void searchEpochKeyBeforeAsking(final int account, final AccountRuntime rt,
                                                    final long dialogId, final String epHex, final int msgDate) {
         final long wireChatId = Spidergram.wireChatId(rt.ownerUid, dialogId);
-        // 1. Poll Yandex relay mailboxes (including older boxes & waiting queue)
-        SpiderRelay.pollDialogForKeys(rt.ownerUid, dialogId);
-        if (hasEpochInstalled(rt, wireChatId, epHex)) {
-            return;
-        }
-        // 2. Search Telegram history anchored near msgDate and paginate backwards until found or window reached
-        if (account >= 0) {
-            TLRPC.InputPeer peer = resolveInputPeerFromMemoryOrStorage(account, dialogId);
-            if (peer != null) {
-                searchEpochHistoryPage(account, rt, dialogId, wireChatId, peer, epHex, msgDate, 0, 0);
-                return;
-            }
-        }
-        maybeAskNeedEpochAfterSearch(account, rt, dialogId, wireChatId, epHex, msgDate);
+        // 1. Poll Yandex relay mailboxes off v2Queue so slow/offline relay HTTP never stalls v2Queue.
+        Utilities.globalQueue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            SpiderRelay.pollDialogForKeys(rt.ownerUid, dialogId);
+            v2Queue.postRunnable(() -> {
+                if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+                if (hasEpochInstalled(rt, wireChatId, epHex)) {
+                    return;
+                }
+                // 2. Search Telegram history anchored near msgDate and paginate backwards until found or window reached
+                if (account >= 0) {
+                    TLRPC.InputPeer peer = resolveInputPeerFromMemoryOrStorage(account, dialogId);
+                    if (peer != null) {
+                        searchEpochHistoryPage(account, rt, dialogId, wireChatId, peer, epHex, msgDate, 0, 0);
+                        return;
+                    }
+                }
+                maybeAskNeedEpochAfterSearch(account, rt, dialogId, wireChatId, epHex, msgDate);
+            });
+        });
     }
 
     private static void searchEpochHistoryPage(final int account, final AccountRuntime rt,
