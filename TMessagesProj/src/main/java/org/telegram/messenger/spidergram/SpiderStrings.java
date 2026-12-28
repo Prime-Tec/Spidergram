@@ -475,6 +475,7 @@ final class SpiderStrings {
     static final String LATER_CANCELLING_TELEGRAM = "в Telegram ещё не отменено";
     static final String LATER_TOO_LATE = "Отложенное сообщение уже ушло, отменить его не успели. Его можно удалить в чате";
     static final String LATER_OLD_TEXT = "Правка не успела: отложенное сообщение ушло с прежним текстом. Его можно изменить в чате";
+    static final String LATER_NO_NUMBER = "Telegram это сообщение ещё не принял. Попробуйте, когда он будет на связи";
     static final String LATER_LOGOUT = "\n\nОтложенных сообщений, которые ждут на сервере Spidergram: %d. Они уйдут в срок и после выхода, а отменить или изменить их с этого устройства будет уже нельзя. Лишние отмените до выхода.";
     static final String V2_SCHEDULED_TOO_FAR = "Spidergram: отложенное сообщение дольше 25 дней может не открыться у получателей";
     // ---- what Telegram gives only with Premium, passed on between Spidergram phones ----

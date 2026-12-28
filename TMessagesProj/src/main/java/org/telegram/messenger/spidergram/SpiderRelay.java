@@ -3828,7 +3828,7 @@ public final class SpiderRelay {
 
     /** MessageObject: one of our messages without a Telegram id; its text can be changed like that of any other. */
     public static boolean canEdit(int account, TLRPC.Message message) {
-        return message != null && message.id < 0 && message.out && message.send_state == MessageObject.MESSAGE_SEND_STATE_SENT
+        return SpiderLater.canChange(account, message) || message != null && message.id < 0 && message.out && message.send_state == MessageObject.MESSAGE_SEND_STATE_SENT
                 && wireOf(SpiderKeys.uidOf(account), MessageObject.getDialogId(message), message.id) != null;
     }
 

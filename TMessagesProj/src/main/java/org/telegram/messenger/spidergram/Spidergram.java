@@ -2636,6 +2636,7 @@ public final class Spidergram {
         String wire = sealText(sealing, sender, r.message, r.entities, r.rich_message, editRef(uid, dialogId, r.id), extras, maxMessageChars(account));
         if (sealing.later != null) {
             SpiderLater.sealed(later, wire);
+            SpiderLater.show(account, later);
         }
         if (wire != null && !sealing.v2 && !waits) {
             byte[] rawEdited = Body.pack(uid, r.message == null ? "" : r.message, r.entities, editRef(uid, dialogId, r.id), extras);
@@ -3089,6 +3090,11 @@ public final class Spidergram {
      * is never sealed for a chat or topic that does not encrypt, and never goes out readable.
      */
     static String sealAgain(SpiderLater.Entry later, int account) throws Blocked {
+        return sealAgain(later, account, null, null, null);
+    }
+
+    /** The same with another text (null: the one it has). */
+    static String sealAgain(SpiderLater.Entry later, int account, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.TL_inputRichMessage rich) throws Blocked {
         TLRPC.TL_inputReplyToMessage where = null;
         if (later.topicId > 1) {
             where = new TLRPC.TL_inputReplyToMessage();
@@ -3111,6 +3117,10 @@ public final class Spidergram {
         }
         Body b = Body.unpack(later.plain);
         b.extras.later = later.nextTag();
+        if (text != null) {
+            b.extras.rich = null;
+            return sealText(s, later.uid, text, entities == null ? new ArrayList<>() : entities, rich, b.ref, b.extras, maxMessageChars(account));
+        }
         return seal(s, later.uid, b.text, b.entities, b.ref, b.extras, maxMessageChars(account));
     }
 

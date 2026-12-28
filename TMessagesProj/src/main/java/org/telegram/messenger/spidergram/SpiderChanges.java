@@ -324,6 +324,79 @@ public final class SpiderChanges {
         }, m -> replace(account, dialogId, m));
     }
 
+    /** SpiderLater: the text of a scheduled message, which is not marked as edited for that. */
+    static void setWaiting(TLRPC.Message m, String text, ArrayList<TLRPC.MessageEntity> entities, TL_iv.RichMessage rich) {
+        int date = m.edit_date, flags = m.flags & TLRPC.MESSAGE_FLAG_EDITED;
+        boolean hide = m.edit_hide;
+        setText(m, text, entities, rich, 0);
+        m.edit_date = date;
+        m.edit_hide = hide;
+        m.flags = m.flags & ~TLRPC.MESSAGE_FLAG_EDITED | flags;
+    }
+
+    /** SpiderLater: a message in the list of scheduled ones is changed there and on the screen. Its number may have just become another one. */
+    static void applyWaiting(final int account, final long dialogId, final int msgId, final int local, final Utilities.Callback<TLRPC.Message> change) {
+        final MessagesStorage storage = MessagesStorage.getInstance(account);
+        AndroidUtilities.runOnUIThread(() -> storage.getStorageQueue().postRunnable(() -> {
+            TLRPC.Message m = null;
+            SQLiteCursor cursor = null;
+            SQLitePreparedStatement state = null;
+            try {
+                cursor = storage.getDatabase().queryFinalized("SELECT data, send_state, date, ttl, mid FROM scheduled_messages_v2 WHERE uid = " + dialogId
+                        + " AND mid IN (" + msgId + "," + local + ") ORDER BY mid DESC LIMIT 1");
+                if (cursor.next()) {
+                    NativeByteBuffer data = cursor.byteBufferValue(0);
+                    if (data != null) {
+                        m = TLRPC.Message.TLdeserialize(data, data.readInt32(false), false);
+                        if (m != null) {
+                            m.send_state = cursor.intValue(1);
+                            m.readAttachPath(data, UserConfig.getInstance(account).getClientUserId()); // goes by the number it was written with
+                            m.id = cursor.intValue(4);
+                            m.date = cursor.intValue(2);
+                            m.ttl = cursor.intValue(3);
+                            m.dialog_id = dialogId;
+                        }
+                        data.reuse();
+                    }
+                }
+                cursor.dispose();
+                cursor = null;
+                if (m == null || m instanceof TLRPC.TL_messageService) {
+                    return;
+                }
+                change.run(m);
+                MessageObject.normalizeFlags(m);
+                NativeByteBuffer data = new NativeByteBuffer(m.getObjectSize());
+                m.serializeToStream(data);
+                state = storage.getDatabase().executeFast("UPDATE scheduled_messages_v2 SET data = ?, date = ? WHERE mid = ? AND uid = ?");
+                state.requery();
+                state.bindByteBuffer(1, data);
+                state.bindInteger(2, m.date);
+                state.bindInteger(3, m.id);
+                state.bindLong(4, dialogId);
+                state.step();
+                data.reuse();
+            } catch (Throwable e) {
+                FileLog.e(e);
+                return;
+            } finally {
+                if (cursor != null) {
+                    cursor.dispose();
+                }
+                if (state != null) {
+                    state.dispose();
+                }
+            }
+            final TLRPC.Message changed = m;
+            AndroidUtilities.runOnUIThread(() -> {
+                ArrayList<MessageObject> objects = new ArrayList<>();
+                objects.add(new MessageObject(account, changed, true, true));
+                objects.get(0).scheduled = true;
+                MessagesController.getInstance(account).updateInterfaceWithMessages(dialogId, objects, org.telegram.ui.ChatActivity.MODE_SCHEDULED);
+            });
+        }));
+    }
+
     /** SpiderBoards: a checklist has changed. fill puts it as it is now into the message (storage queue). */
     static void applyList(final int account, final long dialogId, final int msgId, final Utilities.Callback<TLRPC.Message> fill) {
         change(account, dialogId, msgId, m -> {
