@@ -2063,6 +2063,9 @@ public final class SpiderV2Manager {
                     shown = dm ? SpiderStrings.CONTROL_KEYS_MINE_DM : SpiderStrings.CONTROL_KEYS_MINE;
                 } else {
                     preKeyExpired = res.preKeyExpired;
+                    if (SpiderE2E.isOn() && !"epoch_replay".equals(res.reason)) {
+                        SpiderE2E.log("note: a key is not taken: " + res.reason); // test branch
+                    }
                     if ("missing_members_list".equals(res.reason)) {
                         // Backward pagination can encounter KEYS_V2 on an earlier page than MEMBERS_V2.
                         List<String> buf = rt.pendingKeysAwaitingMembers.get(dialogId);

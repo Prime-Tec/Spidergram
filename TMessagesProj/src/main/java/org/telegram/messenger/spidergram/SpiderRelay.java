@@ -1780,6 +1780,9 @@ public final class SpiderRelay {
         }
         int kind = SpiderCodec.kind(wire);
         if (item.type == SpiderRelayCodec.TYPE_CONTROL) {
+            if (SpiderE2E.isOn()) {
+                SpiderE2E.log("note: a control letter of kind " + kind + " in " + dialogId); // test branch
+            }
             markHandled(ownerUid, id);
             if (kind == SpiderCodec.CONTROL) {
                 SpiderAuto.onRelayControl(ownerUid, dialogId, item.userId, wire, item.date, relayKey);

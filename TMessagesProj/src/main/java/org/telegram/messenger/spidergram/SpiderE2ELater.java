@@ -826,7 +826,7 @@ final class SpiderE2ELater {
     static void inNewEpoch(long dialogId, Runnable rotate) throws Exception {
         SpiderE2E.telegramUp = true;
         final String text = "Переживёт смену ключа";
-        final int at = SpiderE2E.now() + 60;
+        final int at = SpiderE2E.now() + 95; // in its last minute nothing is sealed again
         schedule(dialogId, text, at);
         SpiderE2E.await("later: scheduled in a chat with epochs", 20000, () -> last() != 0, () -> log);
         final int id = last();

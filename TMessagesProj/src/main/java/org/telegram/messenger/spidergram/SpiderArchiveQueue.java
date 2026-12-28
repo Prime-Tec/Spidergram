@@ -429,6 +429,9 @@ public final class SpiderArchiveQueue {
             Thread.currentThread().interrupt();
         }
         if (cancelled) {
+            if (SpiderE2E.isOn()) {
+                SpiderE2E.log("note: a write to the archive was given up"); // test branch
+            }
             removeSeqs(Collections.singleton(seq));
             return fallbackOnFailure;
         }
