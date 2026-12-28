@@ -65,6 +65,8 @@ class Mem:
             read = lambda: [sorted((dict(r) for q in p["$req"] for r in by("items", lambda r: r["box"] == q["box"] and r["seq"] > q["after"])), key=lambda r: (r["box"], r["seq"]))[:101]]
         elif text == m.LATER_ROW:
             read = lambda: [by("later", lambda r: r["id"] == p["$id"]), by("boxes", lambda r: r["box"] in p["$rows"])]
+        elif text == m.LATER_HELD:
+            read = lambda: [by("later", lambda r: r["id"] in p["$rows"])]
         elif text == m.LATER_DUE:
             read = lambda: [sorted(by("later", lambda r: r["at"] is not None and r["at"] <= p["$now"]), key=time_of)[:m.LATER_BATCH]]
         elif text == m.LATER_NEXT:
@@ -144,6 +146,7 @@ class MemTables:
     def __init__(self, db): self.db = db
     def read_rows(self, path, keys, key_type, columns=None):
         name = path.rsplit("/", 1)[1]
+        if name == "later": raise ydb.issues.SchemeError("not supported for tables with indexes")   # as the real one
         with self.db.lock:
             rows = [r for r in self.db.rows(name) if any(all(r[c] == v for c, v in key.items()) for key in keys)]
         random.shuffle(rows)
@@ -319,7 +322,7 @@ def basic():
     must = [b"before", b"in between"] + [x.text for x in letters]
     assert early.look() == must and late.look(1) == must, early.got
     assert sorted(w.pushed) == [TOKEN, TOKEN + "3"], "every phone is woken once, also with two accounts: %s" % w.pushed
-    assert [x.state() for x in letters] == [{"state": "sent", "seq": n + 3} for n in range(5)]
+    assert [x.state() for x in letters] == [{"state": "sent", "seq": n + 3, "v": 1} for n in range(5)]
     for _ in range(3): w.now += 60; w.tick(); w.tick(1)
     w.ok(op="send", k=k, d=b64(b"after")); assert early.look() == must + [b"after"] and len(w.pushed) == 2; w.right()
     # different times, put in any order
@@ -337,8 +340,8 @@ def again():
     first = x.req(); x.change(text=b"second", at=T0 + 200)
     assert x.hold()["ok"] is True and w.ok(**first) == {"state": "held", "v": 2, "at": T0 + 200, "ok": False}, "an old version comes late"
     w.now = T0 + 200; w.tick()
-    for req in (first, x.req(), dict(x.req(), v=9, at=T0 + 900)): assert w.ok(**req) == {"state": "sent", "seq": 1}
-    assert x.drop() == {"state": "sent", "seq": 1} and Phone(w, k).look() == [b"second"]
+    for req in (first, x.req(), dict(x.req(), v=9, at=T0 + 900)): assert w.ok(**req) == {"state": "sent", "seq": 1, "v": 2}
+    assert x.drop() == {"state": "sent", "seq": 1, "v": 2} and Phone(w, k).look() == [b"second"]
     y = Letter(w, k, T0 + 900); y.hold()
     for _ in range(3): assert y.drop() == {"state": "gone"} and y.state() == {"state": "gone"}
     assert y.hold() == {"state": "gone"} and y.change().hold() == {"state": "gone"}, "taken back is for good"
@@ -372,12 +375,12 @@ def lastsecond():
     w.now = at - 1; w.tick()
     assert gone.drop() == {"state": "gone"}
     old = edit.text; assert edit.change(text=b"better").hold()["ok"] and move.change(at=at + 120).hold()["ok"] and box.change(k=k2).hold()["ok"]
-    a = sooner.change(at=w.now).hold(); assert a == {"state": "sent", "seq": 1} and p.look() == [sooner.text], a
+    a = sooner.change(at=w.now).hold(); assert a == {"state": "sent", "seq": 1, "v": 2} and p.look() == [sooner.text], a
     w.right(); w.now = at; w.tick()
     assert p.look() == [sooner.text, stay.text, b"better", last.text] and p2.look() == [box.text], "%s" % p.got
-    assert gone.drop() == {"state": "gone"} and stay.drop() == {"state": "sent", "seq": 2} and edit.change(text=b"too late").hold() == {"state": "sent", "seq": 3}
+    assert gone.drop() == {"state": "gone"} and stay.drop() == {"state": "sent", "seq": 2, "v": 1} and edit.change(text=b"too late").hold() == {"state": "sent", "seq": 3, "v": 2}
     w.now = at + 119; w.tick(); assert len(p.look()) == 4; w.now = at + 120; w.tick(1); assert p.look()[4:] == [move.text] and old not in p.got
-    never = Letter(w, k, 0); assert never.hold() == {"state": "sent", "seq": 6}, "a new one whose time has come goes at once"
+    never = Letter(w, k, 0); assert never.hold() == {"state": "sent", "seq": 6, "v": 1}, "a new one whose time has come goes at once"
     w.right(); print("taken back, changed, moved, sent now, moved to another box: in the last second too")
 
 
@@ -520,6 +523,7 @@ def between():
             for i, name in enumerate((first, second)):
                 if name == "edit" and said[i].get("ok") and mine: assert mine == [b"edited"] or "now" in (first, second) or "move" in (first, second), where
             assert got.count(b"new") == (first, second).count("new") and got.count(b"ordinary") == (first, second).count("send"), where
+            if mine: assert x.state()["state"] == "sent" and (mine == [b"edited"]) == (x.state()["v"] == 2), where
             w.now = T0 + 400; w.tick(1); w.tick()
             all_ = [t for t in Phone(w, x.k).look() if t in (b"the letter", b"edited")]
             assert len(all_) == (0 if drops and drops[0]["state"] == "gone" else 1), where
@@ -568,6 +572,10 @@ def timer():
     # a failure there does not touch the message that was sent
     w.now += 1000; m._release = lambda pool: 1 / 0; a = w.ok(1, op="send", k=k, d=b64(b"3")); assert a == {"seq": 3} and p.look()[2:] == [b"3"]
     w.tick(); assert len(p.look()) == 4; w.right()
+    # "now" is accepted but the release does not work at this moment: it is kept, and the timer sends it
+    w.i[0]._release, good = (lambda pool: 1 / 0), w.i[0]._release; z = Letter(w, k, w.now)
+    assert z.hold() == {"state": "held", "v": 1, "at": w.now, "ok": True} and len(p.look()) == 4
+    w.i[0]._release = good; w.tick(); assert p.look()[4:] == [z.text]
     # an HTTP request is not the timer, and what looks like it only does what the timer does anyway
     r = w.i[0].handler({"body": json.dumps({"messages": [1]}), "messages": [1]}, None); assert r["statusCode"] == 400
     z = Letter(w, k, w.now + 100); z.hold(); w.i[0].handler({"messages": ["?"]}, None); assert z.state()["state"] == "held"
@@ -689,7 +697,7 @@ def threads():
         for n, x in enumerate(xs):
             copies = got.count(x.text) + got.count(b"e" + x.text)
             assert copies == (0 if n < 4 and said[x]["state"] == "gone" else 1), (n, copies, said.get(x))
-            if 4 <= n < 8: assert got.count(b"e" + x.text) == (said[x]["state"] == "held" or bool(said[x].get("ok"))), (n, said[x])
+            if 4 <= n < 8: assert got.count(b"e" + x.text) == (said[x]["v"] == 2) and x.state()["v"] == said[x]["v"], (n, said[x])
         assert len([t for t in got if t[:1] == b"o"]) == 6
     print("%d rounds of six threads: once each" % rounds)
 
@@ -703,6 +711,14 @@ def back():
     code, a = w.ask(old, **y.req()); assert (code, a) == (400, {"error": "op"}), "the apps can tell"
     w.now = T0 + 300; assert w.ok(old, op="send", k=k, d=b64(b"2")) == {"seq": 3} and p.look(old)[2:] == [b"2"]; w.right()
     w.tick(); assert p.look(old)[3:] == [y.text] and q.look()[2:] == [b"2", y.text]; w.right()
+    z = Letter(w, k, T0 + 900); z.hold(); w.i[0].LATER_ALL = 1; assert w.ask(**Letter(w, k, T0 + 900).req())[0] == 507
+    if REAL:   # what README.md says about emptying the queue
+        text = 'DELETE FROM later WHERE at IS NOT NULL; UPSERT INTO boxes (box, last) VALUES ("later", 0ul), ("later-count", 0ul);'
+        Real.pool.execute_with_retries(text); w.right(); assert z.state() is None and Letter(w, k, T0 + 900).hold()["ok"]
+        rs = Real.pool.execute_with_retries('SELECT box, last, Length(live) AS timer FROM boxes WHERE box = "later"'); assert rs[0].rows[0].timer == 4
+        # the first request to a new version, with the tables of the old one
+        Real.pool.execute_with_retries("DROP TABLE later"); Real.pool.execute_with_retries('UPSERT INTO boxes (box, last) VALUES ("later", 0ul), ("later-count", 0ul)')
+        n = w.instance(); n._schema_ready = False; a = Letter(w, k, T0 + 900); assert w.ok(n, **a.req())["ok"] and a.state()["state"] == "held"; w.right()
     print("the old version and the new one on the same tables")
 
 
@@ -717,8 +733,7 @@ def cost():
     table = [("a quiet minute", quiet)]
     x = Letter(w, k, T0 + 60, text)
     if not REAL:
-        x.hold(); assert w.ok(op="held", own=[x.own], cost=True)["cost"] == [["read later", 1]]
-        return print("a quiet minute costs 1 unit, a question 1 per letter (the rest only a real YDB can say)")
+        return print("a quiet minute costs 1 unit (the rest only a real YDB can say)")
     for name, req in (("put", x.req()), ("the same again", x.req()), ("edit", x.change(text=text[::-1]).req())): table.append((name, w.ok(cost=True, **req)["cost"]))
     table.append(("ask", w.ok(op="held", own=[x.own], cost=True)["cost"]))
     y = Letter(w, k, T0 + 60, text); y.hold(); table.append(("take back", w.ok(op="drop", own=y.own, cost=True)["cost"]))

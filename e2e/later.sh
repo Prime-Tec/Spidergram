@@ -21,6 +21,6 @@ for i in 0 1 2; do
   wait ${PIDS[$i]} || CODE=1
   echo "== database $i: ${PARTS[$i]}"; tail -c 9000 /tmp/later$i.log
 done
-[ $CODE = 0 ] || docker logs --tail 20 ydb0
+[ $CODE = 0 ] || docker logs --tail 5 ydb0 | cut -c1-300
 echo "== done $(date +%T), code $CODE"
 exit $CODE
