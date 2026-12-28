@@ -2863,6 +2863,8 @@ final class SpiderE2EV2 {
 
     /** SpiderE2ELater: a chat of its own, whose key changes while a message waits. */
     static void laterInNewEpoch() throws Exception {
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
         registerGroupInApp(GROUP_LATER_ID, "Тест отложенных v2", PEER_LATER, "Ева", "Тестова");
         SpiderAuto.enable(0, GROUP_LATER);
         long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_LATER);

@@ -275,6 +275,31 @@ final class SpiderE2ELater {
         SpiderE2E.http(new JSONObject().put("op", "test_later").put("fail", seconds));
     }
 
+    /** What the server has, and what the app thinks of each of its messages (names are there in a build without the optimizer). */
+    private static String both() {
+        StringBuilder b = new StringBuilder();
+        try {
+            b.append(waiting()).append(" now ").append(SpiderE2E.now()).append('/').append(SpiderV2Manager.serverNowSeconds(0));
+            java.lang.reflect.Field f = SpiderLater.class.getDeclaredField("accounts");
+            f.setAccessible(true);
+            for (Object all : ((Map<?, ?>) f.get(null)).values()) {
+                for (Object e : new ArrayList<>(((Map<?, ?>) all).values())) {
+                    b.append("\n    ");
+                    for (java.lang.reflect.Field x : e.getClass().getDeclaredFields()) {
+                        x.setAccessible(true);
+                        Object v = x.get(e);
+                        if (v instanceof Number && ((Number) v).longValue() != 0 || Boolean.TRUE.equals(v) || "error".equals(x.getName()) && v != null) {
+                            b.append(x.getName()).append('=').append(v).append(' ');
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            b.append(' ').append(t);
+        }
+        return b.toString();
+    }
+
     private static boolean waits(int n, long at, int least) throws Exception {
         JSONArray a = waiting();
         return a.length() == n && (n == 0 || a.getJSONObject(n - 1).getLong("at") == at && a.getJSONObject(n - 1).getInt("v") >= least);
@@ -393,7 +418,7 @@ final class SpiderE2ELater {
         final String text = "Отложено без Telegram";
         final int at = SpiderE2E.now() + 45;
         schedule(PEER, text, at);
-        SpiderE2E.await("later: the server has it at once", 30000, () -> waits(1, at, 1), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has it at once", 30000, () -> waits(1, at, 1), SpiderE2ELater::both);
         openList(PEER);
         awaitMark("later: the list says so", text, SpiderStrings.LATER_ON_SERVER);
         SpiderE2E.shot("80-later-on-server");
@@ -418,13 +443,13 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: Telegram has it too", 20000, () -> last() != 0 && SpiderCodec.looksEncrypted(at(last()).wire), () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server is told that Telegram has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server is told that Telegram has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         openList(PEER);
         awaitMark("later: the mark with Telegram", text, SpiderStrings.LATER_ON_SERVER);
         final String first = at(id).wire;
         final int v = version();
         edit(PEER, text, changed, at);
-        SpiderE2E.await("later: both get the new text", 40000, () -> waits(1, at, v + 1) && !first.equals(at(id).wire), () -> waiting() + " " + log);
+        SpiderE2E.await("later: both get the new text", 40000, () -> waits(1, at, v + 1) && !first.equals(at(id).wire), () -> both() + " " + log);
         awaitMark("later: the mark after a change", changed, SpiderStrings.LATER_ON_SERVER);
         SpiderE2E.shot("81-later-changed");
         SpiderE2E.back();
@@ -457,13 +482,13 @@ final class SpiderE2ELater {
         final int at = SpiderE2E.now() + 86400, sooner = at - 3600;
         openList(PEER);
         schedule(PEER, text, at);
-        SpiderE2E.await("later: on the server before Telegram has said its number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(text) != null, () -> waiting() + " " + mark(text));
+        SpiderE2E.await("later: on the server before Telegram has said its number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(text) != null, () -> both() + " " + mark(text));
         final MessageObject o = SpiderE2E.shown(text);
         SpiderE2E.check("later: it can be changed", o.getId() < 0 && o.canEditMessage(null) && !o.canEditMedia(), o.getId());
         edit(PEER, text, changed, at);
         SpiderE2E.await("later: the list has the new text at once", 5000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(text) == null && SpiderE2E.shown(changed).getId() < 0, () -> mark(changed));
         edit(PEER, changed, null, sooner);
-        SpiderE2E.await("later: the server has the text and the time", 6000, () -> waits(1, sooner, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has the text and the time", 6000, () -> waits(1, sooner, 2), SpiderE2ELater::both);
         SpiderE2E.await("later: and the list the time", 5000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(changed).messageOwner.date == sooner, () -> mark(changed));
         final int id = last();
         final String first = at(id).wire;
@@ -472,11 +497,11 @@ final class SpiderE2ELater {
         SpiderE2E.await("later: and the list has that number", 10000, () -> SpiderE2E.shown(changed) != null && SpiderE2E.shown(changed).getId() == id, () -> mark(changed) + " " + log);
         awaitMark("later: nothing is open any more", changed, SpiderStrings.LATER_ON_SERVER);
         delete(PEER, id);
-        SpiderE2E.await("later: it is taken back everywhere", 30000, () -> waits(0, 0, 0) && at(id) == null && SpiderE2E.shown(changed) == null, () -> waiting() + " " + log);
+        SpiderE2E.await("later: it is taken back everywhere", 30000, () -> waits(0, 0, 0) && at(id) == null && SpiderE2E.shown(changed) == null, () -> both() + " " + log);
 
         final String second = "Отправить, пока нет номера";
         schedule(PEER, second, at);
-        SpiderE2E.await("later: another one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(second) != null && last() > id, SpiderE2ELater::waiting);
+        SpiderE2E.await("later: another one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(second) != null && last() > id, SpiderE2ELater::both);
         final TLRPC.TL_messages_sendScheduledMessages req = now(PEER, SpiderE2E.shown(second).getId());
         final boolean[] asked = new boolean[1];
         boolean ours = SpiderLater.sendNow(0, PEER, req.id, () -> asked[0] = true);
@@ -487,9 +512,9 @@ final class SpiderE2ELater {
 
         final String third = "Отменить, пока нет номера";
         schedule(PEER, third, at);
-        SpiderE2E.await("later: a third one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(third) != null && last() != 0, SpiderE2ELater::waiting);
+        SpiderE2E.await("later: a third one without a number", 12000, () -> waits(1, at, 1) && SpiderE2E.shown(third) != null && last() != 0, SpiderE2ELater::both);
         delete(PEER, SpiderE2E.shown(third).getId());
-        SpiderE2E.await("later: taken back, it is on neither side", 40000, () -> waits(0, 0, 0) && last() == 0 && SpiderE2E.shown(third) == null, () -> waiting() + " " + log);
+        SpiderE2E.await("later: taken back, it is on neither side", 40000, () -> waits(0, 0, 0) && last() == 0 && SpiderE2E.shown(third) == null, () -> both() + " " + log);
         SpiderE2E.check("later: and nobody got it", letter(peer, 3000) == null && count(PEER, third) == 0, SpiderE2E.dump(PEER));
         slow = 0;
         SpiderE2E.back();
@@ -503,12 +528,12 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: on the server", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         final int v = version();
         openList(PEER);
         deaf = true;
         edit(PEER, text, changed, at);
-        SpiderE2E.await("later: the server has the change, Telegram has not", 30000, () -> waits(1, at, v + 1), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has the change, Telegram has not", 30000, () -> waits(1, at, v + 1), SpiderE2ELater::both);
         SpiderE2E.back();
         while (SpiderE2E.now() < at) {
             SpiderE2E.sleep(300);
@@ -530,16 +555,19 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled to be taken back", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has it as well", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has it as well", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         final String wire = at(id).wire;
         openList(PEER);
         SpiderE2E.telegramUp = false;
         delete(PEER, id);
-        SpiderE2E.await("later: it has left the server", 30000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: it has left the server", 30000, () -> waits(0, 0, 0), SpiderE2ELater::both);
         awaitMark("later: the list says that Telegram still has it", text, SpiderStrings.LATER_CANCELLING_TELEGRAM);
         SpiderE2E.shot("82-later-taken-back");
-        SpiderRelayCodec.Item note = peer.await(PEER, SpiderRelayCodec.TYPE_DELETE, "later: the others are told to hide it");
-        SpiderE2E.check("later: the note names it", note != null && note.contentRead() && SpiderControl.toHex(note.envelope).contains(SpiderRelayCodec.wireId(wire)), note);
+        // There may be notes about the messages before this one.
+        SpiderE2E.await("later: the others are told to hide it", 30000, () -> {
+            SpiderRelayCodec.Item note = peer.next(PEER, SpiderRelayCodec.TYPE_DELETE);
+            return note != null && note.contentRead() && SpiderControl.toHex(note.envelope).contains(SpiderRelayCodec.wireId(wire));
+        }, SpiderE2ELater::both);
         SpiderE2E.back();
         while (SpiderE2E.now() < at) {
             SpiderE2E.sleep(300);
@@ -559,13 +587,13 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled once more", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has this one", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has this one", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         openList(PEER);
         serverFails(12);
         delete(PEER, id);
         awaitMark("later: it is said that it may still go out", text, SpiderStrings.LATER_CANCELLING);
         SpiderE2E.shot("83-later-may-go-out");
-        SpiderE2E.await("later: then it leaves the server by itself", 60000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: then it leaves the server by itself", 60000, () -> waits(0, 0, 0), SpiderE2ELater::both);
         SpiderE2E.await("later: and Telegram's list, and the one on the screen", 30000, () -> at(id) == null && SpiderE2E.shown(text) == null, () -> log + " " + mark(text));
         SpiderE2E.back();
     }
@@ -577,14 +605,14 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled for tomorrow", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server for tomorrow", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: on the server for tomorrow", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         openList(PEER);
         log.clear();
         serverFails(3);
         edit(PEER, text, null, sooner);
         SpiderE2E.sleep(1500);
         SpiderE2E.check("later: Telegram is not asked to move it before the server has answered", log.isEmpty(), log);
-        SpiderE2E.await("later: both have the new time", 40000, () -> waits(1, sooner, 3) && at(id).date == sooner, () -> waiting() + " " + at(id).date + " " + log);
+        SpiderE2E.await("later: both have the new time", 40000, () -> waits(1, sooner, 3) && at(id).date == sooner, () -> both() + " " + at(id).date + " " + log);
         log.clear();
         final TLRPC.TL_messages_sendScheduledMessages req = new TLRPC.TL_messages_sendScheduledMessages();
         req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
@@ -604,7 +632,7 @@ final class SpiderE2ELater {
         SpiderRelayCodec.Item item = letter(peer, 20000);
         SpiderE2E.check("later: «send now» sends it from the server first", ours && inMailbox[0] && item != null && text.equals(peer.open(PEER, item).text), ours + " " + inMailbox[0]);
         only("later: sent now, it is in the chat once", PEER, text);
-        SpiderE2E.await("later: and nothing is left", 20000, () -> waits(0, 0, 0) && at(id) == null, SpiderE2ELater::waiting);
+        SpiderE2E.await("later: and nothing is left", 20000, () -> waits(0, 0, 0) && at(id) == null, SpiderE2ELater::both);
         SpiderE2E.back();
     }
 
@@ -616,7 +644,7 @@ final class SpiderE2ELater {
         schedule(PEER, text, at);
         SpiderE2E.await("later: scheduled for another app", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: on the server too", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         synchronized (kept) {
             kept.remove(id);
         }
@@ -626,7 +654,7 @@ final class SpiderE2ELater {
         ArrayList<TLRPC.Update> list = new ArrayList<>();
         list.add(d);
         SpiderRelay.apply(0, list);
-        SpiderE2E.await("later: deleted in another app, it leaves the server", 40000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: deleted in another app, it leaves the server", 40000, () -> waits(0, 0, 0), SpiderE2ELater::both);
     }
 
     private static SpiderExtras after(byte[] own, String... before) {
@@ -665,7 +693,10 @@ final class SpiderE2ELater {
         final String mine = "Моё нельзя спрятать";
         SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(mine, PEER)));
         SpiderRelayCodec.Item item = letter(peer, 30000);
-        String id = item == null ? "00000000000000000000000000000000" : SpiderRelayCodec.wireId(SpiderCodec.wrapBytes(item.envelope));
+        SpiderE2E.check("later: a message of mine is out", item != null, null);
+        String mineWire = SpiderCodec.wrapBytes(item.envelope), id = SpiderRelayCodec.wireId(mineWire);
+        arrives(PEER, ME, ++sentNumbers, mineWire); // in a private chat anybody may delete what only the mailbox has
+        SpiderE2E.sleep(2000);
         mail(peer, peer.seal(PEER, "Будто бы вместо него", null, after(SpiderCrypto.randomBytes(32), id)), 1);
         peer.post(PEER, SpiderRelayCodec.TYPE_DELETE, SpiderRelayCodec.FLAG_RELAY_ONLY | SpiderRelayCodec.FLAG_CONTENT, null, SpiderRelay.fromHex(id));
         SpiderRelay.wake();
@@ -697,11 +728,11 @@ final class SpiderE2ELater {
         schedule(dialogId, text, at);
         SpiderE2E.await("later: scheduled in a chat with epochs", 20000, () -> last() != 0, () -> log);
         final int id = last();
-        SpiderE2E.await("later: the server has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has it", 30000, () -> waits(1, at, 2), SpiderE2ELater::both);
         final String first = at(id).wire;
         final int v = version();
         rotate.run();
-        SpiderE2E.await("later: with a new key it is sealed again on both sides", 60000, () -> !first.equals(at(id).wire) && waits(1, at, v + 1), () -> waiting() + " " + log);
+        SpiderE2E.await("later: with a new key it is sealed again on both sides", 60000, () -> !first.equals(at(id).wire) && waits(1, at, v + 1), () -> both() + " " + log);
         final String second = at(id).wire;
         while (SpiderE2E.now() < at) {
             SpiderE2E.sleep(300);
@@ -712,7 +743,7 @@ final class SpiderE2ELater {
         SpiderE2E.sleep(3500);
         only("later: the copy with the old key is hidden", dialogId, text);
         SpiderE2E.check("later: they are two ciphertexts", !SpiderRelayCodec.wireId(first).equals(SpiderRelayCodec.wireId(second)), null);
-        SpiderE2E.await("later: the server has sent it", 30000, () -> waits(0, 0, 0), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: the server has sent it", 30000, () -> waits(0, 0, 0), SpiderE2ELater::both);
     }
 
     // ---- killed in the middle ---------------------------------------------------------------------------------
@@ -723,9 +754,9 @@ final class SpiderE2ELater {
         peer.skip(PEER);
         final int at = SpiderE2E.now() + 150;
         schedule(PEER, "Переживёт: сервер его принял", at);
-        SpiderE2E.await("later: one is on the server before the end", 30000, () -> waits(1, at, 1), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: one is on the server before the end", 30000, () -> waits(1, at, 1), SpiderE2ELater::both);
         schedule(PEER, "Переживёт: отменено", at + 1);
-        SpiderE2E.await("later: and another", 30000, () -> waits(2, at + 1, 1), SpiderE2ELater::waiting);
+        SpiderE2E.await("later: and another", 30000, () -> waits(2, at + 1, 1), SpiderE2ELater::both);
         openList(PEER);
         serverFails(15);
         delete(PEER, SpiderE2E.shown("Переживёт: отменено").getId());
@@ -740,7 +771,7 @@ final class SpiderE2ELater {
         SpiderE2E.await("later: after a kill it goes on: one is put, one is taken back", 60000, () -> {
             JSONArray a = waiting();
             return a.length() == 2 && a.getJSONObject(0).getLong("at") == at && a.getJSONObject(1).getLong("at") == at + 2;
-        }, SpiderE2ELater::waiting);
+        }, SpiderE2ELater::both);
         SpiderE2E.await("later: both are in the chat", 200000, () -> count(PEER, "Переживёт: сервер его принял") == 1 && count(PEER, "Переживёт: ещё не на сервере") == 1, () -> SpiderE2E.dump(PEER));
         SpiderE2E.sleep(4000);
         SpiderE2E.check("later: the one that was taken back is not", count(PEER, "Переживёт: отменено") == 0, SpiderE2E.dump(PEER));
