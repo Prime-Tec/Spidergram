@@ -826,7 +826,7 @@ final class SpiderE2ELater {
     static void inNewEpoch(long dialogId, Runnable rotate) throws Exception {
         SpiderE2E.telegramUp = true;
         final String text = "Переживёт смену ключа";
-        final int at = SpiderE2E.now() + 100;
+        final int at = SpiderE2E.now() + 60;
         schedule(dialogId, text, at);
         SpiderE2E.await("later: scheduled in a chat with epochs", 20000, () -> last() != 0, () -> log);
         final int id = last();
@@ -1014,7 +1014,7 @@ final class SpiderE2ELater {
 
         both(true);
         final String was = "С телефона, было", is = "С телефона, стало";
-        final int before = last(), due = SpiderE2E.now() + 60;
+        final int before = last(), due = SpiderE2E.now() + 40;
         schedule(PC, was, due);
         SpiderE2E.await("cross: from the phone both ways", 40000, () -> last() > before && waits(1, due, 1) && look().getBoolean("hasKey"), SpiderE2ELater::both);
         final int id = last(), v = version();
@@ -1064,7 +1064,7 @@ final class SpiderE2ELater {
 
         both(true);
         final String was = "С компьютера, было", is = "С компьютера, стало";
-        pc("schedule", "text", was, "at", SpiderE2E.now() + 60);
+        pc("schedule", "text", was, "at", SpiderE2E.now() + 40);
         SpiderE2E.await("cross: from the computer both ways", 40000, () -> waiting().length() == 1 && look().getInt("inTelegram") == 1, () -> look() + " " + waiting());
         final int v = version();
         pc("online", "isOnline", false);
@@ -1096,7 +1096,7 @@ final class SpiderE2ELater {
         active = true;
         SpiderE2E.telegramUp = false;
         peer.skip(PEER);
-        final int at = SpiderE2E.now() + 150;
+        final int at = SpiderE2E.now() + 80;
         schedule(PEER, "Переживёт: сервер его принял", at);
         SpiderE2E.await("later: one is on the server before the end", 30000, () -> waits(1, at, 1), SpiderE2ELater::both);
         schedule(PEER, "Переживёт: отменено", at + 1);
