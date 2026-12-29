@@ -670,7 +670,7 @@ final class SpiderE2ELater {
         final TLRPC.TL_messages_sendScheduledMessages req = new TLRPC.TL_messages_sendScheduledMessages();
         req.peer = MessagesController.getInstance(0).getInputPeer(PEER);
         req.id.add(id);
-        final boolean[] inMailbox = new boolean[1];
+        final Boolean[] inMailbox = new Boolean[1]; // null: Telegram has not been asked yet
         boolean ours = SpiderLater.sendNow(0, PEER, req.id, () -> new Thread(() -> {
             try {
                 inMailbox[0] = waiting().length() == 0;
@@ -683,7 +683,10 @@ final class SpiderE2ELater {
             });
         }).start());
         SpiderRelayCodec.Item item = letter(peer, 20000);
-        SpiderE2E.check("later: «send now» sends it from the server first", ours && inMailbox[0] && item != null && text.equals(peer.open(PEER, item).text), ours + " " + inMailbox[0]);
+        for (int i = 0; i < 100 && inMailbox[0] == null; i++) {
+            SpiderE2E.sleep(100); // the letter is in the mailbox before this phone hears about it
+        }
+        SpiderE2E.check("later: «send now» sends it from the server first", ours && Boolean.TRUE.equals(inMailbox[0]) && item != null && text.equals(peer.open(PEER, item).text), ours + " " + inMailbox[0]);
         only("later: sent now, it is in the chat once", PEER, text);
         SpiderE2E.await("later: and nothing is left", 20000, () -> waits(0, 0, 0) && at(id) == null, SpiderE2ELater::both);
         SpiderE2E.back();
