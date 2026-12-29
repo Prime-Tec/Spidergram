@@ -975,11 +975,12 @@ public final class SpiderAuto {
             send(account, dialogId, SpiderControl.announce(me, Spidergram.wireChatId(uid, dialogId), now));
         }
         SpiderV2Manager.sendAnnounceV2(account, uid, dialogId, !SpiderKeys.hasKeysForUid(uid, dialogId));
+        if (manual) {
+            SpiderKeys.setSendEnabled(uid, dialogId, true); // only the user turns on what the user has turned off
+        }
         if (firstKey) {
             rotate(account, dialogId);
-        } else if (SpiderKeys.hasKeysForUid(uid, dialogId)) {
-            SpiderKeys.setSendEnabled(uid, dialogId, true);
-        } else if (checkDmDeadlock) {
+        } else if (checkDmDeadlock && !SpiderKeys.hasKeysForUid(uid, dialogId)) {
             scheduleDmDeadlockCheck(account, uid, dialogId);
         }
     }

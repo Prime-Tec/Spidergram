@@ -566,7 +566,7 @@ public final class SpiderKeys {
             List<Key> known = keys(ownerUid, dialogId);
             long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
             key = new Key(ownerUid, dialogId, secret, created, stored);
-            addKey(ownerUid, dialogId, key, true);
+            addKey(ownerUid, dialogId, key, false); // whether messages are encrypted is for the user to say, not for a new key
         }
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         return key;
