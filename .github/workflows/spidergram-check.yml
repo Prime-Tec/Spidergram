@@ -30,6 +30,8 @@ jobs:
         run: |
           if [ -f e2e/ONLY ]; then
             echo 'parts=["only"]' >> "$GITHUB_OUTPUT"
+          elif [ -f e2e/PARTS ]; then # some of the parts, for a quick look
+            echo "parts=$(cat e2e/PARTS)" >> "$GITHUB_OUTPUT"
           else
             echo 'parts=["walk","update","later","server"]' >> "$GITHUB_OUTPUT"
           fi

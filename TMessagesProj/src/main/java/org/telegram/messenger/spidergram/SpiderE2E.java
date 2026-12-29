@@ -139,6 +139,7 @@ public final class SpiderE2E {
             failed++;
             log("FAIL " + name + " :: " + detail);
         }
+        watch(name);
     }
 
     static void sleep(long ms) {
@@ -1044,6 +1045,29 @@ public final class SpiderE2E {
         return only().isEmpty();
     }
 
+    static String keyIds(long dialogId) {
+        StringBuilder sb = new StringBuilder();
+        for (SpiderKeys.Key k : SpiderKeys.keys(ME, dialogId)) {
+            sb.append(k.keyId).append('@').append(k.created).append(' ');
+        }
+        return sb.toString().trim();
+    }
+
+    /** What has to stay as it is until the restart: says after which check it has changed. */
+    private static volatile boolean watching;
+    private static String watched = "";
+
+    private static void watch(String what) {
+        if (!watching) {
+            return;
+        }
+        String s = "draft " + (MediaDataController.getInstance(0).getDraft(PEER, 0) != null) + ", keys of the group " + keyIds(GROUP);
+        if (!s.equals(watched)) {
+            watched = s;
+            log("  now " + s + " (after: " + what + ")");
+        }
+    }
+
     private static void stage(String name, Stage s) {
         if (whole() || java.util.Arrays.asList(only().split(",")).contains(name)) {
             try {
@@ -1185,7 +1209,16 @@ public final class SpiderE2E {
         log("RESTART");
     }
 
+    /** What notifications of encrypted chats say: the name and the text unless told otherwise. */
+    private static void notifyMode(int mode) {
+        SpiderSecurityPrefs.GlobalConfig c = SpiderSecurityPrefs.getGlobal(ME);
+        c.notifyMode = mode;
+        SpiderSecurityPrefs.setGlobal(ME, c);
+    }
+
     private static void listAndNotifications(Peer peer) throws Exception {
+        check("notifications have the text unless told otherwise", SpiderSecurityPrefs.notifyMode(0, PEER) == SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT, SpiderSecurityPrefs.notifyMode(0, PEER));
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_ONLY);
         peer.say(PEER, "Привет! Это пришло без Telegram");
         peer.say(PEER, "Ссылка https://example.com/паук и тег #паук");
         peer.say(GROUP, "@dima_test глянь сюда, это секрет");
@@ -1210,6 +1243,10 @@ public final class SpiderE2E {
         check("hidden encrypted messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
         await("both chats are in the badge of the list", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 2, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         shot("01-list");
+        final MessageObject first = new MessageObject(0, find(PEER, "Привет! Это пришло без Telegram"), false, false);
+        String hidden = SpiderPush.textOf(first);
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT);
+        check("the text is hidden by the setting only", SpiderStrings.NOTIFY_TEXT.equals(hidden) && SpiderPush.textOf(first) == null, hidden + " / " + SpiderPush.textOf(first));
     }
 
     private static void privateChat(Peer peer) throws Exception {
@@ -3906,7 +3943,8 @@ public final class SpiderE2E {
             ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), GROUP, false, false, true, 0, 0));
             item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that has just come is sent on into the group");
             d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
-            check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), d == null ? null : d.sticker);
+            check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), 
+                    (d == null ? "not opened" : "sticker " + d.sticker) + ", kind " + (item == null ? "none" : SpiderCodec.kind(SpiderCodec.wrapBytes(item.envelope)) + " in topic " + item.topicId) + ", keys " + keyIds(GROUP));
         }
         back();
         prefs().edit().putInt("stickers", 4).commit();
@@ -4844,6 +4882,7 @@ public final class SpiderE2E {
         check("it cannot read a word", spotted.isEmpty(), spotted);
         shot("da-rich-list");
         canary = null;
+        watching = true;
     }
 
     private static void richAfterRestart() {
@@ -4963,24 +5002,19 @@ public final class SpiderE2E {
         await("the profile opens", 15000, () -> chat() == null && labelled(LocaleController.getString(R.string.AccDescrMoreOptions)) != null, SpiderE2E::windowTexts);
         sleep(1500);
         finger("the menu of the profile", labelled(LocaleController.getString(R.string.AccDescrMoreOptions)), 60);
-        await("has the switch", 10000, () -> written(disable) != null, SpiderE2E::windowTexts);
+        await("has the way to the switch", 10000, () -> written(SpidergramUi.menuTitle().toString()) != null, SpiderE2E::windowTexts);
+        check("and it is there once", written(disable) == null, windowTexts());
         shot("a1-profile-menu");
-        finger("the switch", written(disable), 60);
-        ArrayList<org.telegram.ui.Stories.recorder.ButtonWithCounterView> buttons = new ArrayList<>();
-        await("no Premium is asked for, the sheet opens", 10000, () -> {
-            buttons.clear();
-            ui(() -> {
-                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
-                    collect(root, org.telegram.ui.Stories.recorder.ButtonWithCounterView.class, buttons);
-                }
-                buttons.removeIf(v -> !v.isShown());
-            });
-            return !buttons.isEmpty() && written(LocaleController.getString(R.string.DisableSharingInfoHeader1)) != null;
-        }, SpiderE2E::windowTexts);
-        check("and says what it is worth", written(SpiderStrings.NO_COPY_NOTE) != null, windowTexts());
-        shot("a2-sheet");
-        sleep(600);
-        finger("«Disable Sharing»", buttons.isEmpty() ? null : buttons.get(buttons.size() - 1), 60);
+        finger("the protection of the chat", written(SpidergramUi.menuTitle().toString()), 60);
+        sleep(1500);
+        await("no Premium is asked for, the switch is there", 15000, () -> written(SpiderStrings.NO_COPY) != null || scrolled(), SpiderE2E::windowTexts);
+        sleep(900);
+        await("and says what it is worth", 10000, () -> windowTexts().stream().anyMatch(t -> t.startsWith(SpiderStrings.NO_COPY_NOTE)) || scrolled(), SpiderE2E::windowTexts);
+        shot("a2-screen");
+        finger("the switch in the profile", written(SpiderStrings.NO_COPY), 60);
+        await("nothing else is asked", 10000, () -> forbidden().equals("me -"), () -> forbidden() + " " + windowTexts());
+        closeScreen(); // the protection of the chat
+        closeScreen(); // the profile
         await("back in the chat there is a line about it", 15000, () -> chat() != null && switchLines().equals(Collections.singletonList(LocaleController.getString(R.string.DisableSharingActionYou))),
                 () -> (chat() == null ? "no chat" : String.valueOf(switchLines())) + windowTexts());
         check("it is on", forbidden().equals("me -"), forbidden());
@@ -6580,6 +6614,7 @@ public final class SpiderE2E {
         });
         sleep(1500);
 
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_ONLY);
         // 1. Forum (locked topic 5 «Лабы»): two consecutive Telegram messages; the 2nd must update the notification even though unread_count is already > 0.
         SpiderKeys.setTopicPlain(0, FORUM, 5, false);
         String wire1 = peer.seal(FORUM, "Первое тайное в лабах", null, null);
@@ -6596,6 +6631,7 @@ public final class SpiderE2E {
                 () -> forumNotificationMessages() >= 2, SpiderE2E::notifications);
         check("second forum notification hides text in MessagingStyle too", !notifications().contains("Второе тайное") && !notifications().contains("Первое тайное"), notifications());
         check("forum hidden messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT);
 
         // 2. Reply from notification shade in locked topic 5: must go out encrypted into topic 5.
         replyFromShade(FORUM, 5, 811, "Ответ из шторки в лабы");
@@ -8078,6 +8114,7 @@ public final class SpiderE2E {
         for (int i = 0; i < 20; i++) {
             for (SpiderRelayCodec.Item item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL); item != null; item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL)) {
                 posted++;
+                log("  key message " + item.envelope[1] + " " + SpiderControl.toHex(item.envelope).hashCode() + " of " + item.date + ", the box of " + keyIds(GROUP));
                 again += envelopes.put(SpiderControl.toHex(item.envelope), 1) == null ? 0 : 1;
             }
         }
@@ -8091,9 +8128,10 @@ public final class SpiderE2E {
         String files = tab(PEER, MediaDataController.MEDIA_FILE);
         check("the tab with files survives a restart", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
         back();
+        final int badge = MessagesStorage.getInstance(0).getMainUnreadCount(); // the stages of the newer version have chats of their own
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
-        await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
+        await("the badge follows", 10000, () -> badge >= 2 && MessagesStorage.getInstance(0).getMainUnreadCount() == badge - 1, () -> badge + " -> " + MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
         if (upgraded) {
             peer.skip(PEER);

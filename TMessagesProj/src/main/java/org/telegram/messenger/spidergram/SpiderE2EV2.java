@@ -188,6 +188,9 @@ final class SpiderE2EV2 {
         if (request instanceof TLRPC.TL_messages_getDialogs) {
             return new TLRPC.TL_messages_dialogs();
         }
+        if (request instanceof TLRPC.TL_users_getUsers) {
+            return new org.telegram.tgnet.Vector<>(TLRPC.User::TLdeserialize); // nobody by that number, but an answer all the same
+        }
         if (request instanceof TLRPC.TL_messages_getChats || request instanceof TLRPC.TL_channels_getChannels) {
             return new TLRPC.TL_messages_chats();
         }
