@@ -2933,6 +2933,47 @@ final class SpiderE2EV2 {
         SpiderE2E.await("B-Keys: it is taken later, and the letter is opened", 10000, () -> opened(kept, "Ключ не записался с первого раза"),
                 () -> "installed " + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, keptEpoch));
 
+        // The same with several readers of the mailbox at once: none takes the other's attempt for a success.
+        int lost = 0;
+        for (int i = 0; i < 12; i++) {
+            before = erin.engine.activeSendEpoch(chat);
+            rot = erin.engine.rotateEpoch(chat, true);
+            confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+            SpiderV2Store.refuseForTest = "epoch_install";
+            try {
+                for (String packet : rot.packets) {
+                    erin.postControlToRelay(before, packet);
+                }
+                Thread[] readers = new Thread[4];
+                for (int n = 0; n < readers.length; n++) {
+                    readers[n] = new Thread(() -> {
+                        for (int k = 0; k < 4; k++) {
+                            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                        }
+                    });
+                    readers[n].start();
+                }
+                for (Thread t : readers) {
+                    t.join(20000);
+                }
+            } finally {
+                SpiderV2Store.refuseForTest = null;
+            }
+            final byte[] wanted = rot.epochId;
+            long from = System.currentTimeMillis();
+            while (!SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, wanted) && System.currentTimeMillis() - from < 4000) {
+                SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                SpiderE2E.sleep(50);
+            }
+            if (!SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, wanted)) {
+                lost++;
+                for (String packet : rot.packets) { // the next round starts from a key that is there
+                    SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+                }
+            }
+        }
+        SpiderE2E.check("B-Keys: several readers of the mailbox at once lose no key", lost == 0, "lost " + lost + " of 12");
+
         // Many times, with the letter and the key on their way at the same moment.
         StringBuilder bad = new StringBuilder();
         long slowest = 0;

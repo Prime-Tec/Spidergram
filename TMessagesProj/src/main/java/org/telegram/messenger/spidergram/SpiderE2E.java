@@ -5007,7 +5007,7 @@ public final class SpiderE2E {
         shot("a1-profile-menu");
         finger("the protection of the chat", written(SpidergramUi.menuTitle().toString()), 60);
         sleep(1500);
-        await("no Premium is asked for, the switch is there", 15000, () -> written(SpiderStrings.NO_COPY) != null || scrolled(), SpiderE2E::windowTexts);
+        await("no Premium is asked for, the switch is there", 15000, () -> inSight(SpiderStrings.NO_COPY) || scrolled(), SpiderE2E::windowTexts);
         sleep(900);
         await("and says what it is worth", 10000, () -> windowTexts().stream().anyMatch(t -> t.startsWith(SpiderStrings.NO_COPY_NOTE)) || scrolled(), SpiderE2E::windowTexts);
         shot("a2-screen");
@@ -5038,7 +5038,7 @@ public final class SpiderE2E {
         await("the other person forbids it too", 30000, () -> forbidden().equals("me they") && switchLines().size() == 2, () -> forbidden() + " " + switchLines());
         check("the line has their name", switchLines().contains(LocaleController.formatString(R.string.DisableSharingActionOther, "Тимофей")), switchLines());
         ui(() -> SpidergramUi.show(chat(), PEER));
-        await("the switch is on the encryption screen", 15000, () -> written(SpiderStrings.NO_COPY) != null || scrolled(), SpiderE2E::windowTexts);
+        await("the switch is on the encryption screen", 15000, () -> inSight(SpiderStrings.NO_COPY) || scrolled(), SpiderE2E::windowTexts);
         sleep(900);
         openShot("a5-encryption");
         finger("the switch", written(SpiderStrings.NO_COPY), 60);
@@ -5065,6 +5065,17 @@ public final class SpiderE2E {
         check("Copy and Forward are back", menu.contains(copy) && menu.contains(forward), menu);
         back();
         prefs().edit().putBoolean("nocopy", true).commit();
+    }
+
+    /** All of it is on the screen, clear of the bar at the bottom: a list has rows below the edge too. */
+    private static boolean inSight(String text) {
+        View v = written(text);
+        if (v == null) {
+            return false;
+        }
+        int[] at = new int[2];
+        v.getLocationOnScreen(at);
+        return at[1] > AndroidUtilities.dp(100) && at[1] + v.getHeight() < v.getRootView().getHeight() - AndroidUtilities.dp(70);
     }
 
     /** Brings the switch of the encryption screen into sight. */
