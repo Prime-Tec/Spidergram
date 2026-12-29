@@ -549,12 +549,12 @@ final class SpiderE2EV2 {
 
         // A message is changed by who wrote it; the archive keeps the signature of the new text.
         carol.post(box2, SpiderRelayCodec.TYPE_EDIT, id, carol.letter(chat, "Правка от другого"));
-        SpiderRelay.wake();
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
         SpiderE2E.sleep(8000);
         SpiderArchiveCodec.Record kept = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
         SpiderE2E.check("another person's change is not taken", SpiderE2E.find(GROUP_MAIL, first) != null && kept != null && first.equals(Spidergram.Body.unpack(kept.body).text), SpiderE2E.dump(GROUP_MAIL));
         bob.post(box2, SpiderRelayCodec.TYPE_EDIT, id, bob.letter(chat, changed));
-        SpiderRelay.wake();
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
         SpiderE2E.await("the author's is", 40000, () -> SpiderE2E.find(GROUP_MAIL, changed) != null, () -> SpiderE2E.dump(GROUP_MAIL));
         SpiderArchiveCodec.Record after = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
         SpiderE2E.check("the archive has the new text with its signature", after != null && changed.equals(Spidergram.Body.unpack(after.body).text) && after.v2Auth != null
@@ -567,7 +567,7 @@ final class SpiderE2EV2 {
         SpiderV2Manager.setTestClockOffsetSeconds(900L);
         try {
             bob.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, v1);
-            SpiderRelay.wake();
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
             SpiderE2E.await("a letter in the older format is read", 40000, () -> SpiderE2E.find(GROUP_MAIL, late) != null, () -> SpiderE2E.dump(GROUP_MAIL));
             TLRPC.Message m = SpiderE2E.find(GROUP_MAIL, late);
             SpiderE2E.check("and marked as one", m != null && (SpiderMarks.flagsOf(0, GROUP_MAIL, m.id) & SpiderMarks.FLAG_LEGACY_FORMAT) != 0, m == null ? null : SpiderMarks.flagsOf(0, GROUP_MAIL, m.id));
