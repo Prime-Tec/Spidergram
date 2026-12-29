@@ -15,10 +15,12 @@ import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.ImageLocation;
+import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessageSuggestionParams;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.R;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
@@ -303,34 +305,121 @@ public final class SpiderForward {
                     }
                 }
             }
+            final ArrayList<TLRPC.User> strangers = strangers(account, messages, o, relay);
+            if (strangers.isEmpty()) {
+                return dispatch(account, messages, o, relay, videoTimestamp);
+            }
             int result = 0;
-            ArrayList<MessageObject> run = new ArrayList<>();
-            for (int i = 0; i < messages.size(); i++) {
-                MessageObject m = messages.get(i);
-                if (!takes(account, m, relay)) {
-                    run.add(m);
-                    continue;
-                }
-                if (!run.isEmpty()) {
-                    result = Math.max(result, SendMessagesHelper.getInstance(account).sendMessage(run, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion));
-                    run = new ArrayList<>();
-                }
-                ArrayList<MessageObject> album = new ArrayList<>();
-                album.add(m);
-                while (m.getGroupId() != 0 && i + 1 < messages.size() && messages.get(i + 1).getGroupId() == m.getGroupId() && takes(account, messages.get(i + 1), relay)) {
-                    album.add(messages.get(++i));
-                }
-                sendAll(account, album, o);
+            TLRPC.Chat chat = peer < 0 ? MessagesController.getInstance(account).getChat(-peer) : null;
+            for (MessageObject m : messages) { // what dispatch would answer, for it comes later
+                result = Math.max(result, chat == null || takes(account, m, relay) ? 0 : SendMessagesHelper.canSendMessageToChat(chat, m));
             }
-            if (!run.isEmpty()) {
-                result = Math.max(result, SendMessagesHelper.getInstance(account).sendMessage(run, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion));
-            }
+            final ArrayList<MessageObject> all = messages;
+            askAbout(account, strangers, () -> {
+                try {
+                    dispatch(account, all, o, relay, videoTimestamp);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                    Spidergram.toast(SpiderStrings.blocked("error"));
+                }
+            });
             return result;
         } catch (Throwable e) {
             FileLog.e(e);
             Spidergram.toast(SpiderStrings.blocked("error"));
             return 0; // never fall back to a way that does not encrypt
         }
+    }
+
+    /** Everything in its order: encrypted messages by {@link #sendAll}, the runs between them by the server. */
+    private static int dispatch(int account, ArrayList<MessageObject> messages, Options o, boolean relay, int videoTimestamp) {
+        int result = 0;
+        ArrayList<MessageObject> run = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) {
+            MessageObject m = messages.get(i);
+            if (!takes(account, m, relay)) {
+                run.add(m);
+                continue;
+            }
+            if (!run.isEmpty()) {
+                result = Math.max(result, plain(account, run, o, videoTimestamp));
+                run = new ArrayList<>();
+            }
+            ArrayList<MessageObject> album = new ArrayList<>();
+            album.add(m);
+            while (m.getGroupId() != 0 && i + 1 < messages.size() && messages.get(i + 1).getGroupId() == m.getGroupId() && takes(account, messages.get(i + 1), relay)) {
+                album.add(messages.get(++i));
+            }
+            sendAll(account, album, o);
+        }
+        return run.isEmpty() ? result : Math.max(result, plain(account, run, o, videoTimestamp));
+    }
+
+    private static int plain(int account, ArrayList<MessageObject> run, Options o, int videoTimestamp) {
+        return SendMessagesHelper.getInstance(account).sendMessage(run, o.peer, o.noAuthor, o.noCaption, o.notify, o.scheduleDate, o.scheduleRepeat, o.topic, videoTimestamp, o.payStars, o.monoForumPeer, o.suggestion);
+    }
+
+    /** How long a forward waits for the profiles of the authors. */
+    private static final int PROFILE_TIMEOUT_MS = 2000;
+
+    /** Who has written what is sent on: a person (> 0), a chat (< 0), 0 if only a name is known. */
+    private static long authorOf(MessageObject m) {
+        TLRPC.MessageFwdHeader old = m.messageOwner.fwd_from;
+        if (m.isForwarded() && old != null) {
+            return old.from_id == null ? 0 : DialogObject.getPeerDialogId(old.from_id);
+        }
+        return m.getFromChatId();
+    }
+
+    /** The authors to ask Telegram about: only the full profile says whether a forward may link to a person. */
+    private static ArrayList<TLRPC.User> strangers(int account, ArrayList<MessageObject> messages, Options o, boolean relay) {
+        ArrayList<TLRPC.User> out = new ArrayList<>();
+        if (o.noAuthor || DialogObject.isEncryptedDialog(o.peer) || SpiderRelay.telegramDown(account)) {
+            return out;
+        }
+        MessagesController controller = MessagesController.getInstance(account);
+        long myId = UserConfig.getInstance(account).getClientUserId();
+        for (MessageObject m : messages) {
+            long id = takes(account, m, relay) ? authorOf(m) : 0;
+            TLRPC.User user = id <= 0 || id == myId || controller.getUserFull(id) != null ? null : controller.getUser(id);
+            if (user != null && !out.contains(user)) {
+                out.add(user);
+            }
+        }
+        return out;
+    }
+
+    /** Asks for the profiles; goes on when all are there, or without them after a short while. */
+    private static void askAbout(int account, ArrayList<TLRPC.User> users, Runnable done) {
+        AndroidUtilities.runOnUIThread(() -> {
+            final MessagesController controller = MessagesController.getInstance(account);
+            final NotificationCenter center = NotificationCenter.getInstance(account);
+            final boolean[] over = new boolean[1];
+            final NotificationCenter.NotificationCenterDelegate[] observer = new NotificationCenter.NotificationCenterDelegate[1];
+            final Runnable[] end = new Runnable[1];
+            end[0] = () -> {
+                if (over[0]) {
+                    return;
+                }
+                over[0] = true;
+                center.removeObserver(observer[0], NotificationCenter.userInfoDidLoad);
+                AndroidUtilities.cancelRunOnUIThread(end[0]);
+                done.run();
+            };
+            observer[0] = (id, acc, args) -> {
+                for (TLRPC.User user : users) {
+                    if (controller.getUserFull(user.id) == null) {
+                        return;
+                    }
+                }
+                end[0].run();
+            };
+            center.addObserver(observer[0], NotificationCenter.userInfoDidLoad);
+            AndroidUtilities.runOnUIThread(end[0], PROFILE_TIMEOUT_MS);
+            for (TLRPC.User user : users) {
+                controller.loadFullUser(user, 0, true);
+            }
+        });
     }
 
     private static boolean takes(int account, MessageObject m, boolean relay) {
@@ -360,14 +449,13 @@ public final class SpiderForward {
         long myId = UserConfig.getInstance(account).getClientUserId();
         if (!o.noAuthor) {
             TLRPC.MessageFwdHeader old = m.messageOwner.fwd_from;
+            f.fromId = authorOf(m);
             if (m.isForwarded() && old != null) {
-                f.fromId = old.from_id == null ? 0 : DialogObject.getPeerDialogId(old.from_id);
                 f.fromName = old.from_name == null ? "" : old.from_name;
                 f.date = old.date;
                 f.channelPost = (old.flags & 4) != 0 ? Math.max(0, old.channel_post) : 0;
                 f.postAuthor = old.post_author == null ? "" : old.post_author;
             } else {
-                f.fromId = m.getFromChatId();
                 f.date = m.messageOwner.date;
                 if (m.messageOwner.post && m.getId() > 0) {
                     f.channelPost = m.getId();
@@ -380,8 +468,17 @@ public final class SpiderForward {
                     // This person does not want forwards to link to their account.
                     f.fromId = 0;
                     f.fromName = full.private_forward_name;
-                } else if (user != null) {
-                    f.fromName = UserObject.getUserName(user);
+                } else {
+                    if (user != null) {
+                        f.fromName = UserObject.getUserName(user);
+                    }
+                    if (full == null && f.fromId != myId) {
+                        // Nobody could say whether this person allows the link: the name only.
+                        f.fromId = 0;
+                        if (TextUtils.isEmpty(f.fromName)) {
+                            f.fromName = LocaleController.getString(R.string.AnonymousForward);
+                        }
+                    }
                 }
             } else if (f.fromId < 0) {
                 TLRPC.Chat chat = controller.getChat(-f.fromId);
