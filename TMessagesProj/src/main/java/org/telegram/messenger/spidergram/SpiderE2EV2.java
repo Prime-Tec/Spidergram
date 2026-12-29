@@ -101,6 +101,10 @@ final class SpiderE2EV2 {
 
     // ---- Mock Telegram server hooks (for real catchup, error handling & packet-confirm tests) ---
     private static volatile boolean mockHistoryActive;
+    /** So many requests get no answer at all: for the history of {@link #GROUP_SILENT}, for a person nobody knows. */
+    private static final AtomicInteger mockSilent = new AtomicInteger(), mockSilentUsers = new AtomicInteger(), mockUnanswered = new AtomicInteger();
+    private static final long GROUP_SILENT_ID = 1999000143L;
+    private static final long GROUP_SILENT = -GROUP_SILENT_ID;
     private static final Map<Long, List<TLRPC.Message>> mockHistoryByDialog = Collections.synchronizedMap(new HashMap<>());
     private static final Map<Long, AtomicInteger> mockHistoryCallsByDialog = Collections.synchronizedMap(new HashMap<>());
     private static final Map<Long, List<Integer>> mockHistoryOffsetDatesByDialog = Collections.synchronizedMap(new HashMap<>());
@@ -128,6 +132,10 @@ final class SpiderE2EV2 {
         if (request instanceof TLRPC.TL_messages_getHistory) {
             TLRPC.TL_messages_getHistory r = (TLRPC.TL_messages_getHistory) request;
             long dialogId = Spidergram.DialogIdOf.input(r.peer);
+            if (dialogId == GROUP_SILENT && mockSilent.getAndDecrement() > 0) {
+                mockUnanswered.incrementAndGet();
+                return null; // nobody answers this one
+            }
             mockHistoryCallsByDialog.computeIfAbsent(dialogId, k -> new AtomicInteger(0)).incrementAndGet();
             if (r.offset_date > 0) {
                 mockHistoryOffsetDatesByDialog.computeIfAbsent(dialogId, k -> Collections.synchronizedList(new ArrayList<>())).add(r.offset_date);
@@ -189,6 +197,10 @@ final class SpiderE2EV2 {
             return new TLRPC.TL_messages_dialogs();
         }
         if (request instanceof TLRPC.TL_users_getUsers) {
+            if (mockSilentUsers.getAndDecrement() > 0) {
+                mockUnanswered.incrementAndGet();
+                return null;
+            }
             return new org.telegram.tgnet.Vector<>(TLRPC.User::TLdeserialize); // nobody by that number, but an answer all the same
         }
         if (request instanceof TLRPC.TL_messages_getChats || request instanceof TLRPC.TL_channels_getChannels) {
@@ -243,6 +255,9 @@ final class SpiderE2EV2 {
 
     private static void resetMockTelegram() {
         mockHistoryActive = false;
+        mockSilent.set(0);
+        mockSilentUsers.set(0);
+        mockUnanswered.set(0);
         mockHistoryByDialog.clear();
         mockHistoryCallsByDialog.clear();
         mockHistoryOffsetDatesByDialog.clear();
@@ -476,6 +491,7 @@ final class SpiderE2EV2 {
             testV2NoEpochSendGuardAndRecovery(bob);
             testCatchupDepth300AndUnknownSearchByDate();
             testCatchupErrorsAndMissingPeer();
+            testCatchupWithoutAnswers();
             testSyncResetAfterReconnectInSameProcess();
             testMultiPacketEpochConfirmAndOrder();
             benchV2(bob);
@@ -1596,6 +1612,64 @@ final class SpiderE2EV2 {
                 SpiderAuto.disable(0, d);
                 SpiderKeys.removeAll(SpiderE2E.ME, d);
             }
+        }
+    }
+
+    /** Telegram is connected, but some requests are never answered. */
+    private static void testCatchupWithoutAnswers() throws Exception {
+        SpiderE2E.log("== B-Silent: requests that are never answered");
+        final long stranger = 600077L;
+        registerGroupInApp(GROUP_SILENT_ID, "Без ответа", PEER_CAROL, "Кэрол", "Тест");
+        final long limit = SpiderV2Manager.answerLimitMs;
+        try {
+            SpiderAuto.enable(0, GROUP_SILENT);
+            final long chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_SILENT);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90351L);
+            carol.storage.backfillComplete.add(chat);
+            carol.engine.initFreshV2Chat(chat, false);
+            carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_SILENT), true);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_SILENT, PEER_CAROL, carol.announceWire(chat, false), SpiderE2E.now(), false, null);
+            TLRPC.TL_message pin = SpiderE2E.message(GROUP_SILENT, PEER_CAROL, 51501, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    chat, SpiderE2E.now()), SpiderE2E.now());
+            SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_SILENT, PEER_CAROL);
+            SpiderAuto.approve(0, GROUP_SILENT, carol.key());
+            final SpiderV2Engine.RotateResult rot = carol.engine.rotateEpoch(chat, true);
+            SpiderV2Manager.storeFor(SpiderE2E.ME).rememberDialogMapping(Spidergram.wireChatId(SpiderE2E.ME, stranger), stranger);
+
+            resetMockTelegram();
+            List<TLRPC.Message> history = new ArrayList<>();
+            int id = 3500;
+            for (String packet : rot.packets) {
+                history.add(SpiderE2E.message(GROUP_SILENT, PEER_CAROL, id++, packet, SpiderE2E.now() - 10));
+            }
+            mockHistoryByDialog.put(GROUP_SILENT, history);
+            mockSilent.set(2);
+            mockSilentUsers.set(1);
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+            SpiderV2Manager.answerLimitMs = 1500;
+
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, SpiderV2Manager.serverNowSeconds(0) - 7200L);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderV2Manager.onTelegramSynced(0);
+            SpiderE2E.await("B-Silent: the catch-up does not wait for an answer for ever", 45000,
+                    () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
+                    () -> "unanswered " + mockUnanswered.get() + ", answered " + mockHistoryCallsByDialog.get(GROUP_SILENT));
+            AtomicInteger answered = mockHistoryCallsByDialog.get(GROUP_SILENT);
+            SpiderE2E.check("B-Silent: what was not answered is asked again, and the key is there",
+                    mockUnanswered.get() == 3 && answered != null && answered.get() >= 1
+                            && SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_SILENT, rot.epochId),
+                    "unanswered " + mockUnanswered.get() + ", answered " + answered);
+        } finally {
+            SpiderV2Manager.answerLimitMs = limit;
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, stranger);
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_SILENT);
+            SpiderAuto.disable(0, GROUP_SILENT);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_SILENT);
         }
     }
 
