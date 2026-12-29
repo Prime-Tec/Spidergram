@@ -2994,6 +2994,27 @@ public final class SpiderRelay {
         return 0;
     }
 
+    /** The archive's record of a message. After a change without Telegram it lies there under the wire id of that version. */
+    private static SpiderArchiveCodec.Record keptOf(long ownerUid, String id) {
+        ArrayList<String> ids = new ArrayList<>();
+        ids.add(id);
+        synchronized (lock) {
+            for (Map.Entry<String, String> e : versions.entrySet()) {
+                if (id.equals(e.getValue())) {
+                    ids.add(e.getKey());
+                }
+            }
+        }
+        for (String x : ids) {
+            byte[] wireId = fromHex(x);
+            SpiderArchiveCodec.Record r = wireId == null ? null : SpiderArchive.get(ownerUid, wireId);
+            if (r != null) {
+                return r;
+            }
+        }
+        return null;
+    }
+
     /** The message is known here and somebody else has written it: nothing is noted about such a change. */
     private static boolean isOfAnother(long ownerUid, int account, long dialogId, String id, long userId) {
         int msgId;
@@ -3002,8 +3023,7 @@ public final class SpiderRelay {
             Seen s = seen.get(scoped(ownerUid, id));
             msgId = s != null && s.dialogId == dialogId ? s.msgId : 0;
         }
-        byte[] wireId = fromHex(id);
-        long author = authorOf(ownerUid, account, dialogId, msgId, id, wireId == null ? null : SpiderArchive.get(ownerUid, wireId));
+        long author = authorOf(ownerUid, account, dialogId, msgId, id, keptOf(ownerUid, id));
         return author != 0 && author != userId;
     }
 
@@ -3063,8 +3083,7 @@ public final class SpiderRelay {
         SpiderArchiveCodec.Record original = null;
         if (edit) {
             // Only who wrote it changes it, and that is found out before anything is opened or written down.
-            byte[] originalId = fromHex(id);
-            original = originalId == null ? null : SpiderArchive.get(ownerUid, originalId);
+            original = keptOf(ownerUid, id);
             if (original == null && msgId > 0) {
                 original = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
             }
