@@ -536,9 +536,12 @@ final class SpiderE2EV2 {
         SpiderV2Engine.EpochState box2 = bob.engine.activeSendEpoch(chat);
         final String news = "Пишу с нового телефона";
         carol.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, carol.letter(chat, news));
-        SpiderRelay.wake();
-        SpiderE2E.sleep(9000);
-        SpiderE2E.check("a letter of a new device waits", SpiderE2E.find(GROUP_MAIL, news) == null && !SpiderAuto.isTrusted(SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, carol.deviceId()), SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.await("a letter of a new device is taken from the mailbox", 40000, () -> {
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            return SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1;
+        }, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.sleep(3000);
+        SpiderE2E.check("a letter of a new device waits", SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, news) == null && !SpiderAuto.isTrusted(SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, carol.deviceId()), SpiderE2E.dump(GROUP_MAIL));
         SpiderAuto.approve(0, GROUP_MAIL, carol.key());
         SpiderE2E.await("approved, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, news) != null, () -> SpiderE2E.dump(GROUP_MAIL));
         boolean listed = false;

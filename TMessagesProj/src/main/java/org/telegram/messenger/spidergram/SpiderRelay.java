@@ -1710,6 +1710,19 @@ public final class SpiderRelay {
         }
     }
 
+    /** Test branch: letters of undecided devices kept for this chat. */
+    static int undecidedForTest(long ownerUid, long dialogId) {
+        int n = 0;
+        synchronized (lock) {
+            for (Deferred w : waiting) {
+                if (w.undecided != null && w.ownerUid == ownerUid && w.dialogId == dialogId) {
+                    n++;
+                }
+            }
+        }
+        return n;
+    }
+
     /** Somebody has decided about a device: what it sent is looked at now. */
     static void onDeviceDecided() {
         queue.postRunnable(() -> {
