@@ -2994,6 +2994,19 @@ public final class SpiderRelay {
         return 0;
     }
 
+    /** The message is known here and somebody else has written it: nothing is noted about such a change. */
+    private static boolean isOfAnother(long ownerUid, int account, long dialogId, String id, long userId) {
+        int msgId;
+        synchronized (lock) {
+            id = rootOf(id);
+            Seen s = seen.get(scoped(ownerUid, id));
+            msgId = s != null && s.dialogId == dialogId ? s.msgId : 0;
+        }
+        byte[] wireId = fromHex(id);
+        long author = authorOf(ownerUid, account, dialogId, msgId, id, wireId == null ? null : SpiderArchive.get(ownerUid, wireId));
+        return author != 0 && author != userId;
+    }
+
     /** False if the message it is about has not come yet (it is tried again later). */
     private static boolean onChangeItem(long ownerUid, int account, long dialogId, SpiderRelayCodec.Item item) {
         if (item.replyWire == null) {
@@ -3005,6 +3018,9 @@ public final class SpiderRelay {
         String id = SpiderControl.toHex(item.replyWire);
         int msgId = 0;
         boolean relayOnly = false;
+        if (edit && isOfAnother(ownerUid, account, dialogId, id, item.userId)) {
+            return true;
+        }
         synchronized (lock) {
             id = rootOf(id);
             String sid = scoped(ownerUid, id);
