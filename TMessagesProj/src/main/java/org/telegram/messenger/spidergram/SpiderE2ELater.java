@@ -245,7 +245,7 @@ final class SpiderE2ELater {
         return list;
     }
 
-    private static TLRPC.Update news(long dialogId, TLRPC.Message m) {
+    static TLRPC.Update news(long dialogId, TLRPC.Message m) {
         if (dialogId < 0) {
             TL_update.TL_updateNewChannelMessage n = new TL_update.TL_updateNewChannelMessage();
             n.message = m;

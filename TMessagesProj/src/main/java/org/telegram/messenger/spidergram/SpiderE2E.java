@@ -1196,6 +1196,7 @@ public final class SpiderE2E {
         stage("nocopy", () -> noCopy(peer));
         stage("parts", SpiderE2E::parts);
         stage("rich", () -> rich(peer));
+        stage("share", SpiderE2EShare::run);
         stage("circle", SpiderE2E::circle);
         stage("tags", SpiderE2E::tags);
         stage("folders", SpiderE2E::folders);
@@ -1434,7 +1435,7 @@ public final class SpiderE2E {
     /** What Telegram says about these people: null for one it keeps silent about. */
     private static final java.util.concurrent.ConcurrentHashMap<Long, TLRPC.UserFull> profiles = new java.util.concurrent.ConcurrentHashMap<>();
 
-    private static TLRPC.UserFull profile(long id, String instead) {
+    static TLRPC.UserFull profile(long id, String instead) {
         TLRPC.TL_userFull full = new TLRPC.TL_userFull();
         full.id = id;
         full.settings = new TLRPC.TL_peerSettings();
@@ -1652,7 +1653,7 @@ public final class SpiderE2E {
 
     // ---- files ------------------------------------------------------------------------------------------------------
 
-    private static void write(File f, byte[] b) throws Exception {
+    static void write(File f, byte[] b) throws Exception {
         try (FileOutputStream o = new FileOutputStream(f)) {
             o.write(b);
         }
@@ -2237,7 +2238,7 @@ public final class SpiderE2E {
         return a;
     }
 
-    private static TLRPC.TL_documentAttributeFilename fileName(String name) {
+    static TLRPC.TL_documentAttributeFilename fileName(String name) {
         TLRPC.TL_documentAttributeFilename f = new TLRPC.TL_documentAttributeFilename();
         f.file_name = name;
         return f;
@@ -2752,7 +2753,7 @@ public final class SpiderE2E {
     }
 
     /** Presses the button (or whatever can be pressed around the words) with this text in any window. */
-    private static void press(String text) {
+    static void press(String text) {
         ui(() -> {
             for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
                 ArrayList<TextView> all = new ArrayList<>();
@@ -4211,6 +4212,10 @@ public final class SpiderE2E {
             if (later != null) {
                 return later;
             }
+            byte[] shared = SpiderE2EShare.serve(request);
+            if (shared != null) {
+                return shared;
+            }
             byte[] v2Served = SpiderE2EV2.mockServe(request, account);
             if (v2Served != null) {
                 return v2Served;
@@ -4304,6 +4309,45 @@ public final class SpiderE2E {
         }
     }
 
+    /** SpiderE2EShare: this Telegram takes files and is there. */
+    static void shareServer(boolean yes) {
+        if (yes && serverFiles == null) {
+            serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        }
+        server = yes;
+        telegramUp = yes;
+        connected = yes;
+        if (!yes) {
+            serverFiles = null;
+            profiles.clear();
+        }
+    }
+
+    /** The file of a message as Telegram keeps it. */
+    static TLRPC.TL_document uploaded(TLRPC.InputMedia media) {
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        for (byte[] part : uploads.get(media.file.id).values()) {
+            all.write(part, 0, part.length);
+        }
+        return document(all.toByteArray(), media.mime_type, media.attributes);
+    }
+
+    static TLRPC.TL_document kept(long id) {
+        return documents.get(id);
+    }
+
+    static void profileOf(long id, String instead) {
+        profiles.put(id, profile(id, instead));
+    }
+
+    /** A message read the way everything from the network is. */
+    static TLRPC.Message again(TLRPC.TL_message raw) {
+        SerializedData in = new SerializedData(bytes(raw));
+        TLRPC.Message m = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        m.unread = true;
+        return m;
+    }
+
     static byte[] bytes(TLObject o) {
         SerializedData out = new SerializedData();
         o.serializeToStream(out);
@@ -4325,7 +4369,7 @@ public final class SpiderE2E {
     }
 
     /** A file on this Telegram, which can be downloaded from now on. */
-    private static TLRPC.TL_document document(byte[] content, String mime, ArrayList<TLRPC.DocumentAttribute> attributes) {
+    static TLRPC.TL_document document(byte[] content, String mime, ArrayList<TLRPC.DocumentAttribute> attributes) {
         TLRPC.TL_document d = new TLRPC.TL_document();
         d.id = serverDocument.incrementAndGet();
         d.access_hash = 5;
@@ -4393,7 +4437,7 @@ public final class SpiderE2E {
         org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(got, false));
     }
 
-    private static byte[] noise(int length, int seed) {
+    static byte[] noise(int length, int seed) {
         byte[] b = new byte[length];
         new java.util.Random(seed).nextBytes(b);
         return b;
@@ -6762,7 +6806,7 @@ public final class SpiderE2E {
         return res;
     }
 
-    private static void deliverChannelMessage(long dialogId, TLRPC.Message m) {
+    static void deliverChannelMessage(long dialogId, TLRPC.Message m) {
         TL_update.TL_updateNewChannelMessage u = new TL_update.TL_updateNewChannelMessage();
         u.message = m;
         int pts = MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId);
