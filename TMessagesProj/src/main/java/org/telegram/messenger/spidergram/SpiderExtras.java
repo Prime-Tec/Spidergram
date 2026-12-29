@@ -140,6 +140,15 @@ final class SpiderExtras {
         /** Saved Messages only: the chat and message it came from. */
         long savedPeer;
         int savedId;
+        /** The author's public name (without "@"), so that somebody who has never met them can look them up. Empty if there is none. */
+        String username = "";
+    }
+
+    /** TAG_FORWARD, flags: after savedId there is the public name of the author. */
+    private static final int FORWARD_USERNAME = 1;
+
+    static boolean isUsername(String name) {
+        return name != null && name.matches("[A-Za-z0-9_]{1,32}");
     }
 
     /** An answer to a message of another chat: whose it is, so it can be shown without that chat. */
@@ -189,7 +198,8 @@ final class SpiderExtras {
             }
             if (forward != null) {
                 SerializedData v = new SerializedData();
-                v.writeInt32(0); // reserved for flags
+                boolean named = forward.fromId != 0 && isUsername(forward.username);
+                v.writeInt32(named ? FORWARD_USERNAME : 0);
                 v.writeInt64(forward.target);
                 v.writeInt64(forward.fromId);
                 v.writeString(cut(forward.fromName, MAX_NAME));
@@ -198,6 +208,9 @@ final class SpiderExtras {
                 v.writeString(cut(forward.postAuthor, MAX_NAME));
                 v.writeInt64(forward.savedPeer);
                 v.writeInt32(forward.savedId);
+                if (named) {
+                    v.writeString(forward.username);
+                }
                 put(out, TAG_FORWARD, v);
             }
             if (groupId != 0) {
@@ -330,7 +343,7 @@ final class SpiderExtras {
                 }
             } else if (tag == TAG_FORWARD) {
                 Forward f = new Forward();
-                v.readInt32(true);
+                int flags = v.readInt32(true);
                 f.target = v.readInt64(true);
                 f.fromId = v.readInt64(true);
                 f.fromName = cut(v.readString(true), MAX_NAME);
@@ -340,6 +353,14 @@ final class SpiderExtras {
                 f.savedPeer = v.readInt64(true);
                 f.savedId = Math.max(0, v.readInt32(true));
                 forward = f;
+                if ((flags & FORWARD_USERNAME) != 0) {
+                    try {
+                        String username = v.readString(true);
+                        f.username = isUsername(username) ? username : "";
+                    } catch (Exception e) {
+                        f.username = ""; // the message is readable without it
+                    }
+                }
             } else if (tag == TAG_GROUP) {
                 groupId = v.readInt64(true);
             } else if (tag == TAG_EFFECT) {

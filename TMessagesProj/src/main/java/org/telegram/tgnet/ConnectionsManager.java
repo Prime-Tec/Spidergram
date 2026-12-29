@@ -455,13 +455,18 @@ public class ConnectionsManager extends BaseController {
                 final TLRPC.TL_error error = new TLRPC.TL_error();
                 error.code = 400;
                 error.text = "SPIDERGRAM_BLOCKED_" + blocked.getMessage();
-                Utilities.stageQueue.postRunnable(() -> {
+                final Runnable spiderRefused = () -> Utilities.stageQueue.postRunnable(() -> {
                     if (onComplete != null) {
                         onComplete.run(null, error);
                     } else if (onCompleteTimestamp != null) {
                         onCompleteTimestamp.run(null, error, 0);
                     }
                 });
+                // What has no encrypted form is asked about; on a yes this same request goes once more.
+                if (!org.telegram.messenger.spidergram.SpiderOpenly.offer(currentAccount, object, blocked.getMessage(), () -> Utilities.stageQueue.postRunnable(() ->
+                        sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken)), spiderRefused)) {
+                    spiderRefused.run();
+                }
                 return;
             }
             NativeByteBuffer buffer;

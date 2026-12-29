@@ -1805,6 +1805,7 @@ public final class Spidergram {
         long ownerUid = SpiderKeys.uidOf(account);
         try {
             String wire = message.random_id == 0 ? null : sentWires.remove(message.random_id);
+            SpiderOpenly.onSent(ownerUid, org.telegram.messenger.MessageObject.getDialogId(message), message);
             if (message.random_id != 0) {
                 sentTopics.remove(message.random_id);
                 SpiderMarks.clearOutgoingEncryption(ownerUid, message.random_id);
@@ -1899,6 +1900,9 @@ public final class Spidergram {
         dropGhostReplies(account, request);
         noteEffect(request);
         try {
+            if (SpiderOpenly.spend(request)) {
+                return wireOpenly(request, account);
+            }
             if (request instanceof TLRPC.TL_messages_sendMessage) {
                 return wireSendMessage((TLRPC.TL_messages_sendMessage) request, account);
             } else if (request instanceof TLRPC.TL_messages_sendMedia) {
@@ -1931,7 +1935,8 @@ public final class Spidergram {
                 TLRPC.TL_messages_addPollAnswer r = (TLRPC.TL_messages_addPollAnswer) request;
                 long dialogId = DialogIdOf.input(r.peer);
                 long uid = SpiderKeys.uidOf(account);
-                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
+                stopWithoutKey(account, dialogId, null, 0);
+                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId)) {
                     throw new Blocked("poll");
                 }
             } else if (request instanceof TLRPC.TL_messages_sendQuickReplyMessages) {
@@ -1945,8 +1950,22 @@ public final class Spidergram {
                 TLRPC.TL_messages_appendTodoList r = (TLRPC.TL_messages_appendTodoList) request;
                 long dialogId = DialogIdOf.input(r.peer);
                 long uid = SpiderKeys.uidOf(account);
-                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
+                stopWithoutKey(account, dialogId, null, 0);
+                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId)) {
                     throw new Blocked("todo");
+                }
+            } else if (request instanceof TLRPC.TL_messages_forwardMessages) {
+                // SpiderForward sends these itself; what comes here anyway would be a copy made by the server, readable.
+                TLRPC.TL_messages_forwardMessages r = (TLRPC.TL_messages_forwardMessages) request;
+                TLRPC.InputReplyTo place = r.reply_to;
+                if (r.top_msg_id != 0) {
+                    TLRPC.TL_inputReplyToMessage topic = new TLRPC.TL_inputReplyToMessage();
+                    topic.top_msg_id = r.top_msg_id;
+                    topic.flags |= 1;
+                    place = topic;
+                }
+                if (!isExplicitlyPlain(account, DialogIdOf.input(r.to_peer), place, 0)) {
+                    throw new Blocked("forward");
                 }
             } else if (request instanceof TLRPC.TL_messages_composeMessageWithAI || request instanceof TLRPC.TL_messages_composeRichMessageWithAI) {
                 // These do not say for which chat the text is. The screens do not offer the AI in an encrypted one; this is the second lock.
@@ -1972,7 +1991,8 @@ public final class Spidergram {
                 }
             }
         } catch (Blocked e) {
-            if (!"preview".equals(e.getMessage()) && !"inline_search".equals(e.getMessage())) { // nobody asked for these by name
+            if (!"preview".equals(e.getMessage()) && !"inline_search".equals(e.getMessage()) // nobody asked for these by name
+                    && !SpiderOpenly.asks(account, request, e.getMessage())) { // or a question follows
                 notifyBlocked(e.getMessage());
             }
             throw e;
@@ -1982,6 +2002,47 @@ public final class Spidergram {
             throw new Blocked("error");
         }
         return null;
+    }
+
+    /** The user has just agreed that this one goes readable ({@link SpiderOpenly}). Nothing encrypted goes along with it. */
+    private static Runnable wireOpenly(TLObject request, int account) throws Blocked {
+        long randomId = 0;
+        long dialogId = 0;
+        TLRPC.InputReplyTo replyTo = null;
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
+            checkNotForeign(r.media);
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_sendInlineBotResult) {
+            TLRPC.TL_messages_sendInlineBotResult r = (TLRPC.TL_messages_sendInlineBotResult) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) {
+            org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage r = (org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_editMessage) {
+            checkNotForeign(((TLRPC.TL_messages_editMessage) request).media);
+        } else if (request instanceof TLRPC.TL_messages_forwardMessages) {
+            for (long id : ((TLRPC.TL_messages_forwardMessages) request).random_id) {
+                noteWire(id, null);
+            }
+        }
+        if (randomId != 0) {
+            noteWire(randomId, null);
+            // Not "this one goes plain": sent once more, it is asked about once more.
+            SpiderMarks.clearOutgoingEncryption(SpiderKeys.uidOf(account), randomId);
+        }
+        return replyTo == null ? null : wirePlain(account, dialogId, replyTo);
     }
 
     /**
@@ -2476,7 +2537,7 @@ public final class Spidergram {
         for (final TLRPC.TL_inputSingleMedia single : r.multi_media) {
             final Sealing sealing = sealingFor(account, dialogId, r.reply_to, single.random_id);
             if (sealing == null) {
-                throw new Blocked("media"); // half of an album cannot be in the clear
+                throw new Blocked("error"); // half of an album cannot be in the clear
             }
             final SpiderKeys.Key key = sealing.key;
             sealing.viewOnce = single.media != null && single.media.ttl_seconds != 0;
@@ -2610,6 +2671,11 @@ public final class Spidergram {
                 && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
                 && (r.flags & 2048) == 0 && r.rich_message == null) {
             return null; // closing an unencrypted poll from before encryption: carries no new text
+        }
+        if (r.media instanceof TLRPC.TL_inputMediaGeoLive && !waits && (r.flags & 2048) == 0 && r.rich_message == null
+                && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
+                && (((TLRPC.TL_inputMediaGeoLive) r.media).stopped || SpiderOpenly.isLive(uid, dialogId, r.id))) {
+            return null; // the user agreed to this live location, or ends one
         }
         final Sealing sealing = editSealing(account, dialogId, r.id);
         if (sealing == null) {
