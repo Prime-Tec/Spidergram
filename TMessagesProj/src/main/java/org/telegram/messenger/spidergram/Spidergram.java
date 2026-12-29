@@ -230,6 +230,11 @@ public final class Spidergram {
         return java.nio.ByteBuffer.wrap(h).getLong() & 0x3FFFFFFFFFFFFFFFL | 0x4000000000000000L;
     }
 
+    /** SendMessagesHelper: the app sends its key messages by itself, and what the person is writing in that chat stays. */
+    public static boolean keepsDraft(String message) {
+        return message != null && SpiderCodec.kind(message) == SpiderCodec.CONTROL;
+    }
+
     /**
      * True if this chat has a sending key for this account. Some topics may still send plain (the
      * lock button); this is the cautious check for code that only needs to know whether files may
