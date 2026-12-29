@@ -270,6 +270,8 @@ final class SpiderE2EShare {
             sources(friend);
             history(friend);
             switchedOff();
+            openLock(friend);
+            backup();
         } finally {
             active = false;
             SpiderE2E.shareServer(false);
@@ -492,5 +494,80 @@ final class SpiderE2EShare {
         String before = k.stored();
         SpiderKeys.generate(ME, CLUB);
         SpiderE2E.check("a new key leaves the stored ones alone", before != null && before.equals(k.stored()) && before.equals(SpiderKeys.keys(ME, FRIEND).get(0).stored()), null);
+    }
+
+    /** The lock is about what is sent from here; what has come encrypted stays so. */
+    private static void openLock(SpiderE2E.Peer friend) throws Exception {
+        final String text = "Прочти и забудь";
+        TLRPC.Message m = SpiderE2E.fromTelegram(FRIEND, FRIEND, numbers.incrementAndGet(), friend.seal(FRIEND, text, null, null), SpiderE2E.now());
+        SpiderRelay.apply(0, new ArrayList<>(Collections.singletonList(SpiderE2ELater.news(FRIEND, m))));
+        SpiderE2E.await("one more from the friend", 15000, () -> SpiderE2E.find(FRIEND, text) != null, null);
+        final MessageObject o = new MessageObject(0, m, false, true);
+        SpiderSecurityPrefs.GlobalConfig c = SpiderSecurityPrefs.getGlobal(ME);
+        int before = c.notifyMode;
+        c.notifyMode = SpiderSecurityPrefs.NOTIFY_NAME_ONLY;
+        SpiderSecurityPrefs.setGlobal(ME, c);
+        SpiderKeys.setSendEnabled(ME, FRIEND, false);
+        try {
+            SpiderE2E.check("the lock is open", !Spidergram.isEncrypted(0, FRIEND, 0), null);
+            SpiderE2E.check("only the name in its notification", SpiderStrings.NOTIFY_TEXT.equals(SpiderPush.textOf(o)), SpiderPush.textOf(o));
+            SpiderE2E.check("it counts as encrypted", SpiderPremium.isSealed(o), null);
+            final CopyOnWriteArrayList<String> answers = new CopyOnWriteArrayList<>();
+            SpiderE2E.open(FRIEND);
+            SpiderE2E.check("it is on the screen", SpiderE2E.shown(text) != null, SpiderE2E.dump(FRIEND));
+            SpiderE2E.ui(() -> {
+                TLRPC.TL_messages_translateText r = new TLRPC.TL_messages_translateText();
+                TLRPC.TL_textWithEntities t = new TLRPC.TL_textWithEntities();
+                t.text = text;
+                r.text.add(t);
+                r.flags |= 2;
+                r.to_lang = "en";
+                ConnectionsManager.getInstance(0).sendRequest(r, (response, error) -> answers.add(error == null ? "ok" : error.text));
+            });
+            SpiderE2E.await("it is not given to be translated", 10000, () -> answers.size() == 1 && answers.get(0).startsWith("SPIDERGRAM_BLOCKED"), () -> answers);
+            SpiderE2E.back();
+        } finally {
+            SpiderKeys.setSendEnabled(ME, FRIEND, true);
+            c.notifyMode = before;
+            SpiderSecurityPrefs.setGlobal(ME, c);
+        }
+    }
+
+    /** A copy put onto a phone that knows nothing: what was switched off is off, what was compared is compared. */
+    private static void backup() throws Exception {
+        final long uid = 999_888_771L, off = 70_011L, on = 70_012L;
+        final byte[] key = SpiderCrypto.randomBytes(32), other = SpiderCrypto.randomBytes(32);
+        File dir = new File(ApplicationLoader.applicationContext.getCacheDir(), "share_backup");
+        dir.mkdirs();
+        try {
+            SpiderKeys.setSendEnabled(uid, off, false);
+            SpiderKeys.generate(uid, on);
+            String code = SpiderBackup.createOrRotateRecoveryCode(uid);
+            SpiderBackup.markRecoveryCodeConfirmed(uid);
+            SpiderBackup.BackupResult made = SpiderBackup.createBackupSync(0, uid, false, new SpiderBackupCodec.KdfParams(1024, 1, 1), dir);
+            SpiderE2E.check("a copy is made", made.ok, made.error);
+            SpiderKeys.setSendEnabled(uid, off, true);
+            SpiderAuto.forgetAccount(uid);
+            SpiderBackup.forgetAccount(uid);
+            SpiderE2E.check("the phone has forgotten", !SpiderKeys.isSendExplicitlyDisabled(uid, off), null);
+            SpiderBackup.RestoreResult back = SpiderBackup.restoreFromFileListSync(0, uid, made.writtenFiles, code);
+            SpiderE2E.check("the copy is put back", back.ok, back.errorMessage);
+            SpiderE2E.check("switched off stays switched off without a key", SpiderKeys.isSendExplicitlyDisabled(uid, off) && !SpiderKeys.hasKeysForUid(uid, off), null);
+            SpiderE2E.check("the other chat is on", !SpiderKeys.isSendExplicitlyDisabled(uid, on), null);
+            SpiderAuto.restoreVerifiedDevice(uid, on, on, 5L, key);
+            SpiderE2E.check("a compared device is compared, by its key", SpiderAuto.isVerified(uid, on, on, 5L, key) && !SpiderAuto.isVerified(uid, on, on, 5L, other), null);
+        } finally {
+            SpiderKeys.setSendEnabled(uid, off, true);
+            SpiderKeys.removeAll(uid, on);
+            SpiderArchive.wipeForTest(uid);
+            SpiderAuto.forgetAccount(uid);
+            SpiderBackup.forgetAccount(uid);
+            SpiderSecurityPrefs.forgetAccount(uid);
+            File[] all = dir.listFiles();
+            for (File f : all == null ? new File[0] : all) {
+                f.delete();
+            }
+            dir.delete();
+        }
     }
 }

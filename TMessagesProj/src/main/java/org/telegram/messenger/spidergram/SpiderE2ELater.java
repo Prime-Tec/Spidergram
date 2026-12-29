@@ -446,6 +446,7 @@ final class SpiderE2ELater {
             cancelWithoutTelegram(peer);
             cancelWithoutServer(peer);
             movedAndNow(peer);
+            movedLater(peer);
             nowWithoutTelegram(peer);
             deletedElsewhere(peer);
             received(peer);
@@ -692,6 +693,52 @@ final class SpiderE2ELater {
         SpiderE2E.check("later: «send now» sends it from the server first", ours && Boolean.TRUE.equals(inMailbox[0]) && item != null && text.equals(peer.open(PEER, item).text), ours + " " + inMailbox[0]);
         only("later: sent now, it is in the chat once", PEER, text);
         SpiderE2E.await("later: and nothing is left", 20000, () -> waits(0, 0, 0) && at(id) == null, SpiderE2ELater::both);
+        SpiderE2E.back();
+    }
+
+    private static SpiderLater.Entry open(long at) {
+        for (SpiderLater.Entry e : SpiderLater.snapshot(ME)) {
+            if (e.done == 0 && e.at == at) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /** To a later time: a new letter instead of the old one. While Telegram has not answered, its request goes out with the new time. */
+    private static void movedLater(SpiderE2E.Peer peer) throws Exception {
+        SpiderE2E.telegramUp = true;
+        final String text = "Сначала пораньше";
+        final int at = SpiderE2E.now() + 7200, later = at + 3600;
+        schedule(PEER, text, at);
+        SpiderE2E.await("later: scheduled to be moved on", 30000, () -> last() != 0 && told(at), SpiderE2ELater::both);
+        final int id = last();
+        final String own = open(at).own, wire = at(id).wire;
+        openList(PEER);
+        edit(PEER, text, null, later);
+        SpiderE2E.await("later: both have the later time", 40000, () -> told(later) && at(id) != null && at(id).date == later, () -> both() + " " + log);
+        SpiderLater.Entry e = open(later);
+        SpiderE2E.check("later: it is a new letter, at Telegram too", e != null && !own.equals(e.own) && !wire.equals(at(id).wire), e == null ? null : e.own);
+        SpiderE2E.shot("84-later-moved-on");
+        delete(PEER, id);
+        SpiderE2E.await("later: taken back after that", 30000, () -> waits(0, 0, 0) && at(id) == null, () -> both() + " " + log);
+
+        SpiderE2E.telegramUp = false;
+        final String second = "Пока Telegram нет";
+        schedule(PEER, second, at);
+        SpiderE2E.await("later: only the server has it", 30000, () -> waits(1, at, 1) && SpiderE2E.shown(second) != null, SpiderE2ELater::both);
+        SpiderE2E.check("later: Telegram has nothing yet", last() == 0, log);
+        SpiderE2E.telegramUp = true;
+        log.clear();
+        edit(PEER, second, null, later);
+        SpiderE2E.await("later: Telegram gets it with the time that holds now", 40000, () -> last() != 0 && at(last()).date == later && told(later), () -> both() + " " + log);
+        int scheduled = 0;
+        for (String s : log) {
+            scheduled += s.startsWith("schedule") ? 1 : 0;
+        }
+        SpiderE2E.check("later: once", scheduled == 1, log);
+        delete(PEER, last());
+        SpiderE2E.await("later: and this one is taken back", 30000, () -> waits(0, 0, 0) && last() == 0, () -> both() + " " + log);
         SpiderE2E.back();
     }
 
