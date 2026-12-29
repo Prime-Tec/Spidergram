@@ -785,7 +785,11 @@ def cost():
     w.now = T0 + 60; table.append(("release one, wake one", price(lambda: m._tick(m._pool))))
     for _ in range(10): Letter(w, k, T0 + 120, text).hold()
     w.now = T0 + 120; time.sleep(5.1 if REAL else 0); table.append(("release ten", price(lambda: m._tick(m._pool))))
-    for n in range(300): Letter(w, newkey(), T0 + 9000 + n % 7, text).hold(n % 2)
+    here = w.address
+    for n in range(300):
+        w.address = "198.51.100.%d" % (n % 9 + 1)
+        Letter(w, newkey(), T0 + 9000 + n % 7, text).hold(n % 2)
+    w.address = here
     Letter(w, k, T0 + 180, text).hold(); w.now = T0 + 180; time.sleep(5.1); table.append(("release one of 301", price(lambda: m._tick(m._pool))))
     table.append(("an ordinary message", w.ok(op="send", k=k, d=b64(text), cost=True)["cost"]))
     for name, c in table: print("  %-24s %4s  %s" % (name, units(c), " ".join(str(x[1]) if len(x) < 3 else "%s(cpu %d+%d us, io %d)" % (x[1], x[2]["cpu_us"] - x[2]["compile_us"], x[2]["compile_us"], x[2]["io"]) for x in c)))

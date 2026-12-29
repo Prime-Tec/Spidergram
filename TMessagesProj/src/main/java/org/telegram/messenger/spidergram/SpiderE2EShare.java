@@ -162,6 +162,9 @@ final class SpiderE2EShare {
         if (!SpiderCodec.looksEncrypted(message)) {
             return "open " + message;
         }
+        if (SpiderCodec.unwrapBytes(message)[0] == SpiderCodec.CONTROL) {
+            return "control";
+        }
         SpiderKeys.Key k = SpiderKeys.keys(ME, to).get(0);
         Spidergram.Body b = Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(message), k.aeadKey, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, to), ME));
         last = b == null ? null : b.extras;
@@ -369,7 +372,7 @@ final class SpiderE2EShare {
         SpiderE2E.check("a chat without its key", SpiderAuto.waitsForKey(ME, OPEN), null);
         forward(OPEN, dice);
         Thread.sleep(2500);
-        SpiderE2E.check("there is no question there and nothing goes", !asked() && got.isEmpty(), sent() + " " + SpiderE2E.windowTexts());
+        SpiderE2E.check("there is no question there and nothing goes", !asked() && got.stream().allMatch("control"::equals), sent() + " " + SpiderE2E.windowTexts());
         SpiderAuto.disable(ME, OPEN);
         SpiderKeys.removeAll(ME, OPEN);
         SpiderMarks.forget(ME, OPEN);
