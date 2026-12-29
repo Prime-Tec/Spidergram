@@ -52,7 +52,8 @@ echo "== $TASK"
 ./gradlew.real --build-cache :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
 APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
-if [ -f e2e/FROM ] && [ -z "$PART" -o "$PART" = update ]; then
+# Some stages of the walk are about this version, so then it starts from nothing.
+if [ -f e2e/FROM ] && [ -z "$PART$ONLY" -o "$PART" = update ]; then
   # e2e/FROM: a commit of this branch with an older version. It does the walk, then this one is put over it.
   export UPDATE=/tmp/new.apk
   cp "$APK" $UPDATE; rm -rf /tmp/keep; mkdir /tmp/keep; cp -r e2e relay-yc /tmp/keep/
