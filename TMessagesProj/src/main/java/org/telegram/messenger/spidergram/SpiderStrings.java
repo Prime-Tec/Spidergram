@@ -466,6 +466,8 @@ final class SpiderStrings {
 
     static final String CONTROL_KEYS_V2 = "🔑 Spidergram: ключ чата обновлён";
     static final String CONTROL_KEYS_V2_MEMBERS = "🔑 Spidergram: обновлён список устройств чата";
+    static final String LATER_IN_GROUP = "Если до отправки кого-то исключат из чата, а ваше устройство не выйдет в сеть, исключённый сможет прочитать это сообщение";
+    static final String SOMEBODY = "Пользователь";
     static final String LATER_ON_SERVER = "на сервере";
     static final String LATER_WAITS = "ждёт отправки на сервер";
     static final String LATER_OLD_THERE = "на сервере прежний вариант";

@@ -574,6 +574,9 @@ public class ConnectionsManager extends BaseController {
                 }
             }
             native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
+            // Spidergram: a scheduled message may get another time while this waits for the connection.
+            org.telegram.messenger.spidergram.SpiderLater.onQueued(currentAccount, object, () -> takeBack(requestToken, () ->
+                    sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken)));
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -585,6 +588,7 @@ public class ConnectionsManager extends BaseController {
         public QuickAckDelegate onQuickAck;
         public WriteToSocketDelegate onWriteToSocket;
         public Runnable onCancelled;
+        public Runnable onTakenBack; // Spidergram
         public RequestCallbacks(RequestDelegateInternal onComplete, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket) {
             this.onComplete = onComplete;
             this.onQuickAck = onQuickAck;
@@ -611,6 +615,10 @@ public class ConnectionsManager extends BaseController {
         ConnectionsManager connectionsManager = getInstance(currentAccount);
         if (connectionsManager == null) return;
         RequestCallbacks callbacks = connectionsManager.requestCallbacks.get(requestToken);
+        if (callbacks != null && callbacks.onTakenBack != null) {
+            Utilities.stageQueue.postRunnable(callbacks.onTakenBack, 200); // the number is free again by then
+            callbacks.onTakenBack = null;
+        }
         if (cancelled) {
             if (callbacks != null) {
                 if (callbacks.onCancelled != null) {
@@ -682,6 +690,17 @@ public class ConnectionsManager extends BaseController {
                 });
             }
             native_cancelRequest(currentAccount, token, notifyServer);
+        });
+    }
+
+    /** Spidergram: a request that has not been answered leaves the queue, and "then" runs. Nothing happens if the answer has come. */
+    private void takeBack(int token, Runnable then) {
+        Utilities.stageQueue.postRunnable(() -> {
+            RequestCallbacks callbacks = requestCallbacks.get(token);
+            if (callbacks != null) {
+                callbacks.onTakenBack = then;
+                native_cancelRequest(currentAccount, token, false);
+            }
         });
     }
 
