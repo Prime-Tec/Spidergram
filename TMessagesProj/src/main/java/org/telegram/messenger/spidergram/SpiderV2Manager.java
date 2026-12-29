@@ -22,6 +22,8 @@ import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
+import org.telegram.tgnet.RequestDelegate;
+import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 
 import java.nio.ByteBuffer;
@@ -1289,6 +1291,39 @@ public final class SpiderV2Manager {
                 || totalPages >= MAX_CATCHUP_TOTAL_PAGES_PER_DIALOG;
     }
 
+    /** How long an answer of Telegram is waited for while there is a connection. */
+    static volatile long answerLimitMs = 60_000L;
+
+    /** On the v2 queue, as {@code then} is: exactly one call of it, with an error of our own if no answer comes. */
+    private static void askTelegram(final int account, final TLObject req, final RequestDelegate then) {
+        final boolean[] over = new boolean[1];
+        final Runnable[] limit = new Runnable[1];
+        final int token = ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+            if (over[0]) {
+                return;
+            }
+            over[0] = true;
+            v2Queue.cancelRunnable(limit[0]);
+            then.run(response, error);
+        }));
+        limit[0] = () -> {
+            if (over[0]) {
+                return;
+            }
+            if (ConnectionsManager.getInstance(account).getConnectionState() != ConnectionsManager.ConnectionStateConnected) {
+                v2Queue.postRunnable(limit[0], answerLimitMs); // it goes out when the connection is back
+                return;
+            }
+            over[0] = true;
+            ConnectionsManager.getInstance(account).cancelRequest(token, false);
+            TLRPC.TL_error none = new TLRPC.TL_error();
+            none.code = -1;
+            none.text = "NO_ANSWER";
+            then.run(null, none);
+        };
+        v2Queue.postRunnable(limit[0], answerLimitMs);
+    }
+
     private static void catchupStep(final CatchupState st) {
         final AccountRuntime rt = st.rt;
         if (rt.forgotten || runtimes.get(rt.ownerUid) != rt
@@ -1367,7 +1402,7 @@ public final class SpiderV2Manager {
         req.peer = peer;
         req.offset_id = st.phaseTop ? st.topOffsetId : st.downOffsetId;
         req.limit = CATCHUP_PAGE_SIZE;
-        ConnectionsManager.getInstance(st.account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+        askTelegram(st.account, req, (response, error) -> {
             if (rt.forgotten || runtimes.get(rt.ownerUid) != rt
                     || SpiderKeys.uidOf(st.account) != rt.ownerUid || rt.syncGeneration != st.gen) {
                 return;
@@ -1476,7 +1511,7 @@ public final class SpiderV2Manager {
                 rt.store.putMeta(META_CATCHUP_CURSOR_PREFIX + dialogId, cur.serialize());
             }
             v2Queue.postRunnable(() -> catchupStep(st), 60);
-        }));
+        });
     }
 
     private static void handleCatchupError(CatchupState st, TLRPC.TL_error error) {
@@ -1500,6 +1535,12 @@ public final class SpiderV2Manager {
                 st.rt.telegramCatchupRunning = false;
             }
         }
+        // The chats it has been through are remembered; the rest is asked for a little later.
+        v2Queue.postRunnable(() -> {
+            if (!st.rt.forgotten && runtimes.get(st.rt.ownerUid) == st.rt && st.rt.syncGeneration == st.gen) {
+                onTelegramSynced(st.account);
+            }
+        }, 10 * answerLimitMs);
     }
 
     private static void resolveMissingPeerForCatchup(final CatchupState st, final long dialogId) {
@@ -1508,7 +1549,7 @@ public final class SpiderV2Manager {
             TLRPC.TL_messages_getDialogs req = new TLRPC.TL_messages_getDialogs();
             req.limit = 100;
             req.offset_peer = new TLRPC.TL_inputPeerEmpty();
-            ConnectionsManager.getInstance(st.account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+            askTelegram(st.account, req, (response, error) -> {
                 if (st.rt.syncGeneration != st.gen) return;
                 if (error != null) {
                     handleCatchupError(st, error);
@@ -1521,7 +1562,7 @@ public final class SpiderV2Manager {
                     if (dRes.chats != null && !dRes.chats.isEmpty()) mc.putChats(dRes.chats, false);
                 }
                 catchupStep(st);
-            }));
+            });
             return;
         }
         if (!st.triedPeerNetResolve) {
@@ -1531,9 +1572,10 @@ public final class SpiderV2Manager {
                 TLRPC.TL_inputUser iu = new TLRPC.TL_inputUser();
                 iu.user_id = dialogId;
                 req.id.add(iu);
-                ConnectionsManager.getInstance(st.account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+                askTelegram(st.account, req, (response, error) -> {
                     if (st.rt.syncGeneration != st.gen) return;
                     if (error != null) {
+                        st.triedPeerNetResolve = classifyCatchupError(error) == CatchupErrorKind.PERMANENT;
                         handleCatchupError(st, error);
                         return;
                     }
@@ -1551,14 +1593,15 @@ public final class SpiderV2Manager {
                     // Server confirmed peer does not exist / inaccessible
                     clearCatchupCursor(st.rt, dialogId);
                     advanceCatchupDialog(st);
-                }));
+                });
                 return;
             }
             TLRPC.TL_messages_getChats req = new TLRPC.TL_messages_getChats();
             req.id.add(-dialogId);
-            ConnectionsManager.getInstance(st.account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+            askTelegram(st.account, req, (response, error) -> {
                 if (st.rt.syncGeneration != st.gen) return;
                 if (error != null) {
+                    st.triedPeerNetResolve = classifyCatchupError(error) == CatchupErrorKind.PERMANENT;
                     handleCatchupError(st, error);
                     return;
                 }
@@ -1574,7 +1617,7 @@ public final class SpiderV2Manager {
                 }
                 clearCatchupCursor(st.rt, dialogId);
                 advanceCatchupDialog(st);
-            }));
+            });
             return;
         }
         clearCatchupCursor(st.rt, dialogId);
@@ -2684,7 +2727,7 @@ public final class SpiderV2Manager {
         } else {
             req.offset_id = offsetId;
         }
-        ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> v2Queue.postRunnable(() -> {
+        askTelegram(account, req, (response, error) -> {
             if (hasEpochInstalled(rt, wireChatId, epHex)) {
                 return;
             }
@@ -2717,7 +2760,7 @@ public final class SpiderV2Manager {
             }
             final int nextOffsetId = minId;
             v2Queue.postRunnable(() -> searchEpochHistoryPage(account, rt, dialogId, wireChatId, peer, epHex, msgDate, nextOffsetId, page + 1), 40);
-        }));
+        });
     }
 
     private static void maybeAskNeedEpochAfterSearch(int account, AccountRuntime rt, long dialogId,
