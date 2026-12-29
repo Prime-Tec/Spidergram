@@ -1944,8 +1944,7 @@ public final class SpiderV2Manager {
             wire = rt.engine.buildAnnounce(wireChatId, needEpoch);
         }
         if (wire != null) {
-            SpiderAuto.sendControlRaw(account, dialogId, wire);
-            SpiderRelay.postV2Control(ownerUid, dialogId, wire, null);
+            SpiderRelay.postV2ControlOnce(ownerUid, dialogId, wire, SpiderAuto.sendControlRaw(account, dialogId, wire));
         }
     }
 
@@ -2329,8 +2328,7 @@ public final class SpiderV2Manager {
             onSendableEpochReady(account, rt, dialogId, sendableSeq);
         }
         if (vouchWire != null && account >= 0) {
-            SpiderAuto.sendControlRaw(account, dialogId, vouchWire);
-            SpiderRelay.postV2Control(ownerUid, dialogId, vouchWire, null);
+            SpiderRelay.postV2ControlOnce(ownerUid, dialogId, vouchWire, SpiderAuto.sendControlRaw(account, dialogId, vouchWire));
         }
         if (onV2 && account >= 0) {
             v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, dialogId, true, null));
@@ -2362,8 +2360,7 @@ public final class SpiderV2Manager {
             }
         }
         if (vouchWire != null && account >= 0) {
-            SpiderAuto.sendControlRaw(account, dialogId, vouchWire);
-            SpiderRelay.postV2Control(ownerUid, dialogId, vouchWire, null);
+            SpiderRelay.postV2ControlOnce(ownerUid, dialogId, vouchWire, SpiderAuto.sendControlRaw(account, dialogId, vouchWire));
         }
         if (!immediateOutbox.isEmpty()) {
             final List<PendingOutboxDispatch> toDispatch = immediateOutbox;

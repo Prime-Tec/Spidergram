@@ -5430,7 +5430,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         TLRPC.TL_messages_sendMedia reqSend = new TLRPC.TL_messages_sendMedia();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message);
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5488,14 +5488,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             StarsController.getInstance(currentAccount).beforeSendingMessage(newMsgObj);
                         }
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message)) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     } else {
                         final TLRPC.TL_messages_sendMessage reqSend = new TLRPC.TL_messages_sendMessage();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message);
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5551,7 +5551,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             StarsController.getInstance(currentAccount).beforeSendingMessage(newMsgObj);
                         }
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message)) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     }

@@ -1157,7 +1157,7 @@ public final class SpiderArchive {
         return count(ownerUid) > 0;
     }
 
-    // ---- File-key markers sealed with the archive key (spdr2:) ----------------------------------
+    // ---- File-key markers sealed with the archive key (spdr4:) ----------------------------------
 
     static byte[] sealFileMarker(long ownerUid, long docId, byte[] payload) {
         AccountDb adb = open(ownerUid);

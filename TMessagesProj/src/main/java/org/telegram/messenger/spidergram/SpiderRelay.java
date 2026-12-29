@@ -192,6 +192,8 @@ public final class SpiderRelay {
     private static final LinkedHashMap<String, Outdated> outdated = lru(MAX_OUTDATED);
     /** "ownerUid:wireId" of mailbox items already acted on. */
     private static final LinkedHashMap<String, Boolean> handled = lru(MAX_HANDLED);
+    /** Key messages that some thread is taking in right now (under {@link #lock}). */
+    private static final HashSet<String> takingIn = new HashSet<>();
     /** Messages this device knows only through the mailbox (shown copies and our own), by "ownerUid:wireId". */
     private static final LinkedHashMap<String, Local> locals = new LinkedHashMap<String, Local>(64, 0.75f, false) {
         @Override
@@ -1096,6 +1098,16 @@ public final class SpiderRelay {
     }
 
     /**
+     * The same for a v2 packet that its maker puts into the mailboxes itself, without waiting for Telegram:
+     * whoever comes first, this or {@link #onControlSent}, posts it, and the other one does not.
+     */
+    static void postV2ControlOnce(long ownerUid, long dialogId, String wire, boolean handedOver) {
+        if (wire != null && (!handedOver || newControls.remove(wire) != null)) {
+            postV2Control(ownerUid, dialogId, wire, null);
+        }
+    }
+
+    /**
      * Item 2: Posts a v2 control packet (ANNOUNCE_V2 / VOUCH_V2) to the backup channel.
      */
     static boolean postV2Control(long ownerUid, long dialogId, String wire, List<byte[]> extraRelayKeys) {
@@ -1779,8 +1791,14 @@ public final class SpiderRelay {
             return true; // a newer version of it is here, or its author took it back
         }
         synchronized (lock) {
+            if (item.type == SpiderRelayCodec.TYPE_CONTROL && takingIn.contains(sid)) {
+                return false; // nobody knows yet whether the other thread can write it down: look again later
+            }
             if (seen.containsKey(scoped(ownerUid, rootOf(id))) || handled.containsKey(sid) || locals.containsKey(sid)) {
                 return true;
+            }
+            if (item.type == SpiderRelayCodec.TYPE_CONTROL) {
+                takingIn.add(sid);
             }
         }
         int kind = SpiderCodec.kind(wire);
@@ -1799,6 +1817,14 @@ public final class SpiderRelay {
                         handled.remove(sid);
                     }
                     return false;
+                } finally {
+                    synchronized (lock) {
+                        takingIn.remove(sid);
+                    }
+                }
+            } else {
+                synchronized (lock) {
+                    takingIn.remove(sid);
                 }
             }
             return true;
