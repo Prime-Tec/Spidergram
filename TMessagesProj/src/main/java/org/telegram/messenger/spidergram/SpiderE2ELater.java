@@ -479,8 +479,11 @@ final class SpiderE2ELater {
         SpiderE2E.check("later: logging out would warn", SpiderLater.logoutNote(0).contains("1"), SpiderLater.logoutNote(0));
         SpiderE2E.back();
         SpiderRelayCodec.Item item = letter(peer, 60000);
-        SpiderE2E.check("later: at its time the other phone gets it from the mailbox", item != null && text.equals(peer.open(PEER, item).text) && item.date == at && item.relayOnly()
-                && SpiderE2E.now() >= at, item == null ? "nothing" : item.date + " " + at + " flags " + item.flags);
+        // By the clock of the server, which sends it: the one of the emulator may be a little behind.
+        double clock = SpiderE2E.http(new JSONObject().put("op", "test_later")).getDouble("now");
+        String came = item == null ? null : peer.open(PEER, item).text;
+        SpiderE2E.check("later: at its time the other phone gets it from the mailbox", item != null && text.equals(came) && item.date == at && item.relayOnly()
+                && clock >= at, item == null ? "nothing" : came + " " + item.date + " " + at + " at " + clock + " flags " + item.flags);
         only("later: it is in my chat once", PEER, text);
         openList(PEER);
         SpiderE2E.await("later: it has left the list", 15000, () -> SpiderE2E.shown(text) == null, null);

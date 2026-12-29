@@ -202,7 +202,7 @@ class H(BaseHTTPRequestHandler):
             if op == "test_later":
                 if "fail" in r:
                     FAILS[0] = time.time() + r["fail"]
-                return self.reply(200, {"waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
+                return self.reply(200, {"now": time.time(), "waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
             if op == "test_add":   # what the phone and the app for Windows tell each other (pc.sh)
                 BOARD.setdefault(r["name"], []).append(r["value"])
                 return self.reply(200, {})

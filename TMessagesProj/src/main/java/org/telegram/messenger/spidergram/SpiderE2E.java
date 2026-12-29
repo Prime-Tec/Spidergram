@@ -4019,7 +4019,8 @@ public final class SpiderE2E {
             MessageObject got = nextSticker("cross: a sticker sent on from the computer is a sticker here", before);
             if (got != null) {
                 check("cross: a Premium one, with its emoji and the word that it was sent on",
-                        got.isPremiumSticker() && "\uD83D\uDD77".equals(got.getStickerEmoji()) && got.messageOwner.fwd_from != null, about(got) + " " + got.getStickerEmoji() + " " + got.messageOwner.fwd_from);
+                        got.isPremiumSticker() && "\uD83D\uDD77".equals(got.getStickerEmoji()) && got.messageOwner.fwd_from != null
+                                && !android.text.TextUtils.isEmpty(got.messageOwner.fwd_from.from_name), about(got) + " " + got.getStickerEmoji() + " " + got.messageOwner.fwd_from);
                 await("cross: its file is the one that was sent", 30000, () -> {
                     File f = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.messageOwner);
                     return f.isFile() && java.util.Arrays.equals(unpacked(f), sun);
