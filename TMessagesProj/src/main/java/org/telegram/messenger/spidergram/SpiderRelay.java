@@ -1554,7 +1554,16 @@ public final class SpiderRelay {
         }
         try {
             ensureLoaded();
-            poll(Collections.singletonList(new SpiderKeys.ChatRef(ownerUid, dialogId)), true, false);
+            List<SpiderKeys.ChatRef> chat = Collections.singletonList(new SpiderKeys.ChatRef(ownerUid, dialogId));
+            long from = android.os.SystemClock.elapsedRealtime();
+            try {
+                poll(chat, true, false);
+            } catch (java.io.IOException e) {
+                if (android.os.SystemClock.elapsedRealtime() - from > 2000) {
+                    throw e; // there is no network: the next usual reading will find it
+                }
+                poll(chat, true, false); // the connection broke off; reading changes nothing on the server
+            }
             processWaiting();
         } catch (Throwable e) {
             if (SpiderE2E.isOn()) {
