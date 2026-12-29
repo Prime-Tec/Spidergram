@@ -2974,30 +2974,52 @@ final class SpiderE2EV2 {
         registerGroupInApp(GROUP_LOCKS_ID, "Включение защиты", PEER_ORDER, "Эрин", "Тестова");
         SpiderAuto.enable(0, GROUP_LOCKS);
         final String mine = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LOCKS);
-        final java.util.concurrent.CountDownLatch end = new java.util.concurrent.CountDownLatch(3);
-        final int rounds = 60;
+        final int rounds = 20; // every key written makes the next one slower to write
+        final int[] done = new int[3], refused = new int[1];
         final Runnable[] sides = {
                 () -> {
                     synchronized (SpiderAuto.lock) { // as SpiderAuto does it
+                        SpiderE2E.sleep(60); // the announcement is on its way in by now
                         SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
                     }
                 },
-                () -> SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LOCKS, SpiderE2E.ME, mine, SpiderE2E.now(), false, null),
+                () -> {
+                    String said = SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LOCKS, SpiderE2E.ME, mine, SpiderE2E.now(), false, null);
+                    refused[0] += SpiderStrings.CONTROL_FORGED.equals(said) ? 1 : 0;
+                },
                 () -> {
                     SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
                     SpiderCaps.everybodyHas(SpiderE2E.ME, GROUP_LOCKS, 1);
                 },
         };
-        for (Runnable side : sides) {
-            new Thread(() -> {
-                for (int i = 0; i < rounds; i++) {
-                    side.run();
+        final Thread[] threads = new Thread[sides.length];
+        for (int n = 0; n < sides.length; n++) {
+            final int side = n;
+            threads[n] = new Thread(() -> {
+                // the announcements go on for as long as keys are made
+                while (done[side] < rounds || side == 1 && (threads[0].isAlive() || threads[2].isAlive())) {
+                    sides[side].run();
+                    done[side]++;
+                    SpiderE2E.sleep(side == 1 ? 5 : 0);
                 }
-                end.countDown();
-            }).start();
+            }, "locks" + n);
         }
+        for (Thread t : threads) {
+            t.start();
+        }
+        final long until = System.currentTimeMillis() + 60000;
+        StringBuilder where = new StringBuilder();
+        for (Thread t : threads) {
+            t.join(Math.max(1, until - System.currentTimeMillis()));
+            if (t.isAlive()) {
+                StackTraceElement[] at = t.getStackTrace();
+                where.append(t.getName()).append(' ').append(t.getState()).append(' ')
+                        .append(java.util.Arrays.asList(at).subList(0, Math.min(8, at.length))).append("; ");
+            }
+        }
+        SpiderE2E.log("B-Keys: rounds " + java.util.Arrays.toString(done) + " in " + (System.currentTimeMillis() - until + 60000) + " ms");
         SpiderE2E.check("B-Keys: an announcement and the first key at the same moment do not stop each other",
-                end.await(60, java.util.concurrent.TimeUnit.SECONDS), "still busy: " + end.getCount());
+                where.length() == 0 && refused[0] == 0, where + " refused " + refused[0]);
         SpiderAuto.disable(0, GROUP_LOCKS);
         SpiderKeys.removeAll(SpiderE2E.ME, GROUP_LOCKS);
         SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_LOCKS);
