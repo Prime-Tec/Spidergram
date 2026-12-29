@@ -33,7 +33,7 @@ class Killed(BaseException):
 
 class Mem:
     COLUMNS = {"boxes": ("box", "last", "live"), "items": ("box", "seq", "ts", "d"), "subs": ("box", "dev", "token", "ts", "woke"),
-               "later": ("id", "v", "box", "at", "made", "d", "seq", "ts")}
+               "later": ("id", "v", "box", "at", "made", "d", "seq", "ts", "src")}
     KEY = {"boxes": 1, "items": 2, "subs": 2, "later": 1}
 
     def __init__(self):
@@ -65,6 +65,8 @@ class Mem:
             read = lambda: [sorted((dict(r) for q in p["$req"] for r in by("items", lambda r: r["box"] == q["box"] and r["seq"] > q["after"])), key=lambda r: (r["box"], r["seq"]))[:101]]
         elif text == m.LATER_ROW:
             read = lambda: [by("later", lambda r: r["id"] == p["$id"]), by("boxes", lambda r: r["box"] in p["$rows"])]
+        elif text == m.LATER_SALT:
+            read = lambda: [by("boxes", lambda r: r["box"] == p["$box"])]
         elif text == m.LATER_HELD:
             read = lambda: [by("later", lambda r: r["id"] in p["$rows"])]
         elif text == m.LATER_DUE:
@@ -78,8 +80,9 @@ class Mem:
             ok = lambda r: r["woke"] is None or r["woke"] < real - p["$gap"].total_seconds()
             read = lambda: [by("subs", lambda r: ok(r) and (r["box"] == p["$box"] and r["dev"] != p["$dev"] if text == m.SUBS else r["box"] in p["$rows"]))[:m.MAX_WAKE]]
         else:
-            w = {m.LATER_SET: lambda: [("later", {c[1:]: p[c] for c in ("$id", "$v", "$box", "$at", "$made", "$d", "$ts")})] + ups("boxes", "$boxes"),
+            w = {m.LATER_SET: lambda: [("later", {c[1:]: p[c] for c in ("$id", "$v", "$box", "$at", "$made", "$d", "$ts", "$src")})] + ups("boxes", "$boxes"),
                  m.LATER_SEND: lambda: ups("boxes", "$boxes") + [("items", dict(r, ts=now.ts)) for r in p["$items"]] + ups("later", "$sent"),
+                 m.LATER_SALTED: lambda: [("boxes", {"box": p["$box"], "live": p["$live"]})],
                  m.LATER_DONE: lambda: ups("later", "$done") + ups("boxes", "$boxes"),
                  m.REG: lambda: ups("subs", "$rows"), m.WOKE: lambda: [("subs", dict(r, woke=time.time())) for r in p["$rows"]],
                  m.GONE: lambda: [("subs", dict(r, gone=True)) for r in p["$rows"]]}
@@ -239,8 +242,11 @@ class World:
         m.LATER_CHECK = 10 ** 9   # only where a part wants it
         return m
 
+    address = "203.0.113.5"
+
     def ask(self, i=0, **req):
-        r = (self.i[i] if isinstance(i, int) else i).handler({"body": json.dumps(req)}, None)
+        event = {"body": json.dumps(req), "requestContext": {"identity": {"sourceIp": self.address}}}
+        r = (self.i[i] if isinstance(i, int) else i).handler(event, None)
         return r["statusCode"], json.loads(r["body"])
 
     def ok(self, i=0, **req):
@@ -259,13 +265,15 @@ class World:
         """What must be true between any two requests."""
         later, boxes, items = self.table("later"), {r["box"]: r for r in self.table("boxes")}, self.table("items")
         wait = [r for r in later if r["at"] is not None and r["seq"] is None]
+        froms = {box: r["last"] for box, r in boxes.items() if box.startswith(b"later-from") and r["last"]}
+        assert froms == {s: sum(r["src"] == s for r in wait) for s in {r["src"] for r in wait} - {None}}, "the counts of the addresses"
         alarm = (boxes.get(b"later") or {}).get("last") or 0
         assert ((boxes.get(b"later-count") or {}).get("last") or 0) == len(wait), "the count"
         open_ = [r["at"] for r in later if r["at"] is not None]
         assert not open_ or 0 < alarm <= min(open_), "the alarm rings too late: %s, %s" % (alarm, min(open_))
         for r in wait: assert r["d"] and r["box"] and r["ts"] is None, "a letter that waits must be whole and not expire"
         for r in later:
-            if r["at"] is None: assert r["d"] is None and r["box"] is None and r["ts"] is not None, "what is done keeps nothing and expires"
+            if r["at"] is None: assert r["d"] is None and r["box"] is None and r["src"] is None and r["ts"] is not None, "what is done keeps nothing and expires"
         by = {}
         for r in items: by.setdefault(r["box"], []).append(r["seq"])
         for box, seqs in by.items(): assert sorted(seqs) == list(range(1, boxes[box]["last"] + 1)), "the numbers of a box have no gaps"
@@ -566,6 +574,19 @@ def limits():
     xs[0].drop(); assert w.ask(**x.req())[0] == 200 and w.ask(**Letter(w, k, T0 + 9).req())[0] == 507
     w.now = T0 + 200; w.tick(); assert w.ask(**Letter(w, k, T0 + 900).req())[0] == 200; w.right()
     assert w.ask(op="send", k=k, d=b64(b"x"))[0] == 200, "the ordinary ones are not in that count"
+    # as many as LATER_FROM from one address; those of another do not count, and its own come back when letters leave
+    w = World(); k = newkey(); w.i[0].LATER_FROM = w.i[1].LATER_FROM = 5
+    xs = [Letter(w, k, T0 + 100 + n) for n in range(5)]; [x.hold(n % 2) for n, x in enumerate(xs)]; w.right()
+    more = Letter(w, k, T0 + 300); assert w.ask(**more.req()) == (507, {"error": "full"}) == w.ask(1, **more.req())
+    assert xs[0].change(text=b"changed").hold()["ok"] and xs[0].hold()["ok"], "a change is not a new one"
+    w.address = "203.0.113.6"; other = Letter(w, k, T0 + 400); assert other.hold()["ok"] and xs[1].change(at=T0 + 90).hold()["ok"]; w.right()
+    w.address = World.address; assert w.ask(**more.req())[0] == 507; xs[4].drop(); w.right(); assert more.hold()["ok"] and w.ask(**xs[3].change(at=T0 + 50).req())[0] == 200
+    w.now = T0 + 50; w.tick(); w.right(); assert Letter(w, k, T0 + 500).hold()["ok"] and w.ask(**Letter(w, k, T0 + 500).req())[0] == 507
+    w.address = "2001:db8:1:2::1"; [Letter(w, k, T0 + 600).hold() for _ in range(5)]
+    w.address = "2001:db8:1:2:ffff::9"; assert w.ask(**Letter(w, k, T0 + 600).req())[0] == 507; w.address = "2001:db8:1:3::1"; assert Letter(w, k, T0 + 600).hold()["ok"]
+    w.address = None; [Letter(w, k, T0 + 700).hold() for _ in range(7)]; w.right()
+    assert not [r for r in w.table("boxes") if b"203.0" in r["box"] or b"\xcb\x00\x71" in r["box"]], "no address is written down"
+    w.now = T0 + 800; w.tick(); w.right(); w.address = World.address; [Letter(w, k, T0 + 900).hold() for _ in range(5)]; w.right()
     print("limits hold, and there is room again when letters leave")
 
 
@@ -589,7 +610,9 @@ def timer():
     # "now" is accepted but the release does not work at this moment: it is kept, and the timer sends it
     w.i[0]._release, good = (lambda pool: 1 / 0), w.i[0]._release; z = Letter(w, k, w.now)
     assert z.hold() == {"state": "held", "v": 1, "at": w.now, "ok": True} and len(p.look()) == 4
-    w.i[0]._release = good; w.tick(); assert p.look()[4:] == [z.text]
+    w.i[0]._release = lambda pool: None   # or it had no time for this one
+    was = z.text; assert z.hold()["ok"]; z.text = b"not what is there"; a = z.hold(); assert a["state"] == "held" and a["ok"] is False, "the same number with something else"
+    z.text = was; w.i[0]._release = good; w.tick(); assert p.look()[4:] == [z.text]
     # an HTTP request is not the timer, and what looks like it only does what the timer does anyway
     r = w.i[0].handler({"body": json.dumps({"messages": [1]}), "messages": [1]}, None); assert r["statusCode"] == 400
     z = Letter(w, k, w.now + 100); z.hold(); w.i[0].handler({"messages": ["?"]}, None); assert z.state()["state"] == "held"
@@ -612,6 +635,12 @@ def wakes():
     w.now = T0 + 60; w.tick(); w.now += 60; Letter(w, k, w.now + 1, b"new").hold(); w.now += 1; w.tick(); w.now += 60; w.tick()
     assert len(Phone(w, k).look()) == n + 4; w.right()
     # nobody to wake
+    # one that goes at once is tried again for as long, however long it has waited and whatever time was given
+    for early in (1, T0 + 6990):
+        w = World(); k = newkey(); w.ok(op="reg", boxes=[k], devs=["%016x" % 1], token=TOKEN); w.push = None
+        x = Letter(w, k, T0 + 20000); x.hold(); w.now += 7000; x.change(at=early).hold()
+        for _ in range(9): w.now += 60; w.tick()
+        assert 5 <= len(w.pushed) <= 7, len(w.pushed); w.right()
     w = World(); x = Letter(w, newkey(), T0 + 5); x.hold(); w.now += 5; w.tick(); assert not w.pushed and x.state()["state"] == "sent"
     # a relay that hangs: one run stays far below the 30 seconds a function has (here 8 seconds are 0.4)
     w = World(); ks = [newkey() for _ in range(30)]; m = w.i[0]; m._push = lambda t: time.sleep(.4)
@@ -728,10 +757,12 @@ def back():
     z = Letter(w, k, T0 + 900); z.hold(); w.i[0].LATER_ALL = 1; assert w.ask(**Letter(w, k, T0 + 900).req())[0] == 507
     if REAL:   # what README.md says about emptying the queue
         text = 'DELETE FROM later WHERE at IS NOT NULL; UPSERT INTO boxes (box, last) VALUES ("later", 0ul), ("later-count", 0ul);'
+        Real.pool.execute_with_retries('UPDATE boxes SET last = 0ul WHERE box >= "later-from" AND box < "later-frop";')
         Real.pool.execute_with_retries(text); w.right(); assert z.state() is None and Letter(w, k, T0 + 900).hold()["ok"]
         rs = Real.pool.execute_with_retries('SELECT box, last, Length(live) AS timer FROM boxes WHERE box = "later"'); assert rs[0].rows[0].timer == 4
         # the first request to a new version, with the tables of the old one
         Real.pool.execute_with_retries("DROP TABLE later"); Real.pool.execute_with_retries('UPSERT INTO boxes (box, last) VALUES ("later", 0ul), ("later-count", 0ul)')
+        Real.pool.execute_with_retries('UPDATE boxes SET last = 0ul WHERE box >= "later-from" AND box < "later-frop";')
         n = w.instance(); n._schema_ready = False; a = Letter(w, k, T0 + 900); assert w.ok(n, **a.req())["ok"] and a.state()["state"] == "held"; w.right()
     print("the old version and the new one on the same tables")
 
