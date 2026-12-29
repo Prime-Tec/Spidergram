@@ -816,6 +816,16 @@ public final class SpiderE2E {
                 return v2Mock;
             }
         }
+        if (account == 0 && request instanceof TLRPC.TL_users_getFullUser && ((TLRPC.TL_users_getFullUser) request).id != null) {
+            long id = ((TLRPC.TL_users_getFullUser) request).id.user_id;
+            TLRPC.UserFull full = profiles.get(id);
+            if (full != null) {
+                TLRPC.TL_users_userFull r = new TLRPC.TL_users_userFull();
+                r.full_user = full;
+                r.users.add(MessagesController.getInstance(0).getUser(id));
+                return r;
+            }
+        }
         if (telegramAnswers && account == 0) {
             TLObject plain = answerPlain(request);
             if (plain != null) {
@@ -1131,6 +1141,8 @@ public final class SpiderE2E {
         }
         await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
         await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);
+        // The profile of the other person is known, as it is after their chat was opened once with Telegram.
+        ui(() -> MessagesController.getInstance(0).processUserInfo(user(PEER, "Тимофей", "Второй", "timofey_test"), profile(PEER, null), false, false, 0, null, null, 0, true));
         Peer peer = new Peer(PEER);
         if (afterLaterKill) {
             SpiderE2ELater.afterKill();
@@ -1415,6 +1427,65 @@ public final class SpiderE2E {
         open(PEER);
         shot("07-forwarded");
         back();
+        authors(secret);
+    }
+
+    private static final long AUTHOR = 954_400;
+    /** What Telegram says about these people: null for one it keeps silent about. */
+    private static final java.util.concurrent.ConcurrentHashMap<Long, TLRPC.UserFull> profiles = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static TLRPC.UserFull profile(long id, String instead) {
+        TLRPC.TL_userFull full = new TLRPC.TL_userFull();
+        full.id = id;
+        full.settings = new TLRPC.TL_peerSettings();
+        full.notify_settings = new TLRPC.TL_peerNotifySettings();
+        if (instead != null) {
+            full.private_forward_name = instead;
+            full.flags |= 65536;
+        }
+        return full;
+    }
+
+    /** Whether a forward links to its author is up to them, and only their full profile says it. */
+    private static void authors(MessageObject message) throws Exception {
+        profiles.put(AUTHOR, profile(AUTHOR, null));
+        profiles.put(AUTHOR + 1, profile(AUTHOR + 1, "Закрытая ссылка"));
+        String[] names = {"Открытый Автор", "Закрытый Автор", "Молчащий Автор"}, right = {AUTHOR + " Открытый Автор", "0 Закрытая ссылка", "0 Молчащий Автор"};
+        TLRPC.MessageFwdHeader was = message.messageOwner.fwd_from;
+        int flags = message.messageOwner.flags;
+        telegramUp = true;
+        try {
+            for (int i = 0; i < names.length; i++) {
+                final TLRPC.User author = user(AUTHOR + i, names[i].split(" ")[0], names[i].split(" ")[1], "author_" + i);
+                TLRPC.TL_messageFwdHeader header = new TLRPC.TL_messageFwdHeader();
+                TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+                from.user_id = author.id;
+                header.from_id = from;
+                header.flags |= 1;
+                header.date = now();
+                wires.clear();
+                long start = System.currentTimeMillis();
+                ui(() -> {
+                    MessagesController.getInstance(0).putUser(author, false);
+                    message.messageOwner.fwd_from = header;
+                    message.messageOwner.flags |= TLRPC.MESSAGE_FLAG_FWD;
+                    SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(message)), PLAIN, false, false, true, 0, 0);
+                });
+                await("a forward goes out: " + names[i], 15000, () -> !wires.isEmpty(), null);
+                long took = System.currentTimeMillis() - start;
+                SpiderKeys.Key k = SpiderKeys.keys(ME, GROUP).get(0);
+                Spidergram.Body b = wires.isEmpty() ? null : Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(wires.get(0)), k.aeadKey, SpiderCodec.CONTEXT_FORWARD, Spidergram.wireChatId(ME, GROUP), ME));
+                String said = b == null || b.extras.forward == null ? "nothing" : b.extras.forward.fromId + " " + b.extras.forward.fromName;
+                check("it says of its author what they allow: " + names[i], right[i].equals(said) && took < 8000, said + ", " + took + " ms");
+            }
+        } finally {
+            telegramUp = false;
+            ui(() -> {
+                message.messageOwner.fwd_from = was;
+                message.messageOwner.flags = flags;
+            });
+            profiles.clear();
+        }
     }
 
     private static void telegramTwins(Peer peer) throws Exception {
@@ -4022,7 +4093,8 @@ public final class SpiderE2E {
                         got.isPremiumSticker() && "\uD83D\uDD77".equals(got.getStickerEmoji()) && got.messageOwner.fwd_from != null
                                 && !android.text.TextUtils.isEmpty(got.messageOwner.fwd_from.from_name), about(got) + " " + got.getStickerEmoji() + " " + got.messageOwner.fwd_from);
                 await("cross: its file is the one that was sent", 30000, () -> {
-                    File f = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.messageOwner);
+                    // a sticker is kept in the cache, not in the folder of the documents
+                    File f = org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(got.getDocument(), true);
                     return f.isFile() && java.util.Arrays.equals(unpacked(f), sun);
                 }, () -> about(got));
                 await("cross: and so is its big animation", 30000, () -> {
