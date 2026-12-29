@@ -1953,9 +1953,28 @@ public final class Spidergram {
                 if (SpiderGuard.onScreen(account)) {
                     throw new Blocked("ai");
                 }
+            } else if (request instanceof TLRPC.TL_messages_translateText) {
+                for (TLRPC.TL_textWithEntities t : ((TLRPC.TL_messages_translateText) request).text) {
+                    if (t != null && (SpiderGuard.isTyped(account, t.text) || SpiderGuard.isFromSealed(account, t.text))) {
+                        throw new Blocked("translate");
+                    }
+                }
+            } else if (request instanceof org.telegram.tgnet.tl.TL_account.getWebPagePreview) {
+                if (SpiderGuard.isTyped(account, ((org.telegram.tgnet.tl.TL_account.getWebPagePreview) request).message)) {
+                    throw new Blocked("preview");
+                }
+            } else if (request instanceof TLRPC.TL_messages_getInlineBotResults) {
+                TLRPC.TL_messages_getInlineBotResults r = (TLRPC.TL_messages_getInlineBotResults) request;
+                long dialogId = DialogIdOf.input(r.peer);
+                if (dialogId != 0 && SpiderGuard.on(account, dialogId, SpidergramUi.chatOnScreen())
+                        || SpiderGuard.isTyped(account, r.query)) {
+                    throw new Blocked("inline_search");
+                }
             }
         } catch (Blocked e) {
-            notifyBlocked(e.getMessage());
+            if (!"preview".equals(e.getMessage()) && !"inline_search".equals(e.getMessage())) { // nobody asked for these by name
+                notifyBlocked(e.getMessage());
+            }
             throw e;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -2270,9 +2289,10 @@ public final class Spidergram {
         }
         final SpiderKeys.Key key = sealing.key;
         long sender = outgoingSender(account, dialogId, r.send_as);
-        sealing.waitsUntil = r.schedule_date;
         final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 ? null
                 : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
+        final int scheduled = SpiderLater.timeFor(later, r.schedule_date);
+        sealing.waitsUntil = scheduled;
         // Sent again (a retry, or after a restart): the same ciphertext as before, so the copy in
         // the backup channel and the one on Telegram are recognised as one message (and v2 sendChain never advances).
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
@@ -2314,11 +2334,14 @@ public final class Spidergram {
         r.message = wire;
         r.rich_message = null; // Telegram gets a text like any other
         setWireEntities(r, wire);
+        final int asked = r.schedule_date;
+        r.schedule_date = scheduled;
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
             r.rich_message = rich;
             r.flags = flags;
+            r.schedule_date = asked;
         });
         stripQuote(r.reply_to, restore);
         return restore;
@@ -2361,6 +2384,8 @@ public final class Spidergram {
         if (isInlineMedia(r.media) || SpiderBoards.isBoard(r.media)) {
             final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 || SpiderBoards.isBoard(r.media) ? null
                     : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
+            final int scheduled = SpiderLater.timeFor(later, r.schedule_date);
+            sealing.waitsUntil = scheduled;
             String wire = sealing.v2
                     ? SpiderV2Manager.lookupCachedSentWire(sealing.uid(), "send:" + r.random_id)
                     : (relay ? SpiderRelay.reuse(r.random_id, key) : null); // the same ciphertext if it is sent again
@@ -2388,7 +2413,9 @@ public final class Spidergram {
             if (relay) {
                 SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to, r.random_id), replyToId(r.reply_to), wire);
             }
-            return new Substitute(asTextMessage(r, wire), restore);
+            TLRPC.TL_messages_sendMessage text = asTextMessage(r, wire);
+            text.schedule_date = scheduled;
+            return new Substitute(text, restore);
         }
         Attachment a = wireAttachment(r.media, restore);
         a.descriptor.caption = r.message == null ? "" : r.message;

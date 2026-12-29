@@ -10,6 +10,8 @@ import android.app.Activity;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.MessageObject;
+import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
@@ -50,6 +52,9 @@ public final class SpiderGuard {
         }
         long topic = 0;
         if (fragment instanceof ChatActivity && ((ChatActivity) fragment).getDialogId() == dialogId) {
+            if (editsSealed((ChatActivity) fragment)) {
+                return true; // it goes encrypted again, whatever the lock says
+            }
             topic = ((ChatActivity) fragment).getTopicId();
         } else if (Spidergram.isForum(account, dialogId)) {
             return Spidergram.isEncrypted(account, dialogId) || waits(account, dialogId);
@@ -83,6 +88,67 @@ public final class SpiderGuard {
     public static boolean readsOnScreen(int account) {
         ChatActivity chat = SpidergramUi.chatOnScreen();
         return chat != null && chat.getCurrentAccount() == account && SpiderKeys.hasKeys(account, chat.getDialogId());
+    }
+
+    private static boolean editsSealed(ChatActivity chat) {
+        MessageObject edited = chat.editingMessageObject;
+        if (edited == null && chat.getChatActivityEnterView() != null) {
+            edited = chat.getChatActivityEnterView().getEditingMessageObject();
+        }
+        return edited != null && SpiderPremium.isSealed(edited);
+    }
+
+    // The screens do not offer what follows; Spidergram.seal asks here once more before such a request is written.
+
+    /** True if this text is being written in a chat that is encrypted or waits to be. */
+    static boolean isTyped(int account, String text) {
+        try {
+            ChatActivity chat = SpidergramUi.chatOnScreen();
+            if (chat == null || chat.getCurrentAccount() != account || text == null || text.trim().isEmpty() || !on(chat) || chat.getChatActivityEnterView() == null) {
+                return false;
+            }
+            CharSequence field = chat.getChatActivityEnterView().getFieldText();
+            return field != null && field.toString().contains(text.trim());
+        } catch (Exception e) {
+            return true; // the screen changes at this moment
+        }
+    }
+
+    /** True if this text stands in a message of the chat on screen that came encrypted. */
+    static boolean isFromSealed(int account, String text) {
+        try {
+            ChatActivity chat = SpidergramUi.chatOnScreen();
+            if (chat == null || chat.getCurrentAccount() != account || text == null || text.trim().isEmpty() || !needed()) {
+                return false;
+            }
+            String wanted = text.trim();
+            for (MessageObject m : new ArrayList<>(chat.messages)) {
+                if (m == null || m.messageOwner == null || !SpiderPremium.isSealed(m)) {
+                    continue;
+                }
+                if (contains(m.messageOwner.message, wanted) || contains(m.messageText, wanted) || contains(m.caption, wanted) || contains(m.messageOwner.voiceTranscription, wanted)) {
+                    return true;
+                }
+                if (m.isPoll() && m.messageOwner.media instanceof TLRPC.TL_messageMediaPoll) {
+                    TLRPC.Poll poll = ((TLRPC.TL_messageMediaPoll) m.messageOwner.media).poll;
+                    if (poll.question != null && contains(poll.question.text, wanted)) {
+                        return true;
+                    }
+                    for (TLRPC.PollAnswer a : poll.answers) {
+                        if (a.text != null && contains(a.text.text, wanted)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private static boolean contains(CharSequence all, String part) {
+        return all != null && all.toString().contains(part);
     }
 
     /** True if some chat of this phone is encrypted, or waits to be: only then is there anything to guard. */

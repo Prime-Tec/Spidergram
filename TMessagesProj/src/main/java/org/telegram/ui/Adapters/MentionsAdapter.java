@@ -800,7 +800,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
             parentFragment.getParentActivity().requestPermissions(new String[]{Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION}, 2);
             return;
         }
-        if (foundContextBot != null && foundContextBot.bot_inline_geo) {
+        if (foundContextBot != null && foundContextBot.bot_inline_geo && !org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
             locationProvider.start();
         }
     }
@@ -826,6 +826,9 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
     }
 
     private void searchForContextBotResults(final boolean cache, final TLRPC.User user, final String query, final String offset) {
+        if (org.telegram.messenger.spidergram.SpiderGuard.on(currentAccount, dialog_id, parentFragment)) {
+            return; // Spidergram: neither the letters nor the place go to the bot, also when the lock has been closed meanwhile
+        }
         if (contextQueryReqid != 0) {
             ConnectionsManager.getInstance(currentAccount).cancelRequest(contextQueryReqid, true);
             contextQueryReqid = 0;
@@ -928,7 +931,7 @@ public class MentionsAdapter extends RecyclerListView.SelectionAdapter implement
                 req.geo_point.lat = AndroidUtilities.fixLocationCoord(lastKnownLocation.getLatitude());
                 req.geo_point._long = AndroidUtilities.fixLocationCoord(lastKnownLocation.getLongitude());
             }
-            if (DialogObject.isEncryptedDialog(dialog_id) || org.telegram.messenger.spidergram.Spidergram.isEncrypted(currentAccount, dialog_id)) {
+            if (DialogObject.isEncryptedDialog(dialog_id)) {
                 req.peer = new TLRPC.TL_inputPeerEmpty();
             } else {
                 req.peer = MessagesController.getInstance(currentAccount).getInputPeer(dialog_id);
