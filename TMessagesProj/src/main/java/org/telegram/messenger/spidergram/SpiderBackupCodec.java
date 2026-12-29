@@ -117,6 +117,7 @@ public final class SpiderBackupCodec {
 
     // Chat setting bit flags (for dialogId == 0 global defaults, bits 3..7 hold global booleans;
     // for dialogId != 0 per-chat entries, bits 0..2 hold lock & NoCopy and bits 8..17 hold 2-bit tri-state overrides)
+    /** Not set only if the user has switched encryption off in this chat (not: there is no key yet). */
     public static final int CHAT_FLAG_SEND = 1;
     public static final int CHAT_FLAG_NO_COPY_ME = 1 << 1;
     public static final int CHAT_FLAG_NO_COPY_THEM = 1 << 2;

@@ -505,6 +505,17 @@ public final class SpiderKeys {
         return new ArrayList<>(out);
     }
 
+    /** Chats of this account in which the user has switched encryption off, with a key or without one yet. */
+    static List<Long> switchedOff(long ownerUid) {
+        List<Long> out = new ArrayList<>();
+        for (Map.Entry<Long, Chat> e : of(ownerUid).chats.entrySet()) {
+            if (!e.getValue().send) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
     /** Chats that have at least one legacy v1 key across all accounts. */
     static List<ChatRef> dialogsWithKeys() {
         ensureLoaded();
@@ -619,7 +630,7 @@ public final class SpiderKeys {
                 added = true;
             }
         }
-        if (!added) {
+        if (!added && (chat != null || old.send)) {
             return ids;
         }
         Collections.sort(list, SpiderKeys::compareKeys);
@@ -776,11 +787,15 @@ public final class SpiderKeys {
         ensureLoaded();
         AccountKeys ak = accounts.get(ownerUid);
         Chat chat = ak == null ? null : ak.chats.get(dialogId);
-        if (chat == null) {
-            return;
+        if (chat == null && (send || dialogId == 0)) {
+            return; // on is how a chat starts
         }
+        if (ak == null) {
+            ak = EMPTY_ACCOUNT;
+        }
+        // Off is remembered before there is a key: the key that comes later does not turn it on.
         Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
-        nextChats.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
+        nextChats.put(dialogId, new Chat(send, chat == null ? new ArrayList<>() : new ArrayList<>(chat.keys)));
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
         nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
@@ -1166,7 +1181,8 @@ public final class SpiderKeys {
             }
         }
         Collections.sort(keys, SpiderKeys::compareKeys);
-        return keys.isEmpty() ? null : new Chat(entry.optBoolean("send", true), keys);
+        boolean send = entry.optBoolean("send", true);
+        return keys.isEmpty() && send ? null : new Chat(send, keys);
     }
 
     /** True if the Keystore could not open some keys and it is time to try again. */

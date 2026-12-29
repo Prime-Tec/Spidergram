@@ -535,6 +535,7 @@ public final class SpiderBackup {
                 SpiderArchive.scheduleBackfill(account);
                 checkScheduledBackup(account);
                 checkSavedMessagesHistoryTransfers(account);
+                SpiderTransfers.retry(account, uid, 0);
                 maybeProbeSavedMessagesForBackup(account);
             });
         }
@@ -652,6 +653,11 @@ public final class SpiderBackup {
                 chatIds.add(ref.dialogId);
             }
         }
+        for (Long did : SpiderKeys.switchedOff(ownerUid)) {
+            if (!s.excludedDialogs.contains(did)) {
+                chatIds.add(did);
+            }
+        }
         for (Long did : SpiderSecurityPrefs.listOverriddenDialogs(ownerUid)) {
             if (did != null && did != 0 && !s.excludedDialogs.contains(did)) {
                 chatIds.add(did);
@@ -669,7 +675,7 @@ public final class SpiderBackup {
             SpiderBackupCodec.ChatSetting cs = new SpiderBackupCodec.ChatSetting();
             cs.dialogId = did;
             int flags = 0;
-            if (SpiderKeys.isSendEnabled(ownerUid, did)) {
+            if (!SpiderKeys.isSendExplicitlyDisabled(ownerUid, did)) { // a chat that waits for its key is not one that was switched off
                 flags |= SpiderBackupCodec.CHAT_FLAG_SEND;
             }
             if (did > 0) {
