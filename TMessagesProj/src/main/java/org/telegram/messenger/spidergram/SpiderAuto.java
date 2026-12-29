@@ -1065,6 +1065,7 @@ public final class SpiderAuto {
         SpiderKeys.forgetAccount(userId);
         SpiderMarks.forgetAccount(userId);
         SpiderRoles.forgetAccount(userId);
+        SpiderTransfers.forgetAccount(userId);
         SpiderChanges.forgetAccount(userId);
         SpiderForward.forgetAccount(userId);
         SpiderMedia.forgetAccount(userId);
@@ -2683,6 +2684,27 @@ public final class SpiderAuto {
     }
 
     /**
+     * Telegram has said that an encrypted group is this supergroup now, but the message about it has not been read yet.
+     * True if the encryption of the old group goes on here.
+     */
+    static boolean takeOverOldGroup(int account, long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId >= 0) {
+            return false;
+        }
+        for (SpiderKeys.ChatRef ref : SpiderKeys.allEncryptedDialogs()) {
+            if (ref.ownerUid != ownerUid || ref.dialogId >= 0 || ref.dialogId == dialogId) {
+                continue;
+            }
+            TLRPC.Chat old = MessagesController.getInstance(account).getChat(-ref.dialogId);
+            if (old != null && old.migrated_to != null && old.migrated_to.channel_id == -dialogId) {
+                migrateGroup(ownerUid, ref.dialogId, dialogId);
+                return isAuto(ownerUid, dialogId) || SpiderKeys.hasKeysForUid(ownerUid, dialogId);
+            }
+        }
+        return false;
+    }
+
+    /**
      * Telegram turned a basic group into a supergroup, for it another chat with another id. Encryption goes on
      * there by itself: every phone makes the same new keys from the old ones and takes over what it knows
      * about the devices. Only who had the old keys can do that, so it does not matter who says the group has moved.
@@ -3727,30 +3749,7 @@ public final class SpiderAuto {
                 fos.write(packet);
                 fos.getFD().sync();
             }
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    SendMessagesHelper.prepareSendingDocument(
-                            org.telegram.messenger.AccountInstance.getInstance(account),
-                            out.getAbsolutePath(),
-                            out.getAbsolutePath(),
-                            null,
-                            null,
-                            "application/octet-stream",
-                            uid,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            false,
-                            0,
-                            null,
-                            null,
-                            false);
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-            });
+            SpiderTransfers.send(account, uid, out, null);
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -3878,30 +3877,7 @@ public final class SpiderAuto {
                 fos.write(packet);
                 fos.getFD().sync();
             }
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    SendMessagesHelper.prepareSendingDocument(
-                            org.telegram.messenger.AccountInstance.getInstance(account),
-                            out.getAbsolutePath(),
-                            out.getAbsolutePath(),
-                            null,
-                            caption,
-                            "application/octet-stream",
-                            dialogId,
-                            null,
-                            null,
-                            null,
-                            null,
-                            null,
-                            false,
-                            0,
-                            null,
-                            null,
-                            false);
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-            });
+            SpiderTransfers.send(account, dialogId, out, caption);
             return 1;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -3915,6 +3891,7 @@ public final class SpiderAuto {
      * - valid pinned signature -> verified author;
      * - missing signature or unknown device -> marked "передано админом" (no trusted lock);
      * - forged/invalid signature -> record rejected!
+     * {@link SpiderTransfers#WAITS} if it is not known yet who manages the group or whether the sender is to be trusted.
      */
     public static int importAdminHistoryTransfer(int account, long dialogId, long transportSenderUid, byte[] packet) {
         ensureLoaded();
@@ -3943,8 +3920,15 @@ public final class SpiderAuto {
         if (transportSenderUid > 0 && transportSenderUid != senderUid) {
             return -1;
         }
-        if (account >= 0 && adminsKnown(account, dialogId) && !isChatAdmin(account, dialogId, senderUid)) {
-            return -1;
+        if (account >= 0) {
+            SpiderV2Engine.Roles roles = SpiderRoles.of(uid, dialogId);
+            if (!roles.known()) {
+                SpiderRoles.ask(account, uid, dialogId);
+                return SpiderTransfers.WAITS;
+            }
+            if (!roles.isAdmin(senderUid)) {
+                return -1;
+            }
         }
         SpiderControl.Identity me;
         SpiderControl.Bundle senderBundle;
@@ -3953,11 +3937,14 @@ public final class SpiderAuto {
             senderBundle = bundleOf(uid, dialogId, senderUid + ":" + senderDeviceId);
             ChatState st = chats.get(SpiderKeys.chatKey(uid, dialogId));
             if (senderBundle == null || st == null || !st.enabled) {
-                return -1;
+                return SpiderTransfers.WAITS;
             }
-            if (!isTrusted(uid, dialogId, senderUid, senderDeviceId)) {
-                return -1;
-            }
+        }
+        if (isRejectedOrRemoved(uid, dialogId, senderUid, senderDeviceId)) {
+            return -1;
+        }
+        if (!isTrusted(uid, dialogId, senderUid, senderDeviceId)) {
+            return SpiderTransfers.WAITS;
         }
         SpiderHistoryTransfer.OpenedTransfer opened = SpiderV2Manager.openHistoryTransfer(uid, packet, senderBundle, me);
         if (opened == null || opened.kind != SpiderHistoryTransfer.KIND_ADMIN_GROUP || opened.dialogId != dialogId) {
@@ -4001,6 +3988,14 @@ public final class SpiderAuto {
             }
         }
         return imported;
+    }
+
+    static long myDeviceId(long ownerUid) {
+        ensureLoaded();
+        synchronized (lock) {
+            SpiderControl.Identity me = identities.get(ownerUid);
+            return me == null ? 0 : me.bundle.deviceId;
+        }
     }
 
     /** Returns this account's own device bundle code (24 digits, Ed25519-only v2 format) for "My devices" settings. */

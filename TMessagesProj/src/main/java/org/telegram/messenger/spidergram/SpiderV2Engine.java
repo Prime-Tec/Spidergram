@@ -882,6 +882,9 @@ public final class SpiderV2Engine {
             }
         }
         st = new ChatState(chatId);
+        if (raw != null) {
+            st.protocolVersion = 2; // what is written cannot be read: that is no reason to go back to the old keys
+        }
         chats.put(chatId, st);
         return st;
     }

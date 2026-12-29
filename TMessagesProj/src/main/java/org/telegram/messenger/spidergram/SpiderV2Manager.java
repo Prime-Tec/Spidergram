@@ -2423,12 +2423,14 @@ public final class SpiderV2Manager {
         v2Queue.postRunnable(() -> {
             if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
             replayHeld(account, rt, dialogId);
+            SpiderTransfers.retry(account, rt.ownerUid, dialogId);
         });
     }
 
     /** The server has said who manages this group ({@link SpiderRoles}) and, if {@code members} is given, who is in it. */
     static void onGroupKnown(int account, long ownerUid, long dialogId, Set<Long> members, long askedAt) {
         AccountRuntime rt = runtimes.get(ownerUid);
+        SpiderTransfers.retry(account, ownerUid, dialogId);
         if (rt == null) return;
         v2Queue.postRunnable(() -> {
             if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;

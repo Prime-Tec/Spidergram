@@ -486,7 +486,7 @@ public final class Spidergram {
                         if (dialogId == ownerUid) {
                             SpiderBackup.onSavedMessagesDocument(account, ownerUid, message);
                         } else if (dialogId < 0) {
-                            maybeImportAdminHistoryDocument(account, ownerUid, dialogId, message);
+                            SpiderTransfers.onDocument(account, ownerUid, dialogId, senderOf(ownerUid, message, dialogId), message);
                         }
                     }
                 }
@@ -703,62 +703,6 @@ public final class Spidergram {
         }
     }
 
-    private static final java.util.Set<Long> adminHistoryHandled = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-
-    /** Automatically opens an admin 30-day group history transfer document (.spiderhistory) addressed to this device. */
-    private static void maybeImportAdminHistoryDocument(final int account, final long ownerUid, final long dialogId, final TLRPC.Message message) {
-        if (ownerUid == 0 || dialogId >= 0 || message == null || message.media == null || message.media.document == null) {
-            return;
-        }
-        String fileName = FileLoader.getDocumentFileName(message.media.document);
-        if (fileName == null || !fileName.startsWith("spidergram-admin30d-") || !fileName.endsWith(".spiderhistory")) {
-            return;
-        }
-        final long docId = message.media.document.id;
-        if (docId == 0 || !adminHistoryHandled.add(docId)) {
-            return;
-        }
-        final long transportSender = senderOf(ownerUid, message, dialogId);
-        final java.io.File path = FileLoader.getInstance(account).getPathToMessage(message);
-        if (path != null && path.isFile() && path.length() > 66) {
-            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
-                try {
-                    byte[] bytes = readAllBytes(path);
-                    if (bytes != null) {
-                        SpiderAuto.importAdminHistoryTransfer(account, dialogId, transportSender, bytes);
-                    }
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-            });
-        } else {
-            // Download in background so the target device receives the 30-day archive automatically
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    FileLoader.getInstance(account).loadFile(message.media.document, message, FileLoader.PRIORITY_NORMAL, 0);
-                } catch (Throwable ignore) {
-                }
-            });
-        }
-    }
-
-    private static byte[] readAllBytes(java.io.File f) {
-        if (f == null || !f.isFile() || f.length() <= 0 || f.length() > 64L * 1024 * 1024) {
-            return null;
-        }
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
-            byte[] out = new byte[(int) f.length()];
-            int off = 0;
-            while (off < out.length) {
-                int r = fis.read(out, off, out.length - off);
-                if (r < 0) break;
-                off += r;
-            }
-            return off == out.length ? out : null;
-        } catch (Throwable e) {
-            return null;
-        }
-    }
 
     /**
      * My own key message that has not left yet, read back from the database: it has to go out exactly as it is,
@@ -1728,7 +1672,7 @@ public final class Spidergram {
         }
         if (uid != 0 && isSupportedDialog(uid, dialogId)) {
             long normTopic = normalizeTopic(account, dialogId, topicId);
-            boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+            boolean configured = isConfigured(account, uid, dialogId);
             boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
             boolean explicitPlain = !configured
                     || (!alwaysEnc && (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)
@@ -2131,8 +2075,7 @@ public final class Spidergram {
         if (Boolean.FALSE.equals(recorded) && !alwaysEnc) {
             return true;
         }
-        boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
-        if (!configured) {
+        if (!isConfigured(account, uid, dialogId)) {
             return true;
         }
         if (!alwaysEnc) {
@@ -2147,6 +2090,12 @@ public final class Spidergram {
             }
         }
         return false;
+    }
+
+    /** Encryption is on in this chat. A group that has just become a supergroup takes it over before the first message goes out. */
+    private static boolean isConfigured(int account, long uid, long dialogId) {
+        return SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId)
+                || dialogId < 0 && SpiderAuto.takeOverOldGroup(account, uid, dialogId);
     }
 
     /** Explicit-only plaintext decision for group voice chat messages (no topics, no recorded randomId). */
@@ -2224,7 +2173,8 @@ public final class Spidergram {
                     s.v2 = true;
                     return s;
                 }
-                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : "no_key");
+                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : SpiderV2Manager.isStorageBroken(uid) ? "storage"
+                        : SpiderV2Manager.hasNobodyToWriteTo(uid, dialogId) ? "nobody" : "no_key");
             }
             s.key = keyFor(uid, dialogId);
             if (s.key != null) {
