@@ -90,8 +90,11 @@
 #   POST ?op=get&o=<32 hex>&n=<chunk>                         -> raw bytes     (404 = gone)
 
 import base64
+import collections
 import datetime
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import random
@@ -157,6 +160,7 @@ OWN_BYTES = 32
 LATER_DAYS = 26           # the keys of an epoch live 30 days: the apps send at most 25 days ahead
 LATER_ALL = 3000          # letters waiting altogether (48 MB if all of them are as big as they can be). There is no limit per
                           # box: with it the members of a chat could find out how many are waiting there
+LATER_FROM = 200          # and from one network address, which is written down only as a keyed hash
 LATER_KEEP = 40           # days for which "sent" and "gone" are remembered: longer than anything can wait
 LATER_ASK = 100           # letters per question
 LATER_BATCH = 20          # letters per transaction
@@ -166,6 +170,8 @@ LATER_LATE = 180          # the timer should have been here: somebody else does 
 LATER_CHECK = 8           # ... one message in so many looks
 ALARM = b"later"          # among the boxes: last = when the next letter is due (0 = none), live = when the timer was here
 WAITING = b"later-count"  # and how many are waiting
+FROM = b"later-from"      # + the hash of an address: how many of its letters are waiting
+SALT = b"later-salt"      # live = the key of these hashes, made by the server itself
 TIMER_NOTE = 3600         # how often the timer writes down that it was here
 TIMER_GONE = 3 * 3600     # without a word from it for so long it does not run
 _TOKEN = re.compile(r"^[A-Za-z0-9_:\-]{20,512}$")
@@ -274,9 +280,13 @@ def _ensure_schema(pool):
     )
     pool.execute_with_retries(
         "CREATE TABLE IF NOT EXISTS later (id String NOT NULL, v Uint64, box String, at Uint64, made Uint64, d String, "
-        "seq Uint64, ts Timestamp, PRIMARY KEY (id), INDEX by_at GLOBAL ON (at, made)) "
+        "seq Uint64, ts Timestamp, src String, PRIMARY KEY (id), INDEX by_at GLOBAL ON (at, made)) "
         "WITH (TTL = Interval(\"P%dD\") ON ts)" % LATER_KEEP
     )
+    try:
+        pool.execute_with_retries("ALTER TABLE later ADD COLUMN src String")
+    except Exception:
+        pass  # it has it
     _schema_ready = True
 
 
@@ -872,7 +882,7 @@ def _push_all(pool, subs, workers=MAX_WAKE):
 LATER_ROW = """
 DECLARE $id AS String;
 DECLARE $rows AS List<String>;
-SELECT v, box, at, made, d, seq, ts FROM later WHERE id = $id;
+SELECT v, box, at, made, d, seq, ts, src FROM later WHERE id = $id;
 SELECT box, last, live FROM boxes WHERE box IN $rows;
 """
 
@@ -889,14 +899,15 @@ DECLARE $at AS Uint64?;
 DECLARE $made AS Uint64?;
 DECLARE $d AS String?;
 DECLARE $ts AS Timestamp?;
+DECLARE $src AS String?;
 DECLARE $boxes AS List<Struct<box: String, last: Uint64>>;
-UPSERT INTO later (id, v, box, at, made, d, ts) VALUES ($id, $v, $box, $at, $made, $d, $ts);
+UPSERT INTO later (id, v, box, at, made, d, ts, src) VALUES ($id, $v, $box, $at, $made, $d, $ts, $src);
 UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
 """
 
 LATER_DUE = """
 DECLARE $now AS Uint64;
-SELECT id, box, at, made, d, seq FROM later VIEW by_at WHERE at <= $now ORDER BY at, made LIMIT %d;
+SELECT id, box, at, made, d, seq, src FROM later VIEW by_at WHERE at <= $now ORDER BY at, made LIMIT %d;
 """ % LATER_BATCH
 
 LATER_BOXES = """
@@ -907,10 +918,10 @@ SELECT box, last FROM boxes WHERE box IN $rows;
 LATER_SEND = """
 DECLARE $boxes AS List<Struct<box: String, last: Uint64>>;
 DECLARE $items AS List<Struct<box: String, seq: Uint64, d: String>>;
-DECLARE $sent AS List<Struct<id: String, seq: Uint64, d: String?>>;
+DECLARE $sent AS List<Struct<id: String, seq: Uint64, d: String?, src: String?>>;
 UPSERT INTO boxes (box, last) SELECT box, last FROM AS_TABLE($boxes);
 UPSERT INTO items (box, seq, ts, d) SELECT box, seq, CurrentUtcTimestamp() AS ts, d FROM AS_TABLE($items);
-UPSERT INTO later (id, seq, d) SELECT id, seq, d FROM AS_TABLE($sent);
+UPSERT INTO later (id, seq, d, src) SELECT id, seq, d, src FROM AS_TABLE($sent);
 """
 
 LATER_SUBS = """
@@ -920,6 +931,17 @@ SELECT box, dev, token FROM subs
 WHERE box IN $rows AND (woke IS NULL OR woke < CurrentUtcTimestamp() - $gap)
 LIMIT %d;
 """ % MAX_WAKE
+
+LATER_SALT = """
+DECLARE $box AS String;
+SELECT live FROM boxes WHERE box = $box;
+"""
+
+LATER_SALTED = """
+DECLARE $box AS String;
+DECLARE $live AS String;
+UPSERT INTO boxes (box, live) VALUES ($box, $live);
+"""
 
 LATER_NEXT = """
 DECLARE $any AS Uint64;
@@ -937,7 +959,7 @@ STRING, UINT = ydb.PrimitiveType.String, ydb.PrimitiveType.Uint64
 STRING_OR, UINT_OR, TIME_OR = (ydb.OptionalType(t) for t in (STRING, UINT, ydb.PrimitiveType.Timestamp))
 LAST_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("last", UINT))
 ITEM_ROWS = ydb.ListType(STRUCT().add_member("box", STRING).add_member("seq", UINT).add_member("d", STRING))
-SENT_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("seq", UINT).add_member("d", STRING_OR))
+SENT_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("seq", UINT).add_member("d", STRING_OR).add_member("src", STRING_OR))
 DONE_ROWS = ydb.ListType(STRUCT().add_member("id", STRING).add_member("box", STRING_OR).add_member("at", UINT_OR).add_member("ts", TIME_OR))
 STRINGS = ydb.ListType(STRING)
 # Every transaction here looks first and does nothing twice, so it may be repeated when nobody knows whether it went through.
@@ -984,7 +1006,36 @@ def _send_off(pool, lid):
     return (503, {"error": "busy"}) if state is None or state["state"] == "held" else (200, state)
 
 
-def _hold(pool, req):
+_salt = None
+
+
+def _source(pool, address):
+    """The row that counts the letters of this network address. The address itself is not kept."""
+    global _salt
+    try:
+        ip = ipaddress.ip_address((address or "").strip())
+    except ValueError:
+        return None
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    net = ip.packed if ip.version == 4 else ip.packed[:8]   # one subscriber has a whole /64
+    if _salt is None:
+        def callee(tx):
+            rows, = _ask(tx, LATER_SALT, {"$box": (SALT, STRING)}, 1)
+            if rows and rows[0].live:
+                return rows[0].live
+            new = os.urandom(32)
+            _ask(tx, LATER_SALTED, {"$box": (SALT, STRING), "$live": (new, STRING)})
+            return new
+        _salt = pool.retry_tx_sync(callee, None, LATER_RETRIES)
+    return FROM + hmac.new(_salt, net, hashlib.sha256).digest()[:16]
+
+
+def _less(rows, box, n=1):
+    """The count in this row without n letters."""
+    return {"box": box, "last": max(0, next((int(r.last or 0) for r in rows if r.box == box), 0) - n)}
+
+
+def _hold(pool, req, address=None):
     lid, box = _letter(req["own"]), _box(req["k"])
     v, at = int(req["v"]), int(req["at"])
     d = base64.b64decode(req["d"], validate=True)
@@ -996,11 +1047,12 @@ def _hold(pool, req):
     if at > now + LATER_DAYS * 86400:
         return 400, {"error": "time"}
     at = max(1, at)
+    src = _source(pool, address)
 
     def callee(tx):
-        mine, rows = _ask(tx, LATER_ROW, {"$id": (lid, STRING), "$rows": ([ALARM, WAITING], STRINGS)}, 2)
+        mine, rows = _ask(tx, LATER_ROW, {"$id": (lid, STRING), "$rows": ([ALARM, WAITING] + ([src] if src else []), STRINGS)}, 2)
         rows = {row.box: row for row in rows}
-        alarm, count = (int((rows[name].last if name in rows else None) or 0) for name in (ALARM, WAITING))
+        alarm, count, his = (int((rows[name].last if name in rows else None) or 0) for name in (ALARM, WAITING, src))
         old = mine[0] if mine else None
         if old is not None:
             state = _state(old)
@@ -1012,29 +1064,31 @@ def _hold(pool, req):
             if _is_due(old):
                 return 0, None
         if old is None:
-            if count >= LATER_ALL:
+            if count >= LATER_ALL or his >= LATER_FROM:
                 return 507, {"error": "full"}
             seen = int.from_bytes((rows[ALARM].live if ALARM in rows else None) or b"", "big")
             if at > now and now - seen > TIMER_GONE:
                 return 503, {"error": "timer"}
-        boxes = [] if old is not None else [{"box": WAITING, "last": count + 1}]
+        boxes = [] if old is not None else [{"box": WAITING, "last": count + 1}] + ([{"box": src, "last": his + 1}] if src else [])
         if not alarm or at < alarm:
             boxes.append({"box": ALARM, "last": at})
         _ask(tx, LATER_SET, {
             "$id": (lid, STRING), "$v": (v, UINT), "$box": (box, STRING_OR), "$at": (at, UINT_OR),
-            "$made": (int(time.time() * 1000000) if old is None else old.made, UINT_OR),   # those of one minute go in this order
-            "$d": (d, STRING_OR), "$ts": (None, TIME_OR), "$boxes": (boxes, LAST_ROWS)})
+            # Those of one minute go in this order; for one that goes at once this is when that was asked for.
+            "$made": (int(time.time() * 1000000) if old is None or at <= now else old.made, UINT_OR),
+            "$d": (d, STRING_OR), "$ts": (None, TIME_OR), "$src": (src if old is None else old.src, STRING_OR), "$boxes": (boxes, LAST_ROWS)})
         return 200, {"state": "held", "v": v, "at": at, "ok": True}
 
     code, answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
     if code == 0:
         return _send_off(pool, lid)
     if code == 200 and answer["state"] == "held" and answer["at"] <= now:
+        taken = answer["ok"]
         try:
             _release(pool)
             answer = _held_states(pool, [lid])[0] or answer
             if answer["state"] == "held":
-                answer["ok"] = answer["v"] == v
+                answer["ok"] = taken and answer["v"] == v
         except Exception as e:   # it is kept, and the timer sends it
             print("relay later: not sent yet: %r" % (e,))
     return code, answer
@@ -1052,9 +1106,11 @@ def _drop(pool, req):
             return None
         # One that never came is written down too: its letter may still be on the way.
         boxes = [{"box": WAITING, "last": max(0, int(rows[0].last or 0) - 1)}] if state is not None and rows else []
+        if state is not None and mine[0].src:
+            boxes.append(_less(_ask(tx, LATER_BOXES, {"$rows": ([mine[0].src], STRINGS)}, 1)[0], mine[0].src))
         _ask(tx, LATER_SET, {
             "$id": (lid, STRING), "$v": (int(mine[0].v) if mine else 0, UINT), "$box": (None, STRING_OR), "$at": (None, UINT_OR),
-            "$made": (None, UINT_OR), "$d": (None, STRING_OR), "$ts": (_utc(time.time()), TIME_OR), "$boxes": (boxes, LAST_ROWS)})
+            "$made": (None, UINT_OR), "$d": (None, STRING_OR), "$ts": (_utc(time.time()), TIME_OR), "$src": (None, STRING_OR), "$boxes": (boxes, LAST_ROWS)})
         return {"state": "gone"}
 
     answer = pool.retry_tx_sync(callee, None, LATER_RETRIES)
@@ -1079,7 +1135,7 @@ def _utc(t):
 
 
 def _move_due(pool, now):
-    """What is due goes into its boxes, all of it at once. Returns the letters whose phones have to be woken: [id, box, at]."""
+    """What is due goes into its boxes, all of it at once. Returns the letters whose phones have to be woken: [id, box, since when]."""
 
     def callee(tx):
         due, = _ask(tx, LATER_DUE, {"$now": (now, UINT)}, 1)
@@ -1087,18 +1143,21 @@ def _move_due(pool, now):
         new = [row for row in due if row.seq is None]
         if new:
             names = list(dict.fromkeys(row.box for row in new))
-            rows, = _ask(tx, LATER_BOXES, {"$rows": (names + [WAITING], STRINGS)}, 1)
+            sources = collections.Counter(row.src for row in new if row.src)
+            rows, = _ask(tx, LATER_BOXES, {"$rows": (names + [WAITING] + list(sources), STRINGS)}, 1)
             last = {row.box: int(row.last or 0) for row in rows}
             items, sent = [], []
             for row in new:
                 last[row.box] = last.get(row.box, 0) + 1
                 items.append({"box": row.box, "seq": last[row.box], "d": row.d})
-                sent.append({"id": row.id, "seq": last[row.box], "d": None})
+                sent.append({"id": row.id, "seq": last[row.box], "d": None, "src": None})
+            for src, n in sources.items():
+                last[src] = max(0, last.get(src, 0) - n)
             last[WAITING] = max(0, last.get(WAITING, 0) - len(new))
             _ask(tx, LATER_SEND, {
                 "$boxes": ([{"box": box, "last": n} for box, n in last.items()], LAST_ROWS),
                 "$items": (items, ITEM_ROWS), "$sent": (sent, SENT_ROWS)})
-        return [[row.id, row.box, int(row.at)] for row in due]
+        return [[row.id, row.box, max(int(row.at), int(row.made or 0) // 1000000)] for row in due]
 
     return pool.retry_tx_sync(callee, None, LATER_RETRIES)
 
@@ -1322,7 +1381,11 @@ def handler(event, context):
         if op not in ops:
             return _reply(400, {"error": "op"})
         _cost = [] if req.get("cost") is True else None
-        code, obj = _run(_get_pool(), ops[op], req)
+        fn = ops[op]
+        if op == "hold":
+            address = ((event.get("requestContext") or {}).get("identity") or {}).get("sourceIp")
+            fn = lambda pool, r: _hold(pool, r, address)
+        code, obj = _run(_get_pool(), fn, req)
         if _cost is not None:
             obj["cost"] = _cost
         return _reply(code, obj)
