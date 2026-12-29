@@ -3758,6 +3758,29 @@ public final class SpiderE2E {
         return b.append(", files ").append(filesAsked).append(", queues ").append(org.telegram.messenger.FileLoader.getInstance(0).e2eDump()).toString();
     }
 
+    /** The last messages of the open chat as the screen has them. */
+    private static String inside() {
+        StringBuilder b = new StringBuilder("files " + filesAsked);
+        ui(() -> {
+            ChatActivity c = chat();
+            for (int i = 0; c != null && i < Math.min(6, c.messages.size()); i++) {
+                MessageObject o = c.messages.get(i);
+                TLRPC.Document d = o == null || o.messageOwner == null ? null : o.getDocument();
+                b.append("\n    on the screen: ").append(o == null ? "null" : o.getId() + " type " + o.type + " " + o.messageText);
+                if (d != null) {
+                    b.append(' ').append(d.mime_type).append(' ').append(d.size);
+                    for (TLRPC.DocumentAttribute a : d.attributes) {
+                        b.append(' ').append(a.getClass().getSimpleName()).append(' ').append(a.stickerset == null ? "" : a.stickerset.getClass().getSimpleName());
+                    }
+                    for (TLRPC.PhotoSize t : d.thumbs) {
+                        b.append(' ').append(t.getClass().getSimpleName());
+                    }
+                }
+            }
+        });
+        return b.toString();
+    }
+
     /** Waits for one more sticker in the open chat than there were. */
     private static MessageObject nextSticker(String name, int before) {
         MessageObject[] got = new MessageObject[1];
@@ -3765,7 +3788,7 @@ public final class SpiderE2E {
             ArrayList<MessageObject> l = stickersHere();
             got[0] = l.size() > before ? l.get(l.size() - 1) : null;
             return got[0] != null;
-        }, () -> dump(PEER));
+        }, () -> before + " before, " + inside() + dump(chat() == null ? PEER : chat().getDialogId()));
         return got[0];
     }
 

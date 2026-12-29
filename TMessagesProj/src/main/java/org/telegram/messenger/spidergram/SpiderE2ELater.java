@@ -881,6 +881,9 @@ final class SpiderE2ELater {
                 for (int i = 0; i < news.length(); i++) {
                     taken++;
                     final String text = news.getJSONObject(i).getString("text"), file = news.getJSONObject(i).optString("file");
+                    if (!file.isEmpty()) {
+                        SpiderE2E.log("  Telegram brings a letter with a file, " + file.length());
+                    }
                     SpiderE2E.ui(() -> { // one thing after another
                         if (file.isEmpty()) {
                             arrives(PC, PC, nextNumber(), text);
@@ -891,7 +894,7 @@ final class SpiderE2ELater {
                     });
                 }
             } catch (Exception e) {
-                Log.e("E2E", "cross", e);
+                SpiderE2E.log("  what Telegram has cannot be read: " + e);
             }
             SpiderE2E.sleep(500);
         }
