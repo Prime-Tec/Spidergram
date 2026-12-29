@@ -418,6 +418,10 @@ final class SpiderE2EShare {
         Spidergram.Body b = Spidergram.Body.unpack(Spidergram.Body.pack("Старый вид", new ArrayList<>(), null, old));
         SpiderE2E.check("a header without a public name is read as before", b != null && b.extras.forward.fromId == -NEWS_ID && b.extras.forward.username.isEmpty(), b);
 
+        TLRPC.TL_user nameless = SpiderE2E.user(777_025L, "79991234567", null, null);
+        nameless.phone = "79991234567";
+        SpiderE2E.check("nobody is named by a phone number", !SpiderForward.nameOf(nameless).matches(".*\\d.*"), SpiderForward.nameOf(nameless));
+
         // An answer to a message of another chat says of its author what they allow.
         TLRPC.User shy = SpiderE2E.user(777_024L, "Скрытный", "Автор", "shy_author");
         SpiderE2E.ui(() -> MessagesController.getInstance(0).putUser(shy, false));
@@ -474,6 +478,8 @@ final class SpiderE2EShare {
         SpiderTransfers.retry(0, ME, CLUB);
         SpiderE2E.await("then the history is here, without a restart", 20000, () -> SpiderArchive.getByDialogMsg(ME, CLUB, 39_500) != null && waits.list().length == 0, () -> Arrays.toString(waits.list()));
         SpiderRoles.setForTest(ME, CLUB, new HashSet<>(Collections.singletonList(ME)));
+        SpiderE2E.check("a message for later in an encrypted group has a note, in a private chat it has not",
+                SpiderStrings.LATER_IN_GROUP.equals(SpiderLater.note(0, CLUB)) && SpiderLater.note(0, FRIEND) == null, SpiderLater.note(0, CLUB));
         SpiderE2E.check("only managers can give it", SpiderAuto.importAdminHistoryTransfer(0, CLUB, FRIEND, packet) == SpiderTransfers.REFUSED, null);
     }
 

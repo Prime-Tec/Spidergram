@@ -728,6 +728,12 @@ final class SpiderE2ELater {
         schedule(PEER, second, at);
         SpiderE2E.await("later: only the server has it", 30000, () -> waits(1, at, 1) && SpiderE2E.shown(second) != null, SpiderE2ELater::both);
         SpiderE2E.check("later: Telegram has nothing yet", last() == 0, log);
+        boolean[] inCopy = new boolean[1];
+        SpiderArchive.forEachRecord(ME, null, r -> {
+            Spidergram.Body b = r.isMedia() ? null : Spidergram.Body.unpack(r.body);
+            inCopy[0] |= b != null && second.equals(b.text);
+        });
+        SpiderE2E.check("later: a copy does not have it before its time", !inCopy[0], null);
         SpiderE2E.telegramUp = true;
         log.clear();
         edit(PEER, second, null, later);

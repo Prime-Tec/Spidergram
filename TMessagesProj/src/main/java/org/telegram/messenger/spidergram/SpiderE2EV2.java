@@ -553,12 +553,18 @@ final class SpiderE2EV2 {
         SpiderE2E.sleep(8000);
         SpiderArchiveCodec.Record kept = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
         SpiderE2E.check("another person's change is not taken", SpiderE2E.find(GROUP_MAIL, first) != null && kept != null && first.equals(Spidergram.Body.unpack(kept.body).text), SpiderE2E.dump(GROUP_MAIL));
-        bob.post(box2, SpiderRelayCodec.TYPE_EDIT, id, bob.letter(chat, changed));
-        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
-        SpiderE2E.await("the author's is", 40000, () -> SpiderE2E.find(GROUP_MAIL, changed) != null, () -> SpiderE2E.dump(GROUP_MAIL));
-        SpiderArchiveCodec.Record after = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
-        SpiderE2E.check("the archive has the new text with its signature", after != null && changed.equals(Spidergram.Body.unpack(after.body).text) && after.v2Auth != null
-                && carol.engine.verifyImportedAuth(chat, PEER_BOB, after.body, false, after.v2Auth).status == SpiderV2Codec.V2AuthVerifyStatus.VERIFIED_PINNED, after == null ? null : String.valueOf(after.v2Auth));
+        String previous = id;
+        for (String text : new String[]{changed, changed + " дважды"}) {
+            final String version = bob.letter(chat, text), versionId = SpiderRelayCodec.wireId(version);
+            bob.post(box2, SpiderRelayCodec.TYPE_EDIT, id, version);
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            SpiderE2E.await("the author's is", 40000, () -> SpiderE2E.find(GROUP_MAIL, text) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+            SpiderArchiveCodec.Record after = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(versionId));
+            SpiderE2E.check("the archive has the new text with its signature", after != null && text.equals(Spidergram.Body.unpack(after.body).text) && after.v2Auth != null
+                    && carol.engine.verifyImportedAuth(chat, PEER_BOB, after.body, false, after.v2Auth).status == SpiderV2Codec.V2AuthVerifyStatus.VERIFIED_PINNED, after == null ? "no record" : "auth " + (after.v2Auth != null));
+            SpiderE2E.check("and only the new one", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(previous)) == null, null);
+            previous = versionId;
+        }
 
         // The older format: right after the move it is on its way, later it is marked.
         SpiderKeys.Key old = SpiderKeys.generate(SpiderE2E.ME, GROUP_MAIL);
