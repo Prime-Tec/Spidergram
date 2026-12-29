@@ -2,6 +2,15 @@
 # Test branch only: builds a debug APK with the native libraries of the last release, starts an Android
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
+# PART says which part of the run this is (see .github/workflows/spidergram-check.yml):
+#   walk    this version from nothing: the whole walk and a restart
+#   update  the version of e2e/FROM does the walk, this one is put over it: all checks after an update, a real kill
+#   later   this version: the messages for later, together with the app for Windows, a real kill
+#   server  the mailbox server on a real database
+# "only" or empty: one job for everything that e2e/ONLY, e2e/FROM and e2e/MINIFY say.
+[ "$PART" != only ] || PART=
+echo "== part: ${PART:-as the files in e2e say}"
+[ "$PART" != server ] || { bash e2e/later.sh; exit $?; }
 # e2e/ONLY = "server": the mailbox server on a real database and nothing else. It has a run of its own, because
 # together with the whole walk it does not fit into the hour that a run may take.
 [ "$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')" != server ] || { bash e2e/later.sh; exit $?; }
@@ -22,7 +31,7 @@ sudo chmod 666 /dev/kvm
   echo no | "$S/avdmanager" create avd --force -n e2e -k "$IMG" > /tmp/avd.log 2>&1
   echo "== emulator image ready $(date +%T)" ) &
 IMAGE=$!
-bash e2e/pc.sh get & PC=$!
+case "$PART" in walk|update) PC= ;; *) bash e2e/pc.sh get & PC=$! ;; esac
 python3 -m pip install -q --break-system-packages pillow -r relay-yc/requirements.txt 2>&1 | tail -1
 # Does the server start at all? Better known now than after the builds.
 python3 e2e/server.py 8099 > /tmp/server.log 2>&1 & SERVER=$!
@@ -33,7 +42,8 @@ echo "== gradle $(date +%T)"
 TASK=assembleAfatDebug
 # e2e/ONLY: just these stages of the walk ("boards,gifs"), in a build without the optimizer
 ONLY="$(cat e2e/ONLY 2>/dev/null | tr -d ' \r\n')"
-if [ -f e2e/MINIFY ] && [ -z "$ONLY" ]; then
+[ "$PART" != later ] || ONLY=later
+if [ -f e2e/MINIFY ] && [ -z "$ONLY" -o -n "$PART" ]; then
   # The same optimizer and settings as the release, signed with the debug key.
   sed -i 's/signingConfig signingConfigs.release/signingConfig signingConfigs.debug/' TMessagesProj_AppStandalone/build.gradle
   TASK=assembleAfatStandalone
@@ -42,7 +52,7 @@ echo "== $TASK"
 ./gradlew.real --build-cache :TMessagesProj_AppStandalone:$TASK > /tmp/gradle.log 2>&1 || { grep -E "error:|wrong|FAILED" -A6 /tmp/gradle.log | head -80; tail -30 /tmp/gradle.log; exit 1; }
 APK=$(find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" | head -1)
 echo "== built $(date +%T) $APK $(du -h "$APK" | cut -f1)"
-if [ -f e2e/FROM ]; then
+if [ -f e2e/FROM ] && [ -z "$PART" -o "$PART" = update ]; then
   # e2e/FROM: a commit of this branch with an older version. It does the walk, then this one is put over it.
   export UPDATE=/tmp/new.apk
   cp "$APK" $UPDATE; rm -rf /tmp/keep; mkdir /tmp/keep; cp -r e2e relay-yc /tmp/keep/
@@ -69,8 +79,10 @@ echo "== virtual phone: $CFG"; ls "$ANDROID_AVD_HOME"
 [ -n "$CFG" ] || { cat /tmp/avd.log; exit 1; }
 { echo "hw.ramSize=4096"; echo "disk.dataPartition.size=6G"; echo "hw.keyboard=yes"; echo "hw.lcd.density=320"; echo "hw.lcd.width=720"; echo "hw.lcd.height=1480"; } >> "$CFG"
 python3 e2e/server.py 8099 > /tmp/server.log 2>&1 &
-wait $PC
-(sleep 5; bash e2e/pc.sh run > /tmp/pc.log 2>&1) &
+if [ -n "$PC" ]; then
+  wait $PC || { echo "== the app for Windows is not ready"; exit 1; }
+  (sleep 5; bash e2e/pc.sh run > /tmp/pc.log 2>&1) &
+fi
 emulator -avd e2e -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -cores 4 -memory 4096 -skin 720x1480 > /tmp/emu.log 2>&1 &
 sleep 5
 kill -0 $! 2>/dev/null || { cat /tmp/emu.log; exit 1; }
@@ -87,11 +99,12 @@ adb shell "echo -e 'GET / HTTP/1.0\r\n\r\n' | nc -w 3 10.0.2.2 8099 | tail -1"
 adb install -r -g "$APK" | tail -2
 adb logcat -c
 adb shell setprop debug.spider.e2e 1
+[ -z "$PART" ] || adb shell setprop debug.spider.part "$PART"
 [ -z "$ONLY" ] || { adb shell setprop debug.spider.only "$ONLY"; echo "== only $ONLY"; }
 python3 e2e/drive.py
 CODE=$?
 curl -s http://127.0.0.1:8099/; echo
 tail -5 /tmp/server.log
-sleep 3; tail -30 /tmp/pc.log
+sleep 3; [ -z "$PC" ] || tail -30 /tmp/pc.log
 adb emu kill > /dev/null 2>&1
 exit $CODE

@@ -436,13 +436,9 @@ final class SpiderE2ELater {
         SpiderE2E.log("== messages for later");
         peer.skip(PEER);
         active = true;
-        // The stages before this one may have left the app connected.
         boolean wasConnected = SpiderE2E.connected || !SpiderRelay.telegramDown(0);
-        SpiderE2E.connected = false;
-        org.telegram.tgnet.ConnectionsManager.onConnectionStateChanged(org.telegram.tgnet.ConnectionsManager.ConnectionStateWaitingForNetwork, 0);
         try {
-            SpiderE2E.telegramUp = false;
-            SpiderE2E.await("later: the app sees that Telegram is out of reach", 10000, () -> SpiderRelay.telegramDown(0), null);
+            disconnect();
             away(peer);
             both(peer);
             withoutNumber(peer);
@@ -1089,9 +1085,17 @@ final class SpiderE2ELater {
 
     // ---- killed in the middle ---------------------------------------------------------------------------------
 
+    /** The stages before this one may have left the app connected. */
+    private static void disconnect() {
+        SpiderE2E.connected = false;
+        org.telegram.tgnet.ConnectionsManager.onConnectionStateChanged(org.telegram.tgnet.ConnectionsManager.ConnectionStateWaitingForNetwork, 0);
+        SpiderE2E.telegramUp = false;
+        SpiderE2E.await("later: the app sees that Telegram is out of reach", 10000, () -> SpiderRelay.telegramDown(0), null);
+    }
+
     static void beforeKill(SpiderE2E.Peer peer) throws Exception {
         active = true;
-        SpiderE2E.telegramUp = false;
+        disconnect();
         peer.skip(PEER);
         final int at = SpiderE2E.now() + 80;
         schedule(PEER, "Переживёт: сервер его принял", at);

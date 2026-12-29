@@ -1030,6 +1030,12 @@ public final class SpiderE2E {
         return s == null ? "" : s.trim();
     }
 
+    /** Which part of the run this is (see e2e/run.sh): walk, update, later, or empty for all of it. */
+    static String part() {
+        String s = property("debug.spider.part");
+        return s == null ? "" : s.trim();
+    }
+
     static boolean isWhole() {
         return whole();
     }
@@ -1093,9 +1099,20 @@ public final class SpiderE2E {
             return;
         }
         boolean second = prefs().getBoolean("second", false);
+        boolean afterLaterKill = prefs().getBoolean("after_later_kill", false);
+        if (afterLaterKill) {
+            passed = prefs().getInt("kill_passed", 0);
+            failed = prefs().getInt("kill_failed", 0);
+            prefs().edit().putBoolean("after_later_kill", false).commit();
+        }
         await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
         await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);
         Peer peer = new Peer(PEER);
+        if (afterLaterKill) {
+            SpiderE2ELater.afterKill();
+            log("END");
+            return;
+        }
         if (second) {
             afterRestart(peer);
             return;
@@ -1154,6 +1171,13 @@ public final class SpiderE2E {
         if (!whole()) {
             stage("later", () -> SpiderE2ELater.run(peer));
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
+            if ("later".equals(part())) {
+                prefs().edit().putBoolean("after_later_kill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
+                log("SIGKILL_NOW");
+                sleep(60000);
+                check("the app was killed", false, null);
+                return;
+            }
         }
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
@@ -8098,7 +8122,9 @@ public final class SpiderE2E {
             SpiderE2EV2.verifyUpgradeFromSpider35(peer);
             SpiderE2EV2.runAll(peer, true);
             SpiderE2EV2.runStep0Checks();
-            stage("later", () -> SpiderE2ELater.run(peer));
+            if (!"update".equals(part())) { // they have a part of the run of their own
+                stage("later", () -> SpiderE2ELater.run(peer));
+            }
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
             SpiderE2EV2.prepareRealSigkill(); // the last thing: the app would send these packets by and by
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();

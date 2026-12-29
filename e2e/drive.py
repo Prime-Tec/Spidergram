@@ -118,6 +118,8 @@ def classify_crash_line(tag, pid, text, app_pids, ctx):
 
 state = {
     "done": 0,
+    "empty": False,
+    "end": False,
     "failed": 0,
     "passed": 0,
     "restart": False,
@@ -156,8 +158,11 @@ def follow():
                 state["sigkill"] = True
             elif text.startswith("RESTART"):
                 state["restart"] = True
+            elif text == "END":
+                state["end"] = True
             elif text.startswith("DONE"):
                 a = re.findall(r"\d+", text)
+                state["empty"] |= int(a[0]) == 0
                 state["passed"] += int(a[0])
                 state["failed"] += int(a[1])
                 state["done"] += 1
@@ -181,7 +186,9 @@ def main():
     threading.Thread(target=follow, daemon=True).start()
     launch()
     UPDATE = os.environ.get("UPDATE")   # an APK that is put over the first one instead of a mere restart
-    limit = time.time() + (48 if UPDATE else 30) * 60
+    # The messages for later end with a kill, not with a restart: that is one run of the app for the count.
+    runs = 1 if os.environ.get("PART") == "later" else 2
+    limit = time.time() + (55 if UPDATE or os.environ.get("PART") else 30) * 60
     second = False
     last_health_check = time.time()
     while time.time() < limit and not state["crash"]:
@@ -218,7 +225,10 @@ def main():
     time.sleep(3)
     shot("99-last")
     print("== passed %d, failed %d, finished runs %d, crash %s" % (state["passed"], state["failed"], state["done"], state["crash"]))
-    sys.exit(0 if state["done"] == 2 and not state["failed"] and not state["crash"] else 1)
+    whole = state["done"] == runs and state["end"] and not state["empty"]
+    if not whole:
+        print("== it did not come to the end")
+    sys.exit(0 if whole and not state["failed"] and not state["crash"] else 1)
 
 
 if __name__ == "__main__":
