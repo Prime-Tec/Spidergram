@@ -120,6 +120,9 @@ public final class SpiderRelay {
     private static final int MAX_OUTBOX = 300;
     private static final int MAX_WAITING = 200;
     private static final long WAITING_TTL = 14L * 24 * 3600;
+    /** From devices that nobody has decided about yet: how many are kept for one chat, and for how long. */
+    private static final int MAX_UNDECIDED = 64;
+    private static final long UNDECIDED_TTL = 24L * 3600;
     private static final long SEALED_TTL = 3L * 24 * 3600;
     private static final long TAKEN_TTL = 3L * 24 * 3600;
     private static final long OUTBOX_TTL = 2L * 24 * 3600;
@@ -248,6 +251,8 @@ public final class SpiderRelay {
         final String wakeFrom;
         /** Days the server keeps it (0 = as long as it keeps anything). */
         final int days;
+        /** For a packet of the v2 key exchange: "owner:chat:id of the packet", see {@link SpiderV2Manager#onRelayTook}. */
+        String tag;
 
         Pending(String k, String d, long randomId, long added, String wakeFrom, int days) {
             this.k = k;
@@ -391,6 +396,8 @@ public final class SpiderRelay {
         final long due;
         /** It came sealed with the secret of the chat key (not only addressed to its mailbox). */
         final boolean sealed;
+        /** The device ("uid:deviceId") it is from, if nobody has decided about that one yet, else null. */
+        String undecided;
 
         Deferred(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, long due, boolean sealed) {
             this.sealed = sealed;
@@ -575,6 +582,9 @@ public final class SpiderRelay {
         }
     }
 
+    /** Since the start of the app the mailboxes of the older keys have been read to the end too. */
+    private static boolean oldBoxesRead;
+
     private static void tickInternal() {
         ensureLoaded();
         flushOutbox();
@@ -627,8 +637,12 @@ public final class SpiderRelay {
                 sweepNow = false;
                 lastSweepMs = nowMs;
             }
-            more = poll(sweep ? dialogs : Collections.singletonList(open), sweep && (pollCount++ % OLD_BOX_EVERY == 0 || background), !sweep);
+            boolean withOldKeys = sweep && (pollCount++ % OLD_BOX_EVERY == 0 || background || !oldBoxesRead);
+            more = poll(sweep ? dialogs : Collections.singletonList(open), withOldKeys, !sweep);
             answered = true;
+            if (withOldKeys && !more) {
+                oldBoxesRead = true;
+            }
         } catch (Throwable e) {
             FileLog.e(e);
             if (sweep) {
@@ -638,7 +652,7 @@ public final class SpiderRelay {
         processWaiting();
         flushSeen();
         if (sweep) {
-            boolean cleanDone = answered && !more;
+            boolean cleanDone = answered && !more && oldBoxesRead;
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 long uid = SpiderKeys.uidOf(a);
                 if (uid != 0) {
@@ -1082,8 +1096,22 @@ public final class SpiderRelay {
             }
             // Into the mailboxes of the newest keys: a device that lacks the newest one reads an older one.
             postToBoxes(ownerUid, dialogId, boxes, SpiderRelayCodec.TYPE_CONTROL, 0, 0, 0, null,
-                    SpiderCodec.unwrapBytes(wire), 0, SpiderKeys.now(), null, 0, 0);
+                    SpiderCodec.unwrapBytes(wire), 0, SpiderKeys.now(), null, 0, 0, SpiderV2Codec.isV2Control(wire) ? controlTag(ownerUid, dialogId, wire) : null);
         } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    private static String controlTag(long ownerUid, long dialogId, String wire) {
+        return ownerUid + ":" + dialogId + ":" + SpiderRelayCodec.wireId(wire);
+    }
+
+    /** The server has answered that a packet of the v2 key exchange is in one of the mailboxes. */
+    private static void onControlTaken(String tag) {
+        String[] p = tag.split(":");
+        try {
+            SpiderV2Manager.onRelayTook(Long.parseLong(p[0]), Long.parseLong(p[1]), p[2]);
+        } catch (RuntimeException e) {
             FileLog.e(e);
         }
     }
@@ -1114,7 +1142,7 @@ public final class SpiderRelay {
             if (env == null || env.length > SpiderRelayCodec.MAX_ENVELOPE || signerFor(ownerUid, dialogId) == null) {
                 return false;
             }
-            postToBoxes(ownerUid, dialogId, boxes, SpiderRelayCodec.TYPE_CONTROL, 0, 0, 0, null, env, 0, SpiderKeys.now(), null, 0, 0);
+            postToBoxes(ownerUid, dialogId, boxes, SpiderRelayCodec.TYPE_CONTROL, 0, 0, 0, null, env, 0, SpiderKeys.now(), null, 0, 0, controlTag(ownerUid, dialogId, wire));
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -1125,13 +1153,24 @@ public final class SpiderRelay {
     /**
      * Persists ONE MEMBERS_V2 / KEYS_V2 packet durably (fsync) into the backup-channel outbox
      * targeting at least one PREVIOUS box already known to recipients (excluding {@code excludeEpochId}).
-     * Returns {@code true} ONLY after the outbox file is synced and atomically renamed on disk.
+     * Returns {@code true} ONLY after the outbox file is synced and atomically renamed on disk. That is not yet a
+     * delivery: {@link SpiderV2Manager#onRelayTook} hears of it when the server has answered.
      */
     static boolean postV2ControlDurable(long ownerUid, long dialogId, String wire, List<byte[]> extraRelayKeys, byte[] excludeEpochId) {
         if (ownerUid == 0 || dialogId == 0 || wire == null || ApplicationLoader.applicationContext == null) {
             return false;
         }
         try {
+            ensureLoaded();
+            String tag = controlTag(ownerUid, dialogId, wire);
+            synchronized (lock) {
+                for (Pending p : outbox) {
+                    if (tag.equals(p.tag)) {
+                        queue.postRunnable(flush);
+                        return true; // it waits here already
+                    }
+                }
+            }
             String excludeHex = excludeEpochId == null ? null : SpiderControl.toHex(excludeEpochId);
             ArrayList<BoxSpec> boxes = collectV2ControlBoxes(ownerUid, dialogId, extraRelayKeys, excludeHex);
             if (boxes.isEmpty()) {
@@ -1154,7 +1193,9 @@ public final class SpiderRelay {
                 byte[] relayKey = box.relayKey;
                 byte[] raw = SpiderRelayCodec.seal(item, relayKey, signer.ed25519Priv);
                 raw = SpiderRelayCodec.hide(raw, relayKey, box.itemKey);
-                posts.add(new Pending(b64(relayKey), b64(raw), 0L, SpiderKeys.now(), null, 0));
+                Pending p = new Pending(b64(relayKey), b64(raw), 0L, SpiderKeys.now(), null, 0);
+                p.tag = tag;
+                posts.add(p);
             }
             if (posts.isEmpty()) {
                 return false;
@@ -1235,6 +1276,11 @@ public final class SpiderRelay {
 
     private static void postToBoxes(long ownerUid, long dialogId, List<BoxSpec> boxes, byte type, int flags, long topicId, int replyTo, byte[] replyWire, byte[] envelope, long randomId, long date,
                                     byte[] objectId, long objectSize, int days) {
+        postToBoxes(ownerUid, dialogId, boxes, type, flags, topicId, replyTo, replyWire, envelope, randomId, date, objectId, objectSize, days, null);
+    }
+
+    private static void postToBoxes(long ownerUid, long dialogId, List<BoxSpec> boxes, byte type, int flags, long topicId, int replyTo, byte[] replyWire, byte[] envelope, long randomId, long date,
+                                    byte[] objectId, long objectSize, int days, String tag) {
         Signer signer = signerFor(ownerUid, dialogId);
         if (signer == null || boxes == null || boxes.isEmpty() || envelope == null || envelope.length > SpiderRelayCodec.MAX_ENVELOPE) {
             return;
@@ -1258,7 +1304,9 @@ public final class SpiderRelay {
             byte[] raw = SpiderRelayCodec.seal(item, relayKey, signer.ed25519Priv);
             raw = SpiderRelayCodec.hide(raw, relayKey, box.itemKey);
             boolean wakes = type == SpiderRelayCodec.TYPE_MESSAGE && item.relayOnly(); // Telegram has no push for it
-            posts.add(new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null, days));
+            Pending p = new Pending(b64(relayKey), b64(raw), randomId, SpiderKeys.now(), wakes ? SpiderRelayCodec.deviceName(item.deviceId, relayKey) : null, days);
+            p.tag = tag;
+            posts.add(p);
         }
         queue.postRunnable(() -> {
             ensureLoaded();
@@ -1316,6 +1364,9 @@ public final class SpiderRelay {
             }
             synchronized (lock) {
                 outbox.remove(p);
+            }
+            if (p.tag != null) {
+                onControlTaken(p.tag);
             }
             if (p.randomId != 0) {
                 Sealed s = sealed.get(p.randomId);
@@ -1513,12 +1564,12 @@ public final class SpiderRelay {
                 req.put("op", "poll");
                 req.put("boxes", boxes);
                 JSONObject answer = call(req);
-                if (answer == null) {
-                    return false;
+                JSONArray got = answer == null ? null : answer.optJSONArray("boxes");
+                if (got == null || got.length() < to - from) {
+                    throw new java.io.IOException("the mailboxes were not read"); // not the same as empty ones
                 }
                 more |= answer.optBoolean("more");
-                JSONArray got = answer.optJSONArray("boxes");
-                for (int i = from; got != null && i < to; i++) {
+                for (int i = from; i < to; i++) {
                     JSONObject b = got.optJSONObject(i - from);
                     if (b != null) {
                         SpiderKeys.ChatRef ref = boxRefs.get(i);
@@ -1577,12 +1628,7 @@ public final class SpiderRelay {
                 }
                 if (raw != null && !onItem(ownerUid, dialogId, relayKey, raw, firstRead, sealed)) {
                     // The box is read once, in order: what cannot be read yet is kept here.
-                    synchronized (lock) {
-                        waiting.add(new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + WAITING_TTL, sealed));
-                        while (waiting.size() > MAX_WAITING) {
-                            waiting.remove(0);
-                        }
-                    }
+                    keepWaiting(ownerUid, dialogId, relayKey, raw, sealed);
                     scheduleSave();
                 }
             } catch (Throwable e) {
@@ -1592,6 +1638,65 @@ public final class SpiderRelay {
         }
         cursor = Math.max(cursor, box.optLong("upto")); // some of it has expired on the server: nothing is left up to here
         setCursor(ownerUid, relayKey, cursor);
+    }
+
+    /** What cannot be read yet is tried again later, see {@link #processWaiting}. */
+    private static void keepWaiting(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean sealed) {
+        SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
+        boolean undecided = item != null && item.type != SpiderRelayCodec.TYPE_CONTROL
+                && SpiderV2Manager.isV2Chat(ownerUid, dialogId) && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId);
+        Deferred d = new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + (undecided ? UNDECIDED_TTL : WAITING_TTL), sealed);
+        d.undecided = undecided ? item.userId + ":" + item.deviceId : null;
+        synchronized (lock) {
+            waiting.add(d);
+            if (undecided) {
+                // Whoever has sent the most gives way first: one device does not push out what others sent.
+                HashMap<String, Integer> count = new HashMap<>();
+                int all = 0;
+                String most = d.undecided;
+                for (Deferred w : waiting) {
+                    if (w.undecided != null && w.ownerUid == ownerUid && w.dialogId == dialogId) {
+                        all++;
+                        Integer n = count.get(w.undecided);
+                        count.put(w.undecided, n = n == null ? 1 : n + 1);
+                        if (n > count.get(most)) {
+                            most = w.undecided;
+                        }
+                    }
+                }
+                if (all > MAX_UNDECIDED) {
+                    for (int i = 0; i < waiting.size(); i++) {
+                        Deferred w = waiting.get(i);
+                        if (most.equals(w.undecided) && w.ownerUid == ownerUid && w.dialogId == dialogId) {
+                            waiting.remove(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            while (waiting.size() > MAX_WAITING) {
+                int at = 0;
+                for (int i = 0; i < waiting.size(); i++) {
+                    if (waiting.get(i).undecided != null) {
+                        at = i;
+                        break;
+                    }
+                }
+                waiting.remove(at);
+            }
+        }
+    }
+
+    /** Somebody has decided about a device: what it sent is looked at now. */
+    static void onDeviceDecided() {
+        queue.postRunnable(() -> {
+            try {
+                ensureLoaded();
+                processWaiting();
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
     }
 
     /** Tries again what could not be read when it came (the keys may be here now). */
@@ -1646,9 +1751,7 @@ public final class SpiderRelay {
         for (Deferred d : due) {
             try {
                 if (!onItemNow(d.ownerUid, d.dialogId, d.relayKey, d.raw, false, d.sealed)) {
-                    synchronized (lock) {
-                        waiting.add(new Deferred(d.ownerUid, d.dialogId, d.relayKey, d.raw, SpiderKeys.now() + WAITING_TTL, d.sealed));
-                    }
+                    keepWaiting(d.ownerUid, d.dialogId, d.relayKey, d.raw, d.sealed);
                     scheduleSave();
                 }
             } catch (Throwable e) {
@@ -1729,14 +1832,15 @@ public final class SpiderRelay {
         if (mine && item.deviceId == self.identity.bundle.deviceId) {
             return true; // posted by this very device
         }
-        SpiderControl.Bundle sender = SpiderAuto.pinned(item.userId, item.deviceId);
-        if (sender == null) {
-            return !item.relayOnly(); // a device not met in the key exchange yet
-        }
         if (SpiderAuto.isRejectedOrRemoved(ownerUid, dialogId, item.userId, item.deviceId)) {
             return true; // rejected device or removed member must not act via old mailbox keys
         }
-        if (!SpiderRelayCodec.verify(raw, relayKey, sender.ed25519)) {
+        boolean v2Chat = SpiderV2Manager.isV2Chat(ownerUid, dialogId);
+        byte[] signingKey = SpiderAuto.signingKey(ownerUid, dialogId, item.userId, item.deviceId);
+        if (signingKey == null) {
+            return !v2Chat && !item.relayOnly(); // a device not met in the key exchange yet
+        }
+        if (!SpiderRelayCodec.verify(raw, relayKey, signingKey)) {
             return true;
         }
         if (sealed && item.type == SpiderRelayCodec.TYPE_HELLO) {
@@ -1747,7 +1851,7 @@ public final class SpiderRelay {
             }
         }
         if (item.type != SpiderRelayCodec.TYPE_CONTROL && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId)) {
-            return !item.relayOnly(); // untrusted device: wait until approved before showing messages or applying changes
+            return !v2Chat && !item.relayOnly(); // untrusted device: wait until approved before showing messages or applying changes
         }
         if (item.type == SpiderRelayCodec.TYPE_DELETE) {
             onDeleteItem(ownerUid, self.account, dialogId, item);
@@ -1833,11 +1937,13 @@ public final class SpiderRelay {
         }
         Spidergram.Body body = null;
         SpiderMedia.Descriptor media = null;
-        if (kind == SpiderV2Codec.VERSION_MSG_V2) {
+        boolean oldFormat = false;
+        if (kind == SpiderV2Codec.VERSION_MSG_V2 || v2Chat) {
             SpiderV2Engine.RecvResult v2Res = Spidergram.openRelayV2(ownerUid, dialogId, item.userId, wire, item.date, false);
             if (v2Res == null || v2Res.body == null) {
                 return !relayOnly; // epoch key may arrive later: retry from waiting queue
             }
+            oldFormat = !v2Res.trustedLock; // sealed the older way after this chat has moved to the new one
             if (v2Res.isMedia) {
                 media = SpiderMedia.Descriptor.unpack(v2Res.body);
                 if (media != null) {
@@ -1853,9 +1959,9 @@ public final class SpiderRelay {
                 return true;
             }
         } else {
-            body = Spidergram.openRelay(ownerUid, dialogId, item.userId, wire);
+            body = Spidergram.openRelay(ownerUid, dialogId, item.userId, wire, item.date);
             if (body == null) {
-                media = Spidergram.openRelayMedia(ownerUid, dialogId, item.userId, wire);
+                media = Spidergram.openRelayMedia(ownerUid, dialogId, item.userId, wire, item.date);
                 if (media == null) {
                     return Spidergram.keyOfWire(ownerUid, wire) != null || !relayOnly; // no key yet: again after the key exchange
                 }
@@ -1869,7 +1975,7 @@ public final class SpiderRelay {
         noteActivity();
         // What was already here when this phone got the key is history, not news.
         boolean news = !firstRead || item.date > now - 24 * 3600;
-        boolean shown = showLocal(ownerUid, self.account, dialogId, item, body, media, wire, id, mine, relayOnly, news);
+        boolean shown = showLocal(ownerUid, self.account, dialogId, item, body, media, wire, id, mine, relayOnly, news, oldFormat);
         SpiderExtras extras = body != null ? body.extras : media.extras;
         if (shown && extras != null && extras.later != null) {
             replaceOlder(ownerUid, self.account, dialogId, item.userId, id, extras.later.before);
@@ -2840,6 +2946,28 @@ public final class SpiderRelay {
         }
     }
 
+    /** Who wrote a message of this chat, by what this phone has noted, kept or shows. 0 if it does not know. */
+    private static long authorOf(long ownerUid, int account, long dialogId, int msgId, String id, SpiderArchiveCodec.Record kept) {
+        synchronized (lock) {
+            Local l = locals.get(scoped(ownerUid, id));
+            if (l != null && l.author != 0) {
+                return l.author;
+            }
+        }
+        if (kept != null && kept.senderId != 0) {
+            return kept.senderId;
+        }
+        try {
+            TLRPC.Message m = msgId == 0 ? null : MessagesStorage.getInstance(account).getMessage(dialogId, msgId);
+            if (m != null) {
+                return m.out ? ownerUid : m.from_id != null && m.from_id.user_id != 0 ? m.from_id.user_id : dialogId > 0 && m.from_id == null ? dialogId : 0;
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        return 0;
+    }
+
     /** False if the message it is about has not come yet (it is tried again later). */
     private static boolean onChangeItem(long ownerUid, int account, long dialogId, SpiderRelayCodec.Item item) {
         if (item.replyWire == null) {
@@ -2890,6 +3018,25 @@ public final class SpiderRelay {
             }
             return item.date < SpiderKeys.now() - 3600;
         }
+        SpiderArchiveCodec.Record original = null;
+        if (edit) {
+            // Only who wrote it changes it, and that is found out before anything is opened or written down.
+            byte[] originalId = fromHex(id);
+            original = originalId == null ? null : SpiderArchive.get(ownerUid, originalId);
+            if (original == null && msgId > 0) {
+                original = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
+            }
+            long author = authorOf(ownerUid, account, dialogId, msgId, id, original);
+            if (author == 0) {
+                return false; // not known yet: once more when the message is here
+            }
+            if (author != item.userId) {
+                return true;
+            }
+            if (original != null && original.v2Auth != null && original.v2Auth.length > 0 && SpiderCodec.kind(wire) != SpiderV2Codec.VERSION_MSG_V2) {
+                return true; // the older format does not replace a message of the new one
+            }
+        }
         noteActivity();
         scheduleSave();
         boolean only = item.relayOnly();
@@ -2910,8 +3057,8 @@ public final class SpiderRelay {
             }
             return true;
         }
-        Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, item.userId, wire);
-        SpiderMedia.Descriptor media = body != null ? null : Spidergram.openRelayMedia(ownerUid, dialogId, item.userId, wire);
+        Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, item.userId, wire, item.date);
+        SpiderMedia.Descriptor media = body != null ? null : Spidergram.openRelayMedia(ownerUid, dialogId, item.userId, wire, item.date);
         if (body == null && media == null) {
             return Spidergram.keyOfWire(ownerUid, wire) != null;
         }
@@ -2921,11 +3068,9 @@ public final class SpiderRelay {
             SpiderChanges.forgetEdit(ownerUid, id);
         }
         try {
-            byte[] oldWireBytes = fromHex(id);
-            SpiderArchiveCodec.Record prev = oldWireBytes != null ? SpiderArchive.get(ownerUid, oldWireBytes) : null;
-            if (prev == null && msgId > 0) {
-                prev = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
-            }
+            SpiderArchiveCodec.Record prev = original;
+            // The v2 engine has written down what it opened, with the bytes and the signature as they came.
+            SpiderArchiveCodec.Record opened = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(wire));
             SpiderArchiveCodec.Record ar = new SpiderArchiveCodec.Record();
             ar.wireId = SpiderRelayCodec.wireIdBytes(wire);
             ar.dialogId = dialogId;
@@ -2953,6 +3098,12 @@ public final class SpiderRelay {
             }
             if (media != null) {
                 aFlags |= SpiderArchiveCodec.FLAG_IS_MEDIA;
+            }
+            if (opened != null) {
+                ar.body = opened.body;
+                ar.v2Auth = opened.v2Auth;
+                aFlags |= opened.flags & (SpiderArchiveCodec.FLAG_LEGACY_FORMAT | SpiderArchiveCodec.FLAG_UNTRUSTED_LOCK);
+            } else if (media != null) {
                 ar.body = media.pack();
             } else {
                 ar.body = Spidergram.Body.pack(ownerUid, body.text, body.entities, body.ref, body.extras);
@@ -3341,7 +3492,7 @@ public final class SpiderRelay {
         if (body != null || media != null) {
             markHandled(ownerUid, id); // the mailbox gives this device its own letters too
         }
-        return (body != null || media != null) && showLocal(ownerUid, account, dialogId, item, body, media, wire, id, true, relayOnly, true);
+        return (body != null || media != null) && showLocal(ownerUid, account, dialogId, item, body, media, wire, id, true, relayOnly, true, false);
     }
 
     static boolean isShown(long ownerUid, long dialogId, String wireId) {
@@ -3435,7 +3586,7 @@ public final class SpiderRelay {
 
     /** Adds a message from the mailbox to its chat as a local message, placed by its time. False if it cannot be shown. */
     private static boolean showLocal(final long ownerUid, final int account, final long dialogId, final SpiderRelayCodec.Item item, final Spidergram.Body body,
-                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly, final boolean news) {
+                                  final SpiderMedia.Descriptor attachment, final String wire, final String id, final boolean mine, final boolean relayOnly, final boolean news, final boolean oldFormat) {
         final boolean fresh = news && !mine;
         MessagesController controller = MessagesController.getInstance(account);
         TLRPC.Chat chat = chatOf(account, dialogId);
@@ -3568,11 +3719,16 @@ public final class SpiderRelay {
             m.media_unread = true;
         }
 
-        SpiderMarks.mark(ownerUid, dialogId, m.id);
+        if (oldFormat) {
+            SpiderMarks.replaceFlags(ownerUid, dialogId, m.id, SpiderMarks.FLAG_LEGACY_FORMAT);
+        } else {
+            SpiderMarks.mark(ownerUid, dialogId, m.id);
+        }
         try {
             if (m.media == null || m.media.ttl_seconds == 0) {
                 byte[] widBytes = SpiderRelayCodec.wireIdBytes(wire);
-                SpiderArchiveCodec.Record existingV2 = SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2
+                // What the v2 engine has opened is written down already.
+                SpiderArchiveCodec.Record existingV2 = SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2 || SpiderV2Manager.isV2Chat(ownerUid, dialogId)
                         ? SpiderArchive.get(ownerUid, widBytes) : null;
                 if (existingV2 != null) {
                     existingV2.topicId = topic;
@@ -4541,7 +4697,9 @@ public final class SpiderRelay {
                 JSONArray a = o.optJSONArray("outbox");
                 for (int i = 0; a != null && i < a.length(); i++) {
                     JSONObject p = a.getJSONObject(i);
-                    outbox.add(new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t"), p.has("w") ? p.getString("w") : null, p.optInt("y")));
+                    Pending x = new Pending(p.getString("k"), p.getString("d"), p.optLong("r"), p.optLong("t"), p.has("w") ? p.getString("w") : null, p.optInt("y"));
+                    x.tag = p.has("c") ? p.getString("c") : null;
+                    outbox.add(x);
                 }
                 a = o.optJSONArray("sealed");
                 for (int i = 0; a != null && i < a.length(); i++) {
@@ -4715,7 +4873,9 @@ public final class SpiderRelay {
                         ou = SpiderKeys.legacyOwnerOf(dl);
                     }
                     if (ou != 0) {
-                        waiting.add(new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t"), w.optBoolean("s")));
+                        Deferred x = new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t"), w.optBoolean("s"));
+                        x.undecided = w.has("u") ? w.getString("u") : null;
+                        waiting.add(x);
                     }
                 }
                 a = o.optJSONArray("redirects");
@@ -4781,6 +4941,9 @@ public final class SpiderRelay {
                     }
                     if (p.days != 0) {
                         x.put("y", p.days);
+                    }
+                    if (p.tag != null) {
+                        x.put("c", p.tag);
                     }
                     a.put(x);
                 }
@@ -4863,7 +5026,7 @@ public final class SpiderRelay {
                 o.put("handled", a);
                 a = new JSONArray();
                 for (Deferred d : waiting) {
-                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due).put("s", d.sealed));
+                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due).put("s", d.sealed).put("u", d.undecided));
                 }
                 o.put("waiting", a);
                 a = new JSONArray();

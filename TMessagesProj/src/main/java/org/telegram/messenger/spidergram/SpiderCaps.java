@@ -130,8 +130,7 @@ final class SpiderCaps {
     static void note(long ownerUid, long dialogId, long userId, long deviceId, int level) {
         note(userId, deviceId, level);
         if (ownerUid != 0 && dialogId != 0) {
-            SpiderControl.Bundle pinned = SpiderAuto.pinned(userId, deviceId);
-            byte[] ed = pinned == null ? null : pinned.ed25519;
+            byte[] ed = SpiderAuto.signingKey(ownerUid, dialogId, userId, deviceId);
             boolean trusted = SpiderAuto.isTrusted(ownerUid, dialogId, userId, deviceId);
             SpiderV2Manager.notePeerCapsLevel(ownerUid, dialogId, userId, deviceId, level, ed, trusted);
         }

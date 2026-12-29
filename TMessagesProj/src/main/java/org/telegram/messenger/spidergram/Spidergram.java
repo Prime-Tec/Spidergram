@@ -550,13 +550,13 @@ public final class Spidergram {
         }
         Decrypted decrypted = decrypt(ownerUid, rawWire, dialogId, dialogId > 0 ? from : senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null || decrypted.expired) {
-            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, dialogId > 0 ? from : senderId(message.from_id, dialogId));
             if (archived != null) {
                 decrypted = archived;
             }
         }
         if (decrypted == null) {
-            if (!applyForwarded(ownerUid, message, dialogId, from) && message.fwd_from == null) {
+            if (!applyForwarded(ownerUid, message, dialogId, from) && !showAuthorUnverified(ownerUid, message, dialogId, from) && message.fwd_from == null) {
                 noteUnknownKey(ownerUid, dialogId, rawWire, message.date);
             }
             return;
@@ -632,6 +632,9 @@ public final class Spidergram {
                 SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_LEGACY_FORMAT);
             } else {
                 SpiderArchiveCodec.Record arc = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(rawWire));
+                if (arc != null && arc.isForwarded()) {
+                    SpiderForward.noteForeign(ownerUid, dialogId, message.id, SpiderV2Manager.dialogOfWire(ownerUid, rawWire));
+                }
                 if (arc != null && arc.isAdminTransferred()) {
                     SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_ADMIN_TRANSFERRED);
                 } else if (arc != null && arc.isLegacyFormat()) {
@@ -859,7 +862,7 @@ public final class Spidergram {
             SpiderV2Manager.ForwardedOpenResult fr = SpiderV2Manager.openForwardedV2(
                     ownerUid, rawWire, dialogId, sender, message.id, message.date, viewOnce, chState);
             if (fr == null) {
-                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, sender);
                 if (archived == null) {
                     return false;
                 }
@@ -878,7 +881,7 @@ public final class Spidergram {
         }
         Decrypted d = openForwarded(ownerUid, rawWire, message.fwd_from, dialogId, sender);
         if (d == null) {
-            d = openFromArchive(ownerUid, rawWire, dialogId);
+            d = openFromArchive(ownerUid, rawWire, dialogId, sender);
         }
         if (d == null) {
             return false;
@@ -948,13 +951,15 @@ public final class Spidergram {
             }
             Decrypted d = decrypt(ownerUid, rawWire, dialogId, person, SpiderCodec.CONTEXT_MESSAGE);
             if (d == null || d.expired) {
-                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, person);
                 if (archived != null) {
                     d = archived;
                 }
             }
             if (d == null) {
-                applyForwarded(ownerUid, message, dialogId, person);
+                if (!applyForwarded(ownerUid, message, dialogId, person)) {
+                    showAuthorUnverified(ownerUid, message, dialogId, person);
+                }
                 return;
             }
             SpiderMarks.mark(ownerUid, dialogId, message.id);
@@ -997,8 +1002,20 @@ public final class Spidergram {
             ctx.channelState = SpiderArchive.channelStateOf(acc, dialogId, null);
             SpiderV2Engine.RecvResult res = SpiderV2Manager.receiveSingle(
                     ownerUid, dialogId, SpiderCodec.CONTEXT_MESSAGE, rawWire, sender, false, update.date, ctx);
+            long source = 0;
+            if (kind == SpiderV2Codec.VERSION_MSG_V2 && (res == null || res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH
+                    || res.status == SpiderV2Engine.RecvStatus.DECRYPT_FAILED)) {
+                // Maybe a copy of a message of another chat, as in applyForwarded.
+                SpiderV2Manager.ForwardedOpenResult fr = SpiderV2Manager.openForwardedV2(
+                        ownerUid, rawWire, dialogId, sender, update.id, update.date, false, ctx.channelState);
+                if (fr != null) {
+                    res = fr.result;
+                    source = fr.sourceDialogId;
+                    SpiderForward.noteForeign(ownerUid, dialogId, update.id, source);
+                }
+            }
             if (res == null || res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH) {
-                if (res != null && res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId)) {
+                if (res != null && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId) && SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
                     SpiderV2Manager.onUnknownEpoch(acc, ownerUid, dialogId, rawWire, update.id, person, update.date, false);
                     update.message = SpiderStrings.V2_WAITING_KEY;
                     update.entities = new ArrayList<>();
@@ -1038,7 +1055,7 @@ public final class Spidergram {
             } else if (res.trustedLock) {
                 SpiderMarks.mark(ownerUid, dialogId, update.id);
             }
-            TLRPC.MessageReplyHeader reply = replyFromRef(ownerUid, dialogId, b.ref, update.reply_to);
+            TLRPC.MessageReplyHeader reply = source != 0 ? null : replyFromRef(ownerUid, dialogId, b.ref, update.reply_to);
             if (reply != null) {
                 update.reply_to = reply;
                 update.flags |= TLRPC.MESSAGE_FLAG_REPLY;
@@ -1082,7 +1099,7 @@ public final class Spidergram {
         }
         Decrypted d = decrypt(ownerUid, rawWire, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (d == null || d.expired) {
-            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, person);
             if (archived != null) {
                 d = archived;
             }
@@ -1268,6 +1285,31 @@ public final class Spidergram {
             SpiderExtras e = body != null ? body.extras : media != null ? media.extras : null;
             return e == null ? new SpiderExtras() : e;
         }
+    }
+
+    /** Is what this phone keeps for this ciphertext by somebody else than who has sent it now? Copies marked as forwarded are. */
+    private static boolean isKeptFromAnother(long ownerUid, String rawWire, long sender) {
+        if (ownerUid == 0 || rawWire == null || sender <= 0) {
+            return false;
+        }
+        SpiderArchiveCodec.Record rec = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(rawWire));
+        return rec != null && !(rec.isForwarded() && (rec.v2Auth == null || rec.v2Auth.length == 0)) && rec.senderId > 0 && rec.senderId != sender;
+    }
+
+    /** Null also if somebody else has sent it than this time: a copy of a ciphertext does not make its text theirs. */
+    private static Decrypted openFromArchive(long ownerUid, String rawWire, long dialogId, long sender) {
+        return isKeptFromAnother(ownerUid, rawWire, sender) ? null : openFromArchive(ownerUid, rawWire, dialogId);
+    }
+
+    private static boolean showAuthorUnverified(long ownerUid, TLRPC.Message message, long dialogId, long sender) {
+        if (!isKeptFromAnother(ownerUid, message.message, sender)) {
+            return false;
+        }
+        message.message = SpiderStrings.V2_AUTHOR_UNVERIFIED;
+        message.entities = new ArrayList<>();
+        message.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_AUTHOR_UNVERIFIED);
+        return true;
     }
 
     private static Decrypted openFromArchive(long ownerUid, String rawWire, long dialogId) {
@@ -2952,9 +2994,9 @@ public final class Spidergram {
     }
 
     /** SpiderRelay: an attachment message that came over the backup channel, or null. */
-    static SpiderMedia.Descriptor openRelayMedia(long ownerUid, long dialogId, long senderId, String wire) {
-        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2) {
-            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, 0, false);
+    static SpiderMedia.Descriptor openRelayMedia(long ownerUid, long dialogId, long senderId, String wire, long date) {
+        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2 || SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, date, false);
             if (res == null || !res.isMedia || res.body == null) {
                 return null;
             }
@@ -3144,12 +3186,12 @@ public final class Spidergram {
     /** SpiderRelay: a text that I have sealed myself. */
     static Body openMine(long ownerUid, long dialogId, String wire) {
         Decrypted d = openFromArchive(ownerUid, wire, dialogId);
-        return d != null ? d.body : openRelay(ownerUid, dialogId, ownerUid, wire);
+        return d != null ? d.body : openRelay(ownerUid, dialogId, ownerUid, wire, 0);
     }
 
     static SpiderMedia.Descriptor openMyMedia(long ownerUid, long dialogId, String wire) {
         Decrypted d = openFromArchive(ownerUid, wire, dialogId);
-        return d != null ? d.media : openRelayMedia(ownerUid, dialogId, ownerUid, wire);
+        return d != null ? d.media : openRelayMedia(ownerUid, dialogId, ownerUid, wire, 0);
     }
 
     /** SpiderServer: the new text of a message, for the backup channel alone. */
@@ -3176,9 +3218,9 @@ public final class Spidergram {
     }
 
     /** SpiderRelay: the text of a message that came over the backup channel, or null. */
-    static Body openRelay(long ownerUid, long dialogId, long senderId, String wire) {
-        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2) {
-            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, 0, false);
+    static Body openRelay(long ownerUid, long dialogId, long senderId, String wire, long date) {
+        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2 || SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, date, false);
             return res == null || res.isMedia || res.body == null ? null : Body.unpack(res.body);
         }
         Decrypted d = decrypt(ownerUid, wire, dialogId, senderId, SpiderCodec.CONTEXT_MESSAGE);

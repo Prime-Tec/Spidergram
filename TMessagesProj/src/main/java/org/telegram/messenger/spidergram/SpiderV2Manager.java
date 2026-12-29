@@ -26,7 +26,12 @@ import org.telegram.tgnet.RequestDelegate;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -165,7 +170,15 @@ public final class SpiderV2Manager {
                     }
                 });
         final Map<String, Long> inFlightKeyPackets = new ConcurrentHashMap<>();
-        final Map<Long, List<String>> pendingKeysAwaitingMembers = new ConcurrentHashMap<>();
+        /** By dialog; guarded by engineLock, see {@link #heldLocked}. */
+        final Map<Long, List<HeldPacket>> held = new HashMap<>();
+        /** Packets Telegram has not confirmed yet, by dialog; guarded by engineLock. */
+        final Map<Long, List<UnsentPacket>> telegramQueue = new HashMap<>();
+        /** Dialog -> the wire id of this device's own ANNOUNCE_V2 that nobody has confirmed yet. */
+        final Map<Long, String> announceOnItsWay = new ConcurrentHashMap<>();
+        final Map<Long, Long> announcedAtMs = new ConcurrentHashMap<>();
+        /** Devices (dialog/user:device) that have introduced themselves a short time ago and wait for a decision. */
+        final Set<String> recentlyAnnounced = Collections.newSetFromMap(new ConcurrentHashMap<>());
         final Object retryLock = new Object();
         final Map<Long, List<MessageObject>> pendingSendRetries = new HashMap<>();
         final Map<Integer, Integer> retryAttemptsByMsgId = new ConcurrentHashMap<>();
@@ -198,9 +211,49 @@ public final class SpiderV2Manager {
     }
 
     private static final ConcurrentHashMap<Long, AccountRuntime> runtimes = new ConcurrentHashMap<>();
+    /** When the start of an account last failed because its device could not be read or written down. */
+    private static final ConcurrentHashMap<Long, Long> startFailedAtMs = new ConcurrentHashMap<>();
+    private static final long START_AGAIN_MS = 5_000L;
     private static final ConcurrentHashMap<Long, Boolean> accountsWithV2 = new ConcurrentHashMap<>();
     private static volatile boolean anyV2;
     private static final DispatchQueue v2Queue = new DispatchQueue("spiderV2Queue");
+
+    /** A key-exchange packet that is fine, but waits for a decision, for the list of admins or for another packet. */
+    private static final class HeldPacket {
+        final String wire;
+        final long senderId;
+        final long date;
+        final boolean fromRelay;
+        final byte[] relayKey;
+        final long heldAt;
+
+        HeldPacket(String wire, long senderId, long date, boolean fromRelay, byte[] relayKey, long heldAt) {
+            this.wire = wire;
+            this.senderId = senderId;
+            this.date = date;
+            this.fromRelay = fromRelay;
+            this.relayKey = relayKey;
+            this.heldAt = heldAt;
+        }
+    }
+
+    /** A packet of an epoch on its way to Telegram: the mailbox having it says nothing about Telegram. */
+    private static final class UnsentPacket {
+        final String epochHex;
+        final String wire;
+
+        UnsentPacket(String epochHex, String wire) {
+            this.epochHex = epochHex;
+            this.wire = wire;
+        }
+    }
+
+    private static final long RECENT_ANNOUNCE_SEC = 2L * 86400L;
+    private static final long ANNOUNCE_AGAIN_MS = 60_000L;
+    private static final String META_HELD_PREFIX = "held:";
+    private static final String META_TELEGRAM_QUEUE_PREFIX = "tgq:";
+    private static final int MAX_HELD_PER_CHAT = 32;
+    private static final long HELD_KEEP_SEC = 7L * 86400L;
 
     // ---- Server-anchored monotonic clock (immune to phone clock manipulation, Item 7) -----------
 
@@ -329,12 +382,29 @@ public final class SpiderV2Manager {
                 if (rt != null) {
                     return rt;
                 }
+                Long failed = startFailedAtMs.get(ownerUid);
+                if (failed != null && SystemClock.elapsedRealtime() - failed < START_AGAIN_MS) {
+                    return null;
+                }
                 rt = new AccountRuntime(ownerUid);
-                initRuntimeLocked(rt);
+                try {
+                    initRuntimeLocked(rt);
+                } catch (IllegalStateException e) {
+                    // Nothing is sent from a device that exists only until the next start: the next call tries again.
+                    FileLog.e(e);
+                    startFailedAtMs.put(ownerUid, SystemClock.elapsedRealtime());
+                    return null;
+                }
+                startFailedAtMs.remove(ownerUid);
                 runtimes.put(ownerUid, rt);
                 return rt;
             }
         }
+    }
+
+    /** True if the keys of this account cannot be read or written down right now. */
+    static boolean isStorageBroken(long ownerUid) {
+        return ownerUid != 0 && !runtimes.containsKey(ownerUid) && startFailedAtMs.containsKey(ownerUid);
     }
 
     private static void initRuntimeLocked(AccountRuntime rt) {
@@ -374,7 +444,11 @@ public final class SpiderV2Manager {
             for (Long wireChatId : rt.store.listChatIds()) {
                 long dialogId = rt.store.resolveDialogIdForWireChat(wireChatId);
                 SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
+                if (cs.trustUnproven && dialogId != 0) {
+                    rt.engine.rebuildTrust(wireChatId, SpiderAuto.exportV1PeersForMigration(rt.ownerUid, dialogId));
+                }
                 if (dialogId != 0) {
+                    notePresenceLocked(rt, dialogId, wireChatId);
                     SpiderV2Engine.EpochState activeEp = rt.engine.activeSendEpoch(wireChatId);
                     if (activeEp != null) {
                         recordSendableEpochSeqLocked(rt, wireChatId, activeEp.epochSeq);
@@ -424,23 +498,30 @@ public final class SpiderV2Manager {
         if (dialogId == 0) return;
         long wireChatId = Spidergram.wireChatId(rt.ownerUid, dialogId);
         rt.store.rememberDialogMapping(wireChatId, dialogId);
+        notePresenceLocked(rt, dialogId, wireChatId);
         List<SpiderV2Engine.PeerDevice> peers = SpiderAuto.exportV1PeersForMigration(rt.ownerUid, dialogId);
         boolean confirm = dialogId > 0 && SpiderSecurityPrefs.effectiveConfirmNewDevices(rt.ownerUid, dialogId);
         List<SpiderKeys.Key> v1Keys = SpiderKeys.keys(rt.ownerUid, dialogId);
         if (v1Keys.isEmpty()) {
             SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
             cs.confirmNewDevices = confirm;
-            for (SpiderV2Engine.PeerDevice p : peers) {
-                if (!cs.knownDevices.containsKey(p.key())) {
-                    cs.knownDevices.put(p.key(), p);
-                }
-            }
+            rt.engine.takeV1Peers(cs, peers);
             rt.store.commitBatch("chat_migrate_empty", SpiderV2Engine.Durability.NORMAL,
                     Collections.singletonList(SpiderV2Engine.WriteOp.saveChatMeta(wireChatId, SpiderV2Engine.encodeChatState(cs))));
         } else {
             for (int i = 0; i < v1Keys.size(); i++) {
                 SpiderKeys.Key k = v1Keys.get(i);
                 rt.engine.initV1Chat(wireChatId, k.keyId, k.aeadKey, i == 0 ? peers : null, confirm);
+            }
+        }
+    }
+
+    /** Who has left the group is known longer than the devices in v2 are. */
+    private static void notePresenceLocked(AccountRuntime rt, long dialogId, long wireChatId) {
+        for (Map.Entry<Long, long[]> e : SpiderAuto.peopleWhoLeft(rt.ownerUid, dialogId).entrySet()) {
+            rt.engine.noteRemoved(wireChatId, e.getKey(), e.getValue()[0]);
+            if (e.getValue()[1] > 0L) {
+                rt.engine.noteJoined(wireChatId, e.getKey(), e.getValue()[1]);
             }
         }
     }
@@ -516,12 +597,17 @@ public final class SpiderV2Manager {
                 return false;
             }
             rt = runtime(ownerUid);
-            if (rt == null) return false;
+            if (rt == null) return SpiderAuto.wasOnV2(ownerUid, dialogId); // its state cannot be read now
         }
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        boolean v2;
         synchronized (rt.engineLock) {
-            return !rt.engine.canSendV1(wireChatId);
+            v2 = !rt.engine.canSendV1(wireChatId);
         }
+        if (v2 && !Thread.holdsLock(rt.engineLock)) {
+            SpiderAuto.noteOnV2(ownerUid, dialogId);
+        }
+        return v2;
     }
 
     public static boolean canSendV1(long ownerUid, long dialogId) {
@@ -566,19 +652,6 @@ public final class SpiderV2Manager {
             SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
             return cs.protocolVersion >= 2 && !rt.engine.pendingEpochPackets(wireChatId).isEmpty();
         }
-    }
-
-    private static boolean hasTrustedV2PeerWithPreKeyLocked(SpiderV2Engine.ChatState cs) {
-        for (SpiderV2Engine.PeerDevice p : cs.knownDevices.values()) {
-            if (!p.trusted || p.rejected) continue;
-            if (p.capsLevel >= SpiderV2Codec.CAPS_LEVEL_V2
-                    && p.highestPreKeyId > 0
-                    && p.x25519Pub != null
-                    && p.mlkemPub != null) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -676,7 +749,7 @@ public final class SpiderV2Manager {
         if (cs.protocolVersion < 2 || rt.engine.hasSendableOrPendingCleanEpoch(wireChatId)) {
             return false;
         }
-        if (!SpiderAuto.isAuto(rt.ownerUid, dialogId) || !hasTrustedV2PeerWithPreKeyLocked(cs)) {
+        if (!SpiderAuto.isAuto(rt.ownerUid, dialogId) || !rt.engine.hasRecipient(wireChatId)) {
             return false;
         }
         long nowMs = SystemClock.uptimeMillis();
@@ -1141,6 +1214,14 @@ public final class SpiderV2Manager {
 
     private static void retryPendingOutboxAndMissingEpochs(int account, AccountRuntime rt) {
         if (rt == null || account < 0 || rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+        for (String k : rt.store.listMetaByPrefix(META_TELEGRAM_QUEUE_PREFIX).keySet()) {
+            long d = parseLongSafe(k.substring(META_TELEGRAM_QUEUE_PREFIX.length()), 0L);
+            if (d != 0L) sendQueuedToTelegram(account, rt, d, Spidergram.wireChatId(rt.ownerUid, d));
+        }
+        for (String k : rt.store.listMetaByPrefix(META_HELD_PREFIX).keySet()) {
+            long d = parseLongSafe(k.substring(META_HELD_PREFIX.length()), 0L);
+            if (d != 0L) replayHeld(account, rt, d);
+        }
         List<PendingOutboxDispatch> outbox = new ArrayList<>();
         synchronized (rt.engineLock) {
             for (Long wireChatId : rt.store.listChatIds()) {
@@ -1955,8 +2036,8 @@ public final class SpiderV2Manager {
                     outbox.add(new PendingOutboxDispatch(dialogId, wireChatId, ob.epochId, ob.packets));
                 }
                 if (rt.store.getMeta("ann_v2:" + wireChatId) == null && SpiderAuto.isAuto(ownerUid, dialogId)) {
-                    needInitialAnnounce = true;
-                    rt.store.putMeta("ann_v2:" + wireChatId, "1");
+                    Long before = rt.announcedAtMs.get(dialogId); // done when somebody confirms it, see onPacketDelivered
+                    needInitialAnnounce = before == null || SystemClock.elapsedRealtime() - before > ANNOUNCE_AGAIN_MS;
                 }
             }
             if (pruneV1) {
@@ -1965,9 +2046,11 @@ public final class SpiderV2Manager {
             for (PendingOutboxDispatch d : outbox) {
                 dispatchEpochPackets(account, rt, d.dialogId, d.wireChatId, d.epochId, d.packets, null);
             }
+            sendQueuedToTelegram(account, rt, dialogId, wireChatId);
             if (needInitialAnnounce) {
                 sendAnnounceV2(account, ownerUid, dialogId, false);
             }
+            replayHeld(account, rt, dialogId);
             if (justUpgraded || createdFirst) {
                 AndroidUtilities.runOnUIThread(() -> SpiderAuto.onV2StateChanged(ownerUid, dialogId));
             }
@@ -1986,6 +2069,8 @@ public final class SpiderV2Manager {
             wire = rt.engine.buildAnnounce(wireChatId, needEpoch);
         }
         if (wire != null) {
+            rt.announceOnItsWay.put(dialogId, SpiderRelayCodec.wireId(wire));
+            rt.announcedAtMs.put(dialogId, SystemClock.elapsedRealtime());
             SpiderRelay.postV2ControlOnce(ownerUid, dialogId, wire, SpiderAuto.sendControlRaw(account, dialogId, wire));
         }
     }
@@ -1993,6 +2078,12 @@ public final class SpiderV2Manager {
     /** Handles incoming v2 control packets (0x02 0x11..0x14) from Telegram or Yandex relay. */
     static String onControlV2(int account, long ownerUid, long dialogId, long senderId, String wire,
                               long messageDate, boolean fromRelay, byte[] sourceRelayKey) {
+        return onControlV2(account, ownerUid, dialogId, senderId, wire, messageDate, fromRelay, sourceRelayKey, false);
+    }
+
+    /** @param again the packet was held before and is looked at once more */
+    private static String onControlV2(int account, long ownerUid, long dialogId, long senderId, String wire,
+                                      long messageDate, boolean fromRelay, byte[] sourceRelayKey, boolean again) {
         if (ownerUid == 0 || dialogId == 0 || wire == null) return null;
         byte[] raw = SpiderCodec.unwrapBytes(wire);
         if (raw == null || raw.length < 2 || raw[0] != SpiderCodec.CONTROL) return null;
@@ -2004,95 +2095,125 @@ public final class SpiderV2Manager {
             return null;
         }
         AccountRuntime rt = runtime(ownerUid);
-        if (rt == null) return null;
+        if (rt == null) return notSaved(fromRelay);
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         boolean dm = dialogId > 0;
-        boolean allowTofu = dm || (account >= 0 && senderId > 0 && SpiderAuto.isChatAdmin(account, dialogId, senderId));
 
         boolean triggerRotate = false;
         boolean justUpgraded = false;
         boolean epochInstalled = false;
         boolean pruneV1 = false;
         boolean preKeyExpired = false;
+        boolean progress = false;
+        boolean askPerson = false;
+        long absentUser = 0L;
         int sendableEpochSeq = 0;
         byte[] installedEpochId = null;
         String shown = null;
         List<PendingOutboxDispatch> immediateOutbox = new ArrayList<>();
-        List<String> bufferedKeysToReplay = null;
         SpiderV2Codec.AnnounceV2 announced = null;
+        SpiderV2Engine.ControlResult res;
+        // Asked before engineLock is taken: the lock of SpiderAuto comes first.
+        final SpiderV2Codec.AnnounceV2 ann = type == SpiderV2Codec.TYPE_ANNOUNCE_V2 ? SpiderV2Codec.parseAnnounceV2(wire) : null;
+        final boolean codeCompared = ann != null && SpiderAuto.isVerified(ownerUid, dialogId, ann.userId, ann.deviceId, ann.ed25519Pub);
 
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
+            SpiderV2Engine.ControlContext ctx = new SpiderV2Engine.ControlContext(
+                    dm, dm ? dialogId : 0L, senderId, dm ? null : SpiderRoles.of(ownerUid, dialogId));
             if (type == SpiderV2Codec.TYPE_ANNOUNCE_V2) {
-                SpiderV2Codec.AnnounceV2 ann = SpiderV2Codec.parseAnnounceV2(wire);
                 if (ann == null || ann.chatId != wireChatId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
-                if (senderId > 0 && ann.userId != senderId) {
-                    return SpiderStrings.CONTROL_FORGED;
-                }
-                SpiderV2Engine.ControlResult res = rt.engine.onAnnounceV2(wireChatId, wire, dm);
-                if (!res.accepted) {
+                res = rt.engine.onAnnounceV2(wireChatId, wire, ctx);
+                if (res.hold) {
+                    absentUser = ann.userId;
+                    shown = String.format(dm ? SpiderStrings.CONTROL_ANNOUNCE_DM : SpiderStrings.CONTROL_ANNOUNCE_WAITS, safetyCode16(ann.ed25519Pub));
+                } else if (!res.accepted) {
+                    if (SpiderV2Engine.NOT_SAVED.equals(res.reason)) return notSaved(fromRelay);
+                    dropHeldLocked(rt, dialogId, wire);
                     if ("ed25519_pin_mismatch".equals(res.reason)) return SpiderStrings.CONTROL_KEY_CHANGED;
                     if ("device_rejected".equals(res.reason)) {
                         return String.format(SpiderStrings.CONTROL_ANNOUNCE_REJECTED, safetyCode16(ann.ed25519Pub));
                     }
-                    return SpiderStrings.CONTROL_FORGED;
+                    return "user_removed".equals(res.reason)
+                            ? String.format(SpiderStrings.CONTROL_ANNOUNCE_WAITS, safetyCode16(ann.ed25519Pub)) : SpiderStrings.CONTROL_FORGED;
+                } else {
+                    announced = ann;
+                    progress = true;
+                    boolean self = "self".equals(res.reason);
+                    boolean needsEp = ann.needsEpoch();
+                    SpiderV2Engine.PeerDevice p = rt.engine.chat(wireChatId).knownDevices.get(ann.userId + ":" + ann.deviceId);
+                    boolean trusted = self || p != null && p.trusted;
+                    boolean wasV1 = rt.engine.canSendV1(wireChatId);
+                    if (rt.engine.checkV2Upgrade(wireChatId)) {
+                        justUpgraded = wasV1;
+                    }
+                    if (p != null && codeCompared) {
+                        rt.engine.setVerified(wireChatId, ann.userId, ann.deviceId, ann.ed25519Pub, true);
+                    }
+                    boolean createdFirst = account >= 0 && maybeEnsureSendableEpochLocked(rt, account, dialogId, wireChatId, true, immediateOutbox);
+                    if (!createdFirst && !self && trusted && !rt.engine.canSendV1(wireChatId) && (res.needRotation || needsEp)) {
+                        triggerRotate = true;
+                    }
+                    if (!trusted && !rt.engine.canSendV1(wireChatId)
+                            && Math.max(messageDate, ann.created) > serverNowSeconds(account) - RECENT_ANNOUNCE_SEC) {
+                        rt.recentlyAnnounced.add(dialogId + "/" + ann.userId + ":" + ann.deviceId);
+                        askPerson = true;
+                    }
+                    shown = self ? SpiderStrings.CONTROL_ANNOUNCE_SELF
+                            : String.format(dm ? SpiderStrings.CONTROL_ANNOUNCE_DM : trusted ? SpiderStrings.CONTROL_ANNOUNCE : SpiderStrings.CONTROL_ANNOUNCE_WAITS,
+                            safetyCode16(ann.ed25519Pub));
                 }
-                announced = ann;
-                boolean self = "self".equals(res.reason);
-                boolean needsEp = ann.needsEpoch();
-                boolean wasV1 = rt.engine.canSendV1(wireChatId);
-                if (rt.engine.checkV2Upgrade(wireChatId)) {
-                    justUpgraded = wasV1;
-                }
-                boolean createdFirst = account >= 0 && maybeEnsureSendableEpochLocked(rt, account, dialogId, wireChatId, true, immediateOutbox);
-                if (!createdFirst && !self && !rt.engine.canSendV1(wireChatId) && (res.needRotation || needsEp)) {
-                    triggerRotate = true;
-                }
-                shown = self ? SpiderStrings.CONTROL_ANNOUNCE_SELF
-                        : String.format(dm ? SpiderStrings.CONTROL_ANNOUNCE_DM : SpiderStrings.CONTROL_ANNOUNCE,
-                        safetyCode16(ann.ed25519Pub));
             } else if (type == SpiderV2Codec.TYPE_VOUCH_V2) {
                 SpiderV2Codec.VouchV2 v = SpiderV2Codec.parseVouchV2(wire);
                 if (v == null || v.chatId != wireChatId) {
                     return SpiderStrings.CONTROL_FORGED;
                 }
-                if (senderId > 0 && v.userId != senderId) {
-                    return SpiderStrings.CONTROL_FORGED;
-                }
-                boolean isAdminOrSelf = dm || v.userId == ownerUid
-                        || (account >= 0 && SpiderAuto.isChatAdmin(account, dialogId, v.userId));
-                SpiderV2Engine.ControlResult res = rt.engine.onVouchV2(wireChatId, wire, isAdminOrSelf);
-                if (!res.accepted) {
-                    return SpiderStrings.CONTROL_FORGED;
-                }
-                if (v.verdict == SpiderV2Codec.VERDICT_REJECT && !rt.engine.canSendV1(wireChatId)) {
-                    triggerRotate = true;
-                } else {
-                    SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
-                    if (active != null) {
-                        recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
-                        sendableEpochSeq = active.epochSeq;
+                res = rt.engine.onVouchV2(wireChatId, wire, ctx);
+                boolean approves = v.verdict == SpiderV2Codec.VERDICT_APPROVE;
+                if (SpiderV2Engine.NOT_SAVED.equals(res.reason)) {
+                    return notSaved(fromRelay);
+                } else if (res.hold) {
+                    shown = SpiderStrings.CONTROL_KEYS_V2;
+                } else if (!res.accepted) {
+                    dropHeldLocked(rt, dialogId, wire);
+                    SpiderV2Engine.PeerDevice author = rt.engine.chat(wireChatId).knownDevices.get(v.userId + ":" + v.deviceId);
+                    if ("about_this_device".equals(res.reason) && author != null && author.trusted && Arrays.equals(author.ed25519Pub, v.ed25519Pub)) {
+                        return approves ? SpiderStrings.CONTROL_VOUCH_ME : SpiderStrings.CONTROL_REJECT_ME;
                     }
+                    return SpiderStrings.CONTROL_FORGED;
+                } else {
+                    progress = res.needRotation;
+                    if (!approves && res.needRotation && !rt.engine.canSendV1(wireChatId)) {
+                        triggerRotate = true;
+                    } else {
+                        SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
+                        if (active != null) {
+                            recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
+                            sendableEpochSeq = active.epochSeq;
+                        }
+                    }
+                    shown = approves
+                            ? String.format(SpiderStrings.CONTROL_VOUCH_NO_CODE, SpiderAuto.name(account, v.targetUserId))
+                            : String.format(SpiderStrings.CONTROL_REJECT_NO_CODE, SpiderAuto.name(account, v.targetUserId));
                 }
-                shown = v.verdict == SpiderV2Codec.VERDICT_APPROVE
-                        ? String.format(SpiderStrings.CONTROL_VOUCH_NO_CODE, SpiderAuto.name(account, v.targetUserId))
-                        : String.format(SpiderStrings.CONTROL_REJECT_NO_CODE, SpiderAuto.name(account, v.targetUserId));
             } else if (type == SpiderV2Codec.TYPE_MEMBERS_V2) {
-                SpiderV2Engine.ControlResult res = rt.engine.onMembersV2(wireChatId, wire);
+                res = rt.engine.onMembersV2(wireChatId, wire, ctx);
                 if (SpiderV2Engine.NOT_SAVED.equals(res.reason)) {
                     return notSaved(fromRelay);
                 }
-                if (!res.accepted) {
+                if (!res.accepted && !res.hold) {
+                    dropHeldLocked(rt, dialogId, wire);
                     return SpiderStrings.CONTROL_FORGED;
                 }
-                bufferedKeysToReplay = rt.pendingKeysAwaitingMembers.remove(dialogId);
+                progress = res.accepted;
                 shown = SpiderStrings.CONTROL_KEYS_V2_MEMBERS;
-            } else if (type == SpiderV2Codec.TYPE_KEYS_V2) {
-                SpiderV2Engine.ControlResult res = rt.engine.onKeysV2(wireChatId, wire, allowTofu);
+            } else {
+                res = rt.engine.onKeysV2(wireChatId, wire, ctx);
                 if (res.accepted) {
                     epochInstalled = true;
+                    progress = true;
                     installedEpochId = res.epochId;
                     if (!rt.forgotten && runtimes.get(ownerUid) == rt) {
                         accountsWithV2.put(ownerUid, Boolean.TRUE);
@@ -2117,31 +2238,37 @@ public final class SpiderV2Manager {
                     return notSaved(fromRelay);
                 } else {
                     preKeyExpired = res.preKeyExpired;
-                    if ("missing_members_list".equals(res.reason)) {
-                        // Backward pagination can encounter KEYS_V2 on an earlier page than MEMBERS_V2.
-                        List<String> buf = rt.pendingKeysAwaitingMembers.get(dialogId);
-                        if (buf == null) {
-                            buf = new ArrayList<>();
-                            rt.pendingKeysAwaitingMembers.put(dialogId, buf);
-                        }
-                        if (buf.size() < 16 && !buf.contains(wire)) {
-                            buf.add(wire);
-                        }
+                    askPerson = "sender_untrusted".equals(res.reason);
+                    if (res.hold || preKeyExpired || "epoch_expired".equals(res.reason)) {
                         shown = SpiderStrings.CONTROL_KEYS_V2;
-                    } else if ("not_for_me".equals(res.reason) || "epoch_replay".equals(res.reason)) {
-                        shown = dm ? SpiderStrings.CONTROL_KEYS_DM : SpiderStrings.CONTROL_KEYS_V2;
-                    } else if ("epoch_expired".equals(res.reason)) {
-                        shown = SpiderStrings.CONTROL_KEYS_V2;
-                    } else if (preKeyExpired) {
+                    } else if ("not_for_me".equals(res.reason) || "epoch_replay".equals(res.reason)) { // for others, or seen before
                         shown = SpiderStrings.CONTROL_KEYS_V2;
                     } else {
+                        dropHeldLocked(rt, dialogId, wire);
                         return SpiderStrings.CONTROL_FORGED;
                     }
                 }
             }
+            if (res.hold) {
+                if (!holdLocked(rt, dialogId, senderId, wire, messageDate, fromRelay, sourceRelayKey)) {
+                    return notSaved(fromRelay);
+                }
+            } else {
+                dropHeldLocked(rt, dialogId, wire);
+            }
+        }
+        if (res.hold && account >= 0) {
+            if ("need_admins".equals(res.reason)) {
+                SpiderRoles.ask(account, ownerUid, dialogId);
+            } else if (absentUser != 0L) {
+                SpiderRoles.askMember(account, ownerUid, dialogId, absentUser);
+            }
+        }
+        if (askPerson && !again) {
+            AndroidUtilities.runOnUIThread(() -> SpidergramUi.onDecisionNeeded(ownerUid, dialogId));
         }
         if (announced != null) {
-            SpiderAuto.noteV2PeerDevice(ownerUid, dialogId, announced.userId, announced.deviceId, announced.ed25519Pub, announced.x25519Pub, announced.mlkemPub, announced.capsLevel);
+            SpiderCaps.note(announced.userId, announced.deviceId, announced.capsLevel);
         }
         if (pruneV1) {
             SpiderKeys.pruneAllForV2Chat(ownerUid, dialogId);
@@ -2164,10 +2291,8 @@ public final class SpiderV2Manager {
             final List<byte[]> extraBoxes = sourceRelayKey != null ? Collections.singletonList(sourceRelayKey.clone()) : null;
             v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, dialogId, bypass, extraBoxes));
         }
-        if (bufferedKeysToReplay != null && !bufferedKeysToReplay.isEmpty()) {
-            for (String kw : bufferedKeysToReplay) {
-                onControlV2(account, ownerUid, dialogId, senderId, kw, messageDate, fromRelay, sourceRelayKey);
-            }
+        if (progress && !again) {
+            replayHeld(account, rt, dialogId);
         }
         if (sendableEpochSeq > 0) {
             onSendableEpochReady(account, rt, dialogId, sendableEpochSeq);
@@ -2186,12 +2311,139 @@ public final class SpiderV2Manager {
         return shown;
     }
 
-    /** Telegram keeps the packet in the history, where it is looked for again. The mailbox gives it once: SpiderRelay keeps it. */
+    /**
+     * Null leaves the message of Telegram as it came, so it is read again when the chat is. The mailbox gives a
+     * packet once: SpiderRelay keeps it then.
+     */
     private static String notSaved(boolean fromRelay) {
         if (fromRelay) {
             throw new IllegalStateException("a key packet could not be written down");
         }
-        return SpiderStrings.CONTROL_KEYS_V2;
+        return null;
+    }
+
+    // ---- Packets that wait ----------------------------------------------------------------------
+
+    /** Caller holds engineLock. The packets of this chat that wait, as they are on disk. */
+    private static List<HeldPacket> heldLocked(AccountRuntime rt, long dialogId) {
+        List<HeldPacket> list = rt.held.get(dialogId);
+        if (list != null) return list;
+        list = new ArrayList<>();
+        String saved = rt.store.getSealedMeta(META_HELD_PREFIX + dialogId);
+        if (saved != null) {
+            try {
+                JSONArray a = new JSONArray(saved);
+                for (int i = 0; i < a.length(); i++) {
+                    JSONObject o = a.getJSONObject(i);
+                    String k = o.optString("k", "");
+                    list.add(new HeldPacket(o.getString("w"), o.optLong("s"), o.optLong("d"), o.optBoolean("r"),
+                            k.isEmpty() ? null : SpiderArchiveCodec.fromHex(k), o.optLong("t")));
+                }
+            } catch (JSONException e) {
+                FileLog.e(e);
+            }
+        }
+        rt.held.put(dialogId, list);
+        return list;
+    }
+
+    private static boolean saveHeldLocked(AccountRuntime rt, long dialogId, List<HeldPacket> list) {
+        try {
+            JSONArray a = new JSONArray();
+            for (HeldPacket p : list) {
+                a.put(new JSONObject().put("w", p.wire).put("s", p.senderId).put("d", p.date).put("r", p.fromRelay)
+                        .put("k", p.relayKey == null ? "" : SpiderControl.toHex(p.relayKey)).put("t", p.heldAt));
+            }
+            if (rt.store.putSealedMeta(META_HELD_PREFIX + dialogId, a.length() == 0 ? null : a.toString())) {
+                return true;
+            }
+        } catch (JSONException e) {
+            FileLog.e(e);
+        }
+        rt.held.remove(dialogId); // what is on disk counts
+        return false;
+    }
+
+    /** Caller holds engineLock. False if the packet could not be written down. */
+    private static boolean holdLocked(AccountRuntime rt, long dialogId, long senderId, String wire, long date, boolean fromRelay, byte[] relayKey) {
+        List<HeldPacket> list = heldLocked(rt, dialogId);
+        for (HeldPacket p : list) {
+            if (p.wire.equals(wire)) return true;
+        }
+        long now = serverNowSeconds(accountForUid(rt.ownerUid));
+        list.removeIf(p -> now - p.heldAt > HELD_KEEP_SEC);
+        list.add(new HeldPacket(wire, senderId, date, fromRelay, relayKey == null ? null : relayKey.clone(), now));
+        while (list.size() > MAX_HELD_PER_CHAT) {
+            // Whoever sends the most gives way first, so that one person cannot push out what others sent.
+            Map<Long, Integer> count = new HashMap<>();
+            long most = senderId;
+            for (HeldPacket p : list) {
+                int n = count.merge(p.senderId, 1, Integer::sum);
+                if (n > count.getOrDefault(most, 0)) most = p.senderId;
+            }
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i).senderId == most) {
+                    list.remove(i);
+                    break;
+                }
+            }
+        }
+        return saveHeldLocked(rt, dialogId, list);
+    }
+
+    private static void dropHeldLocked(AccountRuntime rt, long dialogId, String wire) {
+        List<HeldPacket> list = heldLocked(rt, dialogId);
+        if (list.removeIf(p -> p.wire.equals(wire))) {
+            saveHeldLocked(rt, dialogId, list);
+        }
+    }
+
+    /** Something has changed (a decision, the list of admins, a new packet): the waiting packets are looked at again. */
+    private static void replayHeld(int account, AccountRuntime rt, long dialogId) {
+        for (int pass = 0; pass < 4; pass++) {
+            List<HeldPacket> todo;
+            synchronized (rt.engineLock) {
+                todo = new ArrayList<>(heldLocked(rt, dialogId));
+            }
+            if (todo.isEmpty() || rt.forgotten) return;
+            for (HeldPacket p : todo) {
+                try {
+                    onControlV2(account, rt.ownerUid, dialogId, p.senderId, p.wire, p.date, p.fromRelay, p.relayKey, true);
+                } catch (RuntimeException e) {
+                    FileLog.e(e); // it stays where it is
+                }
+            }
+            synchronized (rt.engineLock) {
+                if (heldLocked(rt, dialogId).size() >= todo.size()) return;
+            }
+        }
+    }
+
+    private static void replayHeldSoon(int account, AccountRuntime rt, long dialogId) {
+        v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            replayHeld(account, rt, dialogId);
+        });
+    }
+
+    /** The server has said who manages this group ({@link SpiderRoles}) and, if {@code members} is given, who is in it. */
+    static void onGroupKnown(int account, long ownerUid, long dialogId, Set<Long> members, long askedAt) {
+        AccountRuntime rt = runtimes.get(ownerUid);
+        if (rt == null) return;
+        v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            if (members != null) {
+                long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+                synchronized (rt.engineLock) {
+                    for (long userId : rt.engine.usersOut(wireChatId)) {
+                        if (members.contains(userId)) {
+                            rt.engine.noteJoined(wireChatId, userId, askedAt);
+                        }
+                    }
+                }
+            }
+            replayHeld(account, rt, dialogId);
+        });
     }
 
     /** Creates a new v2 epoch, persists its outbox atomically, sends packets via Telegram + Relay, and confirms sent. */
@@ -2229,9 +2481,8 @@ public final class SpiderV2Manager {
     }
 
     /**
-     * Dispatches each MEMBERS_V2 / KEYS_V2 packet individually and confirms each packet ONLY after
-     * either (a) durable fsync into the backup-channel outbox targeting a prior known box, OR
-     * (b) an error-free Telegram server response for that exact packet.
+     * Hands the packets of a new epoch to both ways out. Each way confirms for itself, by its server's answer; the
+     * first confirmation of every packet makes the epoch usable, and the other way goes on trying on its own.
      */
     private static void dispatchEpochPackets(final int account, final AccountRuntime rt,
                                              final long dialogId, final long wireChatId,
@@ -2240,15 +2491,142 @@ public final class SpiderV2Manager {
         if (packets == null || packets.isEmpty() || epochId == null) {
             return;
         }
-        final byte[] epCopy = epochId.clone();
+        final String epHex = SpiderControl.toHex(epochId);
+        synchronized (rt.engineLock) {
+            List<UnsentPacket> queue = telegramQueueLocked(rt, dialogId);
+            boolean changed = false;
+            for (String pkt : packets) {
+                if (pkt == null || pkt.isEmpty()) continue;
+                boolean there = false;
+                for (UnsentPacket u : queue) there |= u.wire.equals(pkt);
+                if (!there) {
+                    queue.add(new UnsentPacket(epHex, pkt));
+                    changed = true;
+                }
+            }
+            if (changed) saveTelegramQueueLocked(rt, dialogId, queue);
+        }
         for (final String pkt : packets) {
             if (pkt == null || pkt.isEmpty()) continue;
-            // 1. Durable backup-channel write targeting PREVIOUS boxes only (excluding new epochId)
-            boolean relayDurable = SpiderRelay.postV2ControlDurable(rt.ownerUid, dialogId, pkt, extraRelayKeys, epCopy);
-            if (relayDurable) {
-                int sendableSeq = 0;
-                synchronized (rt.engineLock) {
-                    if (rt.engine.confirmEpochPacketSent(wireChatId, epCopy, pkt)) {
+            // Into the PREVIOUS boxes only: nobody knows the box of the new epoch yet. See onRelayTook.
+            SpiderRelay.postV2ControlDurable(rt.ownerUid, dialogId, pkt, extraRelayKeys, epochId);
+        }
+        sendQueuedToTelegram(account, rt, dialogId, wireChatId);
+    }
+
+    private static List<UnsentPacket> telegramQueueLocked(AccountRuntime rt, long dialogId) {
+        List<UnsentPacket> list = rt.telegramQueue.get(dialogId);
+        if (list != null) return list;
+        list = new ArrayList<>();
+        String saved = rt.store.getSealedMeta(META_TELEGRAM_QUEUE_PREFIX + dialogId);
+        if (saved != null) {
+            try {
+                JSONArray a = new JSONArray(saved);
+                for (int i = 0; i < a.length(); i++) {
+                    list.add(new UnsentPacket(a.getJSONObject(i).getString("e"), a.getJSONObject(i).getString("w")));
+                }
+            } catch (JSONException e) {
+                FileLog.e(e);
+            }
+        }
+        rt.telegramQueue.put(dialogId, list);
+        return list;
+    }
+
+    private static void saveTelegramQueueLocked(AccountRuntime rt, long dialogId, List<UnsentPacket> list) {
+        try {
+            JSONArray a = new JSONArray();
+            for (UnsentPacket u : list) {
+                a.put(new JSONObject().put("e", u.epochHex).put("w", u.wire));
+            }
+            rt.store.putSealedMeta(META_TELEGRAM_QUEUE_PREFIX + dialogId, a.length() == 0 ? null : a.toString());
+        } catch (JSONException e) {
+            FileLog.e(e);
+        }
+    }
+
+    /** Sends what Telegram has not confirmed yet, as long as the epoch is the current one. */
+    private static void sendQueuedToTelegram(final int account, final AccountRuntime rt, final long dialogId, final long wireChatId) {
+        if (account < 0 || rt.forgotten) return;
+        List<UnsentPacket> todo;
+        synchronized (rt.engineLock) {
+            List<UnsentPacket> queue = telegramQueueLocked(rt, dialogId);
+            if (queue.isEmpty()) return;
+            Map<String, SpiderV2Engine.EpochState> epochs = rt.engine.chat(wireChatId).epochs;
+            if (queue.removeIf(u -> !epochs.containsKey(u.epochHex) || epochs.get(u.epochHex).supersededAt > 0L)) {
+                saveTelegramQueueLocked(rt, dialogId, queue);
+            }
+            todo = new ArrayList<>(queue);
+        }
+        for (UnsentPacket u : todo) {
+            final String pkt = u.wire;
+            final String pktKey = SpiderRelayCodec.wireId(pkt);
+            long nowMs = SystemClock.uptimeMillis();
+            Long prevSent = rt.inFlightKeyPackets.get(pktKey);
+            if (prevSent != null && nowMs - prevSent < INFLIGHT_KEY_PACKET_TTL_MS) {
+                continue;
+            }
+            TLRPC.InputPeer peer = resolveInputPeerFromMemoryOrStorage(account, dialogId);
+            if (peer == null) {
+                return;
+            }
+            rt.inFlightKeyPackets.put(pktKey, nowMs);
+            TLRPC.TL_messages_sendMessage req = new TLRPC.TL_messages_sendMessage();
+            req.peer = peer;
+            req.message = pkt;
+            // The same packet has the same number every time: if only the answer was lost, Telegram does not post it twice.
+            req.random_id = ByteBuffer.wrap(SpiderControl.sha256(longBytes(dialogId), pkt.getBytes(StandardCharsets.US_ASCII))).getLong();
+            req.no_webpage = true;
+            req.flags |= 2;
+            ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
+                rt.inFlightKeyPackets.remove(pktKey);
+                boolean there = error == null && response != null || error != null && "RANDOM_ID_DUPLICATE".equals(error.text);
+                if (there) {
+                    v2Queue.postRunnable(() -> onTelegramTook(rt, dialogId, pkt));
+                }
+                if (response instanceof TLRPC.Updates) {
+                    MessagesController.getInstance(account).processUpdates((TLRPC.Updates) response, false);
+                }
+            });
+        }
+    }
+
+    private static byte[] longBytes(long v) {
+        return ByteBuffer.allocate(8).putLong(v).array();
+    }
+
+    private static void onTelegramTook(AccountRuntime rt, long dialogId, String wire) {
+        if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+        synchronized (rt.engineLock) {
+            List<UnsentPacket> queue = telegramQueueLocked(rt, dialogId);
+            if (queue.removeIf(u -> u.wire.equals(wire))) {
+                saveTelegramQueueLocked(rt, dialogId, queue);
+            }
+        }
+        onPacketDelivered(rt, dialogId, SpiderRelayCodec.wireId(wire));
+    }
+
+    /** The mailbox server has answered that it has this packet ({@code wireId} as in {@link SpiderRelayCodec#wireId}). */
+    static void onRelayTook(long ownerUid, long dialogId, String wireId) {
+        AccountRuntime rt = runtimes.get(ownerUid);
+        if (rt == null || wireId == null) return;
+        v2Queue.postRunnable(() -> onPacketDelivered(rt, dialogId, wireId));
+    }
+
+    /** One of the two ways out has confirmed this packet. */
+    private static void onPacketDelivered(AccountRuntime rt, long dialogId, String wireId) {
+        if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+        long wireChatId = Spidergram.wireChatId(rt.ownerUid, dialogId);
+        int sendableSeq = 0;
+        synchronized (rt.engineLock) {
+            if (wireId.equals(rt.announceOnItsWay.get(dialogId))) {
+                rt.announceOnItsWay.remove(dialogId);
+                rt.store.putMeta("ann_v2:" + wireChatId, "1");
+            }
+            for (SpiderV2Engine.PendingEpochOutbox ob : rt.engine.pendingEpochPackets(wireChatId)) {
+                for (String pkt : ob.packets) {
+                    if (!SpiderRelayCodec.wireId(pkt).equals(wireId)) continue;
+                    if (rt.engine.confirmEpochPacketSent(wireChatId, ob.epochId, pkt)) {
                         SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
                         if (active != null) {
                             recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
@@ -2256,101 +2634,39 @@ public final class SpiderV2Manager {
                         }
                     }
                 }
-                if (sendableSeq > 0) {
-                    onSendableEpochReady(account, rt, dialogId, sendableSeq);
-                }
             }
-            // 2. Always send via Telegram too; confirm this exact packet on real server ack (error == null)
-            if (account >= 0) {
-                final String pktKey = SpiderRelayCodec.wireId(pkt);
-                long nowMs = SystemClock.uptimeMillis();
-                Long prevSent = rt.inFlightKeyPackets.get(pktKey);
-                if (prevSent != null && nowMs - prevSent < INFLIGHT_KEY_PACKET_TTL_MS) {
-                    continue;
-                }
-                TLRPC.InputPeer peer = resolveInputPeerFromMemoryOrStorage(account, dialogId);
-                if (peer == null) {
-                    continue;
-                }
-                rt.inFlightKeyPackets.put(pktKey, nowMs);
-                TLRPC.TL_messages_sendMessage req = new TLRPC.TL_messages_sendMessage();
-                req.peer = peer;
-                req.message = pkt;
-                req.random_id = Utilities.random.nextLong();
-                req.no_webpage = true;
-                req.flags |= 2;
-                ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
-                    rt.inFlightKeyPackets.remove(pktKey);
-                    if (error == null && response != null) {
-                        v2Queue.postRunnable(() -> {
-                            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
-                            int sendableSeq = 0;
-                            synchronized (rt.engineLock) {
-                                if (rt.engine.confirmEpochPacketSent(wireChatId, epCopy, pkt)) {
-                                    SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
-                                    if (active != null) {
-                                        recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
-                                        sendableSeq = active.epochSeq;
-                                    }
-                                }
-                            }
-                            if (sendableSeq > 0) {
-                                onSendableEpochReady(account, rt, dialogId, sendableSeq);
-                            }
-                        });
-                        if (response instanceof TLRPC.Updates) {
-                            MessagesController.getInstance(account).processUpdates((TLRPC.Updates) response, false);
-                        }
-                    }
-                });
-            }
+        }
+        if (sendableSeq > 0) {
+            onSendableEpochReady(accountForUid(rt.ownerUid), rt, dialogId, sendableSeq);
         }
     }
 
-    /** Confirms one MEMBERS_V2 / KEYS_V2 packet if it was sent through the regular SendMessagesHelper path. */
+    /** Confirms a packet that was sent through the regular SendMessagesHelper path. */
     static void onTelegramControlConfirmed(long ownerUid, long dialogId, String rawControlWire) {
         if (ownerUid == 0 || dialogId == 0 || rawControlWire == null || !SpiderV2Codec.isV2Control(rawControlWire)) {
             return;
         }
         AccountRuntime rt = runtimes.get(ownerUid);
         if (rt == null) return;
-        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
-        v2Queue.postRunnable(() -> {
-            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
-            int sendableSeq = 0;
-            synchronized (rt.engineLock) {
-                for (SpiderV2Engine.PendingEpochOutbox ob : rt.engine.pendingEpochPackets(wireChatId)) {
-                    if (ob.packets.contains(rawControlWire)) {
-                        if (rt.engine.confirmEpochPacketSent(wireChatId, ob.epochId, rawControlWire)) {
-                            SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
-                            if (active != null) {
-                                recordSendableEpochSeqLocked(rt, wireChatId, active.epochSeq);
-                                sendableSeq = active.epochSeq;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            if (sendableSeq > 0) {
-                onSendableEpochReady(accountForUid(ownerUid), rt, dialogId, sendableSeq);
-            }
-        });
+        v2Queue.postRunnable(() -> onTelegramTook(rt, dialogId, rawControlWire));
     }
 
     // ---- Device trust mutations (approve / reject / remove / confirmNewDevices / caps) ----------
 
-    static void approveDevice(int account, long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Pub) {
-        if (ownerUid == 0 || dialogId == 0) return;
+    /** False if this could not be written down (or the device is gone): then nothing was sent either. */
+    static boolean approveDevice(int account, long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Pub, boolean broadcast) {
+        if (ownerUid == 0 || dialogId == 0) return false;
         AccountRuntime rt = runtime(ownerUid);
-        if (rt == null) return;
+        if (rt == null) return false;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         String vouchWire = null;
         boolean onV2;
         int sendableSeq = 0;
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
-            rt.engine.approveDevice(wireChatId, userId, deviceId, ed25519Pub);
+            if (!rt.engine.approveDevice(wireChatId, userId, deviceId, ed25519Pub)) {
+                return false;
+            }
             onV2 = !rt.engine.canSendV1(wireChatId);
             if (onV2) {
                 SpiderV2Engine.EpochState active = rt.engine.activeSendEpoch(wireChatId);
@@ -2359,7 +2675,7 @@ public final class SpiderV2Manager {
                     sendableSeq = active.epochSeq;
                 }
             }
-            if (onV2 && ed25519Pub != null) {
+            if (broadcast && onV2 && ed25519Pub != null) {
                 vouchWire = rt.engine.buildVouch(wireChatId, SpiderV2Codec.VERDICT_APPROVE, userId, deviceId, ed25519Pub);
             }
         }
@@ -2369,15 +2685,22 @@ public final class SpiderV2Manager {
         if (vouchWire != null && account >= 0) {
             SpiderRelay.postV2ControlOnce(ownerUid, dialogId, vouchWire, SpiderAuto.sendControlRaw(account, dialogId, vouchWire));
         }
-        if (onV2 && account >= 0) {
-            v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, dialogId, true, null));
-        }
+        v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            replayHeld(account, rt, dialogId); // the key that came from this device
+            SpiderRelay.onDeviceDecided();
+            if (onV2 && account >= 0) {
+                rotateEpoch(account, ownerUid, dialogId, true, null);
+            }
+        });
+        return true;
     }
 
-    static void rejectDevice(int account, long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Pub, boolean broadcast) {
-        if (ownerUid == 0 || dialogId == 0) return;
+    /** False if this could not be written down (or the device is not known): then nothing was sent either. */
+    static boolean rejectDevice(int account, long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Pub, boolean broadcast) {
+        if (ownerUid == 0 || dialogId == 0) return false;
         AccountRuntime rt = runtime(ownerUid);
-        if (rt == null) return;
+        if (rt == null) return false;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
         String vouchWire = null;
         boolean onV2;
@@ -2385,7 +2708,9 @@ public final class SpiderV2Manager {
         List<PendingOutboxDispatch> immediateOutbox = new ArrayList<>();
         synchronized (rt.engineLock) {
             rt.store.rememberDialogMapping(wireChatId, dialogId);
-            rt.engine.rejectDevice(wireChatId, userId, deviceId);
+            if (!rt.engine.rejectDevice(wireChatId, userId, deviceId)) {
+                return false;
+            }
             boolean wasV1 = rt.engine.canSendV1(wireChatId);
             if (rt.engine.checkV2Upgrade(wireChatId)) {
                 justUpgraded = wasV1;
@@ -2411,29 +2736,149 @@ public final class SpiderV2Manager {
         } else if ((onV2 || justUpgraded) && account >= 0) {
             v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, dialogId, true, null));
         }
+        replayHeldSoon(account, rt, dialogId); // what this device sent does not wait any more
+        SpiderRelay.onDeviceDecided();
+        return true;
     }
 
-    /** Removes all devices of a user who left/was kicked from a group so old epochs cannot be reused. */
-    static void removeUserDevices(int account, long ownerUid, long dialogId, long removedUserId) {
-        if (ownerUid == 0 || dialogId == 0 || removedUserId <= 0) return;
+    /** The person has compared the code of this device, or takes that back. */
+    static void setVerified(long ownerUid, long dialogId, long userId, long deviceId, byte[] ed25519Pub, boolean verified) {
+        AccountRuntime rt = ownerUid == 0 || dialogId == 0 ? null : runtime(ownerUid);
+        if (rt == null) return;
+        synchronized (rt.engineLock) {
+            rt.engine.setVerified(Spidergram.wireChatId(ownerUid, dialogId), userId, deviceId, ed25519Pub, verified);
+        }
+    }
+
+    /** Telegram says that this person left the group or was taken out: until they join again, nothing of theirs is accepted. */
+    static void onUserRemoved(int account, long ownerUid, long dialogId, long userId, long at) {
+        if (ownerUid == 0 || dialogId == 0 || userId <= 0) return;
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return;
         long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
-        boolean removedAny = false;
-        boolean onV2;
+        boolean rotate;
         synchronized (rt.engineLock) {
-            SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
-            List<Long> devIds = new ArrayList<>();
-            for (SpiderV2Engine.PeerDevice p : cs.knownDevices.values()) {
-                if (p.userId == removedUserId) devIds.add(p.deviceId);
-            }
-            for (long did : devIds) {
-                removedAny |= rt.engine.removeDevice(wireChatId, removedUserId, did);
-            }
-            onV2 = !rt.engine.canSendV1(wireChatId);
+            rotate = rt.engine.noteRemoved(wireChatId, userId, at) && !rt.engine.canSendV1(wireChatId);
         }
-        if (removedAny && onV2 && account >= 0) {
+        if (rotate && account >= 0) {
             v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, dialogId, true, null));
+        }
+    }
+
+    static void onUserJoined(int account, long ownerUid, long dialogId, long userId, long at) {
+        if (ownerUid == 0 || dialogId == 0 || userId <= 0) return;
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return;
+        boolean back;
+        synchronized (rt.engineLock) {
+            back = rt.engine.noteJoined(Spidergram.wireChatId(ownerUid, dialogId), userId, at);
+        }
+        if (back) {
+            replayHeldSoon(account, rt, dialogId);
+        }
+    }
+
+    // ---- What the screens and the mailbox ask about devices -------------------------------------
+
+    /** One device of a chat on v2 for the screens. */
+    static final class PeerView {
+        long userId;
+        long deviceId;
+        byte[] ed25519;
+        boolean trusted;
+        boolean rejected;
+        boolean verified;
+        /** It has sent a chat key that waits for this decision. */
+        boolean sentKey;
+        /** It has introduced itself a short time ago. */
+        boolean recent;
+
+        String key() {
+            return userId + ":" + deviceId;
+        }
+    }
+
+    /** The other devices of this chat, or null if the chat is not on v2 (then {@link SpiderAuto} knows them). */
+    static List<PeerView> peers(long ownerUid, long dialogId) {
+        if (!isV2Chat(ownerUid, dialogId)) return null;
+        List<PeerView> out = new ArrayList<>();
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return out;
+        synchronized (rt.engineLock) {
+            Set<String> senders = new HashSet<>();
+            for (HeldPacket p : heldLocked(rt, dialogId)) {
+                byte[] raw = SpiderCodec.unwrapBytes(p.wire);
+                if (raw != null && raw.length > 1 && raw[1] == SpiderV2Codec.TYPE_KEYS_V2) {
+                    SpiderV2Codec.KeysV2 k = SpiderV2Codec.parseKeysV2(p.wire, 0L, 0L, id -> null);
+                    if (k != null) senders.add(k.senderUserId + ":" + k.senderDeviceId);
+                }
+            }
+            for (SpiderV2Engine.PeerDevice p : rt.engine.chat(Spidergram.wireChatId(ownerUid, dialogId)).knownDevices.values()) {
+                PeerView v = new PeerView();
+                v.userId = p.userId;
+                v.deviceId = p.deviceId;
+                v.ed25519 = p.ed25519Pub.clone();
+                v.trusted = p.trusted && !p.rejected;
+                v.rejected = p.rejected;
+                v.verified = p.verified;
+                v.sentKey = senders.contains(p.key());
+                v.recent = rt.recentlyAnnounced.contains(dialogId + "/" + p.key());
+                out.add(v);
+            }
+        }
+        return out;
+    }
+
+    /** The same for one device; null if it is not known in this chat. */
+    static PeerView peer(long ownerUid, long dialogId, long userId, long deviceId) {
+        List<PeerView> all = peers(ownerUid, dialogId);
+        if (all != null) {
+            for (PeerView v : all) {
+                if (v.userId == userId && v.deviceId == deviceId) return v;
+            }
+        }
+        return null;
+    }
+
+    /** What may be taken from a device in the mailbox of a chat on v2. */
+    enum Acceptance {
+        /** Trusted. */
+        ALL,
+        /** Not known or not decided yet: only packets of the key exchange, the rest is read again later. */
+        KEY_EXCHANGE,
+        /** Rejected, or its owner is out of the group. */
+        NOTHING
+    }
+
+    static Acceptance acceptance(long ownerUid, long dialogId, long userId, long deviceId) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return Acceptance.KEY_EXCHANGE;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            if (rt.engine.isUserOut(wireChatId, userId)) return Acceptance.NOTHING;
+            SpiderV2Engine.PeerDevice p = rt.engine.chat(wireChatId).knownDevices.get(userId + ":" + deviceId);
+            if (p == null) return Acceptance.KEY_EXCHANGE;
+            return p.rejected ? Acceptance.NOTHING : p.trusted ? Acceptance.ALL : Acceptance.KEY_EXCHANGE;
+        }
+    }
+
+    /** The signing key of a device of this chat, or null. */
+    static byte[] signingKeyOf(long ownerUid, long dialogId, long userId, long deviceId) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return null;
+        synchronized (rt.engineLock) {
+            SpiderV2Engine.PeerDevice p = rt.engine.chat(Spidergram.wireChatId(ownerUid, dialogId)).knownDevices.get(userId + ":" + deviceId);
+            return p == null ? null : p.ed25519Pub.clone();
+        }
+    }
+
+    /** A chat on v2 that has nobody to write to: every device waits, is rejected or has left. */
+    static boolean hasNobodyToWriteTo(long ownerUid, long dialogId) {
+        AccountRuntime rt = ownerUid == 0 || dialogId == 0 ? null : runtime(ownerUid);
+        if (rt == null) return false;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            return !rt.engine.canSendV1(wireChatId) && !rt.engine.hasRecipient(wireChatId);
         }
     }
 
@@ -2459,34 +2904,43 @@ public final class SpiderV2Manager {
         }
     }
 
-    /** Basic group -> supergroup migration on v2: NEVER migrate old chains; start a fresh v2 chat & epoch. */
-    static boolean migrateGroupToSupergroup(int account, long ownerUid, long fromDialogId, long toDialogId) {
+    /**
+     * Basic group -> supergroup on v2: devices, decisions and who has left go along once, the keys do not. True if the
+     * new chat is on v2 because of that, now or since an earlier call.
+     */
+    static boolean migrateGroupToSupergroup(long ownerUid, long fromDialogId, long toDialogId) {
         if (ownerUid == 0 || fromDialogId >= 0 || toDialogId >= 0 || fromDialogId == toDialogId) return false;
         AccountRuntime rt = runtime(ownerUid);
         if (rt == null) return false;
         long fromWire = Spidergram.wireChatId(ownerUid, fromDialogId);
         long toWire = Spidergram.wireChatId(ownerUid, toDialogId);
-        boolean wasV2;
-        synchronized (rt.engineLock) {
-            SpiderV2Engine.ChatState oldCs = rt.engine.chat(fromWire);
-            wasV2 = oldCs.protocolVersion >= 2;
-            if (!wasV2) return false;
-            rt.store.rememberDialogMapping(toWire, toDialogId);
-            rt.engine.initFreshV2Chat(toWire, oldCs.confirmNewDevices);
-            SpiderV2Engine.ChatState newCs = rt.engine.chat(toWire);
-            for (SpiderV2Engine.PeerDevice p : oldCs.knownDevices.values()) {
-                newCs.knownDevices.put(p.key(), new SpiderV2Engine.PeerDevice(
-                        p.userId, p.deviceId, p.ed25519Pub.clone(), p.trusted, p.rejected, p.rejectedAt, p.verified,
-                        p.capsLevel, p.highestPreKeyId, p.preKeyCreated,
-                        p.x25519Pub == null ? null : p.x25519Pub.clone(),
-                        p.mlkemPub == null ? null : p.mlkemPub.clone(),
-                        0, p.firstSeenAt));
+        synchronized (SpiderAuto.lock) { // it is asked who has left, and its lock comes first
+            synchronized (rt.engineLock) {
+                if (rt.engine.migratedTo(fromWire) == toWire) return true;
+                notePresenceLocked(rt, fromDialogId, fromWire);
+                if (!rt.engine.migrateChat(fromWire, toWire)) return false;
+                rt.store.rememberDialogMapping(toWire, toDialogId);
+                return true;
             }
-            rt.store.commitBatch("supergroup_migrate_v2", SpiderV2Engine.Durability.FULL,
-                    Collections.singletonList(SpiderV2Engine.WriteOp.saveChatMeta(toWire, SpiderV2Engine.encodeChatState(newCs))));
         }
-        v2Queue.postRunnable(() -> rotateEpoch(account, ownerUid, toDialogId, true, null));
-        return true;
+    }
+
+    /** The new supergroup gets one epoch, from one of the devices, unless it has a usable one already. */
+    static void startMigratedChat(int account, long ownerUid, long dialogId) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null || account < 0) return;
+        v2Queue.postRunnable(() -> {
+            if (rt.forgotten || runtimes.get(rt.ownerUid) != rt) return;
+            long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+            List<PendingOutboxDispatch> outbox = new ArrayList<>();
+            synchronized (rt.engineLock) {
+                maybeEnsureSendableEpochLocked(rt, account, dialogId, wireChatId, false, outbox);
+            }
+            for (PendingOutboxDispatch d : outbox) {
+                dispatchEpochPackets(account, rt, d.dialogId, d.wireChatId, d.epochId, d.packets, null);
+            }
+            AndroidUtilities.runOnUIThread(() -> SpiderAuto.onV2StateChanged(ownerUid, dialogId));
+        });
     }
 
     // ---- Sending v2 messages (with retry/restart idempotent wire cache, Item 4) -----------------
@@ -2965,6 +3419,14 @@ public final class SpiderV2Manager {
         return null;
     }
 
+    /** The chat whose key a v2 ciphertext was sealed with, 0 if that is not known here. */
+    static long dialogOfWire(long ownerUid, String wire) {
+        SpiderV2Codec.ParsedMessageV2 parsed = wire == null ? null : SpiderV2Codec.parseMessageV2(wire);
+        AccountRuntime rt = parsed == null ? null : runtime(ownerUid);
+        Long d = rt == null ? null : rt.epochToDialog.get(SpiderControl.toHex(parsed.epochId));
+        return d == null ? 0L : d;
+    }
+
     /** Opens a v2 CONTEXT_FORWARD message by locating the original chat via epochId. */
     static ForwardedOpenResult openForwardedV2(long ownerUid, String wire, long targetDialogId, long transportSenderUid,
                                                int msgId, int msgDate, boolean viewOnce, int channelState) {
@@ -3148,7 +3610,8 @@ public final class SpiderV2Manager {
             rt.viewOnceWireByMsg.clear();
             rt.sentWireLru.clear();
             rt.inFlightKeyPackets.clear();
-            rt.pendingKeysAwaitingMembers.clear();
+            rt.held.clear();
+            rt.telegramQueue.clear();
             rt.scheduledEpochRefresh.clear();
             rt.lastAutoEpochRefreshFailMs.clear();
             rt.catchupTopSweptGen.clear();

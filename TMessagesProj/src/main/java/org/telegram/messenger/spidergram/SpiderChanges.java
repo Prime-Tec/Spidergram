@@ -213,7 +213,7 @@ public final class SpiderChanges {
             if (message.edit_date > edited) {
                 forgetEdit(ownerUid, id);
             } else if (isAuthor(ownerUid, message, dialogId, editor)) {
-                Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, editor, wire);
+                Spidergram.Body body = Spidergram.openRelay(ownerUid, dialogId, editor, wire, edited);
                 if (body != null) {
                     setText(message, body.text, body.entities, body.extras.rich, edited);
                 }

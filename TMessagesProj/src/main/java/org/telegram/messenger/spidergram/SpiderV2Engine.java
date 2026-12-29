@@ -67,6 +67,12 @@ public final class SpiderV2Engine {
     public static final long SILENT_DEVICE_PATIENCE_SECONDS = 10L * 86400L;
     public static final int MAX_ROTATIONS_PER_DAY = 8;
     public static final long MAX_CLOCK_SKEW_SECONDS = 600L;
+    /** A decision about a device may not be dated later than this after the server's time. */
+    public static final long DECISION_FUTURE_SECONDS = 300L;
+    public static final int MAX_DECISIONS = 256;
+    public static final int MAX_JOINS = 256;
+    public static final int MAX_PENDING_MEMBERS = 16;
+    public static final long PENDING_MEMBERS_KEEP_SECONDS = 24L * 3600L;
 
     public static final byte KEY_KIND_SKIPPED = 1;
     public static final byte KEY_KIND_PENDING_ARCHIVE = 2;
@@ -75,6 +81,8 @@ public final class SpiderV2Engine {
 
     private static final byte[] STATE_MAGIC = {'S', 'P', 'V', '2'};
     private static final byte STATE_VERSION = 2;
+    private static final byte[] TAIL_MAGIC = {'T', '1'};
+    private static final int IDENTITY_HASH_BYTES = 32;
     private static final byte KIND_DEVICE = 1;
     private static final byte KIND_CHAT = 2;
     private static final byte KIND_PREKEY = 3;
@@ -97,6 +105,8 @@ public final class SpiderV2Engine {
         public final byte[] v2Auth;
         public final boolean legacyFormat;
         public final boolean trustedLock;
+        /** A copy of a message of another chat. */
+        public boolean forwarded;
 
         public ArchiveEntry(byte[] wireId, long chatId, long senderUserId, long senderDeviceId,
                             long date, byte[] body, boolean isMedia, byte[] v2Auth,
@@ -114,10 +124,12 @@ public final class SpiderV2Engine {
         }
 
         public ArchiveEntry copy() {
-            return new ArchiveEntry(
+            ArchiveEntry e = new ArchiveEntry(
                     wireId == null ? null : wireId.clone(), chatId, senderUserId, senderDeviceId, date,
                     body == null ? null : body.clone(), isMedia, v2Auth == null ? null : v2Auth.clone(),
                     legacyFormat, trustedLock);
+            e.forwarded = forwarded;
+            return e;
         }
     }
 
@@ -228,6 +240,10 @@ public final class SpiderV2Engine {
      */
     public interface Storage {
         byte[] loadDeviceMeta();
+        /** True if a device may be written down there already, but it cannot be read now: no other one is made then. */
+        default boolean isDeviceUnreadable() {
+            return false;
+        }
         byte[] loadPreKey(int preKeyId);
         byte[] loadChatMeta(long chatId);
         List<Long> listChatIds();
@@ -296,6 +312,8 @@ public final class SpiderV2Engine {
         public byte[] mlkemPub;
         public int ackedMyPreKeyId;
         public final long firstSeenAt;
+        /** Not written down: the rejection that comes with a device of an older chat was pressed on this phone. */
+        public boolean rejectedHere;
 
         public PeerDevice(long userId, long deviceId, byte[] ed25519Pub, boolean trusted, boolean rejected,
                           long rejectedAt, boolean verified, int capsLevel, int highestPreKeyId,
@@ -385,6 +403,76 @@ public final class SpiderV2Engine {
         }
     }
 
+    /** The latest decision about one device (user, device and signing key) in one chat. */
+    public static final class Decision {
+        public final byte[] identityHash;
+        public final long userId;
+        public final long deviceId;
+        public final byte verdict;
+        public final long at;
+        /** Taken by the person on this device; an approval from elsewhere does not lift such a rejection. */
+        public final boolean own;
+
+        public Decision(byte[] identityHash, long userId, long deviceId, byte verdict, long at, boolean own) {
+            this.identityHash = identityHash;
+            this.userId = userId;
+            this.deviceId = deviceId;
+            this.verdict = verdict;
+            this.at = at;
+            this.own = own;
+        }
+
+        boolean rejects() {
+            return verdict == SpiderV2Codec.VERDICT_REJECT;
+        }
+    }
+
+    /** When a person was last taken out of the group and when they last joined it (0 if not known). */
+    public static final class Presence {
+        public long removedAt;
+        public long joinedAt;
+
+        boolean isOut() {
+            return removedAt > 0L && joinedAt <= removedAt;
+        }
+    }
+
+    /** Who manages a group, as far as this is known right now. */
+    public interface Roles {
+        boolean known();
+
+        boolean isAdmin(long userId);
+    }
+
+    /** Where a key-exchange packet came from. */
+    public static final class ControlContext {
+        final boolean dm;
+        /** The other person of a private chat (this account itself in Saved Messages), 0 if it does not matter. */
+        final long peerUserId;
+        /** Who sent it according to Telegram or to the letter in the mailbox, 0 or less if that is not known. */
+        final long senderUserId;
+        final Roles roles;
+
+        public ControlContext(boolean dm, long peerUserId, long senderUserId, Roles roles) {
+            this.dm = dm;
+            this.peerUserId = peerUserId;
+            this.senderUserId = senderUserId;
+            this.roles = roles;
+        }
+
+        boolean sentBy(long userId) {
+            return senderUserId <= 0L || senderUserId == userId;
+        }
+
+        boolean rolesKnown() {
+            return roles != null && roles.known();
+        }
+
+        boolean belongs(long userId, long ownerUid) {
+            return !dm || peerUserId <= 0L || userId == peerUserId || userId == ownerUid;
+        }
+    }
+
     public static final class ChatState {
         public final long chatId;
         public int protocolVersion = 1;
@@ -397,7 +485,15 @@ public final class SpiderV2Engine {
         public List<Long> rotationTimestamps = new ArrayList<>();
         public final Map<String, PeerDevice> knownDevices = new HashMap<>();
         public final Map<String, List<SpiderV2Codec.Member>> pendingMembers = new HashMap<>();
+        public final Map<String, Long> pendingMembersAt = new HashMap<>();
         public final Map<String, EpochState> epochs = new HashMap<>();
+        /** By {@link SpiderV2Codec#identityHash} in hex. */
+        public final Map<String, Decision> decisions = new HashMap<>();
+        public final Map<Long, Presence> presence = new HashMap<>();
+        /** The supergroup this basic group went on as, or 0. */
+        public long migratedTo;
+        /** Not written down: the record is older than the decisions, so who is trusted has to be found out again. */
+        public boolean trustUnproven;
 
         public ChatState(long chatId) {
             this.chatId = chatId;
@@ -412,13 +508,28 @@ public final class SpiderV2Engine {
         public final boolean needRotation;
         public final boolean preKeyExpired;
         public final byte[] epochId;
+        /** Nothing is wrong with the packet, but it has to wait: for a decision, the list of admins or another packet. */
+        public final boolean hold;
 
         public ControlResult(boolean accepted, String reason, boolean needRotation, boolean preKeyExpired, byte[] epochId) {
+            this(accepted, reason, needRotation, preKeyExpired, epochId, false);
+        }
+
+        private ControlResult(boolean accepted, String reason, boolean needRotation, boolean preKeyExpired, byte[] epochId, boolean hold) {
+            this.hold = hold;
             this.accepted = accepted;
             this.reason = reason;
             this.needRotation = needRotation;
             this.preKeyExpired = preKeyExpired;
             this.epochId = epochId;
+        }
+
+        static ControlResult refused(String reason) {
+            return new ControlResult(false, reason, false, false, null);
+        }
+
+        static ControlResult waits(String reason, byte[] epochId) {
+            return new ControlResult(false, reason, false, false, epochId, true);
         }
     }
 
@@ -591,6 +702,9 @@ public final class SpiderV2Engine {
                 return device;
             }
         }
+        if (raw != null || storage.isDeviceUnreadable()) {
+            throw new IllegalStateException("this device is written down, but it cannot be read now");
+        }
         long devId = explicitDeviceId > 0 ? explicitDeviceId : randomPositiveLong();
         byte[] edPub;
         byte[] edPriv;
@@ -617,7 +731,9 @@ public final class SpiderV2Engine {
         List<WriteOp> ops = new ArrayList<>(2);
         ops.add(WriteOp.savePreKey(1, pkBlob));
         ops.add(WriteOp.saveDeviceMeta(encodeDeviceState(st)));
-        commitOrClearDevice("device_init", Durability.FULL, ops);
+        if (!storage.commitBatch("device_init", Durability.FULL, ops)) {
+            throw new IllegalStateException("this device could not be written down");
+        }
         device = st;
         return st;
     }
@@ -674,8 +790,7 @@ public final class SpiderV2Engine {
         List<WriteOp> ops = new ArrayList<>(2);
         ops.add(WriteOp.savePreKey(nextId, pkBlob));
         ops.add(WriteOp.saveDeviceMeta(encodeDeviceState(d)));
-        commitOrClearDevice("prekey_rotate", Durability.NORMAL, ops);
-        return true;
+        return commitOrClearDevice("prekey_rotate", Durability.NORMAL, ops);
     }
 
     public int pruneExpiredPreKeys(boolean synced) {
@@ -745,9 +860,11 @@ public final class SpiderV2Engine {
 
     public String buildVouch(long chatId, byte verdict, long targetUserId, long targetDeviceId, byte[] targetEd25519) {
         DeviceState d = ensureInitialized(0L);
+        Decision made = decisionOf(chat(chatId), targetUserId, targetDeviceId, targetEd25519);
         return SpiderV2Codec.buildVouchV2(
                 chatId, d.ownerUid, d.deviceId, d.ed25519Pub, d.ed25519Priv, verdict,
-                targetUserId, targetDeviceId, targetEd25519, clock.nowSeconds());
+                targetUserId, targetDeviceId, targetEd25519,
+                made != null && made.own && made.verdict == verdict ? made.at : clock.nowSeconds());
     }
 
     // ---- Chat initialization & v1 -> v2 upgrade -------------------------------------------------
@@ -759,6 +876,7 @@ public final class SpiderV2Engine {
         if (raw != null) {
             ChatState loaded = decodeChatState(raw);
             if (loaded != null && loaded.chatId == chatId) {
+                if (loaded.trustUnproven) doubtTrust(loaded);
                 chats.put(chatId, loaded);
                 return loaded;
             }
@@ -766,6 +884,43 @@ public final class SpiderV2Engine {
         st = new ChatState(chatId);
         chats.put(chatId, st);
         return st;
+    }
+
+    /** Until {@link #rebuildTrust} nobody is trusted in such a chat; who was rejected stays rejected. */
+    private static void doubtTrust(ChatState st) {
+        for (PeerDevice p : st.knownDevices.values()) {
+            p.trusted = false;
+            if (p.rejected) noteRejection(st, p);
+        }
+    }
+
+    private static void noteRejection(ChatState st, PeerDevice p) {
+        byte[] hash = hashOf(p);
+        String k = SpiderControl.toHex(hash);
+        Decision cur = st.decisions.get(k);
+        if (cur == null || !cur.rejects() || p.rejectedHere && !cur.own) {
+            st.decisions.put(k, new Decision(hash, p.userId, p.deviceId, SpiderV2Codec.VERDICT_REJECT,
+                    Math.max(p.rejectedAt, cur == null ? 0L : cur.at), p.rejectedHere || cur != null && cur.own && cur.rejects()));
+        }
+    }
+
+    /** Trust of a chat whose record says nothing of decisions: only what the older key exchange vouches for. */
+    public boolean rebuildTrust(long chatId, List<PeerDevice> trustedBefore) {
+        ChatState st = chat(chatId);
+        if (!st.trustUnproven) return false;
+        for (PeerDevice p : trustedBefore) {
+            PeerDevice cur = st.knownDevices.get(p.key());
+            if (cur == null || cur.rejected || !Arrays.equals(cur.ed25519Pub, p.ed25519Pub)) continue;
+            if (p.rejected) {
+                setRejected(cur, p.rejectedAt);
+                cur.rejectedHere = p.rejectedHere;
+                noteRejection(st, cur);
+            } else {
+                cur.trusted = p.trusted;
+            }
+        }
+        st.trustUnproven = false;
+        return saveChat(st, "trust_rebuild", Durability.FULL);
     }
 
     public void initV1Chat(long chatId, int v1KeyId, byte[] v1Secret, List<PeerDevice> existingPeers, boolean confirmNewDevices) {
@@ -779,22 +934,36 @@ public final class SpiderV2Engine {
         if (v1Secret != null && v1Secret.length == SpiderCrypto.KEY_BYTES) {
             st.legacyV1Keys.put(v1KeyId, v1Secret.clone());
         }
-        if (existingPeers != null) {
-            for (PeerDevice p : existingPeers) {
-                PeerDevice cur = st.knownDevices.get(p.key());
-                if (cur == null) {
-                    st.knownDevices.put(p.key(), p);
-                } else if (Arrays.equals(cur.ed25519Pub, p.ed25519Pub)) {
+        takeV1Peers(st, existingPeers);
+        saveChat(st, "chat_init_v1", Durability.NORMAL);
+    }
+
+    /** What the older key exchange knows about the devices. Once the chat is on v2, that decides about nobody any more. */
+    void takeV1Peers(ChatState st, List<PeerDevice> peers) {
+        if (peers == null) return;
+        boolean onV2 = st.protocolVersion >= 2;
+        for (PeerDevice p : peers) {
+            if (isOut(st, p.userId)) continue;
+            PeerDevice cur = st.knownDevices.get(p.key());
+            if (cur == null) {
+                if (onV2) p.trusted = false;
+                st.knownDevices.put(p.key(), p);
+                cur = p;
+            } else if (!Arrays.equals(cur.ed25519Pub, p.ed25519Pub)) {
+                continue;
+            } else {
+                if (!onV2) {
                     cur.trusted = p.trusted;
                     cur.rejected = p.rejected;
-                    if (p.rejected && cur.rejectedAt == 0L) cur.rejectedAt = p.rejectedAt;
-                    cur.verified = cur.verified || p.verified;
-                    cur.capsLevel = Math.max(cur.capsLevel, p.capsLevel);
+                    cur.rejectedAt = p.rejected ? p.rejectedAt : 0L;
+                    cur.rejectedHere = p.rejectedHere;
                 }
+                cur.verified = cur.verified || p.verified;
+                cur.capsLevel = Math.max(cur.capsLevel, p.capsLevel);
             }
+            if (cur.rejected && cur.rejectedHere && !onV2) noteRejection(st, cur);
+            applyDecision(st, cur);
         }
-        commitOrClearChat(chatId, "chat_init_v1", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
 
     public void initFreshV2Chat(long chatId, boolean confirmNewDevices) {
@@ -829,9 +998,12 @@ public final class SpiderV2Engine {
             return;
         }
         if (ed25519Pub == null || ed25519Pub.length != SpiderPq.ED25519_PUBLIC_BYTES) return;
-        st.knownDevices.put(k, new PeerDevice(
-                userId, deviceId, ed25519Pub.clone(), trusted && !st.confirmNewDevices, false, 0L, false,
-                capsLevel, 0, 0L, null, null, 0, clock.nowSeconds()));
+        if (isOut(st, userId)) return;
+        PeerDevice p = new PeerDevice(
+                userId, deviceId, ed25519Pub.clone(), trusted && !st.confirmNewDevices && st.protocolVersion < 2, false, 0L, false,
+                capsLevel, 0, 0L, null, null, 0, clock.nowSeconds());
+        applyDecision(st, p);
+        st.knownDevices.put(k, p);
         commitOrClearChat(chatId, "note_peer_caps", Durability.NORMAL,
                 Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
@@ -865,13 +1037,21 @@ public final class SpiderV2Engine {
                     Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
         }
         if (now - st.v2ReadySince >= V2_UPGRADE_GRACE_SECONDS) {
-            st.protocolVersion = 2;
-            st.v2UpgradedAt = now;
+            enterV2(st, now);
             commitOrClearChat(chatId, "v2_upgrade", Durability.NORMAL,
                     Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
             return true;
         }
         return false;
+    }
+
+    /** From here on the older key exchange decides about nobody, so what it has rejected is written down. */
+    private static void enterV2(ChatState st, long now) {
+        st.protocolVersion = 2;
+        st.v2UpgradedAt = now;
+        for (PeerDevice p : st.knownDevices.values()) {
+            if (p.rejected) noteRejection(st, p);
+        }
     }
 
     public boolean maybePruneLegacyV1Keys(long chatId) {
@@ -889,19 +1069,329 @@ public final class SpiderV2Engine {
         return chat(chatId).protocolVersion < 2;
     }
 
+    // ---- Trust: decisions about devices, people who left ----------------------------------------
+
+    /** The id of the private chat of two people; of one person with themselves, that is Saved Messages. */
+    static long privateChatId(long a, long b) {
+        byte[] h = SpiderControl.sha256("spidergram/private-chat/1".getBytes(StandardCharsets.US_ASCII),
+                ByteBuffer.allocate(16).putLong(Math.min(a, b)).putLong(Math.max(a, b)).array());
+        return ByteBuffer.wrap(h).getLong() & 0x3FFFFFFFFFFFFFFFL | 0x4000000000000000L;
+    }
+
+    private boolean isSelfChat(long chatId) {
+        return chatId == privateChatId(ownerUid, ownerUid);
+    }
+
+    private static byte[] hashOf(PeerDevice p) {
+        return SpiderV2Codec.identityHash(p.userId, p.deviceId, p.ed25519Pub);
+    }
+
+    private static Decision decisionOf(ChatState st, long userId, long deviceId, byte[] ed25519Pub) {
+        return st.decisions.get(SpiderControl.toHex(SpiderV2Codec.identityHash(userId, deviceId, ed25519Pub)));
+    }
+
+    private static boolean isOut(ChatState st, long userId) {
+        Presence p = st.presence.get(userId);
+        return p != null && p.isOut();
+    }
+
+    private static long removedAt(ChatState st, long userId) {
+        Presence p = st.presence.get(userId);
+        return p == null ? 0L : p.removedAt;
+    }
+
+    private static void setRejected(PeerDevice p, long at) {
+        p.trusted = false;
+        p.rejected = true;
+        p.rejectedAt = at;
+    }
+
+    /** What was decided about this device before it was known here holds from now on. */
+    private static boolean applyDecision(ChatState st, PeerDevice p) {
+        Decision d = decisionOf(st, p.userId, p.deviceId, p.ed25519Pub);
+        if (d == null) return false;
+        if (d.rejects()) {
+            setRejected(p, d.at);
+        } else {
+            p.trusted = true;
+            p.rejected = false;
+            p.rejectedAt = 0L;
+        }
+        return true;
+    }
+
+    /** The order in which decisions come does not matter: the later one holds, and at the same second the rejection. */
+    private static boolean outweighs(Decision d, Decision cur) {
+        if (cur == null) return true;
+        if (cur.own && cur.rejects() && !d.own && !d.rejects()) return false;
+        if (d.at != cur.at) return d.at > cur.at;
+        return d.rejects() && !cur.rejects();
+    }
+
+    private static void keepDecision(ChatState st, String k, Decision d) {
+        Decision cur = st.decisions.get(k);
+        boolean staysOwn = !d.own && d.rejects() && cur != null && cur.own && cur.rejects();
+        st.decisions.put(k, staysOwn ? new Decision(d.identityHash, d.userId, d.deviceId, d.verdict, d.at, true) : d);
+    }
+
+    /** Returns true if this changed who is trusted. */
+    private static boolean decide(ChatState st, Decision d) {
+        String k = SpiderControl.toHex(d.identityHash);
+        keepDecision(st, k, d);
+        trimDecisions(st, k);
+        PeerDevice p = st.knownDevices.get(peerKey(d.userId, d.deviceId));
+        if (p == null || !Arrays.equals(hashOf(p), d.identityHash)) return false;
+        boolean trusted = p.trusted;
+        boolean rejected = p.rejected;
+        applyDecision(st, p);
+        return p.trusted != trusted || p.rejected != rejected;
+    }
+
+    private static void trimDecisions(ChatState st, String keep) {
+        int left = 0;
+        for (Presence p : st.presence.values()) {
+            if (p.removedAt != 0L) left++;
+        }
+        while (st.decisions.size() + left > MAX_DECISIONS) {
+            String oldest = null;
+            long at = Long.MAX_VALUE;
+            for (Map.Entry<String, Decision> e : st.decisions.entrySet()) {
+                if (!e.getValue().rejects() && !e.getKey().equals(keep) && e.getValue().at < at) {
+                    at = e.getValue().at;
+                    oldest = e.getKey();
+                }
+            }
+            if (oldest == null) return;
+            st.decisions.remove(oldest);
+        }
+    }
+
+    /** What the person decides here is always later than what was decided before. */
+    private Decision decideHere(ChatState st, PeerDevice p, byte verdict) {
+        byte[] hash = hashOf(p);
+        Decision cur = st.decisions.get(SpiderControl.toHex(hash));
+        long at = Math.max(clock.nowSeconds(), cur == null ? 0L : cur.at + 1);
+        Decision d = new Decision(hash, p.userId, p.deviceId, verdict, at, true);
+        decide(st, d);
+        return d;
+    }
+
+    /**
+     * Telegram says this person left the group or was taken out. Their devices go, and nothing of theirs is
+     * accepted until they join again. Returns true if a device went, so that the chat needs a new key.
+     */
+    public boolean noteRemoved(long chatId, long userId, long at) {
+        if (userId <= 0L || userId == ownerUid || at <= 0L) return false;
+        ChatState st = chat(chatId);
+        Presence p = st.presence.get(userId);
+        if (p == null) {
+            p = new Presence();
+            st.presence.put(userId, p);
+        }
+        if (at <= p.removedAt) return false;
+        p.removedAt = at;
+        boolean gone = false;
+        if (p.isOut()) {
+            for (PeerDevice d : new ArrayList<>(st.knownDevices.values())) {
+                if (d.userId == userId) {
+                    if (d.rejected) noteRejection(st, d);
+                    st.knownDevices.remove(d.key());
+                    gone = true;
+                }
+            }
+            for (String k : new ArrayList<>(st.decisions.keySet())) {
+                Decision d = st.decisions.get(k);
+                if (d.userId == userId && !d.rejects() && d.at <= at) st.decisions.remove(k);
+            }
+        }
+        trimDecisions(st, null);
+        return saveChat(st, "user_removed", Durability.FULL) && gone;
+    }
+
+    /** Telegram says this person joined at that time, or was a member then. Returns true if they are back by that. */
+    public boolean noteJoined(long chatId, long userId, long at) {
+        if (userId <= 0L || at <= 0L) return false;
+        ChatState st = chat(chatId);
+        Presence p = st.presence.get(userId);
+        if (p == null) {
+            p = new Presence();
+            st.presence.put(userId, p);
+        }
+        if (at <= p.joinedAt) return false;
+        boolean wasOut = p.isOut();
+        p.joinedAt = at;
+        trimJoins(st, userId);
+        return saveChat(st, "user_joined", Durability.NORMAL) && wasOut && !p.isOut();
+    }
+
+    /** Who only joined and never left is kept for the case that an older message about leaving is read later. */
+    private static void trimJoins(ChatState st, long keep) {
+        int n = 0;
+        long oldest = 0L;
+        long at = Long.MAX_VALUE;
+        for (Map.Entry<Long, Presence> e : st.presence.entrySet()) {
+            if (e.getValue().removedAt != 0L) continue;
+            n++;
+            if (e.getKey() != keep && e.getValue().joinedAt < at) {
+                at = e.getValue().joinedAt;
+                oldest = e.getKey();
+            }
+        }
+        if (n > MAX_JOINS && oldest != 0L) st.presence.remove(oldest);
+    }
+
+    public boolean isUserOut(long chatId, long userId) {
+        return isOut(chat(chatId), userId);
+    }
+
+    /** People who are out of the group for this device, see {@link #noteJoined}. */
+    public List<Long> usersOut(long chatId) {
+        List<Long> out = new ArrayList<>();
+        for (Map.Entry<Long, Presence> e : chat(chatId).presence.entrySet()) {
+            if (e.getValue().isOut()) out.add(e.getKey());
+        }
+        return out;
+    }
+
+    /**
+     * The basic group went on as a supergroup: devices, decisions and who left go there, once. Where the new chat
+     * knows more, the stricter side holds. Returns false if this was done before or there is nothing to move.
+     */
+    public boolean migrateChat(long fromChatId, long toChatId) {
+        ChatState old = chat(fromChatId);
+        if (fromChatId == toChatId || old.protocolVersion < 2 || old.migratedTo != 0L) return false;
+        ChatState st = chat(toChatId);
+        if (st.protocolVersion < 2) {
+            enterV2(st, clock.nowSeconds());
+        }
+        st.confirmNewDevices |= old.confirmNewDevices;
+        for (Map.Entry<Long, Presence> e : old.presence.entrySet()) {
+            Presence cur = st.presence.get(e.getKey());
+            if (cur == null) {
+                cur = new Presence();
+                st.presence.put(e.getKey(), cur);
+            }
+            cur.removedAt = Math.max(cur.removedAt, e.getValue().removedAt);
+            cur.joinedAt = Math.max(cur.joinedAt, e.getValue().joinedAt);
+        }
+        for (Map.Entry<String, Decision> e : old.decisions.entrySet()) {
+            Decision cur = st.decisions.get(e.getKey());
+            if (outweighs(e.getValue(), cur)) keepDecision(st, e.getKey(), e.getValue());
+        }
+        for (PeerDevice p : old.knownDevices.values()) {
+            PeerDevice cur = st.knownDevices.get(p.key());
+            if (cur == null) {
+                st.knownDevices.put(p.key(), new PeerDevice(
+                        p.userId, p.deviceId, p.ed25519Pub.clone(), p.trusted, p.rejected, p.rejectedAt, p.verified,
+                        p.capsLevel, p.highestPreKeyId, p.preKeyCreated,
+                        p.x25519Pub == null ? null : p.x25519Pub.clone(),
+                        p.mlkemPub == null ? null : p.mlkemPub.clone(),
+                        0, p.firstSeenAt));
+            } else if (Arrays.equals(cur.ed25519Pub, p.ed25519Pub)) {
+                if (p.rejected && !cur.rejected) setRejected(cur, p.rejectedAt);
+                cur.trusted &= p.trusted;
+                cur.verified |= p.verified;
+            } else {
+                cur.trusted = false;
+            }
+        }
+        for (PeerDevice p : new ArrayList<>(st.knownDevices.values())) {
+            if (isOut(st, p.userId)) st.knownDevices.remove(p.key());
+            else if (p.rejected) noteRejection(st, p);
+        }
+        trimDecisions(st, null);
+        old.migratedTo = toChatId;
+        List<WriteOp> ops = new ArrayList<>(2);
+        ops.add(WriteOp.saveChatMeta(toChatId, encodeChatState(st)));
+        ops.add(WriteOp.saveChatMeta(fromChatId, encodeChatState(old)));
+        boolean ok = false;
+        try {
+            ok = storage.commitBatch("supergroup_migrate_v2", Durability.FULL, ops);
+        } finally {
+            if (!ok) {
+                chats.remove(fromChatId);
+                chats.remove(toChatId);
+            }
+        }
+        return ok;
+    }
+
+    public long migratedTo(long chatId) {
+        return chat(chatId).migratedTo;
+    }
+
+    private enum Standing {
+        /** Approved, or approved before it was seen here. */
+        TRUSTED,
+        /** New, and nobody has to be asked about it. */
+        WELCOME,
+        /** The person or an admin has to decide. */
+        WAITS,
+        /** That depends on who manages the group, which is not known yet. */
+        NEEDS_ROLES,
+        OUT,
+        REJECTED,
+        OTHER_KEY
+    }
+
+    private Standing standing(ChatState st, ControlContext ctx, long userId, long deviceId, byte[] ed25519Pub) {
+        DeviceState d = ensureInitialized(0L);
+        if (userId == d.ownerUid && deviceId == d.deviceId) {
+            return Arrays.equals(d.ed25519Pub, ed25519Pub) ? Standing.TRUSTED : Standing.OTHER_KEY;
+        }
+        PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
+        if (p != null && !Arrays.equals(p.ed25519Pub, ed25519Pub)) return Standing.OTHER_KEY;
+        if (isOut(st, userId)) return Standing.OUT;
+        Decision dec = decisionOf(st, userId, deviceId, ed25519Pub);
+        if (p != null && p.rejected || dec != null && dec.rejects()) return Standing.REJECTED;
+        if (p != null && p.trusted || dec != null) return Standing.TRUSTED;
+        if (st.confirmNewDevices) return Standing.WAITS;
+        if (ctx.dm) {
+            return p == null || p.highestPreKeyId == 0 ? Standing.WELCOME : Standing.WAITS;
+        }
+        if (!st.legacyV1Keys.isEmpty() || !st.epochs.isEmpty()) return Standing.WAITS;
+        if (!ctx.rolesKnown()) return Standing.NEEDS_ROLES;
+        return ctx.roles.isAdmin(userId) ? Standing.WELCOME : Standing.WAITS;
+    }
+
+    /** Whether there is somebody to write to: a trusted device of another person, whose keys are known. */
+    public boolean hasRecipient(long chatId) {
+        ChatState st = chat(chatId);
+        if (isSelfChat(chatId)) return true;
+        for (PeerDevice p : st.knownDevices.values()) {
+            if (p.userId != ownerUid && p.trusted && !p.rejected && p.highestPreKeyId > 0 && p.x25519Pub != null && p.mlkemPub != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean saveChat(ChatState st, String stage, Durability durability) {
+        return commitOrClearChat(st.chatId, stage, durability,
+                Collections.singletonList(WriteOp.saveChatMeta(st.chatId, encodeChatState(st))));
+    }
+
     // ---- Control handlers -----------------------------------------------------------------------
 
-    public ControlResult onAnnounceV2(long chatId, String wire, boolean autoTrust) {
+    public ControlResult onAnnounceV2(long chatId, String wire, ControlContext ctx) {
         DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.AnnounceV2 ann = SpiderV2Codec.parseAnnounceV2(wire);
         if (ann == null || ann.chatId != chatId) {
             return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
+        }
+        if (!ctx.sentBy(ann.userId) || !ctx.belongs(ann.userId, d.ownerUid)) {
+            return ControlResult.refused("sender_mismatch");
         }
         if (ann.userId == d.ownerUid && ann.deviceId == d.deviceId) {
             return new ControlResult(true, "self", false, false, null);
         }
         ChatState st = chat(chatId);
         long now = clock.nowSeconds();
+        if (isOut(st, ann.userId)) {
+            // Telegram's word that they are back may still be on its way.
+            return ann.created > removedAt(st, ann.userId)
+                    ? ControlResult.waits("user_removed", null) : ControlResult.refused("user_removed");
+        }
         String k = peerKey(ann.userId, ann.deviceId);
         PeerDevice existing = st.knownDevices.get(k);
         if (existing != null) {
@@ -924,6 +1414,11 @@ public final class SpiderV2Engine {
             boolean upgraded = ann.preKeyId > existing.highestPreKeyId
                     || ann.capsLevel > existing.capsLevel
                     || existing.x25519Pub == null;
+            if (!existing.trusted && ctx.dm && standing(st, ctx, ann.userId, ann.deviceId, ann.ed25519Pub) == Standing.WELCOME) {
+                // So far it was only named by somebody else; now it speaks for itself.
+                existing.trusted = true;
+                upgraded = true;
+            }
             existing.highestPreKeyId = Math.max(existing.highestPreKeyId, ann.preKeyId);
             existing.preKeyCreated = ann.preKeyCreated;
             existing.x25519Pub = ann.x25519Pub.clone();
@@ -931,117 +1426,186 @@ public final class SpiderV2Engine {
             existing.capsLevel = Math.max(existing.capsLevel, ann.capsLevel);
             boolean needsEpochFlag = (ann.flags & SpiderV2Codec.ANNOUNCE_FLAG_NEED_EPOCH) != 0;
             boolean needRot = existing.trusted && (needsEpochFlag || !isInActiveEpoch(st, ann.userId, ann.deviceId, now));
-            if (upgraded || needRot) {
-                commitOrClearChat(chatId, "announce_update", Durability.NORMAL,
-                        Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+            if ((upgraded || needRot) && !saveChat(st, "announce_update", Durability.NORMAL)) {
+                return ControlResult.refused(NOT_SAVED);
             }
             return new ControlResult(true, "updated", needRot, false, null);
         }
 
         PeerDevice fresh = new PeerDevice(
                 ann.userId, ann.deviceId, ann.ed25519Pub.clone(),
-                autoTrust && !st.confirmNewDevices, false, 0L, false,
+                ctx.dm && !st.confirmNewDevices, false, 0L, false,
                 ann.capsLevel, ann.preKeyId, ann.preKeyCreated,
                 ann.x25519Pub.clone(), ann.mlkemPub.clone(), 0, now);
+        applyDecision(st, fresh);
         st.knownDevices.put(k, fresh);
-        commitOrClearChat(chatId, "announce_new", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
+        if (!saveChat(st, "announce_new", Durability.NORMAL)) return ControlResult.refused(NOT_SAVED);
+        if (fresh.rejected) return ControlResult.refused("device_rejected");
         return new ControlResult(true, "new_device", fresh.trusted, false, null);
     }
 
-    public ControlResult onVouchV2(long chatId, String wire, boolean senderIsAdminOrSelf) {
-        ensureInitialized(0L);
+    /**
+     * A signed decision about a device. It counts only if its author is a trusted device of this chat and has the
+     * right to it: see {@link #mayDecide}.
+     */
+    public ControlResult onVouchV2(long chatId, String wire, ControlContext ctx) {
+        DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.VouchV2 v = SpiderV2Codec.parseVouchV2(wire);
         if (v == null || v.chatId != chatId) {
-            return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
+            return ControlResult.refused("malformed_or_wrong_chat");
+        }
+        if (!ctx.sentBy(v.userId) || !ctx.belongs(v.userId, d.ownerUid) || !ctx.belongs(v.targetUserId, d.ownerUid)) {
+            return ControlResult.refused("sender_mismatch");
+        }
+        if (v.userId == v.targetUserId && v.deviceId == v.targetDeviceId) {
+            return ControlResult.refused("about_itself");
+        }
+        if (v.targetUserId == d.ownerUid && v.targetDeviceId == d.deviceId) {
+            return ControlResult.refused("about_this_device");
         }
         ChatState st = chat(chatId);
-        if (!senderIsAdminOrSelf) {
-            PeerDevice sender = st.knownDevices.get(peerKey(v.userId, v.deviceId));
-            if (sender == null || !sender.trusted || sender.rejected || !Arrays.equals(sender.ed25519Pub, v.ed25519Pub)) {
-                return new ControlResult(false, "untrusted_voucher", false, false, null);
-            }
+        if (v.userId == d.ownerUid && v.deviceId == d.deviceId) {
+            return Arrays.equals(d.ed25519Pub, v.ed25519Pub) // written down when it was made
+                    ? new ControlResult(true, "self", false, false, null) : ControlResult.refused("untrusted_voucher");
+        }
+        PeerDevice author = st.knownDevices.get(peerKey(v.userId, v.deviceId));
+        if (author == null || !author.trusted || author.rejected || isOut(st, v.userId)
+                || !Arrays.equals(author.ed25519Pub, v.ed25519Pub)) {
+            return ControlResult.refused("untrusted_voucher");
         }
         PeerDevice target = st.knownDevices.get(peerKey(v.targetUserId, v.targetDeviceId));
-        if (target == null) {
-            return new ControlResult(false, "unknown_target", false, false, null);
+        if (target != null && !Arrays.equals(hashOf(target), v.targetIdentityHash)) {
+            return ControlResult.refused("target_hash_mismatch");
         }
-        byte[] expectedHash = SpiderV2Codec.identityHash(target.userId, target.deviceId, target.ed25519Pub);
-        if (!Arrays.equals(expectedHash, v.targetIdentityHash)) {
-            return new ControlResult(false, "target_hash_mismatch", false, false, null);
+        boolean approves = v.verdict == SpiderV2Codec.VERDICT_APPROVE;
+        if (!ctx.dm && !ctx.rolesKnown()) {
+            return ControlResult.waits("need_admins", null);
         }
-        if (v.verdict == SpiderV2Codec.VERDICT_APPROVE) {
-            target.trusted = true;
-            target.rejected = false;
-            target.rejectedAt = 0L;
-            commitOrClearChat(chatId, "vouch_approve", Durability.NORMAL,
-                    Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-            return new ControlResult(true, "approved", true, false, null);
+        if (!mayDecide(ctx, author, v.targetUserId, target, approves)) {
+            return ControlResult.refused("no_right");
         }
-        target.trusted = false;
-        target.rejected = true;
-        target.rejectedAt = clock.nowSeconds();
-        commitOrClearChat(chatId, "vouch_reject", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-        return new ControlResult(true, "rejected", true, false, null);
+        if (v.created > clock.nowSeconds() + DECISION_FUTURE_SECONDS) {
+            return ControlResult.refused("from_the_future");
+        }
+        if (approves && v.created <= removedAt(st, v.targetUserId)) {
+            return ControlResult.refused("before_removal");
+        }
+        Decision decision = new Decision(v.targetIdentityHash.clone(), v.targetUserId, v.targetDeviceId, v.verdict, v.created, false);
+        if (!outweighs(decision, st.decisions.get(SpiderControl.toHex(v.targetIdentityHash)))) {
+            return new ControlResult(true, "older", false, false, null);
+        }
+        boolean changed = decide(st, decision);
+        if (!saveChat(st, approves ? "vouch_approve" : "vouch_reject", Durability.FULL)) {
+            return ControlResult.refused(NOT_SAVED);
+        }
+        return new ControlResult(true, approves ? "approved" : "rejected", changed, false, null);
     }
 
+    /**
+     * Private chat: my other device decides about everything, but rejects only those of my devices that are not
+     * older than itself; the other person's device decides about that person's devices alone. Group: an admin decides,
+     * but does not reject an older device of an admin; anybody else may only reject a not older device of their own.
+     */
+    private boolean mayDecide(ControlContext ctx, PeerDevice author, long targetUserId, PeerDevice target, boolean approves) {
+        boolean notOlder = target == null || target.firstSeenAt >= author.firstSeenAt;
+        if (ctx.dm) {
+            if (author.userId == ownerUid) return approves || targetUserId != ownerUid || notOlder;
+            return targetUserId == author.userId && (approves || notOlder);
+        }
+        if (ctx.roles.isAdmin(author.userId)) return approves || !ctx.roles.isAdmin(targetUserId) || notOlder;
+        return !approves && targetUserId == author.userId && notOlder;
+    }
+
+    /** The person approves a device here. False if it is gone, has other keys, or this could not be written down. */
     public boolean approveDevice(long chatId, long userId, long deviceId, byte[] expectedEd25519) {
         ChatState st = chat(chatId);
         PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
         if (p == null || (expectedEd25519 != null && !Arrays.equals(p.ed25519Pub, expectedEd25519))) {
             return false;
         }
-        p.trusted = true;
-        p.rejected = false;
-        p.rejectedAt = 0L;
-        commitOrClearChat(chatId, "approve_local", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-        return true;
+        decideHere(st, p, SpiderV2Codec.VERDICT_APPROVE);
+        return saveChat(st, "approve_local", Durability.FULL);
     }
 
+    /** The person rejects a device here: only they can take this back. */
     public boolean rejectDevice(long chatId, long userId, long deviceId) {
         ChatState st = chat(chatId);
         PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
         if (p == null) return false;
-        p.trusted = false;
-        p.rejected = true;
-        p.rejectedAt = clock.nowSeconds();
-        commitOrClearChat(chatId, "reject_local", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-        return true;
+        decideHere(st, p, SpiderV2Codec.VERDICT_REJECT);
+        return saveChat(st, "reject_local", Durability.FULL);
     }
 
-    public boolean removeDevice(long chatId, long userId, long deviceId) {
+    /** The person has compared the code of this device, or takes that back. Another key is another device. */
+    public boolean setVerified(long chatId, long userId, long deviceId, byte[] ed25519Pub, boolean verified) {
         ChatState st = chat(chatId);
-        if (st.knownDevices.remove(peerKey(userId, deviceId)) == null) return false;
-        commitOrClearChat(chatId, "remove_device", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
-        return true;
+        PeerDevice p = st.knownDevices.get(peerKey(userId, deviceId));
+        if (p == null || p.verified == verified || !Arrays.equals(p.ed25519Pub, ed25519Pub)) return false;
+        p.verified = verified;
+        return saveChat(st, "set_verified", Durability.NORMAL);
     }
 
     /** The packet is good, but it could not be written down: it has to be given again. */
     static final String NOT_SAVED = "not_saved";
 
-    public ControlResult onMembersV2(long chatId, String wire) {
+    public ControlResult onMembersV2(long chatId, String wire, ControlContext ctx) {
         DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.MembersV2 pkt = SpiderV2Codec.parseMembersV2(wire);
         if (pkt == null || pkt.chatId != chatId) {
             return new ControlResult(false, "malformed_members", false, false, null);
         }
-        ChatState st = chat(chatId);
-        if (!(pkt.senderUserId == d.ownerUid && pkt.senderDeviceId == d.deviceId)) {
-            PeerDevice sender = st.knownDevices.get(peerKey(pkt.senderUserId, pkt.senderDeviceId));
-            if (sender != null && !Arrays.equals(sender.ed25519Pub, pkt.senderEd25519)) {
-                return new ControlResult(false, "sender_pin_mismatch", false, false, null);
-            }
+        if (!ctx.sentBy(pkt.senderUserId)) {
+            return ControlResult.refused("sender_mismatch");
         }
-        st.pendingMembers.put(SpiderControl.toHex(pkt.membersHash), pkt.members);
-        if (!commitOrClearChat(chatId, "members_buffer", Durability.NORMAL,
-                Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))))) {
+        for (SpiderV2Codec.Member m : pkt.members) {
+            if (!ctx.belongs(m.userId, d.ownerUid)) return ControlResult.refused("foreign_member");
+        }
+        ChatState st = chat(chatId);
+        switch (standing(st, ctx, pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519)) {
+            case TRUSTED:
+            case WELCOME:
+                break;
+            case WAITS:
+                return ControlResult.waits("sender_untrusted", pkt.epochId);
+            case NEEDS_ROLES:
+                return ControlResult.waits("need_admins", pkt.epochId);
+            case OTHER_KEY:
+                return new ControlResult(false, "sender_pin_mismatch", false, false, null);
+            default:
+                return ControlResult.refused("sender_rejected");
+        }
+        long now = clock.nowSeconds();
+        String hash = SpiderControl.toHex(pkt.membersHash);
+        st.pendingMembers.put(hash, pkt.members);
+        st.pendingMembersAt.put(hash, now);
+        trimPendingMembers(st, now);
+        if (!saveChat(st, "members_buffer", Durability.NORMAL)) {
             return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
         }
         return new ControlResult(true, "buffered", false, false, pkt.epochId);
+    }
+
+    private static boolean trimPendingMembers(ChatState st, long now) {
+        boolean changed = false;
+        for (String k : new ArrayList<>(st.pendingMembers.keySet())) {
+            Long at = st.pendingMembersAt.get(k);
+            if (at == null) {
+                st.pendingMembersAt.put(k, now);
+            } else if (now - at >= PENDING_MEMBERS_KEEP_SECONDS) {
+                st.pendingMembers.remove(k);
+                changed = true;
+            }
+        }
+        while (st.pendingMembers.size() > MAX_PENDING_MEMBERS) {
+            String oldest = null;
+            for (String k : st.pendingMembers.keySet()) {
+                if (oldest == null || st.pendingMembersAt.get(k) < st.pendingMembersAt.get(oldest)) oldest = k;
+            }
+            st.pendingMembers.remove(oldest);
+            changed = true;
+        }
+        st.pendingMembersAt.keySet().retainAll(st.pendingMembers.keySet());
+        return changed;
     }
 
     // ---- Epoch rotation, atomic outbox & reception ----------------------------------------------
@@ -1051,6 +1615,9 @@ public final class SpiderV2Engine {
         ChatState st = chat(chatId);
         if (st.protocolVersion < 2) {
             return new RotateResult(false, "not_on_v2", null, 0, Collections.emptyList(), Collections.emptyList());
+        }
+        if (!hasRecipient(chatId)) {
+            return new RotateResult(false, "no_recipients", null, 0, Collections.emptyList(), Collections.emptyList());
         }
         long now = clock.nowSeconds();
         List<Long> kept = new ArrayList<>();
@@ -1124,47 +1691,27 @@ public final class SpiderV2Engine {
                 Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))));
     }
 
-    public ControlResult onKeysV2(long chatId, String wire, boolean allowTofu) {
+    public ControlResult onKeysV2(long chatId, String wire, ControlContext ctx) {
         DeviceState d = ensureInitialized(0L);
         SpiderV2Codec.KeysV2 pkt = SpiderV2Codec.parseKeysV2(wire, d.ownerUid, d.deviceId, this::loadPreKeySecret);
         if (pkt == null || pkt.chatId != chatId) {
             return new ControlResult(false, "malformed_or_wrong_chat", false, false, null);
         }
+        if (!ctx.sentBy(pkt.senderUserId) || !ctx.belongs(pkt.senderUserId, d.ownerUid)) {
+            zeroize(pkt.epochSecretForMe);
+            return new ControlResult(false, "sender_mismatch", false, false, pkt.epochId);
+        }
         ChatState st = chat(chatId);
         long now = clock.nowSeconds();
         String sk = peerKey(pkt.senderUserId, pkt.senderDeviceId);
         boolean isSelfSender = pkt.senderUserId == d.ownerUid && pkt.senderDeviceId == d.deviceId;
-        PeerDevice senderPeer = null;
-        PeerDevice newPeerToAdd = null;
-
-        if (!isSelfSender) {
-            senderPeer = st.knownDevices.get(sk);
-            if (senderPeer != null) {
-                if (!Arrays.equals(senderPeer.ed25519Pub, pkt.senderEd25519)) {
-                    zeroize(pkt.epochSecretForMe);
-                    return new ControlResult(false, "sender_pin_mismatch", false, false, pkt.epochId);
-                }
-                if (senderPeer.rejected) {
-                    zeroize(pkt.epochSecretForMe);
-                    return new ControlResult(false, "sender_rejected", false, false, pkt.epochId);
-                }
-                if (!senderPeer.trusted && !allowTofu) {
-                    zeroize(pkt.epochSecretForMe);
-                    return new ControlResult(false, "sender_untrusted", false, false, pkt.epochId);
-                }
-            } else {
-                if (!allowTofu) {
-                    zeroize(pkt.epochSecretForMe);
-                    return new ControlResult(false, "unknown_sender", false, false, pkt.epochId);
-                }
-                newPeerToAdd = new PeerDevice(
-                        pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519.clone(),
-                        !st.confirmNewDevices, false, 0L, false,
-                        pkt.senderCapsLevel, pkt.senderPreKeyId, pkt.senderPreKeyCreated,
-                        pkt.senderX25519.clone(), pkt.senderMlKem.clone(),
-                        Math.max(pkt.matchedPreKeyId, 0), now);
-            }
+        Standing sender = standing(st, ctx, pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519);
+        if (sender == Standing.OTHER_KEY || sender == Standing.REJECTED || sender == Standing.OUT) {
+            zeroize(pkt.epochSecretForMe);
+            return new ControlResult(false, sender == Standing.OTHER_KEY ? "sender_pin_mismatch" : "sender_rejected",
+                    false, false, pkt.epochId);
         }
+        PeerDevice senderPeer = isSelfSender ? null : st.knownDevices.get(sk);
 
         String epHex = SpiderControl.toHex(pkt.epochId);
         if (st.seenEpochIds.containsKey(epHex)) {
@@ -1184,6 +1731,20 @@ public final class SpiderV2Engine {
             zeroize(pkt.epochSecretForMe);
             return new ControlResult(false, "not_for_me", false, false, pkt.epochId);
         }
+        if (sender == Standing.NEEDS_ROLES) {
+            zeroize(pkt.epochSecretForMe);
+            return ControlResult.waits("need_admins", pkt.epochId);
+        }
+        if (sender == Standing.WAITS) {
+            zeroize(pkt.epochSecretForMe);
+            if (senderPeer == null) { // so that there is something to decide about
+                st.knownDevices.put(sk, senderDevice(pkt, false, now));
+                if (!saveChat(st, "keys_from_new", Durability.NORMAL)) {
+                    return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
+                }
+            }
+            return ControlResult.waits("sender_untrusted", pkt.epochId);
+        }
         if (pkt.epochSecretForMe == null) {
             boolean missingPreKey = !d.preKeys.containsKey(pkt.matchedPreKeyId);
             return new ControlResult(false, missingPreKey ? "prekey_expired" : "unwrap_failed",
@@ -1195,7 +1756,7 @@ public final class SpiderV2Engine {
                 : st.pendingMembers.get(SpiderControl.toHex(pkt.membersHash));
         if (members == null) {
             Arrays.fill(pkt.epochSecretForMe, (byte) 0);
-            return new ControlResult(false, "missing_members_list", false, false, pkt.epochId);
+            return ControlResult.waits("missing_members_list", pkt.epochId);
         }
         if (!SpiderV2Codec.isCanonicalOrder(members)
                 || !Arrays.equals(SpiderV2Codec.computeMembersHash(members), pkt.membersHash)) {
@@ -1225,8 +1786,20 @@ public final class SpiderV2Engine {
         }
 
         // Validate all member pins before mutating st.knownDevices
+        boolean senderDecides = ctx.dm;
         for (SpiderV2Codec.Member m : members) {
             if (m.userId == d.ownerUid && m.deviceId == d.deviceId) continue;
+            if (!ctx.belongs(m.userId, d.ownerUid)) {
+                Arrays.fill(pkt.epochSecretForMe, (byte) 0);
+                return new ControlResult(false, "foreign_member", false, false, pkt.epochId);
+            }
+            if (!ctx.dm && !isSelfSender && m.userId != d.ownerUid && !st.knownDevices.containsKey(peerKey(m.userId, m.deviceId))) {
+                if (!ctx.rolesKnown()) {
+                    Arrays.fill(pkt.epochSecretForMe, (byte) 0);
+                    return ControlResult.waits("need_admins", pkt.epochId);
+                }
+                senderDecides = ctx.roles.isAdmin(pkt.senderUserId);
+            }
             PeerDevice known = st.knownDevices.get(peerKey(m.userId, m.deviceId));
             if (known != null && !Arrays.equals(known.ed25519Pub, m.ed25519Pub)) {
                 Arrays.fill(pkt.epochSecretForMe, (byte) 0);
@@ -1234,36 +1807,41 @@ public final class SpiderV2Engine {
             }
         }
 
-        if (newPeerToAdd != null) {
-            st.knownDevices.put(sk, newPeerToAdd);
-            senderPeer = newPeerToAdd;
-        } else if (senderPeer != null) {
-            if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
+        if (!isSelfSender) {
+            if (senderPeer == null) {
+                senderPeer = senderDevice(pkt, true, now);
+                st.knownDevices.put(sk, senderPeer);
+            } else if (pkt.senderPreKeyId > senderPeer.highestPreKeyId) {
                 senderPeer.highestPreKeyId = pkt.senderPreKeyId;
                 senderPeer.preKeyCreated = pkt.senderPreKeyCreated;
                 senderPeer.x25519Pub = pkt.senderX25519.clone();
                 senderPeer.mlkemPub = pkt.senderMlKem.clone();
             }
+            senderPeer.trusted = true;
             senderPeer.capsLevel = Math.max(senderPeer.capsLevel, pkt.senderCapsLevel);
-            if (pkt.matchedPreKeyId > senderPeer.ackedMyPreKeyId) {
-                senderPeer.ackedMyPreKeyId = pkt.matchedPreKeyId;
-            }
+            senderPeer.ackedMyPreKeyId = Math.max(senderPeer.ackedMyPreKeyId, pkt.matchedPreKeyId);
         }
 
-        boolean creatorTrusted = isSelfSender || (senderPeer != null && senderPeer.trusted && !senderPeer.rejected);
-        boolean hasUnconfirmed = !creatorTrusted;
+        boolean hasUnconfirmed = false;
+        boolean onlyMineWait = true;
         for (SpiderV2Codec.Member m : members) {
             if (m.userId == d.ownerUid && m.deviceId == d.deviceId) continue;
             String mk = peerKey(m.userId, m.deviceId);
             PeerDevice known = st.knownDevices.get(mk);
-            if (known != null) {
-                if (known.rejected || !known.trusted) hasUnconfirmed = true;
-            } else {
-                boolean autoTrustMember = allowTofu && !st.confirmNewDevices && creatorTrusted;
-                st.knownDevices.put(mk, new PeerDevice(
-                        m.userId, m.deviceId, m.ed25519Pub.clone(), autoTrustMember, false, 0L, false,
-                        SpiderV2Codec.CAPS_LEVEL_V2, 0, 0L, null, null, 0, now));
-                if (!autoTrustMember) hasUnconfirmed = true;
+            if (known == null && !isOut(st, m.userId)) {
+                // Private chat: people name their own devices. Group: an admin may approve anybody's anyway.
+                // A device of this account is never taken on somebody else's word: it speaks for itself.
+                boolean welcome = m.userId != d.ownerUid && senderDecides
+                        && (!ctx.dm || !st.confirmNewDevices && m.userId == pkt.senderUserId);
+                known = new PeerDevice(
+                        m.userId, m.deviceId, m.ed25519Pub.clone(), welcome, false, 0L, false,
+                        SpiderV2Codec.CAPS_LEVEL_V2, 0, 0L, null, null, 0, now);
+                applyDecision(st, known);
+                st.knownDevices.put(mk, known);
+            }
+            if (known == null || known.rejected || !known.trusted) {
+                hasUnconfirmed = true;
+                onlyMineWait &= known != null && !known.rejected && m.userId == d.ownerUid;
             }
         }
 
@@ -1273,7 +1851,7 @@ public final class SpiderV2Engine {
                 pkt.epochSecretForMe, hasUnconfirmed, Collections.emptyList());
         Arrays.fill(pkt.epochSecretForMe, (byte) 0);
 
-        if (st.protocolVersion < 2 && creatorTrusted && !hasUnconfirmed) {
+        if (st.protocolVersion < 2 && onlyMineWait) { // another device of mine speaks for itself later; that is no reason to stay on v1
             boolean canUpgrade = creatorWasPreviouslyTrusted || (!hadLegacyV1 && !hadOtherTrustedBefore);
             if (canUpgrade) {
                 Set<String> memberKeySet = new HashSet<>(members.size() * 2);
@@ -1292,17 +1870,24 @@ public final class SpiderV2Engine {
                 }
             }
             if (canUpgrade) {
-                st.protocolVersion = 2;
-                st.v2UpgradedAt = now;
+                enterV2(st, now);
             }
         }
         installEpochLocked(st, ep, now);
         st.pendingMembers.remove(SpiderControl.toHex(pkt.membersHash));
+        st.pendingMembersAt.remove(SpiderControl.toHex(pkt.membersHash));
         if (!commitOrClearChat(chatId, "epoch_install", Durability.NORMAL,
                 Collections.singletonList(WriteOp.saveChatMeta(chatId, encodeChatState(st))))) {
             return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
         }
         return new ControlResult(true, "installed", hasUnconfirmed, false, pkt.epochId);
+    }
+
+    private static PeerDevice senderDevice(SpiderV2Codec.KeysV2 pkt, boolean trusted, long now) {
+        return new PeerDevice(
+                pkt.senderUserId, pkt.senderDeviceId, pkt.senderEd25519.clone(), trusted, false, 0L, false,
+                pkt.senderCapsLevel, pkt.senderPreKeyId, pkt.senderPreKeyCreated,
+                pkt.senderX25519.clone(), pkt.senderMlKem.clone(), Math.max(pkt.matchedPreKeyId, 0), now);
     }
 
     // ---- Sending v2 messages (single FULL atomic transaction) -----------------------------------
@@ -1514,6 +2099,10 @@ public final class SpiderV2Engine {
         // 1. Archive-first lookup
         ArchiveEntry cached = storage.getArchive(wireId);
         if (cached != null && cached.chatId == chatId) {
+            if (transportSenderUid > 0L && cached.senderUserId > 0L && cached.senderUserId != transportSenderUid
+                    && !(cached.forwarded && (cached.v2Auth == null || cached.v2Auth.length == 0))) {
+                return RecvResult.of(RecvStatus.INVALID_SIGNATURE); // a copy of the ciphertext, sent by somebody else
+            }
             EpochKeyRow pending = storage.findEpochKeyByWireId(chatId, KEY_KIND_PENDING_ARCHIVE, wireId);
             if (pending != null) {
                 WriteOp delOp = WriteOp.deleteEpochKey(chatId, pending.epochId, KEY_KIND_PENDING_ARCHIVE, pending.senderIdx, pending.msgIndex);
@@ -1577,7 +2166,8 @@ public final class SpiderV2Engine {
         boolean isOwnSender = parsed.senderIdx == ep.myIdx;
         if (!isOwnSender) {
             PeerDevice peer = st.knownDevices.get(peerKey(sender.userId, sender.deviceId));
-            if (peer != null && peer.rejected) {
+            long out = isOut(st, sender.userId) ? removedAt(st, sender.userId) : 0L;
+            if (peer != null && peer.rejected || out > 0L && (messageDate > 0L ? messageDate : now) > out) {
                 return new RecvResult(RecvStatus.SENDER_REJECTED, null, false, sender.userId, sender.deviceId,
                         parsed.epochId, parsed.msgIndex, null, false, false, false, false, false, false);
             }
@@ -1874,6 +2464,8 @@ public final class SpiderV2Engine {
             }
         }
 
+        metaChanged |= trimPendingMembers(st, now);
+
         for (EpochKeyRow row : storage.listEpochKeys(chatId, null, (byte) 0)) {
             if (!st.epochs.containsKey(SpiderControl.toHex(row.epochId))) continue;
             if (row.kind == KEY_KIND_SKIPPED && now - row.createdAt >= EPOCH_KEEP_SECONDS) {
@@ -1948,15 +2540,16 @@ public final class SpiderV2Engine {
     }
 
     private boolean commitOrClearDevice(String stage, Durability durability, List<WriteOp> ops) {
+        boolean ok = false;
         try {
-            boolean ok = storage.commitBatch(stage, durability, ops);
-            if (!ok) {
-                device = null;
-            }
+            ok = storage.commitBatch(stage, durability, ops);
             return ok;
-        } catch (RuntimeException err) {
-            device = null;
-            throw err;
+        } finally {
+            if (!ok) {
+                // Go on with what is on the disk. If even that cannot be read now, the next call tries again.
+                byte[] raw = storage.loadDeviceMeta();
+                device = raw == null ? null : decodeDeviceState(raw);
+            }
         }
     }
 
@@ -2072,17 +2665,19 @@ public final class SpiderV2Engine {
         return changed;
     }
 
-    private static boolean isEpochSendable(ChatState st, EpochState ep, long myUid, long myDid, long now, boolean requireConfirmedKeys) {
+    private boolean isEpochSendable(ChatState st, EpochState ep, long myUid, long myDid, long now, boolean requireConfirmedKeys) {
         if (ep.readOnly) return false;
         if (now - ep.createdAt >= EPOCH_KEEP_SECONDS) return false;
         if (requireConfirmedKeys && !ep.pendingKeyPackets.isEmpty()) return false;
+        boolean somebody = isSelfChat(st.chatId);
         for (SpiderV2Codec.Member m : ep.members) {
             if (m.userId == myUid && m.deviceId == myDid) continue;
             PeerDevice known = st.knownDevices.get(peerKey(m.userId, m.deviceId));
-            if (known == null || !known.trusted || known.rejected) return false;
+            if (known == null || !known.trusted || known.rejected || isOut(st, m.userId)) return false;
             if (!Arrays.equals(known.ed25519Pub, m.ed25519Pub)) return false;
+            somebody |= m.userId != myUid;
         }
-        return true;
+        return somebody;
     }
 
     private static void installEpochLocked(ChatState st, EpochState ep, long now) {
@@ -2339,7 +2934,63 @@ public final class SpiderV2Engine {
                 write(out, pb);
             }
         }
+        encodeTail(st, out);
         return out.toByteArray();
+    }
+
+    /** What is written after the epochs. Versions that do not know it stop reading there. */
+    private static void encodeTail(ChatState st, ByteArrayOutputStream out) {
+        write(out, TAIL_MAGIC);
+        List<String> keys = new ArrayList<>(st.decisions.keySet());
+        Collections.sort(keys);
+        writeInt(out, keys.size());
+        for (String k : keys) {
+            Decision d = st.decisions.get(k);
+            write(out, ByteBuffer.allocate(d.identityHash.length + 8 + 8 + 1 + 1 + 8)
+                    .put(d.identityHash).putLong(d.userId).putLong(d.deviceId)
+                    .put(d.verdict).put((byte) (d.own ? 1 : 0)).putLong(d.at).array());
+        }
+        List<Long> people = new ArrayList<>(st.presence.keySet());
+        Collections.sort(people);
+        writeInt(out, people.size());
+        for (long uid : people) {
+            Presence p = st.presence.get(uid);
+            write(out, ByteBuffer.allocate(24).putLong(uid).putLong(p.removedAt).putLong(p.joinedAt).array());
+        }
+        write(out, ByteBuffer.allocate(8).putLong(st.migratedTo).array());
+        List<String> buffered = new ArrayList<>(st.pendingMembersAt.keySet());
+        Collections.sort(buffered);
+        writeInt(out, buffered.size());
+        for (String k : buffered) {
+            write(out, ByteBuffer.allocate(SpiderV2Codec.MEMBERS_HASH_BYTES + 8)
+                    .put(SpiderArchiveCodec.fromHex(k)).putLong(st.pendingMembersAt.get(k)).array());
+        }
+    }
+
+    private static void decodeTail(ChatState st, ByteBuffer b) {
+        if (b.remaining() < 2 || !Arrays.equals(take(b, 2), TAIL_MAGIC)) {
+            st.trustUnproven = st.protocolVersion >= 2;
+            return;
+        }
+        for (int i = b.getInt(); i > 0; i--) {
+            byte[] hash = take(b, IDENTITY_HASH_BYTES);
+            long uid = b.getLong();
+            long did = b.getLong();
+            byte verdict = b.get();
+            boolean own = b.get() != 0;
+            st.decisions.put(SpiderControl.toHex(hash), new Decision(hash, uid, did, verdict, b.getLong(), own));
+        }
+        for (int i = b.getInt(); i > 0; i--) {
+            long uid = b.getLong();
+            Presence p = new Presence();
+            p.removedAt = b.getLong();
+            p.joinedAt = b.getLong();
+            st.presence.put(uid, p);
+        }
+        st.migratedTo = b.getLong();
+        for (int i = b.getInt(); i > 0; i--) {
+            st.pendingMembersAt.put(SpiderControl.toHex(take(b, SpiderV2Codec.MEMBERS_HASH_BYTES)), b.getLong());
+        }
     }
 
     public static ChatState decodeChatState(byte[] raw) {
@@ -2433,6 +3084,7 @@ public final class SpiderV2Engine {
             ep.recvChains.putAll(recvChains);
             st.epochs.put(ep.epochIdHex(), ep);
         }
+        decodeTail(st, b);
         return st;
     }
 

@@ -130,6 +130,8 @@ final class SpiderStrings {
 
     static final String CONTROL_ANNOUNCE = "🔑 Spidergram: подтверждённое устройство подключилось к шифрованию. Код %s";
     static final String CONTROL_ANNOUNCE_DM = "🔑 Spidergram: устройство подключилось к шифрованию. Код %s";
+    static final String CONTROL_ANNOUNCE_WAITS = "🔑 Spidergram: устройство ждёт подтверждения. Код %s";
+    static final String NOT_SAVED = "Не удалось сохранить. Попробуйте ещё раз";
     static final String CONTROL_ANNOUNCE_DM_NEW = "⚠️ Spidergram: у собеседника появилось новое устройство (код %s). "
             + "Если он не менял телефон и не переустанавливал приложение — уточните у него и при необходимости отклоните устройство в настройках шифрования.";
     static final String CONTROL_ANNOUNCE_SELF = "🔑 Spidergram: это устройство подключилось к шифрованию";

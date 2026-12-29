@@ -1153,6 +1153,8 @@ public final class SpidergramUi {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_NO_KEY);
         } else if ("rejected".equals(result)) {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_REJECTED);
+        } else if ("not_saved".equals(result)) {
+            bulletin(fragment, SpiderStrings.NOT_SAVED);
         } else {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_GONE);
         }
@@ -1184,9 +1186,9 @@ public final class SpidergramUi {
             text += String.format(SpiderStrings.REJECT_ALSO, names);
         }
         confirm(fragment, SpiderStrings.REJECT, text, () -> {
-            SpiderAuto.reject(account, dialogId, d.key);
+            boolean done = SpiderAuto.reject(account, dialogId, d.key);
             refresh(fragment);
-            bulletin(fragment, SpiderStrings.REJECTED_DONE);
+            bulletin(fragment, done ? SpiderStrings.REJECTED_DONE : SpiderStrings.NOT_SAVED);
         });
     }
 
