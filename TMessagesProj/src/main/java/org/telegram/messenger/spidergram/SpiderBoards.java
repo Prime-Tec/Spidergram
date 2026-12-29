@@ -360,6 +360,26 @@ public final class SpiderBoards {
         extras.poll = p;
     }
 
+    /** True if this poll of an ordinary chat can be made once more in an encrypted one ({@link #again}). */
+    static boolean canPack(TLRPC.TL_messageMediaPoll media) {
+        TLRPC.Poll poll = media.poll;
+        if (poll == null || media.attached_media != null && !(media.attached_media instanceof TLRPC.TL_messageMediaEmpty)
+                || media.results != null && media.results.solution_media != null || hasMedia(poll)) {
+            return false;
+        }
+        if (!poll.quiz || poll.closed) {
+            return true;
+        }
+        if (media.results != null) {
+            for (TLRPC.PollAnswerVoters v : media.results.results) {
+                if (v.correct) {
+                    return true;
+                }
+            }
+        }
+        return false; // the right answer is told only to those who have voted
+    }
+
     private static boolean hasMedia(TLRPC.Poll poll) {
         for (TLRPC.PollAnswer a : poll.answers) {
             if (a.input_media != null || a.media != null && !(a.media instanceof TLRPC.TL_messageMediaEmpty)) {

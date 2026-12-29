@@ -1687,7 +1687,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingDocument(AccountInstance.getInstance(0), file.getAbsolutePath(), file.getAbsolutePath(), null, "Таблица из приложения", "text/csv", PEER, null, null, null, null, null, true, 0, null, null, false));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a file sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("with its caption and its size", d != null && "Таблица из приложения".equals(d.caption) && d.realSize == table.length, d == null ? null : d.caption + " " + d.realSize);
         if (d != null) {
             check("compressed before it was encrypted", d.plainSize < table.length / 3 && item.objectSize == d.cipherSize, table.length + " -> " + d.plainSize + " -> " + item.objectSize);
@@ -1814,7 +1814,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingPhoto(AccountInstance.getInstance(0), jpg.getAbsolutePath(), null, PEER, null, null, null, "Фото из приложения", null, null, null, 0, null, true, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a photo sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("as a photo", d != null && d.kind == SpiderMedia.KIND_PHOTO && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
         if (d != null) {
             File cipher = new File(dir, "cipher");
@@ -1857,7 +1857,7 @@ public final class SpiderE2E {
     private static SpiderMedia.Descriptor forwarded(Peer peer, MessageObject what, String name, java.util.function.Predicate<byte[]> right) throws Exception {
         ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(what)), GROUP, false, false, true, 0, 0));
         SpiderRelayCodec.Item item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, name + " is in the group's mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check(name + " can be read there", d != null && d.hasFile(), item == null ? "no item" : "not a file");
         if (d != null) {
             File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
@@ -3604,7 +3604,7 @@ public final class SpiderE2E {
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
         ui(() -> SendMessagesHelper.getInstance(0).sendSticker(two[0], null, PEER, null, null, null, null, null, true, 0, 0, false, "gif", null, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a kept GIF sent into an encrypted chat is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("as a GIF", d != null && d.kind == SpiderMedia.KIND_DOCUMENT && d.attributes.stream().anyMatch(a -> a instanceof TLRPC.TL_documentAttributeAnimated), d == null ? null : d.kind + " " + d.mime);
         if (d != null) {
             File ext = ApplicationLoader.applicationContext.getExternalFilesDir(null);
@@ -3935,7 +3935,7 @@ public final class SpiderE2E {
             org.telegram.messenger.LiteMode.setAllFlags(lite);
         });
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("the letter has its outline", d != null && java.util.Arrays.equals(d.preview, SpiderStickers.previewOf(mine)), d == null || d.preview == null ? null : d.preview.length);
         check("and says which one it is", d != null && d.sticker != null && d.sticker.id == mine.id && d.sticker.dc == mine.dc_id && d.sticker.hasEffect(), d == null ? null : d.sticker);
         if (d != null && item.objectId != null) {
@@ -4036,7 +4036,7 @@ public final class SpiderE2E {
             peer.skip(GROUP);
             ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), GROUP, false, false, true, 0, 0));
             item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that has just come is sent on into the group");
-            d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+            d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope), now());
             check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), 
                     (d == null ? "not opened" : "sticker " + d.sticker) + ", kind " + (item == null ? "none" : SpiderCodec.kind(SpiderCodec.wrapBytes(item.envelope)) + " in topic " + item.topicId) + ", keys " + keyIds(GROUP));
         }
@@ -4620,7 +4620,7 @@ public final class SpiderE2E {
         long largest = 0;
         StringBuilder names = new StringBuilder();
         for (int i = 0; i < albums.size(); i++) {
-            SpiderMedia.Descriptor d = Spidergram.openRelayMedia(ME, FILES, ME, albums.get(i));
+            SpiderMedia.Descriptor d = Spidergram.openRelayMedia(ME, FILES, ME, albums.get(i), now());
             TLRPC.Document onServer = documents.get(sent.get(i).getDocument().id);
             byte[] cipher = onServer == null ? null : serverFiles.get(onServer.id + " ");
             if (d == null || d.part == null || cipher == null) {

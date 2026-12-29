@@ -1477,11 +1477,14 @@ public final class SpiderMedia {
         if (params == null || params.retryMessageObject != null || !Spidergram.isEncrypted(account, params.peer, topicOf(params))) {
             return false; // no key here, or this topic's lock is open: Telegram sends it as usual
         }
+        if (SpiderOpenly.isBuilding(params.peer)) {
+            return false; // the user agreed to send it readable
+        }
         // Covers and live photos are made by the server from the file in the clear: not here.
         params.cover = null;
         params.isLivePhoto = false;
         if (params.location instanceof TLRPC.TL_messageMediaGeoLive) {
-            Spidergram.toast(SpiderStrings.blocked("live_location"));
+            SpiderOpenly.offer(account, params.peer, "live_location", () -> SendMessagesHelper.getInstance(account).sendMessage(params));
             return true;
         }
         if (params.location != null && params.location.geo != null) {

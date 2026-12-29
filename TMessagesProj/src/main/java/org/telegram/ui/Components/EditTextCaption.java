@@ -287,8 +287,11 @@ public class EditTextCaption extends EditTextBoldCursor implements FloatingToolb
         }, () -> {}, resourcesProvider);
     }
 
+    /** Spidergram: tells whether what is written here goes to an encrypted chat, where the screen behind does not say it. */
+    public org.telegram.messenger.Utilities.Callback0Return<Boolean> spiderSealed;
+
     public void translateSelected() {
-        if (org.telegram.messenger.spidergram.SpiderGuard.onScreen(org.telegram.messenger.UserConfig.selectedAccount)) {
+        if (org.telegram.messenger.spidergram.SpiderGuard.onScreen(org.telegram.messenger.UserConfig.selectedAccount) || spiderSealed != null && spiderSealed.run()) {
             org.telegram.messenger.spidergram.SpiderGuard.explain("translate"); // Spidergram: translated on Telegram's servers
             return;
         }

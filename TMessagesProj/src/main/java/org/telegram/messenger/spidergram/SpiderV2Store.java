@@ -163,6 +163,19 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         }
     }
 
+    /** The device is written down, or that cannot be seen now: then a new one must not be made in its place. */
+    @Override
+    public boolean isDeviceUnreadable() {
+        SpiderArchive.AccountDb adb = db();
+        if (adb == null || SpiderArchive.hasKeyError(ownerUid)) return true;
+        try (Cursor c = adb.db.rawQuery("SELECT 1 FROM v2_device WHERE id = 1 LIMIT 1", null)) {
+            return c.moveToFirst() && loadDeviceMeta() == null;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return true;
+        }
+    }
+
     @Override
     public byte[] loadPreKey(int preKeyId) {
         SpiderArchive.AccountDb adb = db();
@@ -286,7 +299,7 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         if (rec == null) return null;
         long wireChatId = Spidergram.wireChatId(ownerUid, rec.dialogId);
         long devId = rec.v2Auth != null ? Math.max(0L, SpiderV2Codec.extractV2AuthDeviceId(rec.v2Auth)) : 0L;
-        return new SpiderV2Engine.ArchiveEntry(
+        SpiderV2Engine.ArchiveEntry entry = new SpiderV2Engine.ArchiveEntry(
                 rec.wireId,
                 wireChatId,
                 rec.senderId,
@@ -297,6 +310,8 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
                 rec.v2Auth,
                 rec.isLegacyFormat(),
                 rec.hasTrustedLock());
+        entry.forwarded = rec.isForwarded();
+        return entry;
     }
 
     @Override
@@ -690,6 +705,38 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
             adb.db.delete("v2_meta", "k = ?", new String[]{key});
             return Boolean.TRUE;
         });
+    }
+
+    /** Like {@link #putMeta}, for what nobody else may read; null deletes. False if it could not be written down. */
+    boolean putSealedMeta(String key, String value) {
+        SpiderArchive.AccountDb adb = db();
+        if (key == null || adb == null) return false;
+        final String sealed = value == null ? null : android.util.Base64.encodeToString(SpiderArchiveCodec.sealStoreBlob(adb.archiveKey, "meta", ownerUid,
+                key.getBytes(StandardCharsets.UTF_8), value.getBytes(StandardCharsets.UTF_8)), android.util.Base64.NO_WRAP);
+        return adb.queue.runExclusiveSync(SpiderArchiveQueue.DEFAULT_SYNC_TIMEOUT_MS, Boolean.FALSE, () -> {
+            if (sealed == null) {
+                adb.db.delete("v2_meta", "k = ?", new String[]{key});
+                return Boolean.TRUE;
+            }
+            ContentValues cv = new ContentValues();
+            cv.put("k", key);
+            cv.put("v", sealed);
+            return adb.db.insertWithOnConflict("v2_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L;
+        });
+    }
+
+    String getSealedMeta(String key) {
+        SpiderArchive.AccountDb adb = db();
+        String sealed = adb == null ? null : getMeta(key);
+        if (sealed == null) return null;
+        try {
+            byte[] plain = SpiderArchiveCodec.openStoreBlob(adb.archiveKey, "meta", ownerUid,
+                    key.getBytes(StandardCharsets.UTF_8), android.util.Base64.decode(sealed, android.util.Base64.NO_WRAP));
+            return plain == null ? null : new String(plain, StandardCharsets.UTF_8);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
     }
 
     Map<String, String> listMetaByPrefix(String prefix) {

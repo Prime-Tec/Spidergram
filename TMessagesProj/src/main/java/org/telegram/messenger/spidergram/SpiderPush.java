@@ -293,14 +293,7 @@ public final class SpiderPush {
             // App passcode lock is already enforced by NotificationsController before textOf() is called.
             return null;
         }
-        // NOTIFY_NAME_ONLY: hide text when chat/topic is encrypted
-        boolean forum = MessagesController.getInstance(account).isForum(messageObject);
-        long topicId = MessageObject.getTopicId(account, messageObject.messageOwner, forum);
-        long source = SpiderForward.sourceOf(me, dialogId, messageObject.getId());
-        boolean locked = source != dialogId ? Spidergram.isEncrypted(account, source) : Spidergram.isEncrypted(account, dialogId, topicId);
-        if (!locked) {
-            return null;
-        }
+        // NOTIFY_NAME_ONLY: whatever came encrypted stays unsaid, however the lock for sending stands now
         if (!messageObject.messageOwner.mentioned) {
             return SpiderStrings.NOTIFY_TEXT;
         }

@@ -4723,6 +4723,17 @@ public class AlertsCreator {
             updateRepeatText = null;
         }
 
+        final String spiderNote = forcedTitle == null ? org.telegram.messenger.spidergram.SpiderLater.note(UserConfig.selectedAccount, dialogId) : null;
+        if (spiderNote != null) {
+            TextView noteView = new TextView(context);
+            noteView.setText(spiderNote);
+            noteView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            noteView.setTextColor(datePickerColors.textColor);
+            noteView.setAlpha(.7f);
+            noteView.setGravity(Gravity.CENTER);
+            container.addView(noteView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 22, 8, 22, 0));
+        }
+
         buttonTextView.setPadding(dp(34), 0, dp(34), 0);
         buttonTextView.setGravity(Gravity.CENTER);
         buttonTextView.setTextColor(datePickerColors.buttonTextColor);

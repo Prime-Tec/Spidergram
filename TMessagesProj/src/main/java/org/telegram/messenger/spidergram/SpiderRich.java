@@ -168,7 +168,16 @@ public final class SpiderRich {
      * person is told why.
      */
     public static boolean refuses(int account, long dialogId, long topicId, TL_iv.RichMessage message) {
-        return message != null && Spidergram.isEncrypted(account, dialogId, topicId) && !prepare(message);
+        return message != null && Spidergram.isEncrypted(account, dialogId, topicId) && !SpiderOpenly.isBuilding(dialogId) && !prepare(message);
+    }
+
+    /** SendMessagesHelper: the same, and asks whether a message without an encrypted form may go readable. */
+    public static boolean refuses(int account, long dialogId, long topicId, TL_iv.RichMessage message, Runnable send) {
+        if (message != null && !fits(message) && Spidergram.isEncrypted(account, dialogId, topicId) && !SpiderOpenly.isBuilding(dialogId)) {
+            SpiderOpenly.offer(account, dialogId, "rich", send);
+            return true;
+        }
+        return refuses(account, dialogId, topicId, message);
     }
 
     /** The same for what a message is about to become. */

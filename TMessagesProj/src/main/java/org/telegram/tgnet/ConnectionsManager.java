@@ -473,13 +473,18 @@ public class ConnectionsManager extends BaseController {
                 final TLRPC.TL_error error = new TLRPC.TL_error();
                 error.code = 400;
                 error.text = "SPIDERGRAM_BLOCKED_" + blocked.getMessage();
-                Utilities.stageQueue.postRunnable(() -> {
+                final Runnable spiderRefused = () -> Utilities.stageQueue.postRunnable(() -> {
                     if (onComplete != null) {
                         onComplete.run(null, error);
                     } else if (onCompleteTimestamp != null) {
                         onCompleteTimestamp.run(null, error, 0);
                     }
                 });
+                // What has no encrypted form is asked about; on a yes this same request goes once more.
+                if (!org.telegram.messenger.spidergram.SpiderOpenly.offer(currentAccount, object, blocked.getMessage(), () -> Utilities.stageQueue.postRunnable(() ->
+                        sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken)), spiderRefused)) {
+                    spiderRefused.run();
+                }
                 return;
             }
             NativeByteBuffer buffer;
@@ -626,6 +631,9 @@ public class ConnectionsManager extends BaseController {
                 }
             }
             native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
+            // Spidergram: a scheduled message may get another time while this waits for the connection.
+            org.telegram.messenger.spidergram.SpiderLater.onQueued(currentAccount, object, () -> takeBack(requestToken, () ->
+                    sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken)));
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -637,6 +645,7 @@ public class ConnectionsManager extends BaseController {
         public QuickAckDelegate onQuickAck;
         public WriteToSocketDelegate onWriteToSocket;
         public Runnable onCancelled;
+        public Runnable onTakenBack; // Spidergram
         public RequestCallbacks(RequestDelegateInternal onComplete, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket) {
             this.onComplete = onComplete;
             this.onQuickAck = onQuickAck;
@@ -663,6 +672,10 @@ public class ConnectionsManager extends BaseController {
         ConnectionsManager connectionsManager = getInstance(currentAccount);
         if (connectionsManager == null) return;
         RequestCallbacks callbacks = connectionsManager.requestCallbacks.get(requestToken);
+        if (callbacks != null && callbacks.onTakenBack != null) {
+            Utilities.stageQueue.postRunnable(callbacks.onTakenBack, 200); // the number is free again by then
+            callbacks.onTakenBack = null;
+        }
         if (cancelled) {
             if (callbacks != null) {
                 if (callbacks.onCancelled != null) {
@@ -735,6 +748,17 @@ public class ConnectionsManager extends BaseController {
                 });
             }
             native_cancelRequest(currentAccount, token, notifyServer);
+        });
+    }
+
+    /** Spidergram: a request that has not been answered leaves the queue, and "then" runs. Nothing happens if the answer has come. */
+    private void takeBack(int token, Runnable then) {
+        Utilities.stageQueue.postRunnable(() -> {
+            RequestCallbacks callbacks = requestCallbacks.get(token);
+            if (callbacks != null) {
+                callbacks.onTakenBack = then;
+                native_cancelRequest(currentAccount, token, false);
+            }
         });
     }
 

@@ -77,9 +77,10 @@ public final class SpiderPremium {
     public static boolean isSealed(MessageObject message) {
         if (message != null && message.scheduled) {
             // Shown without a lock (its number is not one of the chat's), but it is kept and goes out encrypted.
-            return Spidergram.isEncrypted(message.currentAccount, message.getDialogId(), message.getTopicId());
+            // The lock may have been opened since: in a chat with keys any of them may be one of those.
+            return SpiderKeys.hasKeys(message.currentAccount, message.getDialogId()) || SpiderGuard.waits(message.currentAccount, message.getDialogId());
         }
-        return SpidergramUi.wasEncrypted(message);
+        return SpidergramUi.cameEncrypted(message);
     }
 
     // ---- folders --------------------------------------------------------------------------------

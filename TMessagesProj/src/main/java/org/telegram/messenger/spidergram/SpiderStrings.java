@@ -130,6 +130,8 @@ final class SpiderStrings {
 
     static final String CONTROL_ANNOUNCE = "🔑 Spidergram: подтверждённое устройство подключилось к шифрованию. Код %s";
     static final String CONTROL_ANNOUNCE_DM = "🔑 Spidergram: устройство подключилось к шифрованию. Код %s";
+    static final String CONTROL_ANNOUNCE_WAITS = "🔑 Spidergram: устройство ждёт подтверждения. Код %s";
+    static final String NOT_SAVED = "Не удалось сохранить. Попробуйте ещё раз";
     static final String CONTROL_ANNOUNCE_DM_NEW = "⚠️ Spidergram: у собеседника появилось новое устройство (код %s). "
             + "Если он не менял телефон и не переустанавливал приложение — уточните у него и при необходимости отклоните устройство в настройках шифрования.";
     static final String CONTROL_ANNOUNCE_SELF = "🔑 Spidergram: это устройство подключилось к шифрованию";
@@ -464,6 +466,8 @@ final class SpiderStrings {
 
     static final String CONTROL_KEYS_V2 = "🔑 Spidergram: ключ чата обновлён";
     static final String CONTROL_KEYS_V2_MEMBERS = "🔑 Spidergram: обновлён список устройств чата";
+    static final String LATER_IN_GROUP = "Если до отправки кого-то исключат из чата, а ваше устройство не выйдет в сеть, исключённый сможет прочитать это сообщение";
+    static final String SOMEBODY = "Пользователь";
     static final String LATER_ON_SERVER = "на сервере";
     static final String LATER_WAITS = "ждёт отправки на сервер";
     static final String LATER_OLD_THERE = "на сервере прежний вариант";
@@ -502,6 +506,41 @@ final class SpiderStrings {
     static final String INLINE_OFF = "Spidergram: бот и Telegram получали бы каждую букву запроса, поэтому в зашифрованном чате поиск через @ботов выключен. Гифки есть в панели эмодзи, на вкладке GIF";
     static final String REUPLOAD_FAILED = "Spidergram: не удалось скачать файл, чтобы отправить его зашифрованным. Попробуйте ещё раз";
 
+    static final String OPENLY_TITLE = "Это нельзя зашифровать";
+    static final String OPENLY_SEND = "Отправить открыто";
+    private static final String OPENLY_END = " Отправить без шифрования? Telegram сможет это прочитать. Замок чата не изменится, всё остальное пойдёт зашифрованным.";
+    static final String FORWARD_STOPPED = "Spidergram: пересылка остановлена, остальные сообщения не отправлены";
+
+    /** The question before something without an encrypted form goes readable. */
+    static String openly(String reason) {
+        String what = "Такое сообщение не шифруется.";
+        if ("inline".equals(reason)) {
+            what = "Ответы инлайн-ботов не шифруются.";
+        } else if ("ephemeral".equals(reason)) {
+            what = "Эфемерные сообщения ботам не шифруются.";
+        } else if ("poll".equals(reason)) {
+            what = "Этот опрос создан без шифрования, новый вариант тоже уйдёт открытым.";
+        } else if ("todo".equals(reason)) {
+            what = "Этот список создан без шифрования, изменения тоже уйдут открытыми.";
+        } else if ("board_long".equals(reason)) {
+            what = "В зашифрованном виде столько текста не помещается.";
+        } else if ("live_location".equals(reason)) {
+            what = "Трансляция геопозиции не шифруется.";
+        } else if ("rich".equals(reason)) {
+            what = "Фото, файлы и карты внутри оформленного текста не шифруются.";
+        } else if ("quick_reply".equals(reason)) {
+            what = "Быстрые ответы не шифруются.";
+        }
+        return what + OPENLY_END;
+    }
+
+    /** The same for a forward: how many of them have no encrypted form. */
+    static String openlyForward(int count, int all) {
+        return (all == 1 ? "Это сообщение нельзя зашифровать." : "Нельзя зашифровать: " + count + " из " + all + ".")
+                + (all == 1 || count == all ? " Отправить без шифрования? Telegram сможет это прочитать. Замок чата не изменится."
+                : " Отправить эти сообщения без шифрования? Telegram сможет их прочитать. Остальные уйдут зашифрованными.");
+    }
+
     static String blocked(String reason) {
         if ("media".equals(reason)) {
             return "Spidergram: этот тип вложения (игра, файл по ссылке) нельзя зашифровать, сообщение не отправлено";
@@ -511,6 +550,8 @@ final class SpiderStrings {
             return "Spidergram: на этом телефоне больше нет ключей чата, откуда сообщение, поэтому зашифровать пересылку нечем. Сообщение не отправлено";
         } else if ("relay_media".equals(reason)) {
             return "Spidergram: у сообщения, которое ушло запасным каналом, можно изменить текст, но не файл. Отправьте новый файл отдельно";
+        } else if ("forward".equals(reason)) {
+            return "Spidergram: в зашифрованный чат сообщение пересылается с телефона, а не с сервера. Перешлите его ещё раз";
         } else if ("live_location".equals(reason)) {
             return "Spidergram: трансляцию геопозиции нельзя зашифровать, отправьте обычную геометку";
         } else if ("spider_elsewhere".equals(reason)) {
@@ -547,6 +588,10 @@ final class SpiderStrings {
             return "Spidergram: сообщение не удалось зашифровать, оно не отправлено. Напишите покороче или в сам чат";
         } else if ("no_key".equals(reason)) {
             return "Spidergram: ключ этого чата ещё не пришёл, поэтому сообщение не отправлено. Чтобы отправить его без шифрования, откройте чат и повторите отправку";
+        } else if ("nobody".equals(reason)) {
+            return "Spidergram: в этом чате нет подтверждённых устройств, шифровать не для кого. Откройте «Защиту чата» и подтвердите устройство";
+        } else if ("storage".equals(reason)) {
+            return "Spidergram: ключи на этом телефоне сейчас не читаются, сообщение не отправлено. Повторите чуть позже";
         } else if ("keys_pending".equals(reason)) {
             return "Spidergram: обновляем ключ чата, сообщение отправится автоматически через пару секунд";
         } else if ("todo".equals(reason)) {
