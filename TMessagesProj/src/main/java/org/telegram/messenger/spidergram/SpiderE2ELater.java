@@ -880,8 +880,15 @@ final class SpiderE2ELater {
                 JSONArray news = SpiderE2E.telegramUp ? values("telegram " + ME, taken) : new JSONArray();
                 for (int i = 0; i < news.length(); i++) {
                     taken++;
-                    final String text = news.getJSONObject(i).getString("text");
-                    SpiderE2E.ui(() -> arrives(PC, PC, nextNumber(), text)); // one thing after another
+                    final String text = news.getJSONObject(i).getString("text"), file = news.getJSONObject(i).optString("file");
+                    SpiderE2E.ui(() -> { // one thing after another
+                        if (file.isEmpty()) {
+                            arrives(PC, PC, nextNumber(), text);
+                        } else {
+                            SpiderRelay.apply(0, new ArrayList<>(Collections.singletonList(news(PC,
+                                    SpiderE2E.withFile(PC, PC, nextNumber(), text, android.util.Base64.decode(file, android.util.Base64.NO_WRAP))))));
+                        }
+                    });
                 }
             } catch (Exception e) {
                 Log.e("E2E", "cross", e);
@@ -988,6 +995,11 @@ final class SpiderE2ELater {
             }, () -> "v2 " + SpiderV2Manager.isV2Chat(ME, PC) + " key " + SpiderV2Manager.hasSendableV2Epoch(ME, PC) + " there " + look() + " here " + SpiderE2E.dump(PC));
             fromPhone();
             fromComputer();
+            both(true);
+            SpiderE2E.crossStickers(PC, SpiderE2ELater::pc, () -> {
+                disconnect();
+                pc("online", "isOnline", false);
+            });
         } finally {
             pc("close");
             pumping = false;

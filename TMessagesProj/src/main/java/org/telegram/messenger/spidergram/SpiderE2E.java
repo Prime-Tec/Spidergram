@@ -1021,7 +1021,7 @@ public final class SpiderE2E {
 
     // ---- the walk -------------------------------------------------------------------------------------------------------
 
-    private interface Stage {
+    interface Stage {
         void run() throws Exception;
     }
 
@@ -3948,6 +3948,84 @@ public final class SpiderE2E {
         }
         back();
         prefs().edit().putInt("stickers", 4).commit();
+    }
+
+    /** Whoever does something in the app for Windows (SpiderE2ELater). */
+    interface Computer {
+        Object ask(String what, Object... more) throws Exception;
+    }
+
+    private static int files = 7_100_000;
+
+    /** Telegram brings a letter with an encrypted file. */
+    static TLRPC.Message withFile(long dialogId, long from, int id, String wire, byte[] cipher) {
+        TLRPC.TL_message m = message(dialogId, from, id, wire, now());
+        TLRPC.TL_document file = new TLRPC.TL_document();
+        file.id = ++files;
+        file.access_hash = 5;
+        file.file_reference = new byte[]{4};
+        file.date = now();
+        file.mime_type = "application/octet-stream";
+        file.size = cipher.length;
+        file.dc_id = 4;
+        serverFiles.put(file.id + " ", cipher);
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = file;
+        media.flags |= 1;
+        m.media = media;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+        SerializedData in = new SerializedData(bytes(m));
+        int account = Spidergram.pushAccount(0);
+        try {
+            return TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(account);
+        }
+    }
+
+    /** A Premium sticker goes on from the computer to here, and from here back to it, there without Telegram. */
+    static void crossStickers(long dialogId, Computer computer, Stage withoutTelegram) throws Exception {
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        filesAsked.clear();
+        byte[] sun = lottie("sun", "0.95,0.8,0.1", 300, 1, 90), stars = lottie("stars", "0.2,0.7,0.3", 70, 7, 300);
+        String picture = Base64.encodeToString(sun, Base64.NO_WRAP), effect = Base64.encodeToString(stars, Base64.NO_WRAP);
+        try {
+            open(dialogId);
+            int before = stickersHere().size();
+            computer.ask("forward sticker", "sticker", Base64.encodeToString(gzip(sun), Base64.NO_WRAP), "effect", Base64.encodeToString(gzip(stars), Base64.NO_WRAP));
+            MessageObject got = nextSticker("cross: a sticker sent on from the computer is a sticker here", before);
+            if (got != null) {
+                check("cross: a Premium one, with its emoji and the word that it was sent on",
+                        got.isPremiumSticker() && "\uD83D\uDD77".equals(got.getStickerEmoji()) && got.messageOwner.fwd_from != null, about(got) + " " + got.getStickerEmoji() + " " + got.messageOwner.fwd_from);
+                await("cross: its file is the one that was sent", 30000, () -> {
+                    File f = org.telegram.messenger.FileLoader.getInstance(0).getPathToMessage(got.messageOwner);
+                    return f.isFile() && java.util.Arrays.equals(unpacked(f), sun);
+                }, () -> about(got));
+                await("cross: and so is its big animation", 30000, () -> {
+                    File f = bigOf(got.getDocument());
+                    return f != null && f.isFile() && java.util.Arrays.equals(unpacked(f), stars);
+                }, () -> about(got));
+                shot("cross-sticker");
+                withoutTelegram.run();
+                ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), dialogId, false, false, true, 0, 0));
+                JSONObject[] there = new JSONObject[1];
+                await("cross: a sticker sent on from the phone is a sticker there", 60000, () -> {
+                    JSONArray all = (JSONArray) computer.ask("stickers");
+                    there[0] = all.length() == 0 ? null : all.getJSONObject(all.length() - 1);
+                    return there[0] != null;
+                }, () -> dump(dialogId));
+                JSONObject o = there[0];
+                if (o != null) {
+                    check("cross: there it has its emoji and the word that it was sent on",
+                            "\uD83D\uDD77".equals(o.optString("emoji")) && o.optBoolean("isLottie") && o.optBoolean("isForwarded"), o.optString("emoji") + " " + o.optBoolean("isLottie") + " " + o.optBoolean("isForwarded"));
+                    check("cross: there its file is the one that was sent", picture.equals(o.optString("sticker")), o.optString("sticker").length() + " of " + picture.length());
+                    check("cross: there its big animation too", o.optBoolean("hasEffect") && effect.equals(o.optString("effect")), o.optBoolean("hasEffect") + " " + o.optString("effect").length() + " of " + effect.length());
+                }
+            }
+            back();
+        } finally {
+            serverFiles = null;
+        }
     }
 
     private static void stickersAfterRestart() {
@@ -8150,6 +8228,14 @@ public final class SpiderE2E {
             SpiderRelay.wake();
             await("the old key opens what comes after the update", 40000, () -> find(PEER, "Письмо после обновления") != null, () -> dump(PEER));
             open(PEER);
+            // The older version may have left its formatted draft here: it would be sent in place of the answer.
+            if (chat().getChatActivityEnterView().isRichDraftActive()) {
+                finger("the button that throws the draft away", labelled(LocaleController.getString(R.string.ArticleDeleteDraft)), 60);
+                sleep(800);
+                finger("the word that agrees", written(LocaleController.getString(R.string.Delete)), 60);
+                await("a draft can be thrown away after the update", 10000, () -> !chat().getChatActivityEnterView().isRichDraftActive(), null);
+                sleep(800);
+            }
             type("Ответ после обновления", true);
             SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "an answer goes out");
             check("and the other phone can read it", item != null && "Ответ после обновления".equals(peer.open(PEER, item).text), item);
