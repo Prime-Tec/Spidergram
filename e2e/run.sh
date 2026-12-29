@@ -104,7 +104,7 @@ adb shell setprop debug.spider.e2e 1
 python3 e2e/drive.py
 CODE=$?
 curl -s http://127.0.0.1:8099/; echo
-tail -5 /tmp/server.log
+grep -E "Error|Exception" /tmp/server.log | sort | uniq -c | head; tail -5 /tmp/server.log
 sleep 3; [ -z "$PC" ] || tail -30 /tmp/pc.log
 adb emu kill > /dev/null 2>&1
 exit $CODE

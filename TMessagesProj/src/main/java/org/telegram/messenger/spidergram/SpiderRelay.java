@@ -1523,6 +1523,9 @@ public final class SpiderRelay {
                 req.put("boxes", boxes);
                 JSONObject answer = call(req);
                 if (answer == null) {
+                    if (SpiderE2E.isOn()) {
+                        SpiderE2E.log("note: no answer about the mailboxes: " + lastError); // test branch
+                    }
                     return false;
                 }
                 more |= answer.optBoolean("more");
@@ -1554,6 +1557,9 @@ public final class SpiderRelay {
             poll(Collections.singletonList(new SpiderKeys.ChatRef(ownerUid, dialogId)), true, false);
             processWaiting();
         } catch (Throwable e) {
+            if (SpiderE2E.isOn()) {
+                SpiderE2E.log("note: the mailbox of " + dialogId + " was not read: " + e); // test branch
+            }
             FileLog.e(e);
         }
     }
@@ -1582,6 +1588,9 @@ public final class SpiderRelay {
                 }
                 if (raw != null && !onItem(ownerUid, dialogId, relayKey, raw, firstRead, sealed)) {
                     // The box is read once, in order: what cannot be read yet is kept here.
+                    if (SpiderE2E.isOn()) {
+                        SpiderE2E.log("note: a letter has to wait in " + dialogId); // test branch
+                    }
                     synchronized (lock) {
                         waiting.add(new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + WAITING_TTL, sealed));
                         while (waiting.size() > MAX_WAITING) {

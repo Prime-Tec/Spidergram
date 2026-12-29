@@ -3051,7 +3051,7 @@ final class SpiderE2EV2 {
         // Many times, with the letter and the key on their way at the same moment.
         StringBuilder bad = new StringBuilder();
         long slowest = 0;
-        final int times = SpiderE2E.isWhole() ? 15 : 80;
+        final int times = SpiderE2E.isWhole() ? 15 : 200;
         for (int i = 0; i < times; i++) {
             final SpiderV2Engine.EpochState box = erin.engine.activeSendEpoch(chat);
             final SpiderV2Engine.RotateResult r = erin.engine.rotateEpoch(chat, true);
@@ -3080,7 +3080,9 @@ final class SpiderE2EV2 {
             slowest = Math.max(slowest, System.currentTimeMillis() - from);
             if (!opened(wire, text)) {
                 bad.append(i).append(": key ").append(SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, r.epochId)).append(' ').append(failed[0])
-                        .append(' ').append(SpiderRelay.lastErrorForTest()).append("; ");
+                        .append(' ').append(SpiderRelay.lastErrorForTest());
+                SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER); // late or lost?
+                bad.append(", after one more reading ").append(SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, r.epochId)).append("; ");
             }
         }
         SpiderE2E.log("B-Keys: " + times + " times, the slowest " + slowest + " ms");
