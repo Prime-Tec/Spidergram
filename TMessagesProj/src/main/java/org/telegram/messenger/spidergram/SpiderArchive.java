@@ -938,6 +938,7 @@ public final class SpiderArchive {
         if (adb == null) {
             throw new java.io.IOException("archive database unavailable");
         }
+        Set<String> waiting = SpiderLater.waitingWires(ownerUid); // nobody gets to read a message before its time
         try (Cursor c = adb.db.rawQuery("SELECT wire_hex, dialog_id, blob FROM records ORDER BY date ASC, msg_id ASC", null)) {
             while (c.moveToNext()) {
                 long did = c.getLong(1);
@@ -945,7 +946,7 @@ public final class SpiderArchive {
                     continue;
                 }
                 String hex = c.getString(0);
-                byte[] wid = hex == null ? null : SpiderArchiveCodec.fromHex(hex);
+                byte[] wid = hex == null || waiting.contains(hex) ? null : SpiderArchiveCodec.fromHex(hex);
                 byte[] blob = c.getBlob(2);
                 if (wid == null || wid.length != SpiderArchiveCodec.WIRE_ID_BYTES) {
                     continue;

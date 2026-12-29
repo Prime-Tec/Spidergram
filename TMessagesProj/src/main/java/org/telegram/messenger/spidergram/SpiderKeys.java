@@ -104,6 +104,8 @@ public final class SpiderKeys {
         public final long created;
         final byte[] secret;
         final byte[] aeadKey;
+        /** As it lies in the storage. It is encrypted once: the Android Keystore is slow, and there may be hundreds of keys. */
+        private volatile String stored;
 
         Key(long ownerUid, long dialogId, byte[] secret, long created) {
             this.ownerUid = ownerUid;
@@ -113,6 +115,28 @@ public final class SpiderKeys {
             this.keyId = ByteBuffer.wrap(SpiderCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
             this.aeadKey = SpiderCrypto.hkdf(secret, null, label("aead"), SpiderCrypto.KEY_BYTES);
         }
+
+        /** The same secret with another time, or one that has just been read from the storage. */
+        Key(long ownerUid, long dialogId, byte[] secret, long created, String stored) {
+            this(ownerUid, dialogId, secret, created);
+            this.stored = isWrapped(stored) ? stored : null;
+        }
+
+        /** Best called before the lock of this class is taken. */
+        String stored() {
+            String s = stored;
+            if (s == null) {
+                s = wrap(secret);
+                if (isWrapped(s)) {
+                    stored = s; // else the Keystore did not answer: another time
+                }
+            }
+            return s;
+        }
+    }
+
+    private static boolean isWrapped(String stored) {
+        return stored != null && stored.startsWith(WRAPPED);
     }
 
     private static final class Chat {
@@ -525,10 +549,12 @@ public final class SpiderKeys {
             return null;
         }
         Key key;
+        byte[] secret = SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES);
+        String stored = wrap(secret);
         synchronized (SpiderKeys.class) {
             List<Key> known = keys(ownerUid, dialogId);
             long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
-            key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
+            key = new Key(ownerUid, dialogId, secret, created, stored);
             addKey(ownerUid, dialogId, key, true);
         }
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
@@ -552,7 +578,7 @@ public final class SpiderKeys {
         for (Key k : chat.keys) {
             boolean later = k.keyId == keyId && k.created > limit;
             changed |= later;
-            list.add(later ? new Key(ownerUid, dialogId, k.secret, limit) : k);
+            list.add(later ? new Key(ownerUid, dialogId, k.secret, limit, k.stored) : k);
         }
         if (!changed) {
             return;
@@ -624,6 +650,9 @@ public final class SpiderKeys {
             return null;
         }
         Key key = new Key(ownerUid, dialogId, secret, created);
+        if (byId(ownerUid, key.keyId) == null) {
+            key.stored();
+        }
         synchronized (SpiderKeys.class) {
             ensureLoaded();
             AccountKeys ak = accounts.get(ownerUid);
@@ -1123,7 +1152,7 @@ public final class SpiderKeys {
             boolean[] lost = new boolean[1];
             byte[] secret = unwrap(stored, lost);
             if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
-                keys.add(new Key(ownerUid, dialogId, secret, created));
+                keys.add(new Key(ownerUid, dialogId, secret, created, stored));
             } else if (secret == null && !lost[0]) {
                 Map<Long, JSONArray> chats = unreadable.get(ownerUid);
                 if (chats == null) {
@@ -1165,7 +1194,7 @@ public final class SpiderKeys {
                     boolean[] lost = new boolean[1];
                     byte[] secret = down ? null : unwrap(stored, lost);
                     if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
-                        back.add(new Key(account.getKey(), chat.getKey(), secret, item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0));
+                        back.add(new Key(account.getKey(), chat.getKey(), secret, item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0, stored));
                         changed = true;
                     } else if (secret != null || lost[0]) {
                         changed = true;
@@ -1236,7 +1265,7 @@ public final class SpiderKeys {
                     JSONArray keys = new JSONArray();
                     for (Key k : e.getValue().keys) {
                         JSONObject item = new JSONObject();
-                        item.put("k", wrap(k.secret));
+                        item.put("k", k.stored());
                         item.put("t", k.created);
                         keys.put(item);
                     }

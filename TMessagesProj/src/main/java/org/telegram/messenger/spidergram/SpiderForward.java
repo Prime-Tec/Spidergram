@@ -442,6 +442,68 @@ public final class SpiderForward {
         return (media instanceof TLRPC.TL_messageMediaPhoto || media instanceof TLRPC.TL_messageMediaDocument) && media.ttl_seconds == 0 && localFile(account, m) != null;
     }
 
+    /** Who wrote a message, as it may be told to others. */
+    private static final class Source {
+        long id;
+        String name = "";
+    }
+
+    /** The number only if this person lets forwards link to the account, and that is known. */
+    private static Source sourceOf(int account, long id, String name) {
+        MessagesController controller = MessagesController.getInstance(account);
+        Source s = new Source();
+        s.id = id;
+        s.name = name == null ? "" : name;
+        if (id > 0) {
+            TLRPC.User user = controller.getUser(id);
+            TLRPC.UserFull full = controller.getUserFull(id);
+            if (full != null && !TextUtils.isEmpty(full.private_forward_name)) {
+                s.id = 0;
+                s.name = full.private_forward_name;
+                return s;
+            }
+            if (user != null) {
+                s.name = nameOf(user);
+            }
+            if (full == null && id != UserConfig.getInstance(account).getClientUserId()) {
+                s.id = 0; // nobody could say whether this person allows the link: the name only
+                if (TextUtils.isEmpty(s.name)) {
+                    s.name = LocaleController.getString(R.string.AnonymousForward);
+                }
+            }
+        } else if (id < 0) {
+            TLRPC.Chat chat = controller.getChat(-id);
+            if (chat != null) {
+                s.name = nonNull(chat.title);
+            }
+        }
+        return s;
+    }
+
+    /** A name for others to read. The app itself shows the phone number of somebody without a name; that is never passed on. */
+    static String nameOf(TLRPC.User user) {
+        if (user == null || UserObject.isDeleted(user)) {
+            return UserObject.getUserName(user);
+        }
+        String name = nonNull(org.telegram.messenger.ContactsController.formatName(user.first_name, user.last_name)).trim();
+        if (!name.isEmpty() && !isPhone(name, user.phone)) {
+            return name;
+        }
+        String username = UserObject.getPublicUsername(user);
+        return TextUtils.isEmpty(username) ? SpiderStrings.SOMEBODY : "@" + username;
+    }
+
+    /** A contact that was saved under its number. */
+    private static boolean isPhone(String name, String phone) {
+        String digits = name.replaceAll("[\\s()+.\\-\u00a0]", "");
+        return digits.length() >= 7 && digits.matches("[0-9]+") && !TextUtils.isEmpty(phone)
+                && (phone.endsWith(digits) || digits.endsWith(phone) || digits.length() >= 10 && phone.endsWith(digits.substring(1)));
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
+    }
+
     /** The header Telegram would have put on the forwarded message. */
     private static SpiderExtras.Forward header(int account, MessageObject m, Options o) {
         SpiderExtras.Forward f = new SpiderExtras.Forward();
@@ -461,31 +523,9 @@ public final class SpiderForward {
                     f.channelPost = m.getId();
                 }
             }
-            if (f.fromId > 0) {
-                TLRPC.User user = controller.getUser(f.fromId);
-                TLRPC.UserFull full = controller.getUserFull(f.fromId);
-                if (full != null && !TextUtils.isEmpty(full.private_forward_name)) {
-                    // This person does not want forwards to link to their account.
-                    f.fromId = 0;
-                    f.fromName = full.private_forward_name;
-                } else {
-                    if (user != null) {
-                        f.fromName = UserObject.getUserName(user);
-                    }
-                    if (full == null && f.fromId != myId) {
-                        // Nobody could say whether this person allows the link: the name only.
-                        f.fromId = 0;
-                        if (TextUtils.isEmpty(f.fromName)) {
-                            f.fromName = LocaleController.getString(R.string.AnonymousForward);
-                        }
-                    }
-                }
-            } else if (f.fromId < 0) {
-                TLRPC.Chat chat = controller.getChat(-f.fromId);
-                if (chat != null) {
-                    f.fromName = chat.title;
-                }
-            }
+            Source source = sourceOf(account, f.fromId, f.fromName);
+            f.fromId = source.id;
+            f.fromName = source.name;
             if (f.fromId != 0 && f.fromName.isEmpty() && f.date == 0) {
                 f.date = m.messageOwner.date;
             }
@@ -814,9 +854,9 @@ public final class SpiderForward {
             return null;
         }
         SpiderExtras.ReplyFrom r = new SpiderExtras.ReplyFrom();
-        r.fromId = target.getFromChatId();
-        TLObject who = MessagesController.getInstance(account).getUserOrChat(r.fromId);
-        r.fromName = who instanceof TLRPC.User ? UserObject.getUserName((TLRPC.User) who) : who instanceof TLRPC.Chat ? ((TLRPC.Chat) who).title : "";
+        Source source = sourceOf(account, target.getFromChatId(), "");
+        r.fromId = source.id;
+        r.fromName = source.name;
         r.date = target.messageOwner.date;
         TLRPC.Chat chat = target.getDialogId() < 0 ? MessagesController.getInstance(account).getChat(-target.getDialogId()) : null;
         if (ChatObject.isChannel(chat) && target.getId() > 0) {
