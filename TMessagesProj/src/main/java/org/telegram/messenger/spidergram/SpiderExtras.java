@@ -8,7 +8,9 @@ package org.telegram.messenger.spidergram;
 import android.text.TextUtils;
 
 import org.telegram.messenger.FileLog;
+import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessagesController;
+import org.telegram.messenger.R;
 import org.telegram.messenger.RichQuote;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.SerializedData;
@@ -510,11 +512,12 @@ final class SpiderExtras {
     static TLRPC.TL_messageFwdHeader header(Forward f) {
         TLRPC.TL_messageFwdHeader h = new TLRPC.TL_messageFwdHeader();
         h.date = f.date;
-        if (f.fromId != 0 && (known(f.fromId) || f.fromName.isEmpty())) {
+        if (f.fromId != 0 && known(f.fromId)) {
             h.from_id = peerOf(f.fromId);
             h.flags |= 1;
-        } else if (!f.fromName.isEmpty()) {
-            h.from_name = f.fromName;
+        } else if (f.fromId != 0 || !f.fromName.isEmpty()) {
+            // Not the id of somebody this phone has never met: MessagesController.processUpdateArray turns such a message away.
+            h.from_name = f.fromName.isEmpty() ? LocaleController.getString(R.string.AnonymousForward) : f.fromName;
             h.flags |= 32;
         }
         if (f.channelPost > 0) {
