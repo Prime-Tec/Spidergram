@@ -409,6 +409,24 @@ final class SpiderE2EV2 {
             return engine.buildAnnounce(wireChatId, needEpoch);
         }
 
+        /** Posts a letter of the newest epoch into its mailbox. target: the wire id of the message that an edit changes. */
+        void post(SpiderV2Engine.EpochState box, byte type, String target, String wire) throws Exception {
+            SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+            item.type = type;
+            item.flags = SpiderRelayCodec.FLAG_RELAY_ONLY;
+            item.userId = uid;
+            item.deviceId = deviceId();
+            item.date = SpiderV2Manager.serverNowSeconds(0);
+            item.replyWire = target == null ? null : SpiderRelay.fromHex(target);
+            item.envelope = SpiderCodec.unwrapBytes(wire);
+            byte[] hidden = SpiderRelayCodec.hide(SpiderRelayCodec.seal(item, box.relayKey, engine.deviceState().ed25519Priv), box.relayKey, box.relayItemKey);
+            SpiderE2E.http(new JSONObject().put("op", "send").put("k", Base64.encodeToString(box.relayKey, Base64.NO_WRAP)).put("d", Base64.encodeToString(hidden, Base64.NO_WRAP)));
+        }
+
+        String letter(long wireChatId, String text) {
+            return engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.Body.pack(SpiderE2E.ME, text, new ArrayList<>(), null, null), false, false, true).wire;
+        }
+
         /** Posts a v2 control packet into an epoch's mailbox on the local relay server (10.0.2.2:8099). */
         void postControlToRelay(SpiderV2Engine.EpochState targetBoxEpoch, String controlWire) throws Exception {
             SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
@@ -480,6 +498,113 @@ final class SpiderE2EV2 {
     }
 
     // ---- 2. Main Release B suite ----------------------------------------------------------------
+
+    private static final long GROUP_MAIL_ID = 1999000151L;
+    private static final long GROUP_MAIL = -GROUP_MAIL_ID;
+    private static final long GROUP_OLD_KEYS = -1999000152L;
+
+    /** Letters of a v2 chat that come through the mailbox: from a new device, changed, in the older format; a mailbox that does not answer. */
+    static void mailbox() throws Exception {
+        SpiderE2E.log("== v2: letters through the mailbox");
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
+        final long now = SpiderV2Manager.serverNowSeconds(0), chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_MAIL);
+        FictionalV2Peer bob = setupPairedV2ChatWithEpoch(GROUP_MAIL_ID, "Письма через ящик", PEER_BOB, 91201L, "Боб", "Почтовый", now);
+        bob.clockOverrideSec = 0L;
+        final String first = "Письмо из ящика", changed = "Письмо из ящика, исправленное";
+        SpiderV2Engine.EpochState box = bob.engine.activeSendEpoch(chat);
+        final String wire = bob.letter(chat, first), id = SpiderRelayCodec.wireId(wire);
+        bob.post(box, SpiderRelayCodec.TYPE_MESSAGE, null, wire);
+        SpiderRelay.wake();
+        SpiderE2E.await("a letter of a known device comes", 40000, () -> SpiderE2E.find(GROUP_MAIL, first) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+
+        // A new device: what it writes waits for the decision about it.
+        FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91202L);
+        carol.storage.backfillComplete.add(chat);
+        carol.engine.initFreshV2Chat(chat, false);
+        carol.engine.onAnnounceV2(chat, bob.announceWire(chat, false), ANYBODY);
+        carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL), ANYBODY);
+        String hello = carol.announceWire(chat, false);
+        bob.engine.onAnnounceV2(chat, hello, ANYBODY);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, hello, (int) now, false, null);
+        SpiderV2Engine.RotateResult next = bob.engine.rotateEpoch(chat, true);
+        for (String p : next.packets) {
+            carol.engine.onKeysV2(chat, p, ANYBODY);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_BOB, p, SpiderE2E.now(), false, null);
+        }
+        confirmAll(bob.engine, chat, next.epochId, next.packets);
+        SpiderV2Engine.EpochState box2 = bob.engine.activeSendEpoch(chat);
+        final String news = "Пишу с нового телефона";
+        carol.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, carol.letter(chat, news));
+        SpiderRelay.wake();
+        SpiderE2E.sleep(9000);
+        SpiderE2E.check("a letter of a new device waits", SpiderE2E.find(GROUP_MAIL, news) == null && !SpiderAuto.isTrusted(SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, carol.deviceId()), SpiderE2E.dump(GROUP_MAIL));
+        SpiderAuto.approve(0, GROUP_MAIL, carol.key());
+        SpiderE2E.await("approved, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, news) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        boolean listed = false;
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, GROUP_MAIL)) {
+            listed |= d.key.equals(carol.key()) && d.state == SpiderAuto.STATE_TRUSTED;
+        }
+        SpiderE2E.check("and the screen says the same of the device", listed, null);
+
+        // A message is changed by who wrote it; the archive keeps the signature of the new text.
+        carol.post(box2, SpiderRelayCodec.TYPE_EDIT, id, carol.letter(chat, "Правка от другого"));
+        SpiderRelay.wake();
+        SpiderE2E.sleep(8000);
+        SpiderArchiveCodec.Record kept = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
+        SpiderE2E.check("another person's change is not taken", SpiderE2E.find(GROUP_MAIL, first) != null && kept != null && first.equals(Spidergram.Body.unpack(kept.body).text), SpiderE2E.dump(GROUP_MAIL));
+        bob.post(box2, SpiderRelayCodec.TYPE_EDIT, id, bob.letter(chat, changed));
+        SpiderRelay.wake();
+        SpiderE2E.await("the author's is", 40000, () -> SpiderE2E.find(GROUP_MAIL, changed) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderArchiveCodec.Record after = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
+        SpiderE2E.check("the archive has the new text with its signature", after != null && changed.equals(Spidergram.Body.unpack(after.body).text) && after.v2Auth != null
+                && carol.engine.verifyImportedAuth(chat, PEER_BOB, after.body, false, after.v2Auth).status == SpiderV2Codec.V2AuthVerifyStatus.VERIFIED_PINNED, after == null ? null : String.valueOf(after.v2Auth));
+
+        // The older format: right after the move it is on its way, later it is marked.
+        SpiderKeys.Key old = SpiderKeys.generate(SpiderE2E.ME, GROUP_MAIL);
+        final String late = "Письмо в старом виде";
+        final String v1 = SpiderCodec.seal(old.aeadKey, old.keyId, SpiderCodec.CONTEXT_MESSAGE, chat, PEER_BOB, Spidergram.Body.pack(SpiderE2E.ME, late, new ArrayList<>(), null, null), false, true);
+        SpiderV2Manager.setTestClockOffsetSeconds(900L);
+        try {
+            bob.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, v1);
+            SpiderRelay.wake();
+            SpiderE2E.await("a letter in the older format is read", 40000, () -> SpiderE2E.find(GROUP_MAIL, late) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+            TLRPC.Message m = SpiderE2E.find(GROUP_MAIL, late);
+            SpiderE2E.check("and marked as one", m != null && (SpiderMarks.flagsOf(0, GROUP_MAIL, m.id) & SpiderMarks.FLAG_LEGACY_FORMAT) != 0, m == null ? null : SpiderMarks.flagsOf(0, GROUP_MAIL, m.id));
+        } finally {
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_MAIL);
+        }
+
+        // A short update with a message sent on from this chat.
+        final String on = "Переслано в личку";
+        SpiderE2E.shortUpdate(PEER_BOB, 98_720, bob.engine.sendMessage(chat, SpiderCodec.CONTEXT_FORWARD, Spidergram.Body.pack(SpiderE2E.ME, on, new ArrayList<>(), null, null), false, false, true).wire);
+        SpiderE2E.await("a short update with a forwarded message is read at once", 15000, () -> SpiderE2E.find(PEER_BOB, on) != null, () -> SpiderE2E.dump(PEER_BOB));
+
+        // The mailbox does not answer: nothing counts as read.
+        SpiderE2E.http(new JSONObject().put("op", "test_later").put("deaf", 14));
+        SpiderE2E.sleep(1500); // what was asked before that
+        SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+        SpiderRelay.wake();
+        SpiderE2E.sleep(8000);
+        SpiderE2E.check("an unanswered look is not a look", !SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME), null);
+        SpiderE2E.await("the next one is", 60000, () -> {
+            SpiderRelay.wake();
+            SpiderE2E.sleep(1500);
+            return SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME);
+        }, null);
+
+        // Two new versions that still write in the older format: the newer keys of a device do not replace those of the older exchange.
+        FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 91203L);
+        SpiderControl.Identity both = SpiderControl.Identity.generate(PEER_DAVE);
+        SpiderControl.Bundle v1Bundle = new SpiderControl.Bundle(PEER_DAVE, dave.deviceId(), dave.ed25519Pub(), both.bundle.x25519, both.bundle.mlkem);
+        SpiderAuto.e2eJoin(GROUP_OLD_KEYS, SpiderE2E.ME, v1Bundle);
+        SpiderV2Manager.onControlV2(-1, SpiderE2E.ME, GROUP_OLD_KEYS, PEER_DAVE, dave.announceWire(Spidergram.wireChatId(SpiderE2E.ME, GROUP_OLD_KEYS), false), SpiderE2E.now(), false, null);
+        SpiderControl.Bundle seen = SpiderAuto.pinned(PEER_DAVE, dave.deviceId());
+        SpiderE2E.check("the keys of the older exchange stay with the device", seen != null && Arrays.equals(seen.x25519, v1Bundle.x25519) && Arrays.equals(seen.mlkem, v1Bundle.mlkem), null);
+        SpiderAuto.disable(SpiderE2E.ME, GROUP_OLD_KEYS);
+        SpiderKeys.removeAll(SpiderE2E.ME, GROUP_OLD_KEYS);
+    }
 
     static void runAll(SpiderE2E.Peer legacyPeer, boolean upgraded) throws Exception {
         SpiderE2E.log("== Release B (Part 2): full Android v2 verification suite");

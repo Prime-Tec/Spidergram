@@ -1205,6 +1205,7 @@ public final class SpiderE2E {
         stage("release_a", () -> releaseA(peer));
         stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
         stage("v2_step0", SpiderE2EV2::runStep0Checks);
+        stage("v2_mail", SpiderE2EV2::mailbox);
         if (!whole()) {
             stage("later", () -> SpiderE2ELater.run(peer));
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
@@ -3469,9 +3470,13 @@ public final class SpiderE2E {
 
     /** A message of the other person the way Telegram sends most of them in a chat with one person. */
     private static void shortUpdate(int id, String wire) {
+        shortUpdate(PEER, id, wire);
+    }
+
+    static void shortUpdate(long from, int id, String wire) {
         TLRPC.TL_updateShortMessage u = new TLRPC.TL_updateShortMessage();
         u.id = id;
-        u.user_id = PEER;
+        u.user_id = from;
         u.message = wire;
         u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
         u.pts_count = 1;
