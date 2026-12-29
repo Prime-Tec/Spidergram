@@ -575,6 +575,20 @@ public final class SpiderE2E {
     }
 
     static JSONObject http(JSONObject o) throws Exception {
+        for (int i = 0; ; i++) {
+            try {
+                return httpOnce(o);
+            } catch (java.net.ConnectException e) { // nothing was sent: the network of the emulator is not always there at once
+                if (i == 4) {
+                    throw e;
+                }
+                log("note: no connection to the bench server, once more");
+                sleep(2000);
+            }
+        }
+    }
+
+    private static JSONObject httpOnce(JSONObject o) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(SpiderRelay.URL).openConnection();
         c.setRequestMethod("POST");
         c.setDoOutput(true);
