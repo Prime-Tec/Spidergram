@@ -10,7 +10,8 @@ mailbox server of the bench. Made for GitHub Actions (ubuntu, see .github/workfl
 
 A group has up to three legs: "android" (stages of the self-test in the emulator, a made-up Telegram), "pc" (tests
 of the engine) and "live" (e2e/lab/live/<group>.py, needs the accounts). A leg that should be there and has left
-no result counts as failed.
+no result counts as failed. A stage of the self-test uses what the stages before it have left (the order is in
+SpiderE2E.run), so "list", "many" or "files" stand in several groups.
 """
 import json
 import os
@@ -33,7 +34,7 @@ LOGIN = os.environ.get("LAB_LOGIN") == "1"
 # Telegram's test servers (TMessagesProj/jni/tgnet/ConnectionsManager.cpp, initDatacenters)
 TEST_SERVERS = ["149.154.175.10", "149.154.167.40", "149.154.175.117"]
 os.environ["PATH"] = os.pathsep.join([os.environ.get("ANDROID_HOME", "") + "/platform-tools", os.environ["PATH"]])
-ENV = dict(os.environ, SPIDER_TESTLAB="1", PC_DIR=PC_DIR, NODE_OPTIONS="--max-old-space-size=6144")
+ENV = dict(os.environ, SPIDER_TESTLAB="1", PC_DIR=PC_DIR, LAB_ROOT=ROOT, NODE_OPTIONS="--max-old-space-size=6144")
 
 
 def say(*a):
@@ -80,6 +81,7 @@ def build():
     pc = subprocess.Popen(["bash", "-c", """set -e
         git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
         git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+        node "$LAB_ROOT/e2e/pc_stickers.mjs" src/spidergram/runtime/cross.test.ts
         npm ci --no-audit --no-fund
         npm i --no-save --no-audit --no-fund playwright-core@1.57.0
         SPIDER_TESTLAB=1 VITE_DISABLE_SOURCEMAP=1 npm run build:production
