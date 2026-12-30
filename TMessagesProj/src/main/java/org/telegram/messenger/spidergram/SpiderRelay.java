@@ -1693,6 +1693,11 @@ public final class SpiderRelay {
         d.undecided = undecided ? item.userId + ":" + item.deviceId : null;
         d.stored();
         synchronized (lock) {
+            for (Deferred w : waiting) {
+                if (w.ownerUid == ownerUid && w.dialogId == dialogId && Arrays.equals(w.raw, raw)) {
+                    return; // two readings of the same box at once
+                }
+            }
             waiting.add(d);
             if (undecided) {
                 // Whoever has sent the most gives way first: one device does not push out what others sent.
