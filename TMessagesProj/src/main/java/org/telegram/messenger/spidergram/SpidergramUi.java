@@ -1033,7 +1033,7 @@ public final class SpidergramUi {
         } else if (d.myAccount && d.historical) {
             state = canReject ? SpiderStrings.DEVICE_PENDING_OLD_MY : SpiderStrings.DEVICE_PENDING_OLD_MY_NO_ACT;
         } else {
-            state = d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
+            state = d.unsaid ? SpiderStrings.DEVICE_PENDING_UNSAID : d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
         }
         if (decide && !canAct && d.state == SpiderAuto.STATE_PENDING) {
             state += "\n\n" + SpiderStrings.DEVICE_PENDING_WAIT_KEY;
