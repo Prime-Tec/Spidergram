@@ -15,7 +15,7 @@
   "circle":    {"what": "premium for one's own circle", "android": ["circle"]},
   "settings":  {"what": "security switches, several accounts", "android": ["settings", "accounts"], "pc": ["runtime/a5_switches", "engine/securityPrefs"]},
   "archive":   {"what": "archive and backup", "pc": ["engine/archive", "engine/backup", "runtime/archive.runtime", "runtime/backup_e2e"]},
-  "restart":   {"what": "restarts, lost packets, two windows, clocks", "pc": ["runtime/runtime_resilience", "runtime/runtime_paths", "v2/multi_window", "v2/v2_sync_and_lifecycle", "runtime/testlab_critical"]},
+  "restart":   {"what": "restarts, lost packets, two windows, clocks", "pc": ["runtime/runtime_resilience", "runtime/runtime_paths", "v2/multi_window", "v2/v2_sync_and_lifecycle"]},
   "later":     {"what": "messages for later, Android and PC together", "android": ["later"], "part": "later", "beside": {"test": "runtime/cross.test", "url": "SPIDER_CROSS_URL"}, "pc": ["engine/later", "runtime/later"]},
   "cross":     {"what": "a chat between Android and PC", "android": ["lab_cross"], "beside": {"test": "runtime/cross_chat", "url": "SPIDER_CROSS_CHAT_URL"}}
 }

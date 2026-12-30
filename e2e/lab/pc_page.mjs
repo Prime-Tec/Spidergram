@@ -46,6 +46,10 @@ try {
     await typePhone('79990000000');
     await page.waitForTimeout(3000);
     check('a real number is refused', logs.some((l) => l.includes('spidergram-testlab-build')), logs.slice(-5).join(' | '));
+    const answer = await page.evaluate(() => fetch('http://127.0.0.1:8099/', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"op":"ping"}',
+    }).then((r) => r.json()).catch(String));
+    check('the page reaches the mailbox server of the bench', answer.ok === true, String(answer));
     check('no code is asked for', !await page.locator('#sign-in-code').isVisible());
   } else {
     const [phone] = args;
