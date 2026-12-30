@@ -52,6 +52,12 @@ final class SpiderE2EV2 {
     /** How the made-up members take a packet: as in a private chat with a person they know. */
     private static final SpiderV2Engine.ControlContext ANYBODY = new SpiderV2Engine.ControlContext(true, 0L, 0L, null);
 
+    /** The announcement comes from Telegram, which names the person who has sent it. */
+    private static SpiderV2Engine.ControlResult hear(SpiderV2Engine who, long chat, String wire) {
+        SpiderV2Codec.AnnounceV2 a = SpiderV2Codec.parseAnnounceV2(wire);
+        return who.onAnnounceV2(chat, wire, new SpiderV2Engine.ControlContext(true, 0L, a == null ? 0L : a.userId, null));
+    }
+
 
     private static final long GROUP_V2_ID = 1999000110L;
     private static final long GROUP_V2 = -GROUP_V2_ID;
@@ -214,7 +220,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91302L);
             carol.storage.backfillComplete.add(chat);
             carol.engine.initFreshV2Chat(chat, false);
-            carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, group), ANYBODY);
+            hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, group));
             final TLRPC.TL_user carolUser = SpiderE2E.user(PEER_CAROL, "Кэрол", "Местная", "user_" + PEER_CAROL);
             carolUser.access_hash = 5;
             SpiderE2E.ui(() -> MessagesController.getInstance(0).putUser(carolUser, false));
@@ -254,6 +260,20 @@ final class SpiderE2EV2 {
                     && !SpiderAuto.isRejectedOrRemoved(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
             SpiderAuto.approve(0, group, bob.key());
             SpiderE2E.await("and gets it back", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
+
+            // Encryption that is turned off stays off when the group moves.
+            final long before = 1999000162L, after = 1999000163L;
+            registerGroupInApp(before, "До переезда", PEER_BOB, "Боб", "Местный");
+            SpiderAuto.enable(0, -before);
+            SpiderKeys.setSendEnabled(SpiderE2E.ME, -before, false);
+            TLRPC.TL_messageService moved = new TLRPC.TL_messageService();
+            moved.peer_id = new TLRPC.TL_peerChat();
+            moved.peer_id.chat_id = before;
+            moved.date = SpiderE2E.now();
+            moved.action = new TLRPC.TL_messageActionChatMigrateTo();
+            moved.action.channel_id = after;
+            SpiderAuto.onService(SpiderE2E.ME, moved);
+            SpiderE2E.check("turned off stays off after a move", SpiderKeys.isSendExplicitlyDisabled(SpiderE2E.ME, -after) && !SpiderKeys.isSendEnabled(SpiderE2E.ME, -after), null);
 
             // The mailbox introduces nobody, the same letter from Telegram does.
             FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 91303L);
@@ -668,10 +688,10 @@ final class SpiderE2EV2 {
         FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91202L);
         carol.storage.backfillComplete.add(chat);
         carol.engine.initFreshV2Chat(chat, false);
-        carol.engine.onAnnounceV2(chat, bob.announceWire(chat, false), ANYBODY);
-        carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL), ANYBODY);
+        hear(carol.engine, chat, bob.announceWire(chat, false));
+        hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL));
         String hello = carol.announceWire(chat, false);
-        bob.engine.onAnnounceV2(chat, hello, ANYBODY);
+        hear(bob.engine, chat, hello);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, hello, (int) now, false, null);
         SpiderV2Engine.RotateResult next = bob.engine.rotateEpoch(chat, true);
         for (String p : next.packets) {
@@ -714,6 +734,21 @@ final class SpiderE2EV2 {
             SpiderE2E.check("and only the new one", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(previous)) == null, null);
             previous = versionId;
         }
+
+        // Changes that come before their message.
+        final String there = "Письмо, которое задержалось", fixed = "Письмо, которое задержалось, с правкой";
+        final String held = bob.letter(chat, there), heldId = SpiderRelayCodec.wireId(held);
+        final String own = bob.letter(chat, fixed), other = carol.letter(chat, "Правка от другого до письма");
+        carol.post(box2, SpiderRelayCodec.TYPE_EDIT, heldId, other);
+        bob.post(box2, SpiderRelayCodec.TYPE_EDIT, heldId, own);
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+        SpiderE2E.sleep(3000);
+        SpiderE2E.check("changes wait for their message and are not opened", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(own))) == null
+                && SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(other))) == null, SpiderE2E.dump(GROUP_MAIL));
+        bob.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, held);
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+        SpiderE2E.await("the message comes with its author's change", 40000, () -> SpiderE2E.find(GROUP_MAIL, fixed) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.check("and without the other one", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(other))) == null, null);
 
         // The older format: right after the move it is on its way, later it is marked.
         SpiderKeys.Key old = SpiderKeys.generate(SpiderE2E.ME, GROUP_MAIL);
@@ -896,8 +931,8 @@ final class SpiderE2EV2 {
             engRef[0] = new SpiderV2Engine(aliceUid, storeRef[0], () -> clk[0]);
             engRef[0].ensureInitialized(1001L);
             engRef[0].initFreshV2Chat(chatId, false);
-            bob.engine.onAnnounceV2(chatId, engRef[0].buildAnnounce(chatId, false), ANYBODY);
-            engRef[0].onAnnounceV2(chatId, bob.engine.buildAnnounce(chatId, false), ANYBODY);
+            hear(bob.engine, chatId, engRef[0].buildAnnounce(chatId, false));
+            hear(engRef[0], chatId, bob.engine.buildAnnounce(chatId, false));
 
             // 1. prekey_rotate: beforeCommit & afterCommit
             int pkBefore = engRef[0].currentPreKeyMeta().preKeyId;
@@ -922,7 +957,7 @@ final class SpiderE2EV2 {
             int pkAfter = engRef[0].currentPreKeyMeta().preKeyId;
             SpiderE2E.check("B-crash: prekey_rotate afterCommit persists new preKey",
                     threw && pkAfter == pkBefore + 1 && storeRef[0].loadPreKey(pkAfter) != null, null);
-            bob.engine.onAnnounceV2(chatId, engRef[0].buildAnnounce(chatId, false), ANYBODY);
+            hear(bob.engine, chatId, engRef[0].buildAnnounce(chatId, false));
 
             // 2. epoch_rotate: beforeCommit & afterCommit
             storeRef[0].setCrashHook((stage, after) -> {
@@ -1065,7 +1100,7 @@ final class SpiderE2EV2 {
         // Exchange ANNOUNCE_V2 over mock transport (NOT Telegram)
         SpiderV2Engine.DeviceState meDs = SpiderV2Manager.deviceState(SpiderE2E.ME);
         String meAnnWire = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_V2);
-        bob.engine.onAnnounceV2(wireChatId, meAnnWire, ANYBODY);
+        hear(bob.engine, wireChatId, meAnnWire);
 
         String bobAnnWire = bob.announceWire(wireChatId, false);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_V2, PEER_BOB, bobAnnWire, SpiderE2E.now(), false, null);
@@ -1447,7 +1482,7 @@ final class SpiderE2EV2 {
 
         String meAnnDay0 = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_OFFLINE);
         int preKeyDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
-        carol.engine.onAnnounceV2(wireChatId, meAnnDay0, ANYBODY);
+        hear(carol.engine, wireChatId, meAnnDay0);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_OFFLINE, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         // Pin & approve Carol so ME trusts Carol's KEYS_V2 when waking up after 35 days!
         TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_OFFLINE, PEER_CAROL, 98390, SpiderControl.announce(
@@ -1710,7 +1745,7 @@ final class SpiderE2EV2 {
             long pkCreated0 = pkMeta0 != null ? pkMeta0.createdAt : day0;
             // Ensure wake time is >= 35d after BOTH day0 and pkCreated0 (previous B-35days rotated at +35d)
             long wakeOffsetSec = Math.max(35L * 86400L, (pkCreated0 - day0) + 35L * 86400L);
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), ANYBODY);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), (int) day0, false, null);
             TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 50001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1771,7 +1806,7 @@ final class SpiderE2EV2 {
             long nowNow = SpiderV2Manager.serverNowSeconds(0);
             // Make Carol know our latest pre-key so her KEYS_V2 unwraps cleanly
             carol.clockOverrideSec = nowNow - 10L * 86400L;
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), ANYBODY);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Engine.RotateResult midRot = carol.engine.rotateEpoch(wireChatId, true);
             confirmAll(carol.engine, wireChatId, midRot.epochId, midRot.packets);
             byte[] midBody = Spidergram.Body.pack(SpiderE2E.ME, "Найдено по дате на глубине 151", new ArrayList<>(), null, null);
@@ -1835,7 +1870,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90301L);
             carol.storage.backfillComplete.add(goodWireChat);
             carol.engine.initFreshV2Chat(goodWireChat, false);
-            carol.engine.onAnnounceV2(goodWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ERR_GOOD), ANYBODY);
+            hear(carol.engine, goodWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ERR_GOOD));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ERR_GOOD, PEER_CAROL, carol.announceWire(goodWireChat, false), SpiderE2E.now(), false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_ERR_GOOD, PEER_CAROL, 51001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1911,7 +1946,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90351L);
             carol.storage.backfillComplete.add(chat);
             carol.engine.initFreshV2Chat(chat, false);
-            carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_SILENT), ANYBODY);
+            hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_SILENT));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_SILENT, PEER_CAROL, carol.announceWire(chat, false), SpiderE2E.now(), false, null);
             TLRPC.TL_message pin = SpiderE2E.message(GROUP_SILENT, PEER_CAROL, 51501, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1967,7 +2002,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90401L);
             carol.storage.backfillComplete.add(wireChatId);
             carol.engine.initFreshV2Chat(wireChatId, false);
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), ANYBODY);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 52001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2179,7 +2214,7 @@ final class SpiderE2EV2 {
 
         // Item 6: premature KEYS_V2 from Bob while OldPeer is still active v1 MUST NOT upgrade chat to v2!
         bob.engine.initFreshV2Chat(upWireChat, false);
-        bob.engine.onAnnounceV2(upWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_UPGRADE), ANYBODY);
+        hear(bob.engine, upWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_UPGRADE));
         SpiderV2Engine.RotateResult prematureRot = bob.engine.rotateEpoch(upWireChat, true);
         for (String pktWire : prematureRot.packets) {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_UPGRADE, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
@@ -2327,7 +2362,7 @@ final class SpiderE2EV2 {
         long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_BENCH);
         bob.storage.backfillComplete.add(wireChatId);
         bob.engine.initFreshV2Chat(wireChatId, false);
-        bob.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_BENCH), ANYBODY);
+        hear(bob.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_BENCH));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, bob.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         TLRPC.TL_message pinBenchBob = SpiderE2E.message(GROUP_BENCH, PEER_BOB, 99001, SpiderControl.announce(
                 new SpiderControl.Identity(bob.asControlBundle(), bob.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2472,7 +2507,7 @@ final class SpiderE2EV2 {
         FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 90033L);
         dave.storage.backfillComplete.add(wireChatId);
         dave.engine.initFreshV2Chat(wireChatId, false);
-        dave.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_KILL), ANYBODY);
+        hear(dave.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_KILL));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_KILL, PEER_DAVE, dave.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         // Pin & approve Dave so ME includes him in the new epoch rotated right before real kill -9!
         TLRPC.TL_message pinDave = SpiderE2E.message(GROUP_KILL, PEER_DAVE, 98590, SpiderControl.announce(
@@ -2579,7 +2614,7 @@ final class SpiderE2EV2 {
         peer.clockOverrideSec = day0;
         peer.storage.backfillComplete.add(wireChatId);
         peer.engine.initFreshV2Chat(wireChatId, false);
-        peer.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId), ANYBODY);
+        hear(peer.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, dialogId, peerUid, peer.announceWire(wireChatId, false), (int) day0, false, null);
         TLRPC.TL_message pinPeer = SpiderE2E.message(dialogId, peerUid, 61001, SpiderControl.announce(
                 new SpiderControl.Identity(peer.asControlBundle(), peer.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2615,8 +2650,8 @@ final class SpiderE2EV2 {
             carolRej.clockOverrideSec = day0;
             carolRej.storage.backfillComplete.add(wireRej);
             carolRej.engine.initFreshV2Chat(wireRej, false);
-            carolRej.engine.onAnnounceV2(wireRej, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CRASH_REJ), ANYBODY);
-            bobRej.engine.onAnnounceV2(wireRej, carolRej.announceWire(wireRej, false), ANYBODY);
+            hear(carolRej.engine, wireRej, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CRASH_REJ));
+            hear(bobRej.engine, wireRej, carolRej.announceWire(wireRej, false));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CRASH_REJ, PEER_CAROL, carolRej.announceWire(wireRej, false), (int) day0, false, null);
             TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CRASH_REJ, PEER_CAROL, 61002, SpiderControl.announce(
                     new SpiderControl.Identity(carolRej.asControlBundle(), carolRej.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2803,7 +2838,7 @@ final class SpiderE2EV2 {
         bob1.clockOverrideSec = day0;
         bob1.storage.backfillComplete.add(wirePeer);
         bob1.engine.initFreshV2Chat(wirePeer, false);
-        bob1.engine.onAnnounceV2(wirePeer, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_PLAIN_PEER), ANYBODY);
+        hear(bob1.engine, wirePeer, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_PLAIN_PEER));
         SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_PLAIN_PEER,
                 bob1.uid, bob1.deviceId(), bob1.ed25519Pub(), bob1.asControlBundle().x25519, bob1.asControlBundle().mlkem);
         SpiderAuto.agreePlain(SpiderE2E.ME, GROUP_PLAIN_PEER);
@@ -2963,7 +2998,7 @@ final class SpiderE2EV2 {
             long day0 = Math.max(realDay0, pkCreated0);
             long wakeOffsetSec = (day0 - realDay0) + 35L * 86400L;
 
-            carol.engine.onAnnounceV2(wireDeep, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_DEEP_105), ANYBODY);
+            hear(carol.engine, wireDeep, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_DEEP_105));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_DEEP_105, PEER_CAROL, carol.announceWire(wireDeep, false), (int) day0, false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_DEEP_105, PEER_CAROL, 62001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -3108,7 +3143,7 @@ final class SpiderE2EV2 {
             long baseDay = Math.max(realNow, pkMeta0 != null ? pkMeta0.createdAt : realNow);
 
             carol.clockOverrideSec = baseDay;
-            carol.engine.onAnnounceV2(wireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId), ANYBODY);
+            hear(carol.engine, wireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, dialogId, PEER_CAROL, carol.announceWire(wireChat, false), (int) baseDay, false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(dialogId, PEER_CAROL, 62500 + offlineDaysAfterPause, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -3243,7 +3278,7 @@ final class SpiderE2EV2 {
         final FictionalV2Peer erin = new FictionalV2Peer(PEER_ORDER, 90055L);
         erin.storage.backfillComplete.add(chat);
         erin.engine.initFreshV2Chat(chat, false);
-        erin.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ORDER), ANYBODY);
+        hear(erin.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ORDER));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, erin.announceWire(chat, false), SpiderE2E.now(), false, null);
         TLRPC.TL_message pin = SpiderE2E.message(GROUP_ORDER, PEER_ORDER, 97001, SpiderControl.announce(
                 new SpiderControl.Identity(erin.asControlBundle(), erin.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -3468,7 +3503,7 @@ final class SpiderE2EV2 {
         FictionalV2Peer eve = new FictionalV2Peer(PEER_LATER, 90044L);
         eve.storage.backfillComplete.add(wireChatId);
         eve.engine.initFreshV2Chat(wireChatId, false);
-        eve.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LATER), ANYBODY);
+        hear(eve.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LATER));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LATER, PEER_LATER, eve.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         TLRPC.TL_message pin = SpiderE2E.message(GROUP_LATER, PEER_LATER, 98790, SpiderControl.announce(
                 new SpiderControl.Identity(eve.asControlBundle(), eve.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
