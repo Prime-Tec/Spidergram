@@ -2661,6 +2661,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                 newMsg.dialog_id = peer;
                 newMsg.peer_id = peer_id;
                 org.telegram.messenger.spidergram.SpiderSold.onForwarding(currentAccount, newMsg);
+                org.telegram.messenger.spidergram.SpiderForward.onForwarding(newMsg);
                 if (MessageObject.isVoiceMessage(newMsg) || MessageObject.isRoundVideoMessage(newMsg)) {
                     if (inputPeer instanceof TLRPC.TL_inputPeerChannel && msgObj.getChannelId() != 0) {
                         newMsg.media_unread = msgObj.isContentUnread();
@@ -4532,7 +4533,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
             return;
         }
         if (richMessage != null && (DialogObject.isEncryptedDialog(peer)
-                || org.telegram.messenger.spidergram.SpiderRich.refuses(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, richMessage))) {
+                || org.telegram.messenger.spidergram.SpiderRich.refuses(currentAccount, peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, richMessage, () -> sendMessage(sendMessageParams)))) {
             return;
         }
         if (message == null && caption == null && richMessage == null) {
@@ -5430,7 +5431,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         TLRPC.TL_messages_sendMedia reqSend = new TLRPC.TL_messages_sendMedia();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message);
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5488,14 +5489,14 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             StarsController.getInstance(currentAccount).beforeSendingMessage(newMsgObj);
                         }
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message)) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     } else {
                         final TLRPC.TL_messages_sendMessage reqSend = new TLRPC.TL_messages_sendMessage();
                         reqSend.ephemeralReceiverBotId = ephemeralReceiverBotId;
                         reqSend.message = message;
-                        reqSend.clear_draft = retryMessageObject == null;
+                        reqSend.clear_draft = retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message);
                         reqSend.silent = newMsg.silent;
                         reqSend.peer = sendToPeer;
                         reqSend.random_id = newMsg.random_id;
@@ -5551,7 +5552,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                             StarsController.getInstance(currentAccount).beforeSendingMessage(newMsgObj);
                         }
                         performSendMessageRequest(reqSend, newMsgObj, null, null, parentObject, params, scheduleDate != 0);
-                        if (retryMessageObject == null) {
+                        if (retryMessageObject == null && !org.telegram.messenger.spidergram.Spidergram.keepsDraft(message)) {
                             getMediaDataController().cleanDraft(peer, replyToTopMsg != null ? replyToTopMsg.getId() : 0, false);
                         }
                     }
@@ -8157,7 +8158,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, newMsgObj.id);
                         processSentMessage(newMsgObj.id);
                         removeFromSendingMessages(newMsgObj.id, scheduled);
-                        if (error != null && "SPIDERGRAM_BLOCKED_keys_pending".equals(error.text)) {
+                        if (org.telegram.messenger.spidergram.SpiderV2Manager.goesOutLater(error)) {
                             org.telegram.messenger.spidergram.SpiderV2Manager.rememberBlockedMessageForRetry(
                                     currentAccount, newMsgObj.dialog_id, msgObj);
                         }
@@ -8712,7 +8713,7 @@ public class SendMessagesHelper extends BaseController implements NotificationCe
                         getNotificationCenter().postNotificationName(NotificationCenter.messageSendError, newMsgObj.id);
                         processSentMessage(newMsgObj.id);
                         removeFromSendingMessages(newMsgObj.id, scheduled);
-                        if (error != null && "SPIDERGRAM_BLOCKED_keys_pending".equals(error.text)) {
+                        if (org.telegram.messenger.spidergram.SpiderV2Manager.goesOutLater(error)) {
                             org.telegram.messenger.spidergram.SpiderV2Manager.rememberBlockedMessageForRetry(
                                     currentAccount, newMsgObj.dialog_id, msgObj);
                         }

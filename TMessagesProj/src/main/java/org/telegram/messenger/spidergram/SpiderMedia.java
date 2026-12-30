@@ -60,7 +60,8 @@ public final class SpiderMedia {
     public static final String CONTAINER_NAME = "spidergram";
     public static final String CONTAINER_MIME = "application/octet-stream";
     static final String MARKER_PREFIX = "spdr1:";
-    static final String MARKER_ARCHIVE_PREFIX = "spdr2:";
+    /** 2 is a sticker (SpiderStickers), 3 is a part of a large file (SpiderParts). */
+    static final String MARKER_ARCHIVE_PREFIX = "spdr4:";
     /** access_hash of decrypted geo points: no map preview is requested from Telegram for them. */
     public static final long GEO_HASH = 0x5350445247454f31L;
     /** access_hash of an attachment that lives in the backup channel's storage (file_reference = object id). */
@@ -1476,11 +1477,14 @@ public final class SpiderMedia {
         if (params == null || params.retryMessageObject != null || !Spidergram.isEncrypted(account, params.peer, topicOf(params))) {
             return false; // no key here, or this topic's lock is open: Telegram sends it as usual
         }
+        if (SpiderOpenly.isBuilding(params.peer)) {
+            return false; // the user agreed to send it readable
+        }
         // Covers and live photos are made by the server from the file in the clear: not here.
         params.cover = null;
         params.isLivePhoto = false;
         if (params.location instanceof TLRPC.TL_messageMediaGeoLive) {
-            Spidergram.toast(SpiderStrings.blocked("live_location"));
+            SpiderOpenly.offer(account, params.peer, "live_location", () -> SendMessagesHelper.getInstance(account).sendMessage(params));
             return true;
         }
         if (params.location != null && params.location.geo != null) {

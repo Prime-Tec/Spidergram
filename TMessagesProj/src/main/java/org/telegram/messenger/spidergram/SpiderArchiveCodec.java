@@ -402,7 +402,7 @@ public final class SpiderArchiveCodec {
         }
     }
 
-    // ---- File-key markers sealed with the archive key (spdr2:, survives 90-day chat key expiry) --
+    // ---- File-key markers sealed with the archive key (spdr4:, survives 90-day chat key expiry) --
 
     public static byte[] sealFileMarker(byte[] archiveKey, long ownerUid, long docId, byte[] payload) {
         if (archiveKey == null || archiveKey.length != KEY_BYTES) {

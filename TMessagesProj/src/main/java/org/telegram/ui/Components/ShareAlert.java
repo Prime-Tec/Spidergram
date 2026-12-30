@@ -1649,6 +1649,13 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
                 }
             }
         };
+        commentTextView.getEditText().spiderSealed = () -> {
+            final ArrayList<Long> spiderTo = new ArrayList<>();
+            for (int a = 0; a < selectedDialogs.size(); a++) {
+                spiderTo.add(selectedDialogs.keyAt(a));
+            }
+            return org.telegram.messenger.spidergram.SpiderGuard.onAny(currentAccount, spiderTo);
+        };
         commentTextView.includeNavigationBar = true;
         if (darkTheme) {
             commentTextView.getEditText().setTextColor(getThemedColor(Theme.key_voipgroup_nameText));

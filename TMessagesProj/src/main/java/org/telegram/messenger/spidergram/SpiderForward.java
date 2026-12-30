@@ -15,10 +15,12 @@ import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
 import org.telegram.messenger.ImageLoader;
 import org.telegram.messenger.ImageLocation;
+import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessageSuggestionParams;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
+import org.telegram.messenger.R;
 import org.telegram.messenger.SendMessagesHelper;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.UserObject;
@@ -107,6 +109,10 @@ public final class SpiderForward {
      * failure or a restart). One of our forwards gets its header and is noted for the encryption.
      */
     public static void onNewMessage(TLRPC.Message message) {
+        SpiderOpenly.onNewMessage(message);
+        if (batch != null && message != null) {
+            batch.made(message.id);
+        }
         if (message == null || !isOurs(message.params)) {
             return;
         }
@@ -117,6 +123,14 @@ public final class SpiderForward {
         }
         outgoing.put(message.random_id, info);
         SpiderExtras.applyForward(message, info.header);
+    }
+
+    /** SendMessagesHelper: a message that the server is asked to forward. */
+    public static void onForwarding(TLRPC.Message message) {
+        SpiderOpenly.onNewMessage(message);
+        if (batch != null && message != null) {
+            batch.made(message.id);
+        }
     }
 
     private static String toParam(Info info) {
@@ -251,6 +265,112 @@ public final class SpiderForward {
         long payStars;
         long monoForumPeer;
         MessageSuggestionParams suggestion;
+        /** The chat it goes to is encrypted, or waits to be: everything is sent from here. */
+        boolean sealed;
+        /** The messages of this forward go one after another, or null. */
+        Batch batch;
+    }
+
+    /** UI thread: the forward whose message is being made right now. */
+    private static Batch batch;
+
+    /**
+     * A forward in which some messages go readable (the user agreed) and others encrypted. Each part goes when
+     * Telegram has the one before it, so their order stays; if one fails, the rest is not sent.
+     */
+    private static final class Batch implements NotificationCenter.NotificationCenterDelegate {
+        final int account;
+        final Options options;
+        final int videoTimestamp;
+        final java.util.ArrayDeque<ArrayList<MessageObject>> parts = new java.util.ArrayDeque<>();
+        /** Local numbers of the messages that Telegram does not have yet. */
+        final java.util.HashSet<Integer> waiting = new java.util.HashSet<>();
+        boolean allMade;
+        boolean over;
+
+        Batch(int account, Options options, int videoTimestamp) {
+            this.account = account;
+            this.options = options;
+            this.videoTimestamp = videoTimestamp;
+        }
+
+        void start() {
+            NotificationCenter center = NotificationCenter.getInstance(account);
+            center.addObserver(this, NotificationCenter.messageReceivedByServer);
+            center.addObserver(this, NotificationCenter.messageSendError);
+            next();
+        }
+
+        private void next() {
+            ArrayList<MessageObject> part = parts.poll();
+            if (part == null) {
+                end();
+                return;
+            }
+            allMade = false;
+            if (canSeal(account, part.get(0))) {
+                sendAll(account, part, options);
+                return;
+            }
+            SpiderOpenly.build(options.peer, () -> during(() -> plain(account, part, options, videoTimestamp)));
+            made();
+        }
+
+        /** Runs something that makes messages of this forward. */
+        void during(Runnable send) {
+            Batch before = batch;
+            batch = this;
+            try {
+                send.run();
+            } finally {
+                batch = before;
+            }
+        }
+
+        void made(int localId) {
+            waiting.add(localId);
+        }
+
+        /** All messages of this part are made and on their way. */
+        void made() {
+            allMade = true;
+            if (waiting.isEmpty()) {
+                fail(); // it was refused before it became a message
+            }
+        }
+
+        void fail() {
+            if (over) {
+                return;
+            }
+            if (!parts.isEmpty()) {
+                Spidergram.toast(SpiderStrings.FORWARD_STOPPED);
+            }
+            end();
+        }
+
+        private void end() {
+            over = true;
+            NotificationCenter center = NotificationCenter.getInstance(account);
+            center.removeObserver(this, NotificationCenter.messageReceivedByServer);
+            center.removeObserver(this, NotificationCenter.messageSendError);
+        }
+
+        @Override
+        public void didReceivedNotification(int id, int account, Object... args) {
+            if (over || args.length == 0 || !(args[0] instanceof Integer) || !waiting.remove((Integer) args[0])) {
+                return;
+            }
+            if (id == NotificationCenter.messageSendError) {
+                fail();
+            } else if (allMade && waiting.isEmpty()) {
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (!over) {
+                        next();
+                    }
+                });
+            }
+        }
     }
 
     /**
@@ -265,8 +385,8 @@ public final class SpiderForward {
         if (messages != null && allowed.size() != messages.size()) {
             return allowed.isEmpty() ? 0 : SendMessagesHelper.getInstance(account).sendMessage(allowed, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion);
         }
-        if (messages == null || !SpiderKeys.hasAny()) {
-            return null;
+        if (messages == null || !SpiderGuard.needed() || SpiderOpenly.isBuilding(peer)) {
+            return null; // the last: the user agreed that these go readable
         }
         try {
             long topicId = topic == null ? 0 : topic.getId();
@@ -274,11 +394,13 @@ public final class SpiderForward {
             if (messages.isEmpty()) {
                 return 0;
             }
-            // Without Telegram even ordinary messages can go into an encrypted chat, through the backup channel.
-            boolean relay = scheduleDate == 0 && SpiderRelay.telegramDown(account) && Spidergram.isEncrypted(account, peer, topicId);
+            // The server's copy of an ordinary message would be readable in an encrypted chat, so there everything goes from here.
+            final boolean sealed = Spidergram.isEncrypted(account, peer, topicId) || SpiderGuard.waits(account, peer, topicId);
             boolean any = false;
+            int open = 0;
             for (MessageObject m : messages) {
-                any |= takes(account, m, relay);
+                any |= takes(m, sealed);
+                open += sealed && !canSeal(account, m) ? 1 : 0;
             }
             if (!any) {
                 return null;
@@ -294,37 +416,53 @@ public final class SpiderForward {
             o.payStars = payStars;
             o.monoForumPeer = monoForumPeer;
             o.suggestion = suggestion;
+            o.sealed = sealed;
             if (peer < 0) {
                 TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-peer);
                 for (MessageObject m : messages) {
-                    int refused = takes(account, m, relay) ? SendMessagesHelper.canSendMessageToChat(chat, m) : 0;
+                    int refused = takes(m, sealed) ? SendMessagesHelper.canSendMessageToChat(chat, m) : 0;
                     if (refused != 0) {
                         return refused;
                     }
                 }
             }
+            if (open > 0) {
+                if (!Spidergram.isEncrypted(account, peer, topicId)) {
+                    Spidergram.notifyBlocked("no_key"); // the key comes first, then the question
+                    return 0;
+                }
+                final ArrayList<MessageObject> all = messages;
+                SpiderOpenly.ask(account, "media", SpiderStrings.openlyForward(open, messages.size()), () -> {
+                    final Batch parts = new Batch(account, o, videoTimestamp);
+                    o.batch = parts;
+                    split(account, all, parts);
+                    ArrayList<TLRPC.User> authors = strangers(account, all, o);
+                    if (authors.isEmpty()) {
+                        parts.start();
+                    } else {
+                        askAbout(account, authors, parts::start);
+                    }
+                }, null);
+                return 0;
+            }
+            final ArrayList<TLRPC.User> strangers = strangers(account, messages, o);
+            if (strangers.isEmpty()) {
+                return dispatch(account, messages, o, videoTimestamp);
+            }
             int result = 0;
-            ArrayList<MessageObject> run = new ArrayList<>();
-            for (int i = 0; i < messages.size(); i++) {
-                MessageObject m = messages.get(i);
-                if (!takes(account, m, relay)) {
-                    run.add(m);
-                    continue;
-                }
-                if (!run.isEmpty()) {
-                    result = Math.max(result, SendMessagesHelper.getInstance(account).sendMessage(run, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion));
-                    run = new ArrayList<>();
-                }
-                ArrayList<MessageObject> album = new ArrayList<>();
-                album.add(m);
-                while (m.getGroupId() != 0 && i + 1 < messages.size() && messages.get(i + 1).getGroupId() == m.getGroupId() && takes(account, messages.get(i + 1), relay)) {
-                    album.add(messages.get(++i));
-                }
-                sendAll(account, album, o);
+            TLRPC.Chat chat = peer < 0 ? MessagesController.getInstance(account).getChat(-peer) : null;
+            for (MessageObject m : messages) { // what dispatch would answer, for it comes later
+                result = Math.max(result, chat == null || takes(m, sealed) ? 0 : SendMessagesHelper.canSendMessageToChat(chat, m));
             }
-            if (!run.isEmpty()) {
-                result = Math.max(result, SendMessagesHelper.getInstance(account).sendMessage(run, peer, noAuthor, noCaption, notify, scheduleDate, scheduleRepeat, topic, videoTimestamp, payStars, monoForumPeer, suggestion));
-            }
+            final ArrayList<MessageObject> all = messages;
+            askAbout(account, strangers, () -> {
+                try {
+                    dispatch(account, all, o, videoTimestamp);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                    Spidergram.toast(SpiderStrings.blocked("error"));
+                }
+            });
             return result;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -333,11 +471,155 @@ public final class SpiderForward {
         }
     }
 
-    private static boolean takes(int account, MessageObject m, boolean relay) {
+    /** The messages of an album (at least one) that starts at i. */
+    private static ArrayList<MessageObject> albumAt(ArrayList<MessageObject> messages, int i, java.util.function.Predicate<MessageObject> same) {
+        MessageObject first = messages.get(i);
+        ArrayList<MessageObject> album = new ArrayList<>();
+        album.add(first);
+        while (first.getGroupId() != 0 && i + album.size() < messages.size() && messages.get(i + album.size()).getGroupId() == first.getGroupId()
+                && same.test(messages.get(i + album.size()))) {
+            album.add(messages.get(i + album.size()));
+        }
+        return album;
+    }
+
+    /** Parts of a forward in which some messages have no encrypted form: runs of those, and what is encrypted, message by message. */
+    private static void split(int account, ArrayList<MessageObject> messages, Batch batch) {
+        ArrayList<MessageObject> run = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) {
+            if (!canSeal(account, messages.get(i))) {
+                run.add(messages.get(i));
+                continue;
+            }
+            if (!run.isEmpty()) {
+                batch.parts.add(run);
+                run = new ArrayList<>();
+            }
+            ArrayList<MessageObject> album = albumAt(messages, i, m -> canSeal(account, m));
+            batch.parts.add(album);
+            i += album.size() - 1;
+        }
+        if (!run.isEmpty()) {
+            batch.parts.add(run);
+        }
+    }
+
+    /** Everything in its order: what is sent from here by {@link #sendAll}, the runs between them by the server. */
+    private static int dispatch(int account, ArrayList<MessageObject> messages, Options o, int videoTimestamp) {
+        if (o.sealed) {
+            // All files are looked for first: a text must not get ahead of a photo that is still being downloaded.
+            final ArrayList<ArrayList<MessageObject>> albums = new ArrayList<>();
+            for (int i = 0; i < messages.size(); i++) {
+                ArrayList<MessageObject> album = albumAt(messages, i, m -> true);
+                albums.add(album);
+                i += album.size() - 1;
+            }
+            sendInTurn(account, albums, 0, o);
+            return 0;
+        }
+        int result = 0;
+        ArrayList<MessageObject> run = new ArrayList<>();
+        for (int i = 0; i < messages.size(); i++) {
+            MessageObject m = messages.get(i);
+            if (!takes(m, false)) {
+                run.add(m);
+                continue;
+            }
+            if (!run.isEmpty()) {
+                result = Math.max(result, plain(account, run, o, videoTimestamp));
+                run = new ArrayList<>();
+            }
+            ArrayList<MessageObject> album = albumAt(messages, i, other -> takes(other, false));
+            i += album.size() - 1;
+            sendAll(account, album, o);
+        }
+        return run.isEmpty() ? result : Math.max(result, plain(account, run, o, videoTimestamp));
+    }
+
+    private static void sendInTurn(int account, ArrayList<ArrayList<MessageObject>> albums, int index, Options o) {
+        if (index < albums.size()) {
+            sendAll(account, albums.get(index), o, () -> sendInTurn(account, albums, index + 1, o));
+        }
+    }
+
+    private static int plain(int account, ArrayList<MessageObject> run, Options o, int videoTimestamp) {
+        return SendMessagesHelper.getInstance(account).sendMessage(run, o.peer, o.noAuthor, o.noCaption, o.notify, o.scheduleDate, o.scheduleRepeat, o.topic, videoTimestamp, o.payStars, o.monoForumPeer, o.suggestion);
+    }
+
+    /** How long a forward waits for the profiles of the authors. */
+    private static final int PROFILE_TIMEOUT_MS = 2000;
+
+    /** Who has written what is sent on: a person (> 0), a chat (< 0), 0 if only a name is known. */
+    private static long authorOf(MessageObject m) {
+        TLRPC.MessageFwdHeader old = m.messageOwner.fwd_from;
+        if (m.isForwarded() && old != null) {
+            return old.from_id == null ? 0 : DialogObject.getPeerDialogId(old.from_id);
+        }
+        return m.getFromChatId();
+    }
+
+    /** The authors to ask Telegram about: only the full profile says whether a forward may link to a person. */
+    private static ArrayList<TLRPC.User> strangers(int account, ArrayList<MessageObject> messages, Options o) {
+        ArrayList<TLRPC.User> out = new ArrayList<>();
+        if (o.noAuthor || DialogObject.isEncryptedDialog(o.peer) || SpiderRelay.telegramDown(account)) {
+            return out;
+        }
+        MessagesController controller = MessagesController.getInstance(account);
+        long myId = UserConfig.getInstance(account).getClientUserId();
+        for (MessageObject m : messages) {
+            long id = takes(m, o.sealed) ? authorOf(m) : 0;
+            TLRPC.User user = id <= 0 || id == myId || controller.getUserFull(id) != null ? null : controller.getUser(id);
+            if (user != null && !out.contains(user)) {
+                out.add(user);
+            }
+        }
+        return out;
+    }
+
+    /** Asks for the profiles; goes on when all are there, or without them after a short while. */
+    private static void askAbout(int account, ArrayList<TLRPC.User> users, Runnable done) {
+        AndroidUtilities.runOnUIThread(() -> {
+            final MessagesController controller = MessagesController.getInstance(account);
+            final NotificationCenter center = NotificationCenter.getInstance(account);
+            final boolean[] over = new boolean[1];
+            final NotificationCenter.NotificationCenterDelegate[] observer = new NotificationCenter.NotificationCenterDelegate[1];
+            final Runnable[] end = new Runnable[1];
+            end[0] = () -> {
+                if (over[0]) {
+                    return;
+                }
+                over[0] = true;
+                center.removeObserver(observer[0], NotificationCenter.userInfoDidLoad);
+                AndroidUtilities.cancelRunOnUIThread(end[0]);
+                done.run();
+            };
+            observer[0] = (id, acc, args) -> {
+                for (TLRPC.User user : users) {
+                    if (controller.getUserFull(user.id) == null) {
+                        return;
+                    }
+                }
+                end[0].run();
+            };
+            center.addObserver(observer[0], NotificationCenter.userInfoDidLoad);
+            AndroidUtilities.runOnUIThread(end[0], PROFILE_TIMEOUT_MS);
+            for (TLRPC.User user : users) {
+                controller.loadFullUser(user, 0, true);
+            }
+        });
+    }
+
+    /** True if this message is sent on from here: an encrypted one always, any other if its new chat is encrypted. */
+    private static boolean takes(MessageObject m, boolean sealed) {
+        return sealed || isSealed(m);
+    }
+
+    /** False for what has no encrypted form (a game, a live location, a dice, a quiz whose answer is not known here...). */
+    private static boolean canSeal(int account, MessageObject m) {
         if (isSealed(m)) {
             return true;
         }
-        if (!relay || m == null || m.messageOwner == null || m.messageOwner.action != null || m.getId() == 0) {
+        if (m == null || m.messageOwner == null || m.messageOwner.action != null || m.getId() == 0) {
             return false;
         }
         if (m.messageOwner.rich_message != null) {
@@ -347,10 +629,76 @@ public final class SpiderForward {
         if (media == null || media instanceof TLRPC.TL_messageMediaEmpty || media instanceof TLRPC.TL_messageMediaWebPage) {
             return !TextUtils.isEmpty(m.messageOwner.message);
         }
-        if (media instanceof TLRPC.TL_messageMediaGeo || media instanceof TLRPC.TL_messageMediaVenue || media instanceof TLRPC.TL_messageMediaContact) {
+        if (media instanceof TLRPC.TL_messageMediaGeo || media instanceof TLRPC.TL_messageMediaVenue || media instanceof TLRPC.TL_messageMediaContact
+                || media instanceof TLRPC.TL_messageMediaToDo) {
             return true;
         }
-        return (media instanceof TLRPC.TL_messageMediaPhoto || media instanceof TLRPC.TL_messageMediaDocument) && media.ttl_seconds == 0 && localFile(account, m) != null;
+        if (media instanceof TLRPC.TL_messageMediaPoll) {
+            return SpiderBoards.canPack((TLRPC.TL_messageMediaPoll) media);
+        }
+        return isFile(media) && media.ttl_seconds == 0;
+    }
+
+    /** Who wrote a message, as it may be told to others. */
+    private static final class Source {
+        long id;
+        String name = "";
+    }
+
+    /** The number only if this person lets forwards link to the account, and that is known. */
+    private static Source sourceOf(int account, long id, String name) {
+        MessagesController controller = MessagesController.getInstance(account);
+        Source s = new Source();
+        s.id = id;
+        s.name = name == null ? "" : name;
+        if (id > 0) {
+            TLRPC.User user = controller.getUser(id);
+            TLRPC.UserFull full = controller.getUserFull(id);
+            if (full != null && !TextUtils.isEmpty(full.private_forward_name)) {
+                s.id = 0;
+                s.name = full.private_forward_name;
+                return s;
+            }
+            if (user != null) {
+                s.name = nameOf(user);
+            }
+            if (full == null && id != UserConfig.getInstance(account).getClientUserId()) {
+                s.id = 0; // nobody could say whether this person allows the link: the name only
+                if (TextUtils.isEmpty(s.name)) {
+                    s.name = LocaleController.getString(R.string.AnonymousForward);
+                }
+            }
+        } else if (id < 0) {
+            TLRPC.Chat chat = controller.getChat(-id);
+            if (chat != null) {
+                s.name = nonNull(chat.title);
+            }
+        }
+        return s;
+    }
+
+    /** A name for others to read. The app itself shows the phone number of somebody without a name; that is never passed on. */
+    static String nameOf(TLRPC.User user) {
+        if (user == null || UserObject.isDeleted(user)) {
+            return UserObject.getUserName(user);
+        }
+        String name = nonNull(org.telegram.messenger.ContactsController.formatName(user.first_name, user.last_name)).trim();
+        if (!name.isEmpty() && !isPhone(name, user.phone)) {
+            return name;
+        }
+        String username = UserObject.getPublicUsername(user);
+        return TextUtils.isEmpty(username) ? SpiderStrings.SOMEBODY : "@" + username;
+    }
+
+    /** A contact that was saved under its number. */
+    private static boolean isPhone(String name, String phone) {
+        String digits = name.replaceAll("[\\s()+.\\-\u00a0]", "");
+        return digits.length() >= 7 && digits.matches("[0-9]+") && !TextUtils.isEmpty(phone)
+                && (phone.endsWith(digits) || digits.endsWith(phone) || digits.length() >= 10 && phone.endsWith(digits.substring(1)));
+    }
+
+    private static String nonNull(String s) {
+        return s == null ? "" : s;
     }
 
     /** The header Telegram would have put on the forwarded message. */
@@ -360,34 +708,31 @@ public final class SpiderForward {
         long myId = UserConfig.getInstance(account).getClientUserId();
         if (!o.noAuthor) {
             TLRPC.MessageFwdHeader old = m.messageOwner.fwd_from;
+            f.fromId = authorOf(m);
             if (m.isForwarded() && old != null) {
-                f.fromId = old.from_id == null ? 0 : DialogObject.getPeerDialogId(old.from_id);
                 f.fromName = old.from_name == null ? "" : old.from_name;
                 f.date = old.date;
                 f.channelPost = (old.flags & 4) != 0 ? Math.max(0, old.channel_post) : 0;
                 f.postAuthor = old.post_author == null ? "" : old.post_author;
             } else {
-                f.fromId = m.getFromChatId();
                 f.date = m.messageOwner.date;
                 if (m.messageOwner.post && m.getId() > 0) {
                     f.channelPost = m.getId();
                 }
             }
-            if (f.fromId > 0) {
-                TLRPC.User user = controller.getUser(f.fromId);
-                TLRPC.UserFull full = controller.getUserFull(f.fromId);
-                if (full != null && !TextUtils.isEmpty(full.private_forward_name)) {
-                    // This person does not want forwards to link to their account.
-                    f.fromId = 0;
-                    f.fromName = full.private_forward_name;
-                } else if (user != null) {
-                    f.fromName = UserObject.getUserName(user);
-                }
-            } else if (f.fromId < 0) {
-                TLRPC.Chat chat = controller.getChat(-f.fromId);
-                if (chat != null) {
-                    f.fromName = chat.title;
-                }
+            SpiderExtras.Forward before = f.fromId == 0 && m.isForwarded() ? headerOf(m) : null;
+            if (before != null && before.fromId < 0) {
+                // A channel nobody here has met: its number and public name go on as they came.
+                f.fromId = before.fromId;
+                f.channelPost = before.channelPost;
+                f.username = before.username;
+            }
+            Source source = sourceOf(account, f.fromId, f.fromName);
+            f.fromId = source.id;
+            f.fromName = source.name;
+            String username = publicName(account, f.fromId);
+            if (!username.isEmpty()) {
+                f.username = username;
             }
             if (f.fromId != 0 && f.fromName.isEmpty() && f.date == 0) {
                 f.date = m.messageOwner.date;
@@ -400,8 +745,97 @@ public final class SpiderForward {
         return f;
     }
 
+    private static String publicName(int account, long id) {
+        MessagesController controller = MessagesController.getInstance(account);
+        String name = id > 0 ? UserObject.getPublicUsername(controller.getUser(id)) : id < 0 ? ChatObject.getPublicUsername(controller.getChat(-id)) : null;
+        return SpiderExtras.isUsername(name) ? name : "";
+    }
+
+    // ---- «Переслано от ...»: a tap on it -----------------------------------------------------------------
+
+    /** The header as it came inside the encryption (the message shows less if nobody here has met the author), or null. */
+    private static SpiderExtras.Forward headerOf(MessageObject m) {
+        try {
+            if (!isSealed(m)) {
+                return null;
+            }
+            SpiderArchiveCodec.Record r = SpiderArchive.getByDialogMsg(SpiderKeys.uidOf(m.currentAccount), m.getDialogId(), m.getId());
+            if (r == null || r.body == null) {
+                return null;
+            }
+            if (r.isMedia()) {
+                SpiderMedia.Descriptor d = SpiderMedia.Descriptor.unpack(r.body);
+                return d == null || d.extras == null ? null : d.extras.forward;
+            }
+            Spidergram.Body b = Spidergram.Body.unpack(r.body);
+            return b == null || b.extras == null ? null : b.extras.forward;
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
+    /**
+     * ChatActivity: a tap on a name without a link. False if there is nothing to open. Somebody unknown here is looked
+     * up by the public name, now and not before; only if the name still belongs to the same number, open runs, else hint.
+     */
+    public static boolean openSource(MessageObject m, Utilities.Callback2<Long, Integer> open, Runnable hint) {
+        final SpiderExtras.Forward f = headerOf(m);
+        if (f == null || f.fromId == 0) {
+            return false;
+        }
+        if (isHere(m.currentAccount, f.fromId, f.username.isEmpty())) {
+            open.run(f.fromId, f.channelPost);
+            return true;
+        }
+        if (f.username.isEmpty()) {
+            return false;
+        }
+        MessagesController.getInstance(m.currentAccount).getUserNameResolver().resolve(f.username, id -> {
+            if (sameSource(f, id)) {
+                open.run(f.fromId, f.channelPost);
+            } else {
+                hint.run();
+            }
+        });
+        return true;
+    }
+
+    /** The public name may have gone to somebody else since. */
+    static boolean sameSource(SpiderExtras.Forward f, Long found) {
+        return found != null && f.fromId != 0 && found == f.fromId;
+    }
+
+    /** Known on this phone, in memory or in the database. */
+    private static boolean isHere(int account, long id, boolean evenPartly) {
+        MessagesController controller = MessagesController.getInstance(account);
+        if (id > 0) {
+            TLRPC.User user = controller.getUser(id);
+            if (user == null) {
+                user = org.telegram.messenger.MessagesStorage.getInstance(account).getUserSync(id);
+                if (user != null) {
+                    controller.putUser(user, true);
+                }
+            }
+            return user != null && (evenPartly || !user.min);
+        }
+        TLRPC.Chat chat = controller.getChat(-id);
+        if (chat == null) {
+            chat = org.telegram.messenger.MessagesStorage.getInstance(account).getChatSync(-id);
+            if (chat != null) {
+                controller.putChat(chat, true);
+            }
+        }
+        return chat != null && (evenPartly || !chat.min);
+    }
+
     /** One message, or the messages of one album. */
     private static void sendAll(int account, ArrayList<MessageObject> messages, Options o) {
+        sendAll(account, messages, o, null);
+    }
+
+    /** then = what follows once these are on their way (not if their files are not to be had). */
+    private static void sendAll(int account, ArrayList<MessageObject> messages, Options o, Runnable then) {
         boolean album = messages.size() > 1;
         long groupId = 0;
         while (album && groupId == 0) {
@@ -416,6 +850,7 @@ public final class SpiderForward {
             for (int i = 0; i < messages.size(); i++) {
                 send(account, messages.get(i), o, null, groupId, i == messages.size() - 1);
             }
+            sent(o, then);
             return;
         }
         File[] files = new File[messages.size()];
@@ -424,7 +859,24 @@ public final class SpiderForward {
             for (int i = 0; i < messages.size(); i++) {
                 send(account, messages.get(i), o, files[i], group, i == messages.size() - 1);
             }
+            sent(o, then);
+        }, () -> {
+            Spidergram.toast(SpiderStrings.REUPLOAD_FAILED);
+            if (o.batch != null) {
+                o.batch.fail();
+            } else if (then != null) {
+                then.run(); // the others are not to blame
+            }
         });
+    }
+
+    private static void sent(Options o, Runnable then) {
+        if (o.batch != null) {
+            o.batch.made();
+        }
+        if (then != null) {
+            then.run();
+        }
     }
 
     private static boolean isFile(TLRPC.MessageMedia media) {
@@ -478,10 +930,11 @@ public final class SpiderForward {
         return null;
     }
 
+    /** Without any progress for so long, a download is given up. */
     private static final int DOWNLOAD_TIMEOUT_MS = 120_000;
 
-    /** Finds (or downloads) the files of these messages one after another, then runs done. */
-    private static void fetch(int account, ArrayList<MessageObject> messages, File[] files, int index, Runnable done) {
+    /** Finds (or downloads) the files of these messages one after another, then runs done; failed if one is not to be had. */
+    private static void fetch(int account, ArrayList<MessageObject> messages, File[] files, int index, Runnable done, Runnable failed) {
         if (index >= messages.size()) {
             done.run();
             return;
@@ -490,7 +943,7 @@ public final class SpiderForward {
         final TLRPC.MessageMedia media = MessageObject.getMedia(m.messageOwner);
         files[index] = localFile(account, m);
         if (files[index] != null || !isFile(media)) {
-            fetch(account, messages, files, index + 1, done);
+            fetch(account, messages, files, index + 1, done, failed);
             return;
         }
         final TLRPC.PhotoSize size = media.photo == null ? null : FileLoader.getClosestPhotoSizeWithSize(media.photo.sizes, AndroidUtilities.getPhotoSize());
@@ -503,28 +956,35 @@ public final class SpiderForward {
             over[0] = true;
             center.removeObserver(observer[0], NotificationCenter.fileLoaded);
             center.removeObserver(observer[0], NotificationCenter.fileLoadFailed);
+            center.removeObserver(observer[0], NotificationCenter.fileLoadProgressChanged);
             AndroidUtilities.cancelRunOnUIThread(timeout[0]);
         };
         observer[0] = (id, acc, args) -> {
             if (over[0] || args.length == 0 || !name.equals(args[0])) {
                 return;
             }
+            if (id == NotificationCenter.fileLoadProgressChanged) {
+                AndroidUtilities.cancelRunOnUIThread(timeout[0]);
+                AndroidUtilities.runOnUIThread(timeout[0], DOWNLOAD_TIMEOUT_MS);
+                return;
+            }
             stop.run();
             files[index] = id == NotificationCenter.fileLoaded ? localFile(account, m) : null;
             if (files[index] != null) {
-                fetch(account, messages, files, index + 1, done);
+                fetch(account, messages, files, index + 1, done, failed);
             } else {
-                Spidergram.toast(SpiderStrings.REUPLOAD_FAILED);
+                failed.run();
             }
         };
         timeout[0] = () -> {
             if (!over[0]) {
                 stop.run();
-                Spidergram.toast(SpiderStrings.REUPLOAD_FAILED);
+                failed.run();
             }
         };
         center.addObserver(observer[0], NotificationCenter.fileLoaded);
         center.addObserver(observer[0], NotificationCenter.fileLoadFailed);
+        center.addObserver(observer[0], NotificationCenter.fileLoadProgressChanged);
         AndroidUtilities.runOnUIThread(timeout[0], DOWNLOAD_TIMEOUT_MS);
         if (size != null) {
             FileLoader.getInstance(account).loadFile(ImageLocation.getForObject(size, media.photo), m, "jpg", FileLoader.PRIORITY_HIGH, 1);
@@ -613,7 +1073,11 @@ public final class SpiderForward {
         p.payStars = o.payStars;
         p.monoForumPeer = o.monoForumPeer;
         p.suggestionParams = o.suggestion;
-        SendMessagesHelper.getInstance(account).sendMessage(p);
+        if (o.batch != null) {
+            o.batch.during(() -> SendMessagesHelper.getInstance(account).sendMessage(p));
+        } else {
+            SendMessagesHelper.getInstance(account).sendMessage(p);
+        }
     }
 
     /** A copy of the file is sent as if it had just been picked, with the attributes of the original. */
@@ -717,9 +1181,9 @@ public final class SpiderForward {
             return null;
         }
         SpiderExtras.ReplyFrom r = new SpiderExtras.ReplyFrom();
-        r.fromId = target.getFromChatId();
-        TLObject who = MessagesController.getInstance(account).getUserOrChat(r.fromId);
-        r.fromName = who instanceof TLRPC.User ? UserObject.getUserName((TLRPC.User) who) : who instanceof TLRPC.Chat ? ((TLRPC.Chat) who).title : "";
+        Source source = sourceOf(account, target.getFromChatId(), "");
+        r.fromId = source.id;
+        r.fromName = source.name;
         r.date = target.messageOwner.date;
         TLRPC.Chat chat = target.getDialogId() < 0 ? MessagesController.getInstance(account).getChat(-target.getDialogId()) : null;
         if (ChatObject.isChannel(chat) && target.getId() > 0) {

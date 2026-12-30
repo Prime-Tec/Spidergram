@@ -292,6 +292,14 @@ final class SpiderTrust {
         return t;
     }
 
+    static long deviceOf(String deviceKey) {
+        try {
+            return Long.parseLong(deviceKey.substring(deviceKey.indexOf(':') + 1));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     static long userOf(String deviceKey) {
         int at = deviceKey.indexOf(':');
         try {

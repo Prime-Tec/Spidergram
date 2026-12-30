@@ -67,7 +67,7 @@ final class SpiderCaps {
         }
         boolean ready = false;
         try {
-            ready = compute(ownerUid, dialogId, ck);
+            ready = compute(SpiderAuto.trustedOthers(ownerUid, dialogId), ck);
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -75,9 +75,8 @@ final class SpiderCaps {
         return ready;
     }
 
-    private static synchronized boolean compute(long ownerUid, long dialogId, String ck) {
+    private static synchronized boolean compute(List<String> others, String ck) {
         load();
-        List<String> others = SpiderAuto.trustedOthers(ownerUid, dialogId);
         if (others == null) {
             return false; // a key entered by hand: nothing is known about who else has it
         }
@@ -99,11 +98,12 @@ final class SpiderCaps {
     }
 
     /** Whether every other approved device of this chat has said that its build has this level. No patience ends this. */
-    static synchronized boolean everybodyHas(long ownerUid, long dialogId, int wanted) {
+    static boolean everybodyHas(long ownerUid, long dialogId, int wanted) {
         List<String> others = SpiderAuto.trustedOthers(ownerUid, dialogId);
-        if (others == null) {
-            return false;
-        }
+        return others != null && allHave(others, wanted);
+    }
+
+    private static synchronized boolean allHave(List<String> others, int wanted) {
         load();
         for (String device : others) {
             Integer level = levels.get(device);
@@ -130,8 +130,7 @@ final class SpiderCaps {
     static void note(long ownerUid, long dialogId, long userId, long deviceId, int level) {
         note(userId, deviceId, level);
         if (ownerUid != 0 && dialogId != 0) {
-            SpiderControl.Bundle pinned = SpiderAuto.pinned(userId, deviceId);
-            byte[] ed = pinned == null ? null : pinned.ed25519;
+            byte[] ed = SpiderAuto.signingKey(ownerUid, dialogId, userId, deviceId);
             boolean trusted = SpiderAuto.isTrusted(ownerUid, dialogId, userId, deviceId);
             SpiderV2Manager.notePeerCapsLevel(ownerUid, dialogId, userId, deviceId, level, ed, trusted);
         }

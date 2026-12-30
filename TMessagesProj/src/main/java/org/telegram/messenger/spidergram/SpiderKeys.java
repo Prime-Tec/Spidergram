@@ -104,6 +104,8 @@ public final class SpiderKeys {
         public final long created;
         final byte[] secret;
         final byte[] aeadKey;
+        /** As it lies in the storage. It is encrypted once: the Android Keystore is slow, and there may be hundreds of keys. */
+        private volatile String stored;
 
         Key(long ownerUid, long dialogId, byte[] secret, long created) {
             this.ownerUid = ownerUid;
@@ -113,6 +115,28 @@ public final class SpiderKeys {
             this.keyId = ByteBuffer.wrap(SpiderCrypto.hkdf(secret, null, label("key-id"), 4)).getInt();
             this.aeadKey = SpiderCrypto.hkdf(secret, null, label("aead"), SpiderCrypto.KEY_BYTES);
         }
+
+        /** The same secret with another time, or one that has just been read from the storage. */
+        Key(long ownerUid, long dialogId, byte[] secret, long created, String stored) {
+            this(ownerUid, dialogId, secret, created);
+            this.stored = isWrapped(stored) ? stored : null;
+        }
+
+        /** Best called before the lock of this class is taken. */
+        String stored() {
+            String s = stored;
+            if (s == null) {
+                s = wrap(secret);
+                if (isWrapped(s)) {
+                    stored = s; // else the Keystore did not answer: another time
+                }
+            }
+            return s;
+        }
+    }
+
+    private static boolean isWrapped(String stored) {
+        return stored != null && stored.startsWith(WRAPPED);
     }
 
     private static final class Chat {
@@ -481,6 +505,17 @@ public final class SpiderKeys {
         return new ArrayList<>(out);
     }
 
+    /** Chats of this account in which the user has switched encryption off, with a key or without one yet. */
+    static List<Long> switchedOff(long ownerUid) {
+        List<Long> out = new ArrayList<>();
+        for (Map.Entry<Long, Chat> e : of(ownerUid).chats.entrySet()) {
+            if (!e.getValue().send) {
+                out.add(e.getKey());
+            }
+        }
+        return out;
+    }
+
     /** Chats that have at least one legacy v1 key across all accounts. */
     static List<ChatRef> dialogsWithKeys() {
         ensureLoaded();
@@ -515,19 +550,24 @@ public final class SpiderKeys {
 
     // ---- writes (UI / control threads) ----------------------------------------------------------
 
-    public static synchronized Key generate(long ownerUid, long dialogId) {
+    public static Key generate(long ownerUid, long dialogId) {
         return generate(ownerUid, dialogId, now());
     }
 
     /** A new key, made at this moment. It is newer than every other key of the chat, whatever the clocks of their makers said. */
-    static synchronized Key generate(long ownerUid, long dialogId, long now) {
+    static Key generate(long ownerUid, long dialogId, long now) {
         if (ownerUid == 0) {
             return null;
         }
-        List<Key> known = keys(ownerUid, dialogId);
-        long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
-        Key key = new Key(ownerUid, dialogId, SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES), created);
-        addKey(ownerUid, dialogId, key, true);
+        Key key;
+        byte[] secret = SpiderCrypto.randomBytes(SpiderCrypto.KEY_BYTES);
+        String stored = wrap(secret);
+        synchronized (SpiderKeys.class) {
+            List<Key> known = keys(ownerUid, dialogId);
+            long created = known.isEmpty() ? now : Math.max(now, known.get(0).created + 1);
+            key = new Key(ownerUid, dialogId, secret, created, stored);
+            addKey(ownerUid, dialogId, key, false); // whether messages are encrypted is for the user to say, not for a new key
+        }
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
         return key;
     }
@@ -549,7 +589,7 @@ public final class SpiderKeys {
         for (Key k : chat.keys) {
             boolean later = k.keyId == keyId && k.created > limit;
             changed |= later;
-            list.add(later ? new Key(ownerUid, dialogId, k.secret, limit) : k);
+            list.add(later ? new Key(ownerUid, dialogId, k.secret, limit, k.stored) : k);
         }
         if (!changed) {
             return;
@@ -590,7 +630,7 @@ public final class SpiderKeys {
                 added = true;
             }
         }
-        if (!added) {
+        if (!added && (chat != null || old.send)) {
             return ids;
         }
         Collections.sort(list, SpiderKeys::compareKeys);
@@ -616,23 +656,28 @@ public final class SpiderKeys {
      * so a newer key becomes the sending key and an older one is kept only for reading.
      * Returns null if the key belongs to another chat of this account or was already deleted by age.
      */
-    static synchronized Key addEpoch(long ownerUid, long dialogId, byte[] secret, long created) {
+    static Key addEpoch(long ownerUid, long dialogId, byte[] secret, long created) {
         if (ownerUid == 0) {
             return null;
         }
-        ensureLoaded();
-        AccountKeys ak = accounts.get(ownerUid);
         Key key = new Key(ownerUid, dialogId, secret, created);
-        if (ak != null && ak.pruned.contains(key.keyId)) {
-            return null; // deleted on purpose: someone sending it again must not bring it back
+        if (byId(ownerUid, key.keyId) == null) {
+            key.stored();
         }
-        Key existing = ak == null ? null : ak.byId.get(key.keyId);
-        if (existing != null) {
-            return existing.dialogId == dialogId ? existing : null;
+        synchronized (SpiderKeys.class) {
+            ensureLoaded();
+            AccountKeys ak = accounts.get(ownerUid);
+            if (ak != null && ak.pruned.contains(key.keyId)) {
+                return null; // deleted on purpose: someone sending it again must not bring it back
+            }
+            Key existing = ak == null ? null : ak.byId.get(key.keyId);
+            if (existing != null) {
+                return existing.dialogId == dialogId ? existing : null;
+            }
+            addKey(ownerUid, dialogId, key, false);
+            pruneLocked();
         }
-        addKey(ownerUid, dialogId, key, false);
         SpiderV2Manager.noteV1ChatKey(ownerUid, dialogId, key.keyId, key.aeadKey);
-        pruneLocked();
         return key;
     }
 
@@ -742,11 +787,15 @@ public final class SpiderKeys {
         ensureLoaded();
         AccountKeys ak = accounts.get(ownerUid);
         Chat chat = ak == null ? null : ak.chats.get(dialogId);
-        if (chat == null) {
-            return;
+        if (chat == null && (send || dialogId == 0)) {
+            return; // on is how a chat starts
         }
+        if (ak == null) {
+            ak = EMPTY_ACCOUNT;
+        }
+        // Off is remembered before there is a key: the key that comes later does not turn it on.
         Map<Long, Chat> nextChats = new HashMap<>(ak.chats);
-        nextChats.put(dialogId, new Chat(send, new ArrayList<>(chat.keys)));
+        nextChats.put(dialogId, new Chat(send, chat == null ? new ArrayList<>() : new ArrayList<>(chat.keys)));
         Map<Long, AccountKeys> nextAccounts = new HashMap<>(accounts);
         nextAccounts.put(ownerUid, new AccountKeys(nextChats, ak.pruned, ak.plainTopics, ak.readOnly));
         publish(nextAccounts);
@@ -1118,7 +1167,7 @@ public final class SpiderKeys {
             boolean[] lost = new boolean[1];
             byte[] secret = unwrap(stored, lost);
             if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
-                keys.add(new Key(ownerUid, dialogId, secret, created));
+                keys.add(new Key(ownerUid, dialogId, secret, created, stored));
             } else if (secret == null && !lost[0]) {
                 Map<Long, JSONArray> chats = unreadable.get(ownerUid);
                 if (chats == null) {
@@ -1132,7 +1181,8 @@ public final class SpiderKeys {
             }
         }
         Collections.sort(keys, SpiderKeys::compareKeys);
-        return keys.isEmpty() ? null : new Chat(entry.optBoolean("send", true), keys);
+        boolean send = entry.optBoolean("send", true);
+        return keys.isEmpty() && send ? null : new Chat(send, keys);
     }
 
     /** True if the Keystore could not open some keys and it is time to try again. */
@@ -1160,7 +1210,7 @@ public final class SpiderKeys {
                     boolean[] lost = new boolean[1];
                     byte[] secret = down ? null : unwrap(stored, lost);
                     if (secret != null && secret.length == SpiderCrypto.KEY_BYTES) {
-                        back.add(new Key(account.getKey(), chat.getKey(), secret, item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0));
+                        back.add(new Key(account.getKey(), chat.getKey(), secret, item instanceof JSONObject ? ((JSONObject) item).optLong("t", 0) : 0, stored));
                         changed = true;
                     } else if (secret != null || lost[0]) {
                         changed = true;
@@ -1231,7 +1281,7 @@ public final class SpiderKeys {
                     JSONArray keys = new JSONArray();
                     for (Key k : e.getValue().keys) {
                         JSONObject item = new JSONObject();
-                        item.put("k", wrap(k.secret));
+                        item.put("k", k.stored());
                         item.put("t", k.created);
                         keys.put(item);
                     }

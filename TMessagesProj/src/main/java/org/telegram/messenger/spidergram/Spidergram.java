@@ -230,6 +230,11 @@ public final class Spidergram {
         return java.nio.ByteBuffer.wrap(h).getLong() & 0x3FFFFFFFFFFFFFFFL | 0x4000000000000000L;
     }
 
+    /** SendMessagesHelper: the app sends its key messages by itself, and what the person is writing in that chat stays. */
+    public static boolean keepsDraft(String message) {
+        return message != null && SpiderCodec.kind(message) == SpiderCodec.CONTROL;
+    }
+
     /**
      * True if this chat has a sending key for this account. Some topics may still send plain (the
      * lock button); this is the cautious check for code that only needs to know whether files may
@@ -481,7 +486,7 @@ public final class Spidergram {
                         if (dialogId == ownerUid) {
                             SpiderBackup.onSavedMessagesDocument(account, ownerUid, message);
                         } else if (dialogId < 0) {
-                            maybeImportAdminHistoryDocument(account, ownerUid, dialogId, message);
+                            SpiderTransfers.onDocument(account, ownerUid, dialogId, senderOf(ownerUid, message, dialogId), message);
                         }
                     }
                 }
@@ -545,13 +550,13 @@ public final class Spidergram {
         }
         Decrypted decrypted = decrypt(ownerUid, rawWire, dialogId, dialogId > 0 ? from : senderId(message.from_id, dialogId), SpiderCodec.CONTEXT_MESSAGE);
         if (decrypted == null || decrypted.expired) {
-            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, dialogId > 0 ? from : senderId(message.from_id, dialogId));
             if (archived != null) {
                 decrypted = archived;
             }
         }
         if (decrypted == null) {
-            if (!applyForwarded(ownerUid, message, dialogId, from) && message.fwd_from == null) {
+            if (!applyForwarded(ownerUid, message, dialogId, from) && !showAuthorUnverified(ownerUid, message, dialogId, from) && message.fwd_from == null) {
                 noteUnknownKey(ownerUid, dialogId, rawWire, message.date);
             }
             return;
@@ -627,6 +632,9 @@ public final class Spidergram {
                 SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_LEGACY_FORMAT);
             } else {
                 SpiderArchiveCodec.Record arc = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(rawWire));
+                if (arc != null && arc.isForwarded()) {
+                    SpiderForward.noteForeign(ownerUid, dialogId, message.id, SpiderV2Manager.dialogOfWire(ownerUid, rawWire));
+                }
                 if (arc != null && arc.isAdminTransferred()) {
                     SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_ADMIN_TRANSFERRED);
                 } else if (arc != null && arc.isLegacyFormat()) {
@@ -695,62 +703,6 @@ public final class Spidergram {
         }
     }
 
-    private static final java.util.Set<Long> adminHistoryHandled = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
-
-    /** Automatically opens an admin 30-day group history transfer document (.spiderhistory) addressed to this device. */
-    private static void maybeImportAdminHistoryDocument(final int account, final long ownerUid, final long dialogId, final TLRPC.Message message) {
-        if (ownerUid == 0 || dialogId >= 0 || message == null || message.media == null || message.media.document == null) {
-            return;
-        }
-        String fileName = FileLoader.getDocumentFileName(message.media.document);
-        if (fileName == null || !fileName.startsWith("spidergram-admin30d-") || !fileName.endsWith(".spiderhistory")) {
-            return;
-        }
-        final long docId = message.media.document.id;
-        if (docId == 0 || !adminHistoryHandled.add(docId)) {
-            return;
-        }
-        final long transportSender = senderOf(ownerUid, message, dialogId);
-        final java.io.File path = FileLoader.getInstance(account).getPathToMessage(message);
-        if (path != null && path.isFile() && path.length() > 66) {
-            org.telegram.messenger.Utilities.globalQueue.postRunnable(() -> {
-                try {
-                    byte[] bytes = readAllBytes(path);
-                    if (bytes != null) {
-                        SpiderAuto.importAdminHistoryTransfer(account, dialogId, transportSender, bytes);
-                    }
-                } catch (Throwable e) {
-                    FileLog.e(e);
-                }
-            });
-        } else {
-            // Download in background so the target device receives the 30-day archive automatically
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    FileLoader.getInstance(account).loadFile(message.media.document, message, FileLoader.PRIORITY_NORMAL, 0);
-                } catch (Throwable ignore) {
-                }
-            });
-        }
-    }
-
-    private static byte[] readAllBytes(java.io.File f) {
-        if (f == null || !f.isFile() || f.length() <= 0 || f.length() > 64L * 1024 * 1024) {
-            return null;
-        }
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
-            byte[] out = new byte[(int) f.length()];
-            int off = 0;
-            while (off < out.length) {
-                int r = fis.read(out, off, out.length - off);
-                if (r < 0) break;
-                off += r;
-            }
-            return off == out.length ? out : null;
-        } catch (Throwable e) {
-            return null;
-        }
-    }
 
     /**
      * My own key message that has not left yet, read back from the database: it has to go out exactly as it is,
@@ -854,7 +806,7 @@ public final class Spidergram {
             SpiderV2Manager.ForwardedOpenResult fr = SpiderV2Manager.openForwardedV2(
                     ownerUid, rawWire, dialogId, sender, message.id, message.date, viewOnce, chState);
             if (fr == null) {
-                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, sender);
                 if (archived == null) {
                     return false;
                 }
@@ -873,7 +825,7 @@ public final class Spidergram {
         }
         Decrypted d = openForwarded(ownerUid, rawWire, message.fwd_from, dialogId, sender);
         if (d == null) {
-            d = openFromArchive(ownerUid, rawWire, dialogId);
+            d = openFromArchive(ownerUid, rawWire, dialogId, sender);
         }
         if (d == null) {
             return false;
@@ -943,13 +895,15 @@ public final class Spidergram {
             }
             Decrypted d = decrypt(ownerUid, rawWire, dialogId, person, SpiderCodec.CONTEXT_MESSAGE);
             if (d == null || d.expired) {
-                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+                Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, person);
                 if (archived != null) {
                     d = archived;
                 }
             }
             if (d == null) {
-                applyForwarded(ownerUid, message, dialogId, person);
+                if (!applyForwarded(ownerUid, message, dialogId, person)) {
+                    showAuthorUnverified(ownerUid, message, dialogId, person);
+                }
                 return;
             }
             SpiderMarks.mark(ownerUid, dialogId, message.id);
@@ -992,8 +946,20 @@ public final class Spidergram {
             ctx.channelState = SpiderArchive.channelStateOf(acc, dialogId, null);
             SpiderV2Engine.RecvResult res = SpiderV2Manager.receiveSingle(
                     ownerUid, dialogId, SpiderCodec.CONTEXT_MESSAGE, rawWire, sender, false, update.date, ctx);
+            long source = 0;
+            if (kind == SpiderV2Codec.VERSION_MSG_V2 && (res == null || res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH
+                    || res.status == SpiderV2Engine.RecvStatus.DECRYPT_FAILED)) {
+                // Maybe a copy of a message of another chat, as in applyForwarded.
+                SpiderV2Manager.ForwardedOpenResult fr = SpiderV2Manager.openForwardedV2(
+                        ownerUid, rawWire, dialogId, sender, update.id, update.date, false, ctx.channelState);
+                if (fr != null) {
+                    res = fr.result;
+                    source = fr.sourceDialogId;
+                    SpiderForward.noteForeign(ownerUid, dialogId, update.id, source);
+                }
+            }
             if (res == null || res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH) {
-                if (res != null && res.status == SpiderV2Engine.RecvStatus.UNKNOWN_EPOCH && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId)) {
+                if (res != null && update.fwd_from == null && isSupportedDialog(ownerUid, dialogId) && SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
                     SpiderV2Manager.onUnknownEpoch(acc, ownerUid, dialogId, rawWire, update.id, person, update.date, false);
                     update.message = SpiderStrings.V2_WAITING_KEY;
                     update.entities = new ArrayList<>();
@@ -1033,7 +999,7 @@ public final class Spidergram {
             } else if (res.trustedLock) {
                 SpiderMarks.mark(ownerUid, dialogId, update.id);
             }
-            TLRPC.MessageReplyHeader reply = replyFromRef(ownerUid, dialogId, b.ref, update.reply_to);
+            TLRPC.MessageReplyHeader reply = source != 0 ? null : replyFromRef(ownerUid, dialogId, b.ref, update.reply_to);
             if (reply != null) {
                 update.reply_to = reply;
                 update.flags |= TLRPC.MESSAGE_FLAG_REPLY;
@@ -1077,7 +1043,7 @@ public final class Spidergram {
         }
         Decrypted d = decrypt(ownerUid, rawWire, dialogId, sender, SpiderCodec.CONTEXT_MESSAGE);
         if (d == null || d.expired) {
-            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId);
+            Decrypted archived = openFromArchive(ownerUid, rawWire, dialogId, person);
             if (archived != null) {
                 d = archived;
             }
@@ -1263,6 +1229,31 @@ public final class Spidergram {
             SpiderExtras e = body != null ? body.extras : media != null ? media.extras : null;
             return e == null ? new SpiderExtras() : e;
         }
+    }
+
+    /** Is what this phone keeps for this ciphertext by somebody else than who has sent it now? Copies marked as forwarded are. */
+    private static boolean isKeptFromAnother(long ownerUid, String rawWire, long sender) {
+        if (ownerUid == 0 || rawWire == null || sender <= 0) {
+            return false;
+        }
+        SpiderArchiveCodec.Record rec = SpiderArchive.get(ownerUid, SpiderRelayCodec.wireIdBytes(rawWire));
+        return rec != null && !(rec.isForwarded() && (rec.v2Auth == null || rec.v2Auth.length == 0)) && rec.senderId > 0 && rec.senderId != sender;
+    }
+
+    /** Null also if somebody else has sent it than this time: a copy of a ciphertext does not make its text theirs. */
+    private static Decrypted openFromArchive(long ownerUid, String rawWire, long dialogId, long sender) {
+        return isKeptFromAnother(ownerUid, rawWire, sender) ? null : openFromArchive(ownerUid, rawWire, dialogId);
+    }
+
+    private static boolean showAuthorUnverified(long ownerUid, TLRPC.Message message, long dialogId, long sender) {
+        if (!isKeptFromAnother(ownerUid, message.message, sender)) {
+            return false;
+        }
+        message.message = SpiderStrings.V2_AUTHOR_UNVERIFIED;
+        message.entities = new ArrayList<>();
+        message.flags &= ~TLRPC.MESSAGE_FLAG_HAS_ENTITIES;
+        SpiderMarks.replaceFlags(ownerUid, dialogId, message.id, SpiderMarks.FLAG_AUTHOR_UNVERIFIED);
+        return true;
     }
 
     private static Decrypted openFromArchive(long ownerUid, String rawWire, long dialogId) {
@@ -1681,7 +1672,7 @@ public final class Spidergram {
         }
         if (uid != 0 && isSupportedDialog(uid, dialogId)) {
             long normTopic = normalizeTopic(account, dialogId, topicId);
-            boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
+            boolean configured = isConfigured(account, uid, dialogId);
             boolean alwaysEnc = SpiderSecurityPrefs.isAlwaysEncrypt(account, dialogId);
             boolean explicitPlain = !configured
                     || (!alwaysEnc && (SpiderKeys.isSendExplicitlyDisabled(uid, dialogId)
@@ -1758,6 +1749,7 @@ public final class Spidergram {
         long ownerUid = SpiderKeys.uidOf(account);
         try {
             String wire = message.random_id == 0 ? null : sentWires.remove(message.random_id);
+            SpiderOpenly.onSent(ownerUid, org.telegram.messenger.MessageObject.getDialogId(message), message);
             if (message.random_id != 0) {
                 sentTopics.remove(message.random_id);
                 SpiderMarks.clearOutgoingEncryption(ownerUid, message.random_id);
@@ -1852,6 +1844,9 @@ public final class Spidergram {
         dropGhostReplies(account, request);
         noteEffect(request);
         try {
+            if (SpiderOpenly.spend(request)) {
+                return wireOpenly(request, account);
+            }
             if (request instanceof TLRPC.TL_messages_sendMessage) {
                 return wireSendMessage((TLRPC.TL_messages_sendMessage) request, account);
             } else if (request instanceof TLRPC.TL_messages_sendMedia) {
@@ -1884,7 +1879,8 @@ public final class Spidergram {
                 TLRPC.TL_messages_addPollAnswer r = (TLRPC.TL_messages_addPollAnswer) request;
                 long dialogId = DialogIdOf.input(r.peer);
                 long uid = SpiderKeys.uidOf(account);
-                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
+                stopWithoutKey(account, dialogId, null, 0);
+                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId)) {
                     throw new Blocked("poll");
                 }
             } else if (request instanceof TLRPC.TL_messages_sendQuickReplyMessages) {
@@ -1898,17 +1894,51 @@ public final class Spidergram {
                 TLRPC.TL_messages_appendTodoList r = (TLRPC.TL_messages_appendTodoList) request;
                 long dialogId = DialogIdOf.input(r.peer);
                 long uid = SpiderKeys.uidOf(account);
-                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId) || waits(account, dialogId, null, 0)) {
+                stopWithoutKey(account, dialogId, null, 0);
+                if (hasAnySendChannel(uid, dialogId) && !SpiderKeys.hasPlainTopics(uid, dialogId)) {
                     throw new Blocked("todo");
+                }
+            } else if (request instanceof TLRPC.TL_messages_forwardMessages) {
+                // SpiderForward sends these itself; what comes here anyway would be a copy made by the server, readable.
+                TLRPC.TL_messages_forwardMessages r = (TLRPC.TL_messages_forwardMessages) request;
+                TLRPC.InputReplyTo place = r.reply_to;
+                if (r.top_msg_id != 0) {
+                    TLRPC.TL_inputReplyToMessage topic = new TLRPC.TL_inputReplyToMessage();
+                    topic.top_msg_id = r.top_msg_id;
+                    topic.flags |= 1;
+                    place = topic;
+                }
+                if (!isExplicitlyPlain(account, DialogIdOf.input(r.to_peer), place, 0)) {
+                    throw new Blocked("forward");
                 }
             } else if (request instanceof TLRPC.TL_messages_composeMessageWithAI || request instanceof TLRPC.TL_messages_composeRichMessageWithAI) {
                 // These do not say for which chat the text is. The screens do not offer the AI in an encrypted one; this is the second lock.
                 if (SpiderGuard.onScreen(account)) {
                     throw new Blocked("ai");
                 }
+            } else if (request instanceof TLRPC.TL_messages_translateText) {
+                for (TLRPC.TL_textWithEntities t : ((TLRPC.TL_messages_translateText) request).text) {
+                    if (t != null && (SpiderGuard.isTyped(account, t.text) || SpiderGuard.isFromSealed(account, t.text))) {
+                        throw new Blocked("translate");
+                    }
+                }
+            } else if (request instanceof org.telegram.tgnet.tl.TL_account.getWebPagePreview) {
+                if (SpiderGuard.isTyped(account, ((org.telegram.tgnet.tl.TL_account.getWebPagePreview) request).message)) {
+                    throw new Blocked("preview");
+                }
+            } else if (request instanceof TLRPC.TL_messages_getInlineBotResults) {
+                TLRPC.TL_messages_getInlineBotResults r = (TLRPC.TL_messages_getInlineBotResults) request;
+                long dialogId = DialogIdOf.input(r.peer);
+                if (dialogId != 0 && SpiderGuard.on(account, dialogId, SpidergramUi.chatOnScreen())
+                        || SpiderGuard.isTyped(account, r.query)) {
+                    throw new Blocked("inline_search");
+                }
             }
         } catch (Blocked e) {
-            notifyBlocked(e.getMessage());
+            if (!"preview".equals(e.getMessage()) && !"inline_search".equals(e.getMessage()) // nobody asked for these by name
+                    && !SpiderOpenly.asks(account, request, e.getMessage())) { // or a question follows
+                notifyBlocked(e.getMessage());
+            }
             throw e;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -1916,6 +1946,47 @@ public final class Spidergram {
             throw new Blocked("error");
         }
         return null;
+    }
+
+    /** The user has just agreed that this one goes readable ({@link SpiderOpenly}). Nothing encrypted goes along with it. */
+    private static Runnable wireOpenly(TLObject request, int account) throws Blocked {
+        long randomId = 0;
+        long dialogId = 0;
+        TLRPC.InputReplyTo replyTo = null;
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
+            checkNotForeign(r.media);
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_sendInlineBotResult) {
+            TLRPC.TL_messages_sendInlineBotResult r = (TLRPC.TL_messages_sendInlineBotResult) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) {
+            org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage r = (org.telegram.tgnet.tl.TL_ephemeral.TL_sendMessage) request;
+            randomId = r.random_id;
+            dialogId = DialogIdOf.input(r.peer);
+            replyTo = r.reply_to;
+        } else if (request instanceof TLRPC.TL_messages_editMessage) {
+            checkNotForeign(((TLRPC.TL_messages_editMessage) request).media);
+        } else if (request instanceof TLRPC.TL_messages_forwardMessages) {
+            for (long id : ((TLRPC.TL_messages_forwardMessages) request).random_id) {
+                noteWire(id, null);
+            }
+        }
+        if (randomId != 0) {
+            noteWire(randomId, null);
+            // Not "this one goes plain": sent once more, it is asked about once more.
+            SpiderMarks.clearOutgoingEncryption(SpiderKeys.uidOf(account), randomId);
+        }
+        return replyTo == null ? null : wirePlain(account, dialogId, replyTo);
     }
 
     /**
@@ -2004,8 +2075,7 @@ public final class Spidergram {
         if (Boolean.FALSE.equals(recorded) && !alwaysEnc) {
             return true;
         }
-        boolean configured = SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId);
-        if (!configured) {
+        if (!isConfigured(account, uid, dialogId)) {
             return true;
         }
         if (!alwaysEnc) {
@@ -2020,6 +2090,12 @@ public final class Spidergram {
             }
         }
         return false;
+    }
+
+    /** Encryption is on in this chat. A group that has just become a supergroup takes it over before the first message goes out. */
+    private static boolean isConfigured(int account, long uid, long dialogId) {
+        return SpiderAuto.isAuto(uid, dialogId) || SpiderKeys.hasKeysForUid(uid, dialogId)
+                || dialogId < 0 && SpiderAuto.takeOverOldGroup(account, uid, dialogId);
     }
 
     /** Explicit-only plaintext decision for group voice chat messages (no topics, no recorded randomId). */
@@ -2097,7 +2173,12 @@ public final class Spidergram {
                     s.v2 = true;
                     return s;
                 }
-                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : "no_key");
+                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.MEMBER_CHECK ? SpiderV2Engine.MEMBER_CHECK
+                        : ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : SpiderV2Manager.isStorageBroken(uid) ? "storage"
+                        : SpiderV2Manager.hasNobodyToWriteTo(uid, dialogId) ? "nobody" : "no_key");
+            }
+            if (SpiderV2Manager.isMemberCheck(account, uid, dialogId)) {
+                throw new Blocked(SpiderV2Engine.MEMBER_CHECK);
             }
             s.key = keyFor(uid, dialogId);
             if (s.key != null) {
@@ -2223,9 +2304,10 @@ public final class Spidergram {
         }
         final SpiderKeys.Key key = sealing.key;
         long sender = outgoingSender(account, dialogId, r.send_as);
-        sealing.waitsUntil = r.schedule_date;
         final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 ? null
                 : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
+        final int scheduled = SpiderLater.timeFor(later, r.schedule_date);
+        sealing.waitsUntil = scheduled;
         // Sent again (a retry, or after a restart): the same ciphertext as before, so the copy in
         // the backup channel and the one on Telegram are recognised as one message (and v2 sendChain never advances).
         boolean relay = sealing.here() && sender > 0 && r.schedule_date == 0 && r.quick_reply_shortcut == null;
@@ -2267,11 +2349,14 @@ public final class Spidergram {
         r.message = wire;
         r.rich_message = null; // Telegram gets a text like any other
         setWireEntities(r, wire);
+        final int asked = r.schedule_date;
+        r.schedule_date = scheduled;
         restore.add(() -> {
             r.message = message;
             r.entities = entities;
             r.rich_message = rich;
             r.flags = flags;
+            r.schedule_date = asked;
         });
         stripQuote(r.reply_to, restore);
         return restore;
@@ -2314,6 +2399,8 @@ public final class Spidergram {
         if (isInlineMedia(r.media) || SpiderBoards.isBoard(r.media)) {
             final SpiderLater.Entry later = r.schedule_date == 0 || r.quick_reply_shortcut != null || !sealing.here() || sender <= 0 || SpiderBoards.isBoard(r.media) ? null
                     : SpiderLater.begin(account, dialogId, r.random_id, r.schedule_date, r.schedule_repeat_period, sealing.topicId, sealing.replyToMsgId);
+            final int scheduled = SpiderLater.timeFor(later, r.schedule_date);
+            sealing.waitsUntil = scheduled;
             String wire = sealing.v2
                     ? SpiderV2Manager.lookupCachedSentWire(sealing.uid(), "send:" + r.random_id)
                     : (relay ? SpiderRelay.reuse(r.random_id, key) : null); // the same ciphertext if it is sent again
@@ -2341,7 +2428,9 @@ public final class Spidergram {
             if (relay) {
                 SpiderRelay.onSealed(account, dialogId, key, r.random_id, relayTopic(account, dialogId, r.reply_to, r.random_id), replyToId(r.reply_to), wire);
             }
-            return new Substitute(asTextMessage(r, wire), restore);
+            TLRPC.TL_messages_sendMessage text = asTextMessage(r, wire);
+            text.schedule_date = scheduled;
+            return new Substitute(text, restore);
         }
         Attachment a = wireAttachment(r.media, restore);
         a.descriptor.caption = r.message == null ? "" : r.message;
@@ -2402,7 +2491,7 @@ public final class Spidergram {
         for (final TLRPC.TL_inputSingleMedia single : r.multi_media) {
             final Sealing sealing = sealingFor(account, dialogId, r.reply_to, single.random_id);
             if (sealing == null) {
-                throw new Blocked("media"); // half of an album cannot be in the clear
+                throw new Blocked("error"); // half of an album cannot be in the clear
             }
             final SpiderKeys.Key key = sealing.key;
             sealing.viewOnce = single.media != null && single.media.ttl_seconds != 0;
@@ -2463,7 +2552,7 @@ public final class Spidergram {
             }
             if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
                 if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
-                    throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                    throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
                 }
             } else if (!hasAnySendChannel(uid, dialogId)) {
                 throw new Blocked("no_key");
@@ -2536,6 +2625,11 @@ public final class Spidergram {
                 && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
                 && (r.flags & 2048) == 0 && r.rich_message == null) {
             return null; // closing an unencrypted poll from before encryption: carries no new text
+        }
+        if (r.media instanceof TLRPC.TL_inputMediaGeoLive && !waits && (r.flags & 2048) == 0 && r.rich_message == null
+                && !SpiderMarks.isEncrypted(uid, dialogId, r.id)
+                && (((TLRPC.TL_inputMediaGeoLive) r.media).stopped || SpiderOpenly.isLive(uid, dialogId, r.id))) {
+            return null; // the user agreed to this live location, or ends one
         }
         final Sealing sealing = editSealing(account, dialogId, r.id);
         if (sealing == null) {
@@ -2947,9 +3041,9 @@ public final class Spidergram {
     }
 
     /** SpiderRelay: an attachment message that came over the backup channel, or null. */
-    static SpiderMedia.Descriptor openRelayMedia(long ownerUid, long dialogId, long senderId, String wire) {
-        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2) {
-            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, 0, false);
+    static SpiderMedia.Descriptor openRelayMedia(long ownerUid, long dialogId, long senderId, String wire, long date) {
+        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2 || SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, date, false);
             if (res == null || !res.isMedia || res.body == null) {
                 return null;
             }
@@ -3139,12 +3233,12 @@ public final class Spidergram {
     /** SpiderRelay: a text that I have sealed myself. */
     static Body openMine(long ownerUid, long dialogId, String wire) {
         Decrypted d = openFromArchive(ownerUid, wire, dialogId);
-        return d != null ? d.body : openRelay(ownerUid, dialogId, ownerUid, wire);
+        return d != null ? d.body : openRelay(ownerUid, dialogId, ownerUid, wire, 0);
     }
 
     static SpiderMedia.Descriptor openMyMedia(long ownerUid, long dialogId, String wire) {
         Decrypted d = openFromArchive(ownerUid, wire, dialogId);
-        return d != null ? d.media : openRelayMedia(ownerUid, dialogId, ownerUid, wire);
+        return d != null ? d.media : openRelayMedia(ownerUid, dialogId, ownerUid, wire, 0);
     }
 
     /** SpiderServer: the new text of a message, for the backup channel alone. */
@@ -3158,7 +3252,7 @@ public final class Spidergram {
         s.editMsgId = msgId;
         if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
             if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
-                throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
             }
             s.v2 = true;
             return sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
@@ -3171,9 +3265,9 @@ public final class Spidergram {
     }
 
     /** SpiderRelay: the text of a message that came over the backup channel, or null. */
-    static Body openRelay(long ownerUid, long dialogId, long senderId, String wire) {
-        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2) {
-            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, 0, false);
+    static Body openRelay(long ownerUid, long dialogId, long senderId, String wire, long date) {
+        if (SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2 || SpiderV2Manager.isV2Chat(ownerUid, dialogId)) {
+            SpiderV2Engine.RecvResult res = openRelayV2(ownerUid, dialogId, senderId, wire, date, false);
             return res == null || res.isMedia || res.body == null ? null : Body.unpack(res.body);
         }
         Decrypted d = decrypt(ownerUid, wire, dialogId, senderId, SpiderCodec.CONTEXT_MESSAGE);
@@ -3262,7 +3356,7 @@ public final class Spidergram {
                     return forwardedEditSealing(uid, dialogId, source, s);
                 }
             }
-            throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+            throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
         }
         s.key = editKeyFor(uid, dialogId, messageId);
         if (s.key != null) {
@@ -3462,7 +3556,7 @@ public final class Spidergram {
                     s.account, uid, s.cryptoDialogId(), s.context, body, false, s.viewOnce,
                     cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, ref));
             if (res == null || !res.ok || res.wire == null) {
-                throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
+                throw new Blocked(SpiderV2Manager.whyNotSent(res));
             }
             if (res.wire.length() > maxChars) {
                 throw new Blocked("too_long");
@@ -3541,7 +3635,7 @@ public final class Spidergram {
                             s.account, uid, s.cryptoDialogId(), s.context, body, true, s.viewOnce,
                             cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, d.ref));
                     if (res == null || !res.ok || res.wire == null) {
-                        throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
+                        throw new Blocked(SpiderV2Manager.whyNotSent(res));
                     }
                     if (res.wire.length() <= maxChars) {
                         return res.wire;

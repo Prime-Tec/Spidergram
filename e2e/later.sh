@@ -20,6 +20,8 @@ CODE=0
 for i in 0 1 2; do
   wait ${PIDS[$i]} || CODE=1
   echo "== database $i: ${PARTS[$i]}"; tail -c 9000 /tmp/later$i.log
+  # every part has to say that it is done
+  [ "$(grep -c '^== [a-z]*: ok' /tmp/later$i.log)" = "$(wc -w <<< "${PARTS[$i]}")" ] || { echo "== database $i: not all parts were done"; CODE=1; }
 done
 [ $CODE = 0 ] || docker logs --tail 5 ydb0 | cut -c1-300
 echo "== done $(date +%T), code $CODE"

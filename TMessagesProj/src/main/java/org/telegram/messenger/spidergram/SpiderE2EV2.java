@@ -49,6 +49,16 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class SpiderE2EV2 {
 
+    /** How the made-up members take a packet: as in a private chat with a person they know. */
+    private static final SpiderV2Engine.ControlContext ANYBODY = new SpiderV2Engine.ControlContext(true, 0L, 0L, null);
+
+    /** The announcement comes from Telegram, which names the person who has sent it. */
+    private static SpiderV2Engine.ControlResult hear(SpiderV2Engine who, long chat, String wire) {
+        SpiderV2Codec.AnnounceV2 a = SpiderV2Codec.parseAnnounceV2(wire);
+        return who.onAnnounceV2(chat, wire, new SpiderV2Engine.ControlContext(true, 0L, a == null ? 0L : a.userId, null));
+    }
+
+
     private static final long GROUP_V2_ID = 1999000110L;
     private static final long GROUP_V2 = -GROUP_V2_ID;
     private static final long GROUP_OFFLINE_ID = 1999000111L;
@@ -98,9 +108,14 @@ final class SpiderE2EV2 {
     private static final long PEER_CAROL = 777056L;
     private static final long PEER_OLD = 777057L;
     private static final long PEER_DAVE = 777058L;
+    private static final long PEER_ERIN = 777069L;
 
     // ---- Mock Telegram server hooks (for real catchup, error handling & packet-confirm tests) ---
     private static volatile boolean mockHistoryActive;
+    /** So many requests get no answer at all: for the history of {@link #GROUP_SILENT}, for a person nobody knows. */
+    private static final AtomicInteger mockSilent = new AtomicInteger(), mockSilentUsers = new AtomicInteger(), mockUnanswered = new AtomicInteger();
+    private static final long GROUP_SILENT_ID = 1999000143L;
+    private static final long GROUP_SILENT = -GROUP_SILENT_ID;
     private static final Map<Long, List<TLRPC.Message>> mockHistoryByDialog = Collections.synchronizedMap(new HashMap<>());
     private static final Map<Long, AtomicInteger> mockHistoryCallsByDialog = Collections.synchronizedMap(new HashMap<>());
     private static final Map<Long, List<Integer>> mockHistoryOffsetDatesByDialog = Collections.synchronizedMap(new HashMap<>());
@@ -121,6 +136,237 @@ final class SpiderE2EV2 {
     private static volatile long mockHugeVirtualDialog;
     private static volatile int mockHugeVirtualDate;
 
+    /** "dialog:user" -> present, absent or hidden; no entry = no answer. */
+    static final Map<String, String> whoIsHere = Collections.synchronizedMap(new HashMap<>());
+
+    static TLObject membersAnswer(TLObject request) {
+        if (request instanceof TLRPC.TL_channels_getParticipant) {
+            TLRPC.TL_channels_getParticipant r = (TLRPC.TL_channels_getParticipant) request;
+            String what = whoIsHere.get(-r.channel.channel_id + ":" + (r.participant == null ? 0L : r.participant.user_id));
+            if ("present".equals(what)) {
+                TLRPC.TL_channels_channelParticipant is = new TLRPC.TL_channels_channelParticipant();
+                is.participant = new TLRPC.TL_channelParticipant();
+                is.participant.user_id = r.participant.user_id;
+                return is;
+            } else if (what != null) {
+                TLRPC.TL_error no = new TLRPC.TL_error();
+                no.code = 400;
+                no.text = "absent".equals(what) ? "USER_NOT_PARTICIPANT" : "CHAT_ADMIN_REQUIRED";
+                return no;
+            }
+        } else if (request instanceof TLRPC.TL_channels_getParticipants && ((TLRPC.TL_channels_getParticipants) request).filter instanceof TLRPC.TL_channelParticipantsAdmins
+                && whoIsHere.containsValue("hidden")) {
+            return new TLRPC.TL_channels_channelParticipants();
+        } else if (request instanceof TLRPC.TL_messages_getFullChat) {
+            String group = -((TLRPC.TL_messages_getFullChat) request).chat_id + ":";
+            boolean known = false;
+            TLRPC.TL_messages_chatFull is = new TLRPC.TL_messages_chatFull();
+            is.full_chat = new TLRPC.TL_chatFull();
+            is.full_chat.participants = new TLRPC.TL_chatParticipants();
+            TLRPC.TL_chatParticipant me = new TLRPC.TL_chatParticipant();
+            me.user_id = SpiderE2E.ME;
+            is.full_chat.participants.participants.add(me);
+            synchronized (whoIsHere) {
+                for (Map.Entry<String, String> e : whoIsHere.entrySet()) {
+                    if (e.getKey().startsWith(group)) {
+                        known = true;
+                        if ("present".equals(e.getValue())) {
+                            TLRPC.TL_chatParticipant p = new TLRPC.TL_chatParticipant();
+                            p.user_id = Long.parseLong(e.getKey().substring(group.length()));
+                            is.full_chat.participants.participants.add(p);
+                        }
+                    }
+                }
+            }
+            return known ? is : null;
+        }
+        return null;
+    }
+
+    private static void leaves(long dialogId, long userId, long at) {
+        TLRPC.TL_messageService m = new TLRPC.TL_messageService();
+        m.id = 77_000 + (int) (at % 1000);
+        m.peer_id = new TLRPC.TL_peerChannel();
+        m.peer_id.channel_id = -dialogId;
+        m.date = (int) at;
+        TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
+        del.user_id = userId;
+        m.action = del;
+        SpiderAuto.onService(SpiderE2E.ME, m);
+    }
+
+    private static volatile String lastRead;
+    private static final Set<String> inBoxes = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
+    private static boolean reads(FictionalV2Peer who, long chat, long dialogId, String text) {
+        List<String> keys = mockSentKeyPacketsByDialog.get(dialogId), wires = new ArrayList<>();
+        if (keys == null) return false;
+        if (mockSentDataWiresByDialog.get(dialogId) != null) wires.addAll(mockSentDataWiresByDialog.get(dialogId));
+        StringBuilder how = new StringBuilder();
+        for (String k : new ArrayList<>(keys)) how.append(" key:").append(who.engine.onKeysV2(chat, k, ANYBODY).reason);
+        // While Telegram is out of reach it goes through the mailbox: whoever has the keys looks there, the others are given what was found.
+        for (SpiderV2Engine.EpochState e : new ArrayList<>(who.engine.chat(chat).epochs.values())) {
+            if (e.creatorUserId != SpiderE2E.ME) continue;
+            try {
+                JSONObject box = new JSONObject().put("k", Base64.encodeToString(e.relayKey, Base64.NO_WRAP)).put("after", 0);
+                org.json.JSONArray items = SpiderE2E.http(new JSONObject().put("op", "poll").put("boxes", new org.json.JSONArray().put(box))).getJSONArray("boxes").getJSONObject(0).optJSONArray("items");
+                for (int n = 0; items != null && n < items.length(); n++) {
+                    byte[] raw = Base64.decode(items.getJSONObject(n).getString("d"), Base64.NO_WRAP);
+                    if (SpiderRelayCodec.isHidden(raw)) raw = SpiderRelayCodec.unhide(raw, e.relayKey, e.relayItemKey);
+                    SpiderRelayCodec.Item item = raw == null ? null : SpiderRelayCodec.parse(raw);
+                    if (item != null && item.type == SpiderRelayCodec.TYPE_MESSAGE) inBoxes.add(SpiderCodec.wrapBytes(item.envelope));
+                }
+            } catch (Exception x) {
+                how.append(' ').append(x);
+            }
+        }
+        wires.addAll(inBoxes);
+        for (String w : new ArrayList<>(wires)) {
+            SpiderV2Engine.RecvResult r = who.engine.receiveMessage(chat, SpiderCodec.CONTEXT_MESSAGE, w, SpiderE2E.ME, false);
+            how.append(" letter:").append(r.status);
+            if ((r.status == SpiderV2Engine.RecvStatus.OK || r.status == SpiderV2Engine.RecvStatus.FROM_ARCHIVE) && r.body != null && text.equals(Spidergram.Body.unpack(r.body).text)) return true;
+        }
+        lastRead = how.toString();
+        return false;
+    }
+
+    /** The device has its mark of trust, whether or not something about its owner is being asked now. */
+    private static boolean marked(long dialogId, FictionalV2Peer who) {
+        SpiderV2Manager.AccountRuntime rt = SpiderV2Manager.runtime(SpiderE2E.ME);
+        SpiderV2Engine.PeerDevice d = rt == null ? null : rt.engine.chat(Spidergram.wireChatId(SpiderE2E.ME, dialogId)).knownDevices.get(who.key());
+        return d != null && d.trusted;
+    }
+
+    private static String presence(long dialogId) {
+        SpiderV2Manager.AccountRuntime rt = SpiderV2Manager.runtime(SpiderE2E.ME);
+        if (rt == null) return "no runtime";
+        SpiderV2Engine.ChatState st = rt.engine.chat(Spidergram.wireChatId(SpiderE2E.ME, dialogId));
+        StringBuilder b = new StringBuilder("v" + st.protocolVersion + " now " + SpiderV2Manager.serverNowSeconds(0) + " log " + mockSendOrderLog + " waits " + rt.pendingSendRetries.keySet());
+        for (Map.Entry<Long, SpiderV2Engine.Presence> e : st.presence.entrySet()) {
+            b.append(" | ").append(e.getKey()).append(" R").append(e.getValue().removedAt).append(" P").append(e.getValue().joinedAt).append(" Q").append(e.getValue().doubtAt);
+        }
+        for (SpiderV2Engine.PeerDevice d : st.knownDevices.values()) b.append(" | ").append(d.key()).append(d.trusted ? " trusted" : " waits");
+        for (SpiderV2Engine.EpochState e : st.epochs.values()) {
+            b.append(" | epoch ").append(e.epochSeq).append(' ').append(e.epochIdHex(), 0, 6).append(" of ").append(e.members.size()).append(" by ").append(e.creatorUserId);
+        }
+        b.append(" | letters ").append(SpiderRelay.undecidedForTest(SpiderE2E.ME, dialogId)).append(SpiderRelay.waitingForTest(SpiderE2E.ME, dialogId)).append(" | tries ").append(rt.retryAttemptsByMsgId);
+        for (TLRPC.Message m : SpiderE2E.all(dialogId)) if (m.out) b.append(" | ").append(m.id).append(" st").append(m.send_state).append(' ').append(m.message == null ? "" : m.message.substring(0, Math.min(12, m.message.length())));
+        return b.toString();
+    }
+
+    /** Who is in a group: Telegram is asked before anything changes, what is written meanwhile waits and goes by itself. */
+    static void members() throws Exception {
+        SpiderE2E.log("== v2: who is in the group");
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
+        final long id = 1999000161L, group = -id, chat = Spidergram.wireChatId(SpiderE2E.ME, group);
+        try {
+            mockSendActive = true;
+            mockSendTargetDialogs.add(group);
+            long now = SpiderV2Manager.serverNowSeconds(0);
+            FictionalV2Peer bob = setupPairedV2ChatWithEpoch(id, "Кто в группе", PEER_BOB, 91301L, "Боб", "Местный", now);
+            bob.clockOverrideSec = 0L;
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91302L);
+            carol.storage.backfillComplete.add(chat);
+            carol.engine.initFreshV2Chat(chat, false);
+            hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, group));
+            final TLRPC.TL_user carolUser = SpiderE2E.user(PEER_CAROL, "Кэрол", "Местная", "user_" + PEER_CAROL);
+            carolUser.access_hash = 5;
+            SpiderE2E.ui(() -> MessagesController.getInstance(0).putUser(carolUser, false));
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, group, PEER_CAROL, carol.announceWire(chat, false), (int) now, false, null);
+            SpiderAuto.approve(0, group, carol.key());
+            SpiderE2E.await("a group of three", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId())
+                    && SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, group), null);
+            SpiderE2E.sleep(2000);
+
+            int seq = SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group);
+            whoIsHere.put(group + ":" + PEER_CAROL, "present");
+            leaves(group, PEER_CAROL, now - 5 * 86400L);
+            SpiderE2E.sleep(4000);
+            SpiderE2E.check("an old departure changes nothing for a member", SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId())
+                    && SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group) == seq && !SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group),
+                    seq + " -> " + SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group));
+
+            // A restart before the answer: nobody is taken out meanwhile.
+            whoIsHere.clear();
+            leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderE2E.check("a restart does not answer the question", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
+            SpiderE2E.sleep(1500);
+            whoIsHere.put(group + ":" + PEER_CAROL, "present");
+            SpiderE2E.await("the member is still here", 60000, () -> {
+                SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, group);
+                SpiderE2E.sleep(1000);
+                return SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId());
+            }, () -> presence(group));
+            SpiderE2E.sleep(2000);
+
+            whoIsHere.clear();
+            mockSendOrderLog.clear();
+            leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
+            final String text = "Без Кэрол";
+            SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(
+                    text, group, null, null, null, true, null, null, null, true, 0, 0, null, false)));
+            SpiderE2E.sleep(6000);
+            TLRPC.Message held = SpiderE2E.find(group, text);
+            SpiderE2E.check("without an answer the message waits, trust stays", mockSentDataWiresByDialog.get(group) == null
+                    && held != null && held.send_state != 0 && SpiderRelay.wireOf(SpiderE2E.ME, group, held.id) == null
+                    && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
+            SpiderE2E.log("waiting: " + presence(group));
+            whoIsHere.put(group + ":" + PEER_CAROL, "absent");
+            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> lastRead + " " + presence(group));
+            SpiderE2E.check("who left does not read it", !marked(group, carol) && !reads(carol, chat, group, text), presence(group));
+
+            // Bob: the app is started anew before the answer, and the group hides its members.
+            leaves(group, PEER_BOB, SpiderV2Manager.serverNowSeconds(0));
+            SpiderE2E.sleep(2000);
+            String before0 = presence(group);
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderE2E.check("the question is not forgotten", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, bob), before0 + " -> " + presence(group));
+            whoIsHere.put(group + ":" + PEER_BOB, "hidden");
+            SpiderE2E.await("a hidden list: the device waits for an approval", 90000, () -> {
+                SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, group);
+                SpiderE2E.sleep(1000);
+                return !SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && !marked(group, bob)
+                        && !SpiderAuto.isRejectedOrRemoved(SpiderE2E.ME, group, PEER_BOB, bob.deviceId());
+            }, () -> presence(group));
+            SpiderAuto.approve(0, group, bob.key());
+            SpiderE2E.await("and gets it back", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), () -> presence(group));
+
+            // Encryption that is turned off stays off when the group moves.
+            final long before = 1999000162L, after = 1999000163L;
+            registerGroupInApp(before, "До переезда", PEER_BOB, "Боб", "Местный");
+            SpiderAuto.enable(0, -before);
+            SpiderKeys.setSendEnabled(SpiderE2E.ME, -before, false);
+            TLRPC.TL_messageService moved = new TLRPC.TL_messageService();
+            moved.peer_id = new TLRPC.TL_peerChat();
+            moved.peer_id.chat_id = before;
+            moved.date = SpiderE2E.now();
+            moved.action = new TLRPC.TL_messageActionChatMigrateTo();
+            moved.action.channel_id = after;
+            SpiderAuto.onService(SpiderE2E.ME, moved);
+            SpiderE2E.check("turned off stays off after a move", SpiderKeys.isSendExplicitlyDisabled(SpiderE2E.ME, -after) && !SpiderKeys.isSendEnabled(SpiderE2E.ME, -after), null);
+
+            // The mailbox introduces nobody, the same letter from Telegram does.
+            FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 91303L);
+            final String hello = dave.announceWire(chat, false);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, group, PEER_DAVE, hello, SpiderE2E.now(), true, null);
+            SpiderE2E.check("the mailbox introduces nobody", !knows(group, dave), null);
+            SpiderE2E.fromTelegram(group, PEER_DAVE, 77_900, hello, SpiderE2E.now());
+            SpiderE2E.await("Telegram does", 20000, () -> knows(group, dave), null);
+        } finally {
+            whoIsHere.clear();
+            resetMockTelegram();
+        }
+    }
+
+    private static boolean knows(long dialogId, FictionalV2Peer who) {
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, dialogId)) {
+            if (d.key.equals(who.key())) return true;
+        }
+        return false;
+    }
+
     static TLObject mockLocalAnswer(TLObject request, int account) {
         if (!mockHistoryActive || account != 0) {
             return null;
@@ -128,6 +374,10 @@ final class SpiderE2EV2 {
         if (request instanceof TLRPC.TL_messages_getHistory) {
             TLRPC.TL_messages_getHistory r = (TLRPC.TL_messages_getHistory) request;
             long dialogId = Spidergram.DialogIdOf.input(r.peer);
+            if (dialogId == GROUP_SILENT && mockSilent.getAndDecrement() > 0) {
+                mockUnanswered.incrementAndGet();
+                return null; // nobody answers this one
+            }
             mockHistoryCallsByDialog.computeIfAbsent(dialogId, k -> new AtomicInteger(0)).incrementAndGet();
             if (r.offset_date > 0) {
                 mockHistoryOffsetDatesByDialog.computeIfAbsent(dialogId, k -> Collections.synchronizedList(new ArrayList<>())).add(r.offset_date);
@@ -188,6 +438,13 @@ final class SpiderE2EV2 {
         if (request instanceof TLRPC.TL_messages_getDialogs) {
             return new TLRPC.TL_messages_dialogs();
         }
+        if (request instanceof TLRPC.TL_users_getUsers) {
+            if (mockSilentUsers.getAndDecrement() > 0) {
+                mockUnanswered.incrementAndGet();
+                return null;
+            }
+            return new org.telegram.tgnet.Vector<>(TLRPC.User::TLdeserialize); // nobody by that number, but an answer all the same
+        }
         if (request instanceof TLRPC.TL_messages_getChats || request instanceof TLRPC.TL_channels_getChannels) {
             return new TLRPC.TL_messages_chats();
         }
@@ -240,6 +497,9 @@ final class SpiderE2EV2 {
 
     private static void resetMockTelegram() {
         mockHistoryActive = false;
+        mockSilent.set(0);
+        mockSilentUsers.set(0);
+        mockUnanswered.set(0);
         mockHistoryByDialog.clear();
         mockHistoryCallsByDialog.clear();
         mockHistoryOffsetDatesByDialog.clear();
@@ -387,6 +647,24 @@ final class SpiderE2EV2 {
             return engine.buildAnnounce(wireChatId, needEpoch);
         }
 
+        /** Posts a letter of the newest epoch into its mailbox. target: the wire id of the message that an edit changes. */
+        void post(SpiderV2Engine.EpochState box, byte type, String target, String wire) throws Exception {
+            SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
+            item.type = type;
+            item.flags = SpiderRelayCodec.FLAG_RELAY_ONLY;
+            item.userId = uid;
+            item.deviceId = deviceId();
+            item.date = SpiderV2Manager.serverNowSeconds(0);
+            item.replyWire = target == null ? null : SpiderRelay.fromHex(target);
+            item.envelope = SpiderCodec.unwrapBytes(wire);
+            byte[] hidden = SpiderRelayCodec.hide(SpiderRelayCodec.seal(item, box.relayKey, engine.deviceState().ed25519Priv), box.relayKey, box.relayItemKey);
+            SpiderE2E.http(new JSONObject().put("op", "send").put("k", Base64.encodeToString(box.relayKey, Base64.NO_WRAP)).put("d", Base64.encodeToString(hidden, Base64.NO_WRAP)));
+        }
+
+        String letter(long wireChatId, String text) {
+            return engine.sendMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.Body.pack(SpiderE2E.ME, text, new ArrayList<>(), null, null), false, false, true).wire;
+        }
+
         /** Posts a v2 control packet into an epoch's mailbox on the local relay server (10.0.2.2:8099). */
         void postControlToRelay(SpiderV2Engine.EpochState targetBoxEpoch, String controlWire) throws Exception {
             SpiderRelayCodec.Item item = new SpiderRelayCodec.Item();
@@ -459,6 +737,176 @@ final class SpiderE2EV2 {
 
     // ---- 2. Main Release B suite ----------------------------------------------------------------
 
+    private static final long GROUP_MAIL_ID = 1999000151L;
+    private static final long GROUP_MAIL = -GROUP_MAIL_ID;
+    private static final long GROUP_OLD_KEYS = -1999000152L;
+
+    /** Letters of a v2 chat that come through the mailbox: from a new device, changed, in the older format; a mailbox that does not answer. */
+    static void mailbox() throws Exception {
+        SpiderE2E.log("== v2: letters through the mailbox");
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
+        final long now = SpiderV2Manager.serverNowSeconds(0), chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_MAIL);
+        FictionalV2Peer bob = setupPairedV2ChatWithEpoch(GROUP_MAIL_ID, "Письма через ящик", PEER_BOB, 91201L, "Боб", "Почтовый", now);
+        bob.clockOverrideSec = 0L;
+        final String first = "Письмо из ящика", changed = "Письмо из ящика, исправленное";
+        SpiderV2Engine.EpochState box = bob.engine.activeSendEpoch(chat);
+        final String wire = bob.letter(chat, first), id = SpiderRelayCodec.wireId(wire);
+        bob.post(box, SpiderRelayCodec.TYPE_MESSAGE, null, wire);
+        SpiderRelay.wake();
+        SpiderE2E.await("a letter of a known device comes", 40000, () -> SpiderE2E.find(GROUP_MAIL, first) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+
+        // A new device: what it writes waits for the decision about it.
+        FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91202L);
+        carol.storage.backfillComplete.add(chat);
+        carol.engine.initFreshV2Chat(chat, false);
+        hear(carol.engine, chat, bob.announceWire(chat, false));
+        hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL));
+        String hello = carol.announceWire(chat, false);
+        hear(bob.engine, chat, hello);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, hello, (int) now, false, null);
+        SpiderV2Engine.RotateResult next = bob.engine.rotateEpoch(chat, true);
+        for (String p : next.packets) {
+            carol.engine.onKeysV2(chat, p, ANYBODY);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_BOB, p, SpiderE2E.now(), false, null);
+        }
+        confirmAll(bob.engine, chat, next.epochId, next.packets);
+        SpiderV2Engine.EpochState box2 = bob.engine.activeSendEpoch(chat);
+        final String news = "Пишу с нового телефона";
+        carol.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, carol.letter(chat, news));
+        SpiderE2E.await("a letter of a new device is taken from the mailbox", 40000, () -> {
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            return SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1;
+        }, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.sleep(3000);
+        SpiderE2E.check("a letter of a new device waits", SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, news) == null && !SpiderAuto.isTrusted(SpiderE2E.ME, GROUP_MAIL, PEER_CAROL, carol.deviceId()), SpiderE2E.dump(GROUP_MAIL));
+        SpiderAuto.approve(0, GROUP_MAIL, carol.key());
+        SpiderE2E.await("approved, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, news) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        boolean listed = false;
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, GROUP_MAIL)) {
+            listed |= d.key.equals(carol.key()) && d.state == SpiderAuto.STATE_TRUSTED;
+        }
+        SpiderE2E.check("and the screen says the same of the device", listed, null);
+
+        // A message is changed by who wrote it; the archive keeps the signature of the new text.
+        carol.post(box2, SpiderRelayCodec.TYPE_EDIT, id, carol.letter(chat, "Правка от другого"));
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
+        SpiderE2E.sleep(8000);
+        SpiderArchiveCodec.Record kept = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(id));
+        SpiderE2E.check("another person's change is not taken", SpiderE2E.find(GROUP_MAIL, first) != null && kept != null && first.equals(Spidergram.Body.unpack(kept.body).text), SpiderE2E.dump(GROUP_MAIL));
+        String previous = id;
+        for (String text : new String[]{changed, changed + " дважды"}) {
+            final String version = bob.letter(chat, text), versionId = SpiderRelayCodec.wireId(version);
+            bob.post(box2, SpiderRelayCodec.TYPE_EDIT, id, version);
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            SpiderE2E.await("the author's is", 40000, () -> SpiderE2E.find(GROUP_MAIL, text) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+            SpiderArchiveCodec.Record after = SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(versionId));
+            SpiderE2E.check("the archive has the new text with its signature", after != null && text.equals(Spidergram.Body.unpack(after.body).text) && after.v2Auth != null
+                    && carol.engine.verifyImportedAuth(chat, PEER_BOB, after.body, false, after.v2Auth).status == SpiderV2Codec.V2AuthVerifyStatus.VERIFIED_PINNED, after == null ? "no record" : "auth " + (after.v2Auth != null));
+            SpiderE2E.check("and only the new one", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(previous)) == null, null);
+            previous = versionId;
+        }
+
+        // Changes that come before their message.
+        final String there = "Письмо, которое задержалось", fixed = "Письмо, которое задержалось, с правкой";
+        final String held = bob.letter(chat, there), heldId = SpiderRelayCodec.wireId(held);
+        final String own = bob.letter(chat, fixed), other = carol.letter(chat, "Правка от другого до письма");
+        carol.post(box2, SpiderRelayCodec.TYPE_EDIT, heldId, other);
+        bob.post(box2, SpiderRelayCodec.TYPE_EDIT, heldId, own);
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+        SpiderE2E.sleep(3000);
+        SpiderE2E.check("changes wait for their message and are not opened", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(own))) == null
+                && SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(other))) == null, SpiderE2E.dump(GROUP_MAIL));
+        bob.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, held);
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+        SpiderE2E.await("the message comes with its author's change", 40000, () -> SpiderE2E.find(GROUP_MAIL, fixed) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.check("and without the other one", SpiderArchive.get(SpiderE2E.ME, SpiderRelay.fromHex(SpiderRelayCodec.wireId(other))) == null, null);
+
+        // The older format: right after the move it is on its way, later it is marked.
+        SpiderKeys.Key old = SpiderKeys.generate(SpiderE2E.ME, GROUP_MAIL);
+        final String late = "Письмо в старом виде";
+        final String v1 = SpiderCodec.seal(old.aeadKey, old.keyId, SpiderCodec.CONTEXT_MESSAGE, chat, PEER_BOB, Spidergram.Body.pack(SpiderE2E.ME, late, new ArrayList<>(), null, null), false, true);
+        SpiderV2Manager.setTestClockOffsetSeconds(900L);
+        try {
+            bob.post(box2, SpiderRelayCodec.TYPE_MESSAGE, null, v1);
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL); // an older mailbox by now
+            SpiderE2E.await("a letter in the older format is read", 40000, () -> SpiderE2E.find(GROUP_MAIL, late) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+            TLRPC.Message m = SpiderE2E.find(GROUP_MAIL, late);
+            SpiderE2E.check("and marked as one", m != null && (SpiderMarks.flagsOf(0, GROUP_MAIL, m.id) & SpiderMarks.FLAG_LEGACY_FORMAT) != 0, m == null ? null : SpiderMarks.flagsOf(0, GROUP_MAIL, m.id));
+        } finally {
+            SpiderV2Manager.setTestClockOffsetSeconds(0L);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_MAIL);
+        }
+
+        // A short update with a message sent on from this chat.
+        final String on = "Переслано в личку";
+        SpiderE2E.shortUpdate(PEER_BOB, 98_720, bob.engine.sendMessage(chat, SpiderCodec.CONTEXT_FORWARD, Spidergram.Body.pack(SpiderE2E.ME, on, new ArrayList<>(), null, null), false, false, true).wire);
+        SpiderE2E.await("a short update with a forwarded message is read at once", 15000, () -> SpiderE2E.find(PEER_BOB, on) != null, () -> SpiderE2E.dump(PEER_BOB));
+
+        // The mailbox does not answer: nothing counts as read.
+        SpiderE2E.http(new JSONObject().put("op", "test_later").put("deaf", 14));
+        SpiderE2E.sleep(1500); // what was asked before that
+        SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+        SpiderRelay.wake();
+        SpiderE2E.sleep(8000);
+        SpiderE2E.check("an unanswered look is not a look", !SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME), null);
+        SpiderE2E.await("the next one is", 60000, () -> {
+            SpiderRelay.wake();
+            SpiderE2E.sleep(1500);
+            return SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME);
+        }, null);
+
+        // Two new versions that still write in the older format: the newer keys of a device do not replace those of the older exchange.
+        FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 91203L);
+        SpiderControl.Identity both = SpiderControl.Identity.generate(PEER_DAVE);
+        SpiderControl.Bundle v1Bundle = new SpiderControl.Bundle(PEER_DAVE, dave.deviceId(), dave.ed25519Pub(), both.bundle.x25519, both.bundle.mlkem);
+        SpiderAuto.e2eJoin(GROUP_OLD_KEYS, SpiderE2E.ME, v1Bundle);
+        SpiderV2Manager.onControlV2(-1, SpiderE2E.ME, GROUP_OLD_KEYS, PEER_DAVE, dave.announceWire(Spidergram.wireChatId(SpiderE2E.ME, GROUP_OLD_KEYS), false), SpiderE2E.now(), false, null);
+        SpiderControl.Bundle seen = SpiderAuto.pinned(PEER_DAVE, dave.deviceId());
+        SpiderE2E.check("the keys of the older exchange stay with the device", seen != null && Arrays.equals(seen.x25519, v1Bundle.x25519) && Arrays.equals(seen.mlkem, v1Bundle.mlkem), null);
+        SpiderAuto.disable(SpiderE2E.ME, GROUP_OLD_KEYS);
+        SpiderKeys.removeAll(SpiderE2E.ME, GROUP_OLD_KEYS);
+
+        // A letter of one more new device waits through a restart of the app, see mailboxAfterRestart().
+        FictionalV2Peer erin = new FictionalV2Peer(PEER_ERIN, 91204L);
+        erin.storage.backfillComplete.add(chat);
+        erin.engine.initFreshV2Chat(chat, false);
+        hear(erin.engine, chat, bob.announceWire(chat, false));
+        hear(erin.engine, chat, carol.announceWire(chat, false));
+        hear(erin.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL));
+        hello = erin.announceWire(chat, false);
+        hear(bob.engine, chat, hello);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_ERIN, hello, SpiderE2E.now(), false, null);
+        next = bob.engine.rotateEpoch(chat, true);
+        for (String p : next.packets) {
+            erin.engine.onKeysV2(chat, p, ANYBODY);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_BOB, p, SpiderE2E.now(), false, null);
+        }
+        confirmAll(bob.engine, chat, next.epochId, next.packets);
+        SpiderV2Engine.EpochState box3 = bob.engine.activeSendEpoch(chat);
+        SpiderE2E.check("nothing else waits", SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 0, SpiderRelay.waitingForTest(SpiderE2E.ME, GROUP_MAIL) + " original " + heldId);
+        erin.post(box3, SpiderRelayCodec.TYPE_MESSAGE, null, erin.letter(chat, PATIENT));
+        SpiderE2E.await("one more letter waits", 40000, () -> {
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            return SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1;
+        }, () -> "box " + box3.epochIdHex().substring(0, 6) + " " + presence(GROUP_MAIL));
+        SpiderE2E.sleep(5000); // it is written down
+        SpiderE2E.prefs().edit().putString("patient", erin.key()).commit();
+    }
+
+    private static final String PATIENT = "Письмо, которое ждёт одобрения";
+
+    static void mailboxAfterRestart() throws Exception {
+        SpiderE2E.check("a device that is written down is never made anew", SpiderV2Manager.storeFor(SpiderE2E.ME).isDeviceUnreadable(), null);
+        String key = SpiderE2E.prefs().getString("patient", null);
+        SpiderE2E.check("the letter waits after a restart", key != null && SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, PATIENT) == null, key + " " + presence(GROUP_MAIL));
+        java.io.File f = new java.io.File(org.telegram.messenger.ApplicationLoader.getFilesDirFixed(), "spidergram_relay.json");
+        org.json.JSONArray kept = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("waiting");
+        SpiderE2E.check("and lies there closed", kept.length() > 0 && !kept.getJSONObject(0).has("d") && !kept.getJSONObject(0).has("k") && kept.getJSONObject(0).getString("w").startsWith("k1:"), kept.length());
+        SpiderAuto.approve(0, GROUP_MAIL, key);
+        SpiderE2E.await("approved after the restart, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, PATIENT) != null, () -> presence(GROUP_MAIL));
+    }
+
     static void runAll(SpiderE2E.Peer legacyPeer, boolean upgraded) throws Exception {
         SpiderE2E.log("== Release B (Part 2): full Android v2 verification suite");
         SpiderV2Manager.setTestFreshServerTime(true);
@@ -467,10 +915,13 @@ final class SpiderE2EV2 {
             testStorageSecureDeleteAndWal();
             testCrashAtEveryWritePoint();
             FictionalV2Peer bob = testTwoDevicesAndAllTenPoints();
+            testKeysInAnyOrder();
+            testLogoutWhileWriting();
             testOffline35Days();
             testV2NoEpochSendGuardAndRecovery(bob);
             testCatchupDepth300AndUnknownSearchByDate();
             testCatchupErrorsAndMissingPeer();
+            testCatchupWithoutAnswers();
             testSyncResetAfterReconnectInSameProcess();
             testMultiPacketEpochConfirmAndOrder();
             benchV2(bob);
@@ -491,7 +942,7 @@ final class SpiderE2EV2 {
     private static void testStorageSecureDeleteAndWal() throws Exception {
         SpiderE2E.log("== B-Step1: SQLite secure_delete=ON + WAL byte-scan on Android");
         final long testUid = 888777101L;
-        SpiderArchive.forgetAccount(testUid);
+        SpiderArchive.wipeForTest(testUid);
         try {
             SpiderV2Store store = new SpiderV2Store(testUid);
             byte[] epochId = new byte[16];
@@ -557,7 +1008,7 @@ final class SpiderE2EV2 {
             SpiderE2E.check("B-Step1: deleted pre-key removed from SQLite and Keystore",
                     store.loadPreKey(42) == null && !aliasStillInKs, "aliasStill=" + aliasStillInKs);
         } finally {
-            SpiderArchive.forgetAccount(testUid);
+            SpiderArchive.wipeForTest(testUid);
         }
     }
 
@@ -568,7 +1019,7 @@ final class SpiderE2EV2 {
         final long aliceUid = 888777102L;
         final long bobUid = 888777103L;
         final long chatId = -1999111222L;
-        SpiderArchive.forgetAccount(aliceUid);
+        SpiderArchive.wipeForTest(aliceUid);
         try {
             final long[] clk = new long[]{1800000000L};
             FictionalV2Peer bob = new FictionalV2Peer(bobUid, 2002L);
@@ -591,8 +1042,8 @@ final class SpiderE2EV2 {
             engRef[0] = new SpiderV2Engine(aliceUid, storeRef[0], () -> clk[0]);
             engRef[0].ensureInitialized(1001L);
             engRef[0].initFreshV2Chat(chatId, false);
-            bob.engine.onAnnounceV2(chatId, engRef[0].buildAnnounce(chatId, false), true);
-            engRef[0].onAnnounceV2(chatId, bob.engine.buildAnnounce(chatId, false), true);
+            hear(bob.engine, chatId, engRef[0].buildAnnounce(chatId, false));
+            hear(engRef[0], chatId, bob.engine.buildAnnounce(chatId, false));
 
             // 1. prekey_rotate: beforeCommit & afterCommit
             int pkBefore = engRef[0].currentPreKeyMeta().preKeyId;
@@ -617,7 +1068,7 @@ final class SpiderE2EV2 {
             int pkAfter = engRef[0].currentPreKeyMeta().preKeyId;
             SpiderE2E.check("B-crash: prekey_rotate afterCommit persists new preKey",
                     threw && pkAfter == pkBefore + 1 && storeRef[0].loadPreKey(pkAfter) != null, null);
-            bob.engine.onAnnounceV2(chatId, engRef[0].buildAnnounce(chatId, false), true);
+            hear(bob.engine, chatId, engRef[0].buildAnnounce(chatId, false));
 
             // 2. epoch_rotate: beforeCommit & afterCommit
             storeRef[0].setCrashHook((stage, after) -> {
@@ -639,7 +1090,7 @@ final class SpiderE2EV2 {
             boolean bobInstalledFromOutbox = false;
             for (SpiderV2Engine.PendingEpochOutbox p : outbox) {
                 for (String pktWire : p.packets) {
-                    SpiderV2Engine.ControlResult kr = bob.engine.onKeysV2(chatId, pktWire, true);
+                    SpiderV2Engine.ControlResult kr = bob.engine.onKeysV2(chatId, pktWire, ANYBODY);
                     if (kr.accepted) bobInstalledFromOutbox = true;
                 }
                 confirmAll(engRef[0], chatId, p.epochId, p.packets);
@@ -654,15 +1105,15 @@ final class SpiderE2EV2 {
                 if ("epoch_install".equals(stage) && !after) throw new SimulatedCrash("inst_before");
             });
             threw = false;
-            try { engRef[0].onKeysV2(chatId, bobKeysWire, true); } catch (SimulatedCrash c) { threw = true; }
+            try { engRef[0].onKeysV2(chatId, bobKeysWire, ANYBODY); } catch (SimulatedCrash c) { threw = true; }
             reopenAlice.run();
             storeRef[0].setCrashHook((stage, after) -> {
                 if ("epoch_install".equals(stage) && after) throw new SimulatedCrash("inst_after");
             });
             boolean threwAfter = false;
-            try { engRef[0].onKeysV2(chatId, bobKeysWire, true); } catch (SimulatedCrash c) { threwAfter = true; }
+            try { engRef[0].onKeysV2(chatId, bobKeysWire, ANYBODY); } catch (SimulatedCrash c) { threwAfter = true; }
             reopenAlice.run();
-            SpiderV2Engine.ControlResult retryInst = engRef[0].onKeysV2(chatId, bobKeysWire, true);
+            SpiderV2Engine.ControlResult retryInst = engRef[0].onKeysV2(chatId, bobKeysWire, ANYBODY);
             SpiderE2E.check("B-crash: epoch_install before/after rollback & replay consistency",
                     threw && threwAfter && "epoch_replay".equals(retryInst.reason),
                     "reason=" + retryInst.reason);
@@ -740,7 +1191,7 @@ final class SpiderE2EV2 {
                             && "Проверка recv_commit".equals(new String(fromArc.body, StandardCharsets.UTF_8)),
                     fromArc.status);
         } finally {
-            SpiderArchive.forgetAccount(aliceUid);
+            SpiderArchive.wipeForTest(aliceUid);
         }
     }
 
@@ -760,7 +1211,7 @@ final class SpiderE2EV2 {
         // Exchange ANNOUNCE_V2 over mock transport (NOT Telegram)
         SpiderV2Engine.DeviceState meDs = SpiderV2Manager.deviceState(SpiderE2E.ME);
         String meAnnWire = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_V2);
-        bob.engine.onAnnounceV2(wireChatId, meAnnWire, true);
+        hear(bob.engine, wireChatId, meAnnWire);
 
         String bobAnnWire = bob.announceWire(wireChatId, false);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_V2, PEER_BOB, bobAnnWire, SpiderE2E.now(), false, null);
@@ -777,7 +1228,7 @@ final class SpiderE2EV2 {
         boolean bobGotMeEpoch = false;
         for (SpiderV2Engine.PendingEpochOutbox p : mePkts) {
             for (String pktWire : p.packets) {
-                SpiderV2Engine.ControlResult kr = bob.engine.onKeysV2(wireChatId, pktWire, true);
+                SpiderV2Engine.ControlResult kr = bob.engine.onKeysV2(wireChatId, pktWire, ANYBODY);
                 if (kr.accepted) bobGotMeEpoch = true;
             }
         }
@@ -1142,7 +1593,7 @@ final class SpiderE2EV2 {
 
         String meAnnDay0 = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_OFFLINE);
         int preKeyDay0 = SpiderV2Manager.deviceState(SpiderE2E.ME).currentPreKeyId;
-        carol.engine.onAnnounceV2(wireChatId, meAnnDay0, true);
+        hear(carol.engine, wireChatId, meAnnDay0);
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_OFFLINE, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         // Pin & approve Carol so ME trusts Carol's KEYS_V2 when waking up after 35 days!
         TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_OFFLINE, PEER_CAROL, 98390, SpiderControl.announce(
@@ -1405,7 +1856,7 @@ final class SpiderE2EV2 {
             long pkCreated0 = pkMeta0 != null ? pkMeta0.createdAt : day0;
             // Ensure wake time is >= 35d after BOTH day0 and pkCreated0 (previous B-35days rotated at +35d)
             long wakeOffsetSec = Math.max(35L * 86400L, (pkCreated0 - day0) + 35L * 86400L);
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), (int) day0, false, null);
             TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 50001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1466,7 +1917,7 @@ final class SpiderE2EV2 {
             long nowNow = SpiderV2Manager.serverNowSeconds(0);
             // Make Carol know our latest pre-key so her KEYS_V2 unwraps cleanly
             carol.clockOverrideSec = nowNow - 10L * 86400L;
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Engine.RotateResult midRot = carol.engine.rotateEpoch(wireChatId, true);
             confirmAll(carol.engine, wireChatId, midRot.epochId, midRot.packets);
             byte[] midBody = Spidergram.Body.pack(SpiderE2E.ME, "Найдено по дате на глубине 151", new ArrayList<>(), null, null);
@@ -1530,7 +1981,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90301L);
             carol.storage.backfillComplete.add(goodWireChat);
             carol.engine.initFreshV2Chat(goodWireChat, false);
-            carol.engine.onAnnounceV2(goodWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ERR_GOOD), true);
+            hear(carol.engine, goodWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ERR_GOOD));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ERR_GOOD, PEER_CAROL, carol.announceWire(goodWireChat, false), SpiderE2E.now(), false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_ERR_GOOD, PEER_CAROL, 51001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1594,6 +2045,64 @@ final class SpiderE2EV2 {
         }
     }
 
+    /** Telegram is connected, but some requests are never answered. */
+    private static void testCatchupWithoutAnswers() throws Exception {
+        SpiderE2E.log("== B-Silent: requests that are never answered");
+        final long stranger = 600077L;
+        registerGroupInApp(GROUP_SILENT_ID, "Без ответа", PEER_CAROL, "Кэрол", "Тест");
+        final long limit = SpiderV2Manager.answerLimitMs;
+        try {
+            SpiderAuto.enable(0, GROUP_SILENT);
+            final long chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_SILENT);
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90351L);
+            carol.storage.backfillComplete.add(chat);
+            carol.engine.initFreshV2Chat(chat, false);
+            hear(carol.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_SILENT));
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_SILENT, PEER_CAROL, carol.announceWire(chat, false), SpiderE2E.now(), false, null);
+            TLRPC.TL_message pin = SpiderE2E.message(GROUP_SILENT, PEER_CAROL, 51501, SpiderControl.announce(
+                    new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                    chat, SpiderE2E.now()), SpiderE2E.now());
+            SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_SILENT, PEER_CAROL);
+            SpiderAuto.approve(0, GROUP_SILENT, carol.key());
+            final SpiderV2Engine.RotateResult rot = carol.engine.rotateEpoch(chat, true);
+            SpiderV2Manager.storeFor(SpiderE2E.ME).rememberDialogMapping(Spidergram.wireChatId(SpiderE2E.ME, stranger), stranger);
+
+            resetMockTelegram();
+            List<TLRPC.Message> history = new ArrayList<>();
+            int id = 3500;
+            for (String packet : rot.packets) {
+                history.add(SpiderE2E.message(GROUP_SILENT, PEER_CAROL, id++, packet, SpiderE2E.now() - 10));
+            }
+            mockHistoryByDialog.put(GROUP_SILENT, history);
+            mockSilent.set(2);
+            mockSilentUsers.set(1);
+            mockHistoryActive = true;
+            SpiderE2E.connected = true;
+            SpiderV2Manager.answerLimitMs = 1500;
+
+            SpiderV2Manager.setLastSyncedAtForTest(SpiderE2E.ME, SpiderV2Manager.serverNowSeconds(0) - 7200L);
+            SpiderV2Manager.resetSyncFlagsForTest(SpiderE2E.ME);
+            SpiderV2Manager.onRelayPollFinished(SpiderE2E.ME, true);
+            SpiderV2Manager.onTelegramSynced(0);
+            SpiderE2E.await("B-Silent: the catch-up does not wait for an answer for ever", 45000,
+                    () -> SpiderV2Manager.isTelegramSyncedForTest(SpiderE2E.ME),
+                    () -> "unanswered " + mockUnanswered.get() + ", answered " + mockHistoryCallsByDialog.get(GROUP_SILENT));
+            AtomicInteger answered = mockHistoryCallsByDialog.get(GROUP_SILENT);
+            SpiderE2E.check("B-Silent: what was not answered is asked again, and the key is there",
+                    mockUnanswered.get() == 3 && answered != null && answered.get() >= 1
+                            && SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_SILENT, rot.epochId),
+                    "unanswered " + mockUnanswered.get() + ", answered " + answered);
+        } finally {
+            SpiderV2Manager.answerLimitMs = limit;
+            resetMockTelegram();
+            SpiderE2E.connected = false;
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, stranger);
+            SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_SILENT);
+            SpiderAuto.disable(0, GROUP_SILENT);
+            SpiderKeys.removeAll(SpiderE2E.ME, GROUP_SILENT);
+        }
+    }
+
     /** Check 4: telegramSynced and relaySynced reset across disconnect/offline within the same live process. */
     private static void testSyncResetAfterReconnectInSameProcess() throws Exception {
         SpiderE2E.log("== B-Check4: sync flags reset on disconnect/offline in same process (no logout)");
@@ -1604,7 +2113,7 @@ final class SpiderE2EV2 {
             FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 90401L);
             carol.storage.backfillComplete.add(wireChatId);
             carol.engine.initFreshV2Chat(wireChatId, false);
-            carol.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP), true);
+            hear(carol.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CATCHUP));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CATCHUP, PEER_CAROL, carol.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_CATCHUP, PEER_CAROL, 52001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1677,7 +2186,7 @@ final class SpiderE2EV2 {
             SpiderRelay.testRelayUnreachable = false;
             SpiderV2Manager.clearMarkSyncedThrottleForTest(SpiderE2E.ME);
             SpiderRelay.wake();
-            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 10000,
+            SpiderE2E.await("B-Check4: markSynced completes after fresh relay poll", 30000, // it tries again after 10 s
                     () -> SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt >= day0 + 13L * 86400L,
                     () -> "lastSync=" + SpiderV2Manager.deviceState(SpiderE2E.ME).lastSyncedAt
                             + " relSynced=" + SpiderV2Manager.isRelaySyncedForTest(SpiderE2E.ME));
@@ -1717,7 +2226,7 @@ final class SpiderE2EV2 {
                 long did = 880000L + i;
                 FictionalV2Peer p = new FictionalV2Peer(uid, did);
                 SpiderV2Manager.onControlV2(-1, SpiderE2E.ME, GROUP_BIG, uid, p.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
-                SpiderV2Manager.approveDevice(-1, SpiderE2E.ME, GROUP_BIG, uid, did, p.ed25519Pub());
+                SpiderV2Manager.approveDevice(-1, SpiderE2E.ME, GROUP_BIG, uid, did, p.ed25519Pub(), false);
             }
 
             // Mock Telegram server: packets 1 & 2 succeed, packet 3 fails with 500 INTERNAL!
@@ -1816,7 +2325,7 @@ final class SpiderE2EV2 {
 
         // Item 6: premature KEYS_V2 from Bob while OldPeer is still active v1 MUST NOT upgrade chat to v2!
         bob.engine.initFreshV2Chat(upWireChat, false);
-        bob.engine.onAnnounceV2(upWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_UPGRADE), true);
+        hear(bob.engine, upWireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_UPGRADE));
         SpiderV2Engine.RotateResult prematureRot = bob.engine.rotateEpoch(upWireChat, true);
         for (String pktWire : prematureRot.packets) {
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_UPGRADE, PEER_BOB, pktWire, SpiderE2E.now(), false, null);
@@ -1964,7 +2473,7 @@ final class SpiderE2EV2 {
         long wireChatId = Spidergram.wireChatId(SpiderE2E.ME, GROUP_BENCH);
         bob.storage.backfillComplete.add(wireChatId);
         bob.engine.initFreshV2Chat(wireChatId, false);
-        bob.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_BENCH), true);
+        hear(bob.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_BENCH));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_BENCH, PEER_BOB, bob.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         TLRPC.TL_message pinBenchBob = SpiderE2E.message(GROUP_BENCH, PEER_BOB, 99001, SpiderControl.announce(
                 new SpiderControl.Identity(bob.asControlBundle(), bob.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -1973,7 +2482,7 @@ final class SpiderE2EV2 {
         SpiderAuto.approve(0, GROUP_BENCH, bob.key());
         SpiderV2Manager.rotateEpoch(0, SpiderE2E.ME, GROUP_BENCH, true, null);
         for (SpiderV2Engine.PendingEpochOutbox p : SpiderV2Manager.peekAllEpochPacketsForTest(SpiderE2E.ME, GROUP_BENCH)) {
-            for (String pktWire : p.packets) bob.engine.onKeysV2(wireChatId, pktWire, true);
+            for (String pktWire : p.packets) bob.engine.onKeysV2(wireChatId, pktWire, ANYBODY);
         }
         SpiderV2Engine.RotateResult bRot = bob.engine.rotateEpoch(wireChatId, true);
         for (String pktWire : bRot.packets) {
@@ -2109,7 +2618,7 @@ final class SpiderE2EV2 {
         FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 90033L);
         dave.storage.backfillComplete.add(wireChatId);
         dave.engine.initFreshV2Chat(wireChatId, false);
-        dave.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_KILL), true);
+        hear(dave.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_KILL));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_KILL, PEER_DAVE, dave.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         // Pin & approve Dave so ME includes him in the new epoch rotated right before real kill -9!
         TLRPC.TL_message pinDave = SpiderE2E.message(GROUP_KILL, PEER_DAVE, 98590, SpiderControl.announce(
@@ -2159,7 +2668,7 @@ final class SpiderE2EV2 {
                     daveClock > 0L ? (daveClock + 5L) : SpiderV2Manager.serverNowSeconds(0));
             for (SpiderV2Engine.PendingEpochOutbox p : outbox) {
                 for (String pktWire : p.packets) {
-                    dave.onKeysV2(wireChatId, pktWire, true);
+                    dave.onKeysV2(wireChatId, pktWire, ANYBODY);
                 }
             }
             SpiderV2Engine.RecvResult res = dave.receiveMessage(wireChatId, SpiderCodec.CONTEXT_MESSAGE, killWire, SpiderE2E.ME, false);
@@ -2178,6 +2687,7 @@ final class SpiderE2EV2 {
     }
 
     static void verifyLogoutWipedV2() {
+        SpiderE2ELater.afterLogout();
         File dbMe = SpiderArchive.dbFile(SpiderE2E.ME);
         SpiderE2E.check("B-Item10: real logout wiped account 0 v2 runtime and unified SQLite DB",
                 !SpiderV2Manager.hasAnyV2(SpiderE2E.ME) && !dbMe.exists(),
@@ -2215,7 +2725,7 @@ final class SpiderE2EV2 {
         peer.clockOverrideSec = day0;
         peer.storage.backfillComplete.add(wireChatId);
         peer.engine.initFreshV2Chat(wireChatId, false);
-        peer.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId), true);
+        hear(peer.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, dialogId, peerUid, peer.announceWire(wireChatId, false), (int) day0, false, null);
         TLRPC.TL_message pinPeer = SpiderE2E.message(dialogId, peerUid, 61001, SpiderControl.announce(
                 new SpiderControl.Identity(peer.asControlBundle(), peer.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2251,8 +2761,8 @@ final class SpiderE2EV2 {
             carolRej.clockOverrideSec = day0;
             carolRej.storage.backfillComplete.add(wireRej);
             carolRej.engine.initFreshV2Chat(wireRej, false);
-            carolRej.engine.onAnnounceV2(wireRej, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CRASH_REJ), true);
-            bobRej.engine.onAnnounceV2(wireRej, carolRej.announceWire(wireRej, false), true);
+            hear(carolRej.engine, wireRej, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_CRASH_REJ));
+            hear(bobRej.engine, wireRej, carolRej.announceWire(wireRej, false));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CRASH_REJ, PEER_CAROL, carolRej.announceWire(wireRej, false), (int) day0, false, null);
             TLRPC.TL_message pinCarol = SpiderE2E.message(GROUP_CRASH_REJ, PEER_CAROL, 61002, SpiderControl.announce(
                     new SpiderControl.Identity(carolRej.asControlBundle(), carolRej.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2263,7 +2773,7 @@ final class SpiderE2EV2 {
             confirmAll(bobRej.engine, wireRej, epWithCarol.epochId, epWithCarol.packets);
             for (String p : epWithCarol.packets) {
                 SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_CRASH_REJ, PEER_BOB, p, (int) day0, false, null);
-                carolRej.engine.onKeysV2(wireRej, p, true);
+                carolRej.engine.onKeysV2(wireRej, p, ANYBODY);
             }
 
             // Now advance 31 days for 1a & 1b!
@@ -2295,7 +2805,7 @@ final class SpiderE2EV2 {
             if (SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, GROUP_SILENT_OPEN)) {
                 List<String> keysOpen = mockSentKeyPacketsByDialog.get(GROUP_SILENT_OPEN);
                 if (keysOpen != null) {
-                    for (String kw : keysOpen) bobOpen.engine.onKeysV2(wireOpen, kw, true);
+                    for (String kw : keysOpen) bobOpen.engine.onKeysV2(wireOpen, kw, ANYBODY);
                 }
                 TLRPC.TL_messages_sendMessage req = new TLRPC.TL_messages_sendMessage();
                 req.peer = MessagesController.getInstance(0).getInputPeer(GROUP_SILENT_OPEN);
@@ -2335,7 +2845,7 @@ final class SpiderE2EV2 {
             List<String> keysSend = mockSentKeyPacketsByDialog.get(GROUP_SILENT_SEND);
             List<String> dataSend = mockSentDataWiresByDialog.get(GROUP_SILENT_SEND);
             if (keysSend != null && dataSend != null && !dataSend.isEmpty()) {
-                for (String kw : keysSend) bobSend.engine.onKeysV2(wireSend, kw, true);
+                for (String kw : keysSend) bobSend.engine.onKeysV2(wireSend, kw, ANYBODY);
                 SpiderV2Engine.RecvResult rr = bobSend.engine.receiveMessage(wireSend, SpiderCodec.CONTEXT_MESSAGE, dataSend.get(0), SpiderE2E.ME, false);
                 if (rr.status == SpiderV2Engine.RecvStatus.OK && rr.body != null) {
                     Spidergram.Body b = Spidergram.Body.unpack(rr.body);
@@ -2371,8 +2881,8 @@ final class SpiderE2EV2 {
                 List<String> keysRej = mockSentKeyPacketsByDialog.get(GROUP_CRASH_REJ);
                 if (keysRej != null) {
                     for (String kw : keysRej) {
-                        bobRej.engine.onKeysV2(wireRej, kw, true);
-                        carolRej.engine.onKeysV2(wireRej, kw, true);
+                        bobRej.engine.onKeysV2(wireRej, kw, ANYBODY);
+                        carolRej.engine.onKeysV2(wireRej, kw, ANYBODY);
                     }
                 }
                 TLRPC.TL_messages_sendMessage req = new TLRPC.TL_messages_sendMessage();
@@ -2439,7 +2949,7 @@ final class SpiderE2EV2 {
         bob1.clockOverrideSec = day0;
         bob1.storage.backfillComplete.add(wirePeer);
         bob1.engine.initFreshV2Chat(wirePeer, false);
-        bob1.engine.onAnnounceV2(wirePeer, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_PLAIN_PEER), true);
+        hear(bob1.engine, wirePeer, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_PLAIN_PEER));
         SpiderV2Manager.seedV2WithoutEpochsForTest(SpiderE2E.ME, GROUP_PLAIN_PEER,
                 bob1.uid, bob1.deviceId(), bob1.ed25519Pub(), bob1.asControlBundle().x25519, bob1.asControlBundle().mlkem);
         SpiderAuto.agreePlain(SpiderE2E.ME, GROUP_PLAIN_PEER);
@@ -2599,7 +3109,7 @@ final class SpiderE2EV2 {
             long day0 = Math.max(realDay0, pkCreated0);
             long wakeOffsetSec = (day0 - realDay0) + 35L * 86400L;
 
-            carol.engine.onAnnounceV2(wireDeep, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_DEEP_105), true);
+            hear(carol.engine, wireDeep, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_DEEP_105));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_DEEP_105, PEER_CAROL, carol.announceWire(wireDeep, false), (int) day0, false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(GROUP_DEEP_105, PEER_CAROL, 62001, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2744,7 +3254,7 @@ final class SpiderE2EV2 {
             long baseDay = Math.max(realNow, pkMeta0 != null ? pkMeta0.createdAt : realNow);
 
             carol.clockOverrideSec = baseDay;
-            carol.engine.onAnnounceV2(wireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId), true);
+            hear(carol.engine, wireChat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, dialogId));
             SpiderV2Manager.onControlV2(0, SpiderE2E.ME, dialogId, PEER_CAROL, carol.announceWire(wireChat, false), (int) baseDay, false, null);
             TLRPC.TL_message pinC = SpiderE2E.message(dialogId, PEER_CAROL, 62500 + offlineDaysAfterPause, SpiderControl.announce(
                     new SpiderControl.Identity(carol.asControlBundle(), carol.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
@@ -2857,6 +3367,239 @@ final class SpiderE2EV2 {
         Spidergram.onSent(0, null, m);
     }
 
+    // ---- A key and what it opens, in any order ---------------------------------------------------
+
+    private static final long GROUP_ORDER_ID = 1999000141L;
+    private static final long GROUP_ORDER = -GROUP_ORDER_ID;
+    private static final long GROUP_LOCKS_ID = 1999000142L;
+    private static final long GROUP_LOCKS = -GROUP_LOCKS_ID;
+    private static final long PEER_ORDER = 777060L;
+
+    private static boolean opened(String wire, String text) {
+        SpiderArchiveCodec.Record r = SpiderArchive.get(SpiderE2E.ME, SpiderRelayCodec.wireIdBytes(wire));
+        Spidergram.Body b = r == null || r.body == null ? null : Spidergram.Body.unpack(r.body);
+        return b != null && text.equals(b.text);
+    }
+
+    private static void testKeysInAnyOrder() throws Exception {
+        SpiderE2E.log("== B-Keys: a key and its letter in any order");
+        registerGroupInApp(GROUP_ORDER_ID, "Ключ и письмо", PEER_ORDER, "Эрин", "Тестова");
+        SpiderAuto.enable(0, GROUP_ORDER);
+        final long chat = Spidergram.wireChatId(SpiderE2E.ME, GROUP_ORDER);
+        final FictionalV2Peer erin = new FictionalV2Peer(PEER_ORDER, 90055L);
+        erin.storage.backfillComplete.add(chat);
+        erin.engine.initFreshV2Chat(chat, false);
+        hear(erin.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_ORDER));
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, erin.announceWire(chat, false), SpiderE2E.now(), false, null);
+        TLRPC.TL_message pin = SpiderE2E.message(GROUP_ORDER, PEER_ORDER, 97001, SpiderControl.announce(
+                new SpiderControl.Identity(erin.asControlBundle(), erin.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),
+                chat, SpiderE2E.now()), SpiderE2E.now());
+        SpiderAuto.onControl(SpiderE2E.ME, pin, GROUP_ORDER, PEER_ORDER);
+        SpiderAuto.approve(0, GROUP_ORDER, erin.key());
+        SpiderV2Engine.RotateResult rot = erin.engine.rotateEpoch(chat, true);
+        for (String packet : rot.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+        }
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        SpiderE2E.check("B-Keys: the chat has its first key", SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, rot.epochId), rot.reason);
+
+        // The letter is found unreadable, then its key comes, and only then the letter is put among those that wait.
+        rot = erin.engine.rotateEpoch(chat, true);
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        final String late = say(erin, chat, "Записано после ключа");
+        for (String packet : rot.packets) {
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+        }
+        SpiderE2E.sleep(500);
+        SpiderV2Manager.onUnknownEpoch(0, SpiderE2E.ME, GROUP_ORDER, late, 97002, PEER_ORDER, SpiderE2E.now(), false);
+        SpiderE2E.await("B-Keys: a letter that began to wait after its key had come is opened", 10000, () -> opened(late, "Записано после ключа"), null);
+
+        // The key is in the mailbox, but the database does not take it at first.
+        SpiderV2Engine.EpochState before = erin.engine.activeSendEpoch(chat);
+        rot = erin.engine.rotateEpoch(chat, true);
+        confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+        final String kept = say(erin, chat, "Ключ не записался с первого раза");
+        final byte[] keptEpoch = rot.epochId;
+        SpiderV2Store.refuseForTest = "epoch_install";
+        try {
+            SpiderE2E.fromTelegram(0, GROUP_ORDER, PEER_ORDER, 97003, kept, SpiderE2E.now());
+            for (String packet : rot.packets) {
+                erin.postControlToRelay(before, packet);
+            }
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+            SpiderE2E.sleep(1500);
+            SpiderE2E.check("B-Keys: a key that was not written down does not count as taken",
+                    !SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, keptEpoch) && !opened(kept, "Ключ не записался с первого раза"), null);
+        } finally {
+            SpiderV2Store.refuseForTest = null;
+        }
+        SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+        SpiderE2E.await("B-Keys: it is taken later, and the letter is opened", 10000, () -> opened(kept, "Ключ не записался с первого раза"),
+                () -> "installed " + SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, keptEpoch));
+
+        // The same with several readers of the mailbox at once: none takes the other's attempt for a success.
+        int lost = 0;
+        for (int i = 0; i < 12; i++) {
+            before = erin.engine.activeSendEpoch(chat);
+            rot = erin.engine.rotateEpoch(chat, true);
+            confirmAll(erin.engine, chat, rot.epochId, rot.packets);
+            SpiderV2Store.refuseForTest = "epoch_install";
+            try {
+                for (String packet : rot.packets) {
+                    erin.postControlToRelay(before, packet);
+                }
+                Thread[] readers = new Thread[4];
+                for (int n = 0; n < readers.length; n++) {
+                    readers[n] = new Thread(() -> {
+                        for (int k = 0; k < 4; k++) {
+                            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                        }
+                    });
+                    readers[n].start();
+                }
+                for (Thread t : readers) {
+                    t.join(20000);
+                }
+            } finally {
+                SpiderV2Store.refuseForTest = null;
+            }
+            final byte[] wanted = rot.epochId;
+            long from = System.currentTimeMillis();
+            while (!SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, wanted) && System.currentTimeMillis() - from < 4000) {
+                SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                SpiderE2E.sleep(50);
+            }
+            if (!SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, wanted)) {
+                lost++;
+                for (String packet : rot.packets) { // the next round starts from a key that is there
+                    SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_ORDER, PEER_ORDER, packet, SpiderE2E.now(), false, null);
+                }
+            }
+        }
+        SpiderE2E.check("B-Keys: several readers of the mailbox at once lose no key", lost == 0, "lost " + lost + " of 12");
+
+        // Many times, with the letter and the key on their way at the same moment.
+        StringBuilder bad = new StringBuilder();
+        long slowest = 0;
+        final int times = SpiderE2E.isWhole() ? 15 : 200;
+        for (int i = 0; i < times; i++) {
+            final SpiderV2Engine.EpochState box = erin.engine.activeSendEpoch(chat);
+            final SpiderV2Engine.RotateResult r = erin.engine.rotateEpoch(chat, true);
+            confirmAll(erin.engine, chat, r.epochId, r.packets);
+            final String text = "Вперегонки " + i, wire = say(erin, chat, text);
+            final Throwable[] failed = new Throwable[1];
+            final int pause = i % 5 * 20;
+            Thread keys = new Thread(() -> {
+                try {
+                    for (String packet : r.packets) {
+                        erin.postControlToRelay(box, packet);
+                    }
+                    SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER);
+                } catch (Throwable e) {
+                    failed[0] = e;
+                }
+            });
+            keys.start();
+            SpiderE2E.sleep(pause);
+            SpiderE2E.fromTelegram(0, GROUP_ORDER, PEER_ORDER, 97100 + i, wire, SpiderE2E.now());
+            keys.join(20000);
+            long from = System.currentTimeMillis();
+            while (!opened(wire, text) && System.currentTimeMillis() - from < 5000) {
+                SpiderE2E.sleep(50);
+            }
+            slowest = Math.max(slowest, System.currentTimeMillis() - from);
+            if (!opened(wire, text)) {
+                bad.append(i).append(": key ").append(SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, r.epochId)).append(' ').append(failed[0])
+                        .append(' ').append(SpiderRelay.lastErrorForTest());
+                SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_ORDER); // late or lost?
+                bad.append(", after one more reading ").append(SpiderV2Manager.hasEpochInstalledForTest(SpiderE2E.ME, GROUP_ORDER, r.epochId)).append("; ");
+            }
+        }
+        SpiderE2E.log("B-Keys: " + times + " times, the slowest " + slowest + " ms");
+        SpiderE2E.check("B-Keys: the letter opens every time when it and its key come together", bad.length() == 0, bad);
+        SpiderAuto.disable(0, GROUP_ORDER);
+        SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_ORDER);
+
+        // An announcement comes at the moment when the protection is turned on and the first key is made.
+        registerGroupInApp(GROUP_LOCKS_ID, "Включение защиты", PEER_ORDER, "Эрин", "Тестова");
+        SpiderAuto.enable(0, GROUP_LOCKS);
+        final String mine = SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LOCKS);
+        final int rounds = 20; // every key written makes the next one slower to write
+        final int[] done = new int[3], refused = new int[1];
+        final Runnable[] sides = {
+                () -> {
+                    synchronized (SpiderAuto.lock) { // as SpiderAuto does it
+                        SpiderE2E.sleep(60); // the announcement is on its way in by now
+                        SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
+                    }
+                },
+                () -> {
+                    String said = SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LOCKS, SpiderE2E.ME, mine, SpiderE2E.now(), false, null);
+                    refused[0] += SpiderStrings.CONTROL_FORGED.equals(said) ? 1 : 0;
+                },
+                () -> {
+                    SpiderKeys.generate(SpiderE2E.ME, GROUP_LOCKS);
+                    SpiderCaps.everybodyHas(SpiderE2E.ME, GROUP_LOCKS, 1);
+                },
+        };
+        final Thread[] threads = new Thread[sides.length];
+        for (int n = 0; n < sides.length; n++) {
+            final int side = n;
+            threads[n] = new Thread(() -> {
+                // the announcements go on for as long as keys are made
+                while (done[side] < rounds || side == 1 && (threads[0].isAlive() || threads[2].isAlive())) {
+                    sides[side].run();
+                    done[side]++;
+                    SpiderE2E.sleep(side == 1 ? 5 : 0);
+                }
+            }, "locks" + n);
+        }
+        for (Thread t : threads) {
+            t.start();
+        }
+        final long until = System.currentTimeMillis() + 60000;
+        StringBuilder where = new StringBuilder();
+        for (Thread t : threads) {
+            t.join(Math.max(1, until - System.currentTimeMillis()));
+            if (t.isAlive()) {
+                StackTraceElement[] at = t.getStackTrace();
+                where.append(t.getName()).append(' ').append(t.getState()).append(' ')
+                        .append(java.util.Arrays.asList(at).subList(0, Math.min(8, at.length))).append("; ");
+            }
+        }
+        SpiderE2E.log("B-Keys: rounds " + java.util.Arrays.toString(done) + " in " + (System.currentTimeMillis() - until + 60000) + " ms");
+        SpiderE2E.check("B-Keys: an announcement and the first key at the same moment do not stop each other",
+                where.length() == 0 && refused[0] == 0, where + " refused " + refused[0]);
+        SpiderAuto.disable(0, GROUP_LOCKS);
+        SpiderKeys.removeAll(SpiderE2E.ME, GROUP_LOCKS);
+        SpiderV2Manager.forgetChatCompletelyForTest(SpiderE2E.ME, GROUP_LOCKS);
+    }
+
+    private static String say(FictionalV2Peer who, long chat, String text) {
+        return who.engine.sendMessage(chat, SpiderCodec.CONTEXT_MESSAGE, Spidergram.Body.pack(SpiderE2E.ME, text, new ArrayList<>(), null, null), false, false, true).wire;
+    }
+
+    /** The end of an account while its database is being tidied: nobody waits, and no file comes back. */
+    private static void testLogoutWhileWriting() throws Exception {
+        final long uid = 888777104L;
+        long slowest = 0;
+        int back = 0;
+        for (int i = 0; i < 12; i++) {
+            SpiderV2Store store = new SpiderV2Store(uid);
+            SpiderV2Engine engine = new SpiderV2Engine(uid, store, () -> SpiderV2Manager.serverNowSeconds(0));
+            engine.ensureInitialized(5000L + i);
+            engine.initFreshV2Chat(-1999111333L, false); // this asks for the tidying in 250 ms
+            SpiderE2E.sleep(235 + i * 3);
+            long from = System.currentTimeMillis();
+            SpiderArchive.forgetAccount(uid);
+            slowest = Math.max(slowest, System.currentTimeMillis() - from);
+            SpiderE2E.sleep(400);
+            back += SpiderArchive.dbFile(uid).exists() ? 1 : 0;
+            SpiderArchive.wipeForTest(uid);
+        }
+        SpiderE2E.check("B-logout: the end of an account does not wait for its database, and no file comes back", slowest < 3000 && back == 0, slowest + " ms, came back " + back);
+    }
+
     private static final long GROUP_LATER_ID = 1999000140L;
     private static final long GROUP_LATER = -GROUP_LATER_ID;
     private static final long PEER_LATER = 777059L;
@@ -2871,7 +3614,7 @@ final class SpiderE2EV2 {
         FictionalV2Peer eve = new FictionalV2Peer(PEER_LATER, 90044L);
         eve.storage.backfillComplete.add(wireChatId);
         eve.engine.initFreshV2Chat(wireChatId, false);
-        eve.engine.onAnnounceV2(wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LATER), true);
+        hear(eve.engine, wireChatId, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_LATER));
         SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_LATER, PEER_LATER, eve.announceWire(wireChatId, false), SpiderE2E.now(), false, null);
         TLRPC.TL_message pin = SpiderE2E.message(GROUP_LATER, PEER_LATER, 98790, SpiderControl.announce(
                 new SpiderControl.Identity(eve.asControlBundle(), eve.engine.deviceState().ed25519Priv, new byte[32], new byte[0]),

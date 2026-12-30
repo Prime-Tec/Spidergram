@@ -4863,6 +4863,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     return Math.max(1, DialogsActivity.this.messagesCount + (TextUtils.isEmpty(commentView == null ? "" : commentView.getFieldText()) ? 0 : 1));
                 }
             };
+            if (commentView.getEditField() != null) {
+                commentView.getEditField().spiderSealed = () -> org.telegram.messenger.spidergram.SpiderGuard.onAny(currentAccount, selectedDialogs);
+            }
             commentView.setInAppInsetsController(windowInsetsStateHolder);
             commentView.shouldDrawBackground = false;
             contentView.setClipChildren(false);

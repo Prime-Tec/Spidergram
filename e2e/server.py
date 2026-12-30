@@ -25,6 +25,7 @@ class Later(T.World):
 
 LATER = Later(instances=1)
 FAILS = [0]   # until then it says that it is busy
+DEAF = [0]    # the same when it is asked for the mailboxes
 
 
 class Anything:
@@ -169,6 +170,8 @@ class H(BaseHTTPRequestHandler):
                 LIVE.setdefault(box(r["k"]), {})[r["dev"]] = (time.time(), r["d"])
                 return self.reply(200, {"ok": True})
             if op == "poll":
+                if time.time() < DEAF[0]:
+                    return self.reply(503, {"error": "busy"})
                 out = []
                 if len(r["boxes"]) > 24:
                     return self.reply(400, {"error": "boxes"})
@@ -200,9 +203,11 @@ class H(BaseHTTPRequestHandler):
                 pour()
                 return self.reply(code, answer)
             if op == "test_later":
+                if "deaf" in r:
+                    DEAF[0] = time.time() + r["deaf"]
                 if "fail" in r:
                     FAILS[0] = time.time() + r["fail"]
-                return self.reply(200, {"waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
+                return self.reply(200, {"now": time.time(), "waiting": [{"at": x["at"], "v": x["v"]} for x in sorted(LATER.waiting(), key=lambda x: x["at"])]})
             if op == "test_add":   # what the phone and the app for Windows tell each other (pc.sh)
                 BOARD.setdefault(r["name"], []).append(r["value"])
                 return self.reply(200, {})

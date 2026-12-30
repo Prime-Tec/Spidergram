@@ -478,16 +478,20 @@ public final class SpidergramUi {
         return label;
     }
 
+    /** The lock next to a message: it came encrypted, and from whom it says. */
     static boolean wasEncrypted(MessageObject message) {
+        // legacy post-v2, unverified author, or unsigned admin transfer: never show trusted lock
+        return cameEncrypted(message) && !(message.getId() != 0 && SpiderMarks.hasUntrustedFlag(message.currentAccount, message.getDialogId(), message.getId()));
+    }
+
+    /** It travelled encrypted, whoever wrote it: its text stays on this phone. */
+    static boolean cameEncrypted(MessageObject message) {
         if (message == null || message.messageOwner == null || message.scheduled) {
             return false;
         }
         int account = message.currentAccount;
         long dialogId = message.getDialogId();
         int id = message.getId();
-        if (id != 0 && SpiderMarks.hasUntrustedFlag(account, dialogId, id)) {
-            return false; // legacy post-v2, unverified author, or unsigned admin transfer: never show trusted lock
-        }
         if (id != 0 && SpiderMarks.isEncrypted(account, dialogId, id)) {
             return true; // also covers encrypted messages forwarded into Saved Messages or other chats
         }
@@ -1029,7 +1033,7 @@ public final class SpidergramUi {
         } else if (d.myAccount && d.historical) {
             state = canReject ? SpiderStrings.DEVICE_PENDING_OLD_MY : SpiderStrings.DEVICE_PENDING_OLD_MY_NO_ACT;
         } else {
-            state = d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
+            state = d.unsaid ? SpiderStrings.DEVICE_PENDING_UNSAID : d.ownerHasOther && !d.myAccount ? SpiderStrings.DEVICE_PENDING_HAS_OTHER : SpiderStrings.DEVICE_PENDING;
         }
         if (decide && !canAct && d.state == SpiderAuto.STATE_PENDING) {
             state += "\n\n" + SpiderStrings.DEVICE_PENDING_WAIT_KEY;
@@ -1153,6 +1157,8 @@ public final class SpidergramUi {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_NO_KEY);
         } else if ("rejected".equals(result)) {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_REJECTED);
+        } else if ("not_saved".equals(result)) {
+            bulletin(fragment, SpiderStrings.NOT_SAVED);
         } else {
             bulletin(fragment, SpiderStrings.APPROVE_ERR_GONE);
         }
@@ -1184,9 +1190,9 @@ public final class SpidergramUi {
             text += String.format(SpiderStrings.REJECT_ALSO, names);
         }
         confirm(fragment, SpiderStrings.REJECT, text, () -> {
-            SpiderAuto.reject(account, dialogId, d.key);
+            boolean done = SpiderAuto.reject(account, dialogId, d.key);
             refresh(fragment);
-            bulletin(fragment, SpiderStrings.REJECTED_DONE);
+            bulletin(fragment, done ? SpiderStrings.REJECTED_DONE : SpiderStrings.NOT_SAVED);
         });
     }
 

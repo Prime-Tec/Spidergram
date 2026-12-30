@@ -264,6 +264,8 @@ public final class SpiderLater {
     private static final Set<TLObject> ready = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
     /** "ownerUid:dialogId" -> when Telegram's list was last asked for. */
     private static final HashMap<String, Long> listed = new HashMap<>();
+    /** Accounts that are being logged out at this moment. */
+    private static final HashSet<Long> leaving = new HashSet<>();
     private static final Runnable run = SpiderLater::run;
     private static long runAt;
 
@@ -284,9 +286,21 @@ public final class SpiderLater {
 
     // ---- what is kept -----------------------------------------------------------------------------
 
+    /** False during a logout and after it: to ask the archive of such an account would create it anew. */
+    private static boolean isHere(long uid) {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            if (SpiderKeys.uidOf(a) == uid) {
+                synchronized (lock) {
+                    return !leaving.contains(uid);
+                }
+            }
+        }
+        return false;
+    }
+
     /** Null if the archive cannot be opened (then Telegram alone has the scheduled messages). */
     private static LinkedHashMap<String, Entry> entriesOf(long uid) {
-        if (uid == 0) {
+        if (uid == 0 || !isHere(uid)) {
             return null;
         }
         synchronized (lock) {
@@ -308,6 +322,9 @@ public final class SpiderLater {
         synchronized (lock) {
             LinkedHashMap<String, Entry> all = accounts.get(uid);
             if (all == null) {
+                if (leaving.contains(uid)) {
+                    return null;
+                }
                 accounts.put(uid, all = new LinkedHashMap<>());
                 for (byte[] one : saved) {
                     try {
@@ -394,10 +411,16 @@ public final class SpiderLater {
 
     static void forgetAccount(long uid) {
         synchronized (lock) {
+            leaving.add(uid);
             accounts.remove(uid);
             String prefix = uid + ":";
             listed.keySet().removeIf(k -> k.startsWith(prefix));
         }
+        AndroidUtilities.runOnUIThread(() -> { // the logout, which runs on this thread, is over by then
+            synchronized (lock) {
+                leaving.remove(uid);
+            }
+        });
     }
 
     /** SpiderArchive: the wires of messages whose time has not come; they are not part of the history. */
@@ -409,6 +432,14 @@ public final class SpiderLater {
             }
         }
         return out;
+    }
+
+    /** AlertsCreator: what to know before a message for later is put into this chat, or null. */
+    public static String note(int account, long dialogId) {
+        if (dialogId >= 0 || org.telegram.messenger.ChatObject.isChannelAndNotMegaGroup(MessagesController.getInstance(account).getChat(-dialogId))) {
+            return null;
+        }
+        return Spidergram.isEncrypted(account, dialogId) || SpiderGuard.waits(account, dialogId) ? SpiderStrings.LATER_IN_GROUP : null;
     }
 
     /** LogoutActivity: what happens to those that wait on the server, or nothing. */
@@ -581,7 +612,8 @@ public final class SpiderLater {
             if (e.at <= now(account) + DUE) {
                 return false;
             }
-            if (at - now(account) > AHEAD && (e.v > 0 || e.unknown)) {
+            if (at > e.at || at - now(account) > AHEAD && (e.v > 0 || e.unknown)) {
+                // Telegram may still send its copy at the old time, and that one names this letter: later than that it has another name.
                 return renew(account, e, at) || e.mid <= 0;
             }
             synchronized (lock) {
@@ -591,6 +623,7 @@ public final class SpiderLater {
                 e.changedMs = System.currentTimeMillis();
             }
             save(e);
+            requeue(account, e);
             show(account, e);
             first(account, e, go);
             return true;
@@ -598,6 +631,62 @@ public final class SpiderLater {
             FileLog.e(t);
             return false;
         }
+    }
+
+    // Requests for scheduled messages that Telegram has not answered yet: random id -> asks once more. What waits in the queue of
+    // the connection has been written already, with the time of then.
+    private static final java.util.concurrent.ConcurrentHashMap<Long, Runnable> queued = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static long randomIdOf(TLObject request) {
+        if (request instanceof TLRPC.TL_messages_sendMessage) {
+            TLRPC.TL_messages_sendMessage r = (TLRPC.TL_messages_sendMessage) request;
+            return r.schedule_date != 0 && r.quick_reply_shortcut == null ? r.random_id : 0;
+        }
+        if (request instanceof TLRPC.TL_messages_sendMedia) {
+            TLRPC.TL_messages_sendMedia r = (TLRPC.TL_messages_sendMedia) request;
+            return r.schedule_date != 0 && r.quick_reply_shortcut == null ? r.random_id : 0;
+        }
+        return 0;
+    }
+
+    /** ConnectionsManager: this request has been handed over. "again" takes it back and makes it once more. */
+    public static void onQueued(int account, TLObject request, Runnable again) {
+        try {
+            long randomId = randomIdOf(request);
+            if (randomId == 0) {
+                return;
+            }
+            synchronized (lock) {
+                LinkedHashMap<String, Entry> all = accounts.get(SpiderKeys.uidOf(account));
+                if (all != null) {
+                    for (Entry e : all.values()) {
+                        if (e.randomId == randomId && e.done == 0) {
+                            queued.put(randomId, again);
+                            return;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            FileLog.e(t);
+        }
+    }
+
+    /** Telegram is not connected and its request waits: it is made once more, with the time that holds now. */
+    private static void requeue(int account, Entry e) {
+        if (e.mid > 0 || e.randomId == 0
+                || ConnectionsManager.getInstance(account).getConnectionState() == ConnectionsManager.ConnectionStateConnected) {
+            return; // it gets the change as soon as its number is known
+        }
+        Runnable again = queued.remove(e.randomId);
+        if (again != null) {
+            again.run();
+        }
+    }
+
+    /** Spidergram: the time to write into the request of this message, which may have been moved since it was made. */
+    static int timeFor(Entry e, int scheduled) {
+        return e != null && scheduled != 0 && e.moved && !e.now && e.at > 0 && e.at < WHEN_ONLINE ? (int) e.at : scheduled;
     }
 
     /**
@@ -680,8 +769,8 @@ public final class SpiderLater {
     }
 
     /**
-     * Farther away than the server keeps anything: it leaves the server and comes back, under a new name, when the time is
-     * near enough. False if it cannot be sealed anew now: then only Telegram moves it.
+     * To a later time: it leaves the server and comes back under a new name, if need be when the time is near enough for it.
+     * With the old name others could take the letter back, once Telegram has sent its own copy at the old time. False if it cannot be sealed anew now: then only Telegram moves it.
      */
     private static boolean renew(int account, Entry e, int at) {
         if (e.plain == null) {
@@ -727,6 +816,7 @@ public final class SpiderLater {
         synchronized (lock) {
             n.changedMs = 0; // Telegram gets this version from here
         }
+        requeue(account, n);
         show(account, n);
         soon(n);
         return true;
@@ -1017,12 +1107,12 @@ public final class SpiderLater {
     /** ConnectionsManager: Telegram has answered. */
     public static void onAnswered(final int account, TLObject request, TLObject response, TLRPC.TL_error error) {
         try {
+            final long randomId = randomIdOf(request);
+            if (randomId != 0) {
+                queued.remove(randomId);
+            }
             if (error != null) {
-                final long randomId = request instanceof TLRPC.TL_messages_sendMessage && ((TLRPC.TL_messages_sendMessage) request).schedule_date != 0
-                        ? ((TLRPC.TL_messages_sendMessage) request).random_id
-                        : request instanceof TLRPC.TL_messages_sendMedia && ((TLRPC.TL_messages_sendMedia) request).schedule_date != 0
-                        ? ((TLRPC.TL_messages_sendMedia) request).random_id : 0;
-                if (randomId != 0 && error.code != -2000) {
+                if (randomId != 0 && error.code != -2000 && !"RANDOM_ID_DUPLICATE".equals(error.text)) { // that one: Telegram has it
                     SpiderRelay.post(() -> refused(account, randomId), 0);
                 }
                 return;

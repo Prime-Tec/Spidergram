@@ -139,6 +139,7 @@ public final class SpiderE2E {
             failed++;
             log("FAIL " + name + " :: " + detail);
         }
+        watch(name);
     }
 
     static void sleep(long ms) {
@@ -574,6 +575,20 @@ public final class SpiderE2E {
     }
 
     static JSONObject http(JSONObject o) throws Exception {
+        for (int i = 0; ; i++) {
+            try {
+                return httpOnce(o);
+            } catch (java.net.ConnectException e) { // nothing was sent: the network of the emulator is not always there at once
+                if (i == 4) {
+                    throw e;
+                }
+                log("note: no connection to the bench server, once more");
+                sleep(2000);
+            }
+        }
+    }
+
+    private static JSONObject httpOnce(JSONObject o) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(SpiderRelay.URL).openConnection();
         c.setRequestMethod("POST");
         c.setDoOutput(true);
@@ -810,9 +825,23 @@ public final class SpiderE2E {
             return null;
         }
         if (account == 0) {
+            TLObject members = SpiderE2EV2.membersAnswer(request);
+            if (members != null) {
+                return members;
+            }
             TLObject v2Mock = SpiderE2EV2.mockLocalAnswer(request, account);
             if (v2Mock != null) {
                 return v2Mock;
+            }
+        }
+        if (account == 0 && request instanceof TLRPC.TL_users_getFullUser && ((TLRPC.TL_users_getFullUser) request).id != null) {
+            long id = ((TLRPC.TL_users_getFullUser) request).id.user_id;
+            TLRPC.UserFull full = profiles.get(id);
+            if (full != null) {
+                TLRPC.TL_users_userFull r = new TLRPC.TL_users_userFull();
+                r.full_user = full;
+                r.users.add(MessagesController.getInstance(0).getUser(id));
+                return r;
             }
         }
         if (telegramAnswers && account == 0) {
@@ -1020,7 +1049,7 @@ public final class SpiderE2E {
 
     // ---- the walk -------------------------------------------------------------------------------------------------------
 
-    private interface Stage {
+    interface Stage {
         void run() throws Exception;
     }
 
@@ -1030,8 +1059,41 @@ public final class SpiderE2E {
         return s == null ? "" : s.trim();
     }
 
+    /** Which part of the run this is (see e2e/run.sh): walk, update, later, or empty for all of it. */
+    static String part() {
+        String s = property("debug.spider.part");
+        return s == null ? "" : s.trim();
+    }
+
+    static boolean isWhole() {
+        return whole();
+    }
+
     private static boolean whole() {
         return only().isEmpty();
+    }
+
+    static String keyIds(long dialogId) {
+        StringBuilder sb = new StringBuilder();
+        for (SpiderKeys.Key k : SpiderKeys.keys(ME, dialogId)) {
+            sb.append(k.keyId).append('@').append(k.created).append(' ');
+        }
+        return sb.toString().trim();
+    }
+
+    /** What has to stay as it is until the restart: says after which check it has changed. */
+    private static volatile boolean watching;
+    private static String watched = "";
+
+    private static void watch(String what) {
+        if (!watching) {
+            return;
+        }
+        String s = "draft " + (MediaDataController.getInstance(0).getDraft(PEER, 0) != null) + ", keys of the group " + keyIds(GROUP);
+        if (!s.equals(watched)) {
+            watched = s;
+            log("  now " + s + " (after: " + what + ")");
+        }
     }
 
     private static void stage(String name, Stage s) {
@@ -1089,9 +1151,22 @@ public final class SpiderE2E {
             return;
         }
         boolean second = prefs().getBoolean("second", false);
+        boolean afterLaterKill = prefs().getBoolean("after_later_kill", false);
+        if (afterLaterKill) {
+            passed = prefs().getInt("kill_passed", 0);
+            failed = prefs().getInt("kill_failed", 0);
+            prefs().edit().putBoolean("after_later_kill", false).commit();
+        }
         await("chats are listed", 90000, () -> MessagesController.getInstance(0).getDialogs(0).size() >= 3, () -> MessagesController.getInstance(0).getDialogs(0).size());
         await("Telegram is unreachable", 60000, () -> SpiderRelay.telegramDown(0), null);
+        // The profile of the other person is known, as it is after their chat was opened once with Telegram.
+        ui(() -> MessagesController.getInstance(0).processUserInfo(user(PEER, "Тимофей", "Второй", "timofey_test"), profile(PEER, null), false, false, 0, null, null, 0, true));
         Peer peer = new Peer(PEER);
+        if (afterLaterKill) {
+            SpiderE2ELater.afterKill();
+            log("END");
+            return;
+        }
         if (second) {
             afterRestart(peer);
             return;
@@ -1139,6 +1214,7 @@ public final class SpiderE2E {
         stage("nocopy", () -> noCopy(peer));
         stage("parts", SpiderE2E::parts);
         stage("rich", () -> rich(peer));
+        stage("share", SpiderE2EShare::run);
         stage("circle", SpiderE2E::circle);
         stage("tags", SpiderE2E::tags);
         stage("folders", SpiderE2E::folders);
@@ -1147,10 +1223,19 @@ public final class SpiderE2E {
         stage("release_a", () -> releaseA(peer));
         stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
         stage("v2_step0", SpiderE2EV2::runStep0Checks);
+        stage("v2_mail", SpiderE2EV2::mailbox);
+        stage("members", SpiderE2EV2::members);
         if (!whole()) {
             stage("later", () -> SpiderE2ELater.run(peer));
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
             stage("lab_cross", SpiderE2ELab::run);
+            if ("later".equals(part())) {
+                prefs().edit().putBoolean("after_later_kill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
+                log("SIGKILL_NOW");
+                sleep(60000);
+                check("the app was killed", false, null);
+                return;
+            }
         }
         stage("last", () -> lastOne(peer));
         Integer read = MessagesController.getInstance(0).dialogs_read_inbox_max.get(PEER);
@@ -1158,7 +1243,16 @@ public final class SpiderE2E {
         log("RESTART");
     }
 
+    /** What notifications of encrypted chats say: the name and the text unless told otherwise. */
+    private static void notifyMode(int mode) {
+        SpiderSecurityPrefs.GlobalConfig c = SpiderSecurityPrefs.getGlobal(ME);
+        c.notifyMode = mode;
+        SpiderSecurityPrefs.setGlobal(ME, c);
+    }
+
     private static void listAndNotifications(Peer peer) throws Exception {
+        check("notifications have the text unless told otherwise", SpiderSecurityPrefs.notifyMode(0, PEER) == SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT, SpiderSecurityPrefs.notifyMode(0, PEER));
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_ONLY);
         peer.say(PEER, "Привет! Это пришло без Telegram");
         peer.say(PEER, "Ссылка https://example.com/паук и тег #паук");
         peer.say(GROUP, "@dima_test глянь сюда, это секрет");
@@ -1183,6 +1277,10 @@ public final class SpiderE2E {
         check("hidden encrypted messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
         await("both chats are in the badge of the list", 15000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 2, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
         shot("01-list");
+        final MessageObject first = new MessageObject(0, find(PEER, "Привет! Это пришло без Telegram"), false, false);
+        String hidden = SpiderPush.textOf(first);
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT);
+        check("the text is hidden by the setting only", SpiderStrings.NOTIFY_TEXT.equals(hidden) && SpiderPush.textOf(first) == null, hidden + " / " + SpiderPush.textOf(first));
     }
 
     private static void privateChat(Peer peer) throws Exception {
@@ -1351,6 +1449,65 @@ public final class SpiderE2E {
         open(PEER);
         shot("07-forwarded");
         back();
+        authors(secret);
+    }
+
+    private static final long AUTHOR = 954_400;
+    /** What Telegram says about these people: null for one it keeps silent about. */
+    private static final java.util.concurrent.ConcurrentHashMap<Long, TLRPC.UserFull> profiles = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static TLRPC.UserFull profile(long id, String instead) {
+        TLRPC.TL_userFull full = new TLRPC.TL_userFull();
+        full.id = id;
+        full.settings = new TLRPC.TL_peerSettings();
+        full.notify_settings = new TLRPC.TL_peerNotifySettings();
+        if (instead != null) {
+            full.private_forward_name = instead;
+            full.flags |= 65536;
+        }
+        return full;
+    }
+
+    /** Whether a forward links to its author is up to them, and only their full profile says it. */
+    private static void authors(MessageObject message) throws Exception {
+        profiles.put(AUTHOR, profile(AUTHOR, null));
+        profiles.put(AUTHOR + 1, profile(AUTHOR + 1, "Закрытая ссылка"));
+        String[] names = {"Открытый Автор", "Закрытый Автор", "Молчащий Автор"}, right = {AUTHOR + " Открытый Автор", "0 Закрытая ссылка", "0 Молчащий Автор"};
+        TLRPC.MessageFwdHeader was = message.messageOwner.fwd_from;
+        int flags = message.messageOwner.flags;
+        telegramUp = true;
+        try {
+            for (int i = 0; i < names.length; i++) {
+                final TLRPC.User author = user(AUTHOR + i, names[i].split(" ")[0], names[i].split(" ")[1], "author_" + i);
+                TLRPC.TL_messageFwdHeader header = new TLRPC.TL_messageFwdHeader();
+                TLRPC.TL_peerUser from = new TLRPC.TL_peerUser();
+                from.user_id = author.id;
+                header.from_id = from;
+                header.flags |= 1;
+                header.date = now();
+                wires.clear();
+                long start = System.currentTimeMillis();
+                ui(() -> {
+                    MessagesController.getInstance(0).putUser(author, false);
+                    message.messageOwner.fwd_from = header;
+                    message.messageOwner.flags |= TLRPC.MESSAGE_FLAG_FWD;
+                    SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(message)), PLAIN, false, false, true, 0, 0);
+                });
+                await("a forward goes out: " + names[i], 15000, () -> !wires.isEmpty(), null);
+                long took = System.currentTimeMillis() - start;
+                SpiderKeys.Key k = SpiderKeys.keys(ME, GROUP).get(0);
+                Spidergram.Body b = wires.isEmpty() ? null : Spidergram.Body.unpack(SpiderCodec.open(SpiderCodec.parse(wires.get(0)), k.aeadKey, SpiderCodec.CONTEXT_FORWARD, Spidergram.wireChatId(ME, GROUP), ME));
+                String said = b == null || b.extras.forward == null ? "nothing" : b.extras.forward.fromId + " " + b.extras.forward.fromName;
+                check("it says of its author what they allow: " + names[i], right[i].equals(said) && took < 8000, said + ", " + took + " ms");
+            }
+        } finally {
+            telegramUp = false;
+            ui(() -> {
+                message.messageOwner.fwd_from = was;
+                message.messageOwner.flags = flags;
+            });
+            profiles.clear();
+        }
     }
 
     private static void telegramTwins(Peer peer) throws Exception {
@@ -1517,7 +1674,7 @@ public final class SpiderE2E {
 
     // ---- files ------------------------------------------------------------------------------------------------------
 
-    private static void write(File f, byte[] b) throws Exception {
+    static void write(File f, byte[] b) throws Exception {
         try (FileOutputStream o = new FileOutputStream(f)) {
             o.write(b);
         }
@@ -1552,7 +1709,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingDocument(AccountInstance.getInstance(0), file.getAbsolutePath(), file.getAbsolutePath(), null, "Таблица из приложения", "text/csv", PEER, null, null, null, null, null, true, 0, null, null, false));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a file sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("with its caption and its size", d != null && "Таблица из приложения".equals(d.caption) && d.realSize == table.length, d == null ? null : d.caption + " " + d.realSize);
         if (d != null) {
             check("compressed before it was encrypted", d.plainSize < table.length / 3 && item.objectSize == d.cipherSize, table.length + " -> " + d.plainSize + " -> " + item.objectSize);
@@ -1679,7 +1836,7 @@ public final class SpiderE2E {
         open(PEER);
         ui(() -> SendMessagesHelper.prepareSendingPhoto(AccountInstance.getInstance(0), jpg.getAbsolutePath(), null, PEER, null, null, null, "Фото из приложения", null, null, null, 0, null, true, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a photo sent without Telegram is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("as a photo", d != null && d.kind == SpiderMedia.KIND_PHOTO && "Фото из приложения".equals(d.caption), d == null ? null : d.kind + " " + d.realSize + " " + d.caption);
         if (d != null) {
             File cipher = new File(dir, "cipher");
@@ -1722,7 +1879,7 @@ public final class SpiderE2E {
     private static SpiderMedia.Descriptor forwarded(Peer peer, MessageObject what, String name, java.util.function.Predicate<byte[]> right) throws Exception {
         ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(what)), GROUP, false, false, true, 0, 0));
         SpiderRelayCodec.Item item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, name + " is in the group's mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check(name + " can be read there", d != null && d.hasFile(), item == null ? "no item" : "not a file");
         if (d != null) {
             File dir = ApplicationLoader.applicationContext.getExternalFilesDir(null);
@@ -2102,7 +2259,7 @@ public final class SpiderE2E {
         return a;
     }
 
-    private static TLRPC.TL_documentAttributeFilename fileName(String name) {
+    static TLRPC.TL_documentAttributeFilename fileName(String name) {
         TLRPC.TL_documentAttributeFilename f = new TLRPC.TL_documentAttributeFilename();
         f.file_name = name;
         return f;
@@ -2617,7 +2774,7 @@ public final class SpiderE2E {
     }
 
     /** Presses the button (or whatever can be pressed around the words) with this text in any window. */
-    private static void press(String text) {
+    static void press(String text) {
         ui(() -> {
             for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
                 ArrayList<TextView> all = new ArrayList<>();
@@ -3333,9 +3490,13 @@ public final class SpiderE2E {
 
     /** A message of the other person the way Telegram sends most of them in a chat with one person. */
     private static void shortUpdate(int id, String wire) {
+        shortUpdate(PEER, id, wire);
+    }
+
+    static void shortUpdate(long from, int id, String wire) {
         TLRPC.TL_updateShortMessage u = new TLRPC.TL_updateShortMessage();
         u.id = id;
-        u.user_id = PEER;
+        u.user_id = from;
         u.message = wire;
         u.pts = MessagesStorage.getInstance(0).getLastPtsValue() + 1;
         u.pts_count = 1;
@@ -3469,7 +3630,7 @@ public final class SpiderE2E {
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
         ui(() -> SendMessagesHelper.getInstance(0).sendSticker(two[0], null, PEER, null, null, null, null, null, true, 0, 0, false, "gif", null, 0, 0, null));
         SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "a kept GIF sent into an encrypted chat is in the mailbox");
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("as a GIF", d != null && d.kind == SpiderMedia.KIND_DOCUMENT && d.attributes.stream().anyMatch(a -> a instanceof TLRPC.TL_documentAttributeAnimated), d == null ? null : d.kind + " " + d.mime);
         if (d != null) {
             File ext = ApplicationLoader.applicationContext.getExternalFilesDir(null);
@@ -3694,6 +3855,29 @@ public final class SpiderE2E {
         return b.append(", files ").append(filesAsked).append(", queues ").append(org.telegram.messenger.FileLoader.getInstance(0).e2eDump()).toString();
     }
 
+    /** The last messages of the open chat as the screen has them. */
+    private static String inside() {
+        StringBuilder b = new StringBuilder("files " + filesAsked);
+        ui(() -> {
+            ChatActivity c = chat();
+            for (int i = 0; c != null && i < Math.min(6, c.messages.size()); i++) {
+                MessageObject o = c.messages.get(i);
+                TLRPC.Document d = o == null || o.messageOwner == null ? null : o.getDocument();
+                b.append("\n    on the screen: ").append(o == null ? "null" : o.getId() + " type " + o.type + " " + o.messageText);
+                if (d != null) {
+                    b.append(' ').append(d.mime_type).append(' ').append(d.size);
+                    for (TLRPC.DocumentAttribute a : d.attributes) {
+                        b.append(' ').append(a.getClass().getSimpleName()).append(' ').append(a.stickerset == null ? "" : a.stickerset.getClass().getSimpleName());
+                    }
+                    for (TLRPC.PhotoSize t : d.thumbs) {
+                        b.append(' ').append(t.getClass().getSimpleName());
+                    }
+                }
+            }
+        });
+        return b.toString();
+    }
+
     /** Waits for one more sticker in the open chat than there were. */
     private static MessageObject nextSticker(String name, int before) {
         MessageObject[] got = new MessageObject[1];
@@ -3701,7 +3885,7 @@ public final class SpiderE2E {
             ArrayList<MessageObject> l = stickersHere();
             got[0] = l.size() > before ? l.get(l.size() - 1) : null;
             return got[0] != null;
-        }, () -> dump(PEER));
+        }, () -> before + " before, " + inside() + dump(chat() == null ? PEER : chat().getDialogId()));
         return got[0];
     }
 
@@ -3777,7 +3961,7 @@ public final class SpiderE2E {
             org.telegram.messenger.LiteMode.setAllFlags(lite);
         });
         ui(() -> chat().getChatActivityEnterView().hidePopup(false));
-        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope));
+        SpiderMedia.Descriptor d = item == null ? null : Spidergram.openRelayMedia(ME, PEER, ME, SpiderCodec.wrapBytes(item.envelope), now());
         check("the letter has its outline", d != null && java.util.Arrays.equals(d.preview, SpiderStickers.previewOf(mine)), d == null || d.preview == null ? null : d.preview.length);
         check("and says which one it is", d != null && d.sticker != null && d.sticker.id == mine.id && d.sticker.dc == mine.dc_id && d.sticker.hasEffect(), d == null ? null : d.sticker);
         if (d != null && item.objectId != null) {
@@ -3878,11 +4062,92 @@ public final class SpiderE2E {
             peer.skip(GROUP);
             ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), GROUP, false, false, true, 0, 0));
             item = peer.await(GROUP, SpiderRelayCodec.TYPE_MESSAGE, "a sticker that has just come is sent on into the group");
-            d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope));
-            check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), d == null ? null : d.sticker);
+            d = item == null ? null : Spidergram.openRelayMedia(ME, GROUP, ME, SpiderCodec.wrapBytes(item.envelope), now());
+            check("as the same one, big animation included", d != null && d.sticker != null && d.sticker.id == his.id && d.sticker.hasEffect() && java.util.Arrays.equals(d.sticker.effect, x.sticker.effect), 
+                    (d == null ? "not opened" : "sticker " + d.sticker) + ", kind " + (item == null ? "none" : SpiderCodec.kind(SpiderCodec.wrapBytes(item.envelope)) + " in topic " + item.topicId) + ", keys " + keyIds(GROUP));
         }
         back();
         prefs().edit().putInt("stickers", 4).commit();
+    }
+
+    /** Whoever does something in the app for Windows (SpiderE2ELater). */
+    interface Computer {
+        Object ask(String what, Object... more) throws Exception;
+    }
+
+    private static int files = 7_100_000;
+
+    /** Telegram brings a letter with an encrypted file. */
+    static TLRPC.Message withFile(long dialogId, long from, int id, String wire, byte[] cipher) {
+        TLRPC.TL_message m = message(dialogId, from, id, wire, now());
+        TLRPC.TL_document file = new TLRPC.TL_document();
+        file.id = ++files;
+        file.access_hash = 5;
+        file.file_reference = new byte[]{4};
+        file.date = now();
+        file.mime_type = "application/octet-stream";
+        file.size = cipher.length;
+        file.dc_id = 4;
+        serverFiles.put(file.id + " ", cipher);
+        TLRPC.TL_messageMediaDocument media = new TLRPC.TL_messageMediaDocument();
+        media.document = file;
+        media.flags |= 1;
+        m.media = media;
+        m.flags |= TLRPC.MESSAGE_FLAG_HAS_MEDIA;
+        SerializedData in = new SerializedData(bytes(m));
+        int account = Spidergram.pushAccount(0);
+        try {
+            return TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        } finally {
+            Spidergram.popAccount(account);
+        }
+    }
+
+    /** A Premium sticker goes on from the computer to here, and from here back to it, there without Telegram. */
+    static void crossStickers(long dialogId, Computer computer, Stage withoutTelegram) throws Exception {
+        serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        filesAsked.clear();
+        byte[] sun = lottie("sun", "0.95,0.8,0.1", 300, 1, 90), stars = lottie("stars", "0.2,0.7,0.3", 70, 7, 300);
+        String picture = Base64.encodeToString(sun, Base64.NO_WRAP), effect = Base64.encodeToString(stars, Base64.NO_WRAP);
+        try {
+            open(dialogId);
+            int before = stickersHere().size();
+            computer.ask("forward sticker", "sticker", Base64.encodeToString(gzip(sun), Base64.NO_WRAP), "effect", Base64.encodeToString(gzip(stars), Base64.NO_WRAP));
+            MessageObject got = nextSticker("cross: a sticker sent on from the computer is a sticker here", before);
+            if (got != null) {
+                check("cross: a Premium one, with its emoji and the word that it was sent on",
+                        got.isPremiumSticker() && "\uD83D\uDD77".equals(got.getStickerEmoji()) && got.messageOwner.fwd_from != null
+                                && !android.text.TextUtils.isEmpty(got.messageOwner.fwd_from.from_name), about(got) + " " + got.getStickerEmoji() + " " + got.messageOwner.fwd_from);
+                await("cross: its file is the one that was sent", 30000, () -> {
+                    // a sticker is kept in the cache, not in the folder of the documents
+                    File f = org.telegram.messenger.FileLoader.getInstance(0).getPathToAttach(got.getDocument(), true);
+                    return f.isFile() && java.util.Arrays.equals(unpacked(f), sun);
+                }, () -> about(got));
+                await("cross: and so is its big animation", 30000, () -> {
+                    File f = bigOf(got.getDocument());
+                    return f != null && f.isFile() && java.util.Arrays.equals(unpacked(f), stars);
+                }, () -> about(got));
+                shot("cross-sticker");
+                withoutTelegram.run();
+                ui(() -> SendMessagesHelper.getInstance(0).sendMessage(new ArrayList<>(Collections.singletonList(got)), dialogId, false, false, true, 0, 0));
+                JSONObject[] there = new JSONObject[1];
+                await("cross: a sticker sent on from the phone is a sticker there", 60000, () -> {
+                    JSONArray all = (JSONArray) computer.ask("stickers");
+                    there[0] = all.length() == 0 ? null : all.getJSONObject(all.length() - 1);
+                    return there[0] != null;
+                }, () -> dump(dialogId));
+                JSONObject o = there[0];
+                if (o != null) {
+                    check("cross: there it has its emoji and the word that it was sent on",
+                            "\uD83D\uDD77".equals(o.optString("emoji")) && o.optBoolean("isLottie") && o.optBoolean("isForwarded"), o.optString("emoji") + " " + o.optBoolean("isLottie") + " " + o.optBoolean("isForwarded"));
+                    check("cross: there its file is the one that was sent", picture.equals(o.optString("sticker")), o.optString("sticker").length() + " of " + picture.length());
+                    check("cross: there its big animation too", o.optBoolean("hasEffect") && effect.equals(o.optString("effect")), o.optBoolean("hasEffect") + " " + o.optString("effect").length() + " of " + effect.length());
+                }
+            }
+            back();
+        } finally {
+            serverFiles = null;
+        }
     }
 
     private static void stickersAfterRestart() {
@@ -3975,6 +4240,10 @@ public final class SpiderE2E {
             byte[] later = SpiderE2ELater.serve(request);
             if (later != null) {
                 return later;
+            }
+            byte[] shared = SpiderE2EShare.serve(request);
+            if (shared != null) {
+                return shared;
             }
             byte[] v2Served = SpiderE2EV2.mockServe(request, account);
             if (v2Served != null) {
@@ -4069,6 +4338,45 @@ public final class SpiderE2E {
         }
     }
 
+    /** SpiderE2EShare: this Telegram takes files and is there. */
+    static void shareServer(boolean yes) {
+        if (yes && serverFiles == null) {
+            serverFiles = new java.util.concurrent.ConcurrentHashMap<>();
+        }
+        server = yes;
+        telegramUp = yes;
+        connected = yes;
+        if (!yes) {
+            serverFiles = null;
+            profiles.clear();
+        }
+    }
+
+    /** The file of a message as Telegram keeps it. */
+    static TLRPC.TL_document uploaded(TLRPC.InputMedia media) {
+        ByteArrayOutputStream all = new ByteArrayOutputStream();
+        for (byte[] part : uploads.get(media.file.id).values()) {
+            all.write(part, 0, part.length);
+        }
+        return document(all.toByteArray(), media.mime_type, media.attributes);
+    }
+
+    static TLRPC.TL_document kept(long id) {
+        return documents.get(id);
+    }
+
+    static void profileOf(long id, String instead) {
+        profiles.put(id, profile(id, instead));
+    }
+
+    /** A message read the way everything from the network is. */
+    static TLRPC.Message again(TLRPC.TL_message raw) {
+        SerializedData in = new SerializedData(bytes(raw));
+        TLRPC.Message m = TLRPC.Message.TLdeserialize(in, in.readInt32(false), false);
+        m.unread = true;
+        return m;
+    }
+
     static byte[] bytes(TLObject o) {
         SerializedData out = new SerializedData();
         o.serializeToStream(out);
@@ -4090,7 +4398,7 @@ public final class SpiderE2E {
     }
 
     /** A file on this Telegram, which can be downloaded from now on. */
-    private static TLRPC.TL_document document(byte[] content, String mime, ArrayList<TLRPC.DocumentAttribute> attributes) {
+    static TLRPC.TL_document document(byte[] content, String mime, ArrayList<TLRPC.DocumentAttribute> attributes) {
         TLRPC.TL_document d = new TLRPC.TL_document();
         d.id = serverDocument.incrementAndGet();
         d.access_hash = 5;
@@ -4158,7 +4466,7 @@ public final class SpiderE2E {
         org.telegram.messenger.Utilities.stageQueue.postRunnable(() -> MessagesController.getInstance(0).processUpdates(got, false));
     }
 
-    private static byte[] noise(int length, int seed) {
+    static byte[] noise(int length, int seed) {
         byte[] b = new byte[length];
         new java.util.Random(seed).nextBytes(b);
         return b;
@@ -4385,7 +4693,7 @@ public final class SpiderE2E {
         long largest = 0;
         StringBuilder names = new StringBuilder();
         for (int i = 0; i < albums.size(); i++) {
-            SpiderMedia.Descriptor d = Spidergram.openRelayMedia(ME, FILES, ME, albums.get(i));
+            SpiderMedia.Descriptor d = Spidergram.openRelayMedia(ME, FILES, ME, albums.get(i), now());
             TLRPC.Document onServer = documents.get(sent.get(i).getDocument().id);
             byte[] cipher = onServer == null ? null : serverFiles.get(onServer.id + " ");
             if (d == null || d.part == null || cipher == null) {
@@ -4821,6 +5129,7 @@ public final class SpiderE2E {
         check("it cannot read a word", spotted.isEmpty(), spotted);
         shot("da-rich-list");
         canary = null;
+        watching = true;
     }
 
     private static void richAfterRestart() {
@@ -4940,24 +5249,19 @@ public final class SpiderE2E {
         await("the profile opens", 15000, () -> chat() == null && labelled(LocaleController.getString(R.string.AccDescrMoreOptions)) != null, SpiderE2E::windowTexts);
         sleep(1500);
         finger("the menu of the profile", labelled(LocaleController.getString(R.string.AccDescrMoreOptions)), 60);
-        await("has the switch", 10000, () -> written(disable) != null, SpiderE2E::windowTexts);
+        await("has the way to the switch", 10000, () -> written(SpidergramUi.menuTitle().toString()) != null, SpiderE2E::windowTexts);
+        check("and it is there once", written(disable) == null, windowTexts());
         shot("a1-profile-menu");
-        finger("the switch", written(disable), 60);
-        ArrayList<org.telegram.ui.Stories.recorder.ButtonWithCounterView> buttons = new ArrayList<>();
-        await("no Premium is asked for, the sheet opens", 10000, () -> {
-            buttons.clear();
-            ui(() -> {
-                for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
-                    collect(root, org.telegram.ui.Stories.recorder.ButtonWithCounterView.class, buttons);
-                }
-                buttons.removeIf(v -> !v.isShown());
-            });
-            return !buttons.isEmpty() && written(LocaleController.getString(R.string.DisableSharingInfoHeader1)) != null;
-        }, SpiderE2E::windowTexts);
-        check("and says what it is worth", written(SpiderStrings.NO_COPY_NOTE) != null, windowTexts());
-        shot("a2-sheet");
-        sleep(600);
-        finger("«Disable Sharing»", buttons.isEmpty() ? null : buttons.get(buttons.size() - 1), 60);
+        finger("the protection of the chat", written(SpidergramUi.menuTitle().toString()), 60);
+        sleep(1500);
+        await("no Premium is asked for, the switch is there", 15000, () -> inSight(SpiderStrings.NO_COPY) || scrolled(), SpiderE2E::windowTexts);
+        sleep(900);
+        await("and says what it is worth", 10000, () -> windowTexts().stream().anyMatch(t -> t.startsWith(SpiderStrings.NO_COPY_NOTE)) || scrolled(), SpiderE2E::windowTexts);
+        shot("a2-screen");
+        finger("the switch in the profile", written(SpiderStrings.NO_COPY), 60);
+        await("nothing else is asked", 10000, () -> forbidden().equals("me -"), () -> forbidden() + " " + windowTexts());
+        closeScreen(); // the protection of the chat
+        closeScreen(); // the profile
         await("back in the chat there is a line about it", 15000, () -> chat() != null && switchLines().equals(Collections.singletonList(LocaleController.getString(R.string.DisableSharingActionYou))),
                 () -> (chat() == null ? "no chat" : String.valueOf(switchLines())) + windowTexts());
         check("it is on", forbidden().equals("me -"), forbidden());
@@ -4981,7 +5285,7 @@ public final class SpiderE2E {
         await("the other person forbids it too", 30000, () -> forbidden().equals("me they") && switchLines().size() == 2, () -> forbidden() + " " + switchLines());
         check("the line has their name", switchLines().contains(LocaleController.formatString(R.string.DisableSharingActionOther, "Тимофей")), switchLines());
         ui(() -> SpidergramUi.show(chat(), PEER));
-        await("the switch is on the encryption screen", 15000, () -> written(SpiderStrings.NO_COPY) != null || scrolled(), SpiderE2E::windowTexts);
+        await("the switch is on the encryption screen", 15000, () -> inSight(SpiderStrings.NO_COPY) || scrolled(), SpiderE2E::windowTexts);
         sleep(900);
         openShot("a5-encryption");
         finger("the switch", written(SpiderStrings.NO_COPY), 60);
@@ -5008,6 +5312,17 @@ public final class SpiderE2E {
         check("Copy and Forward are back", menu.contains(copy) && menu.contains(forward), menu);
         back();
         prefs().edit().putBoolean("nocopy", true).commit();
+    }
+
+    /** All of it is on the screen, clear of the bar at the bottom: a list has rows below the edge too. */
+    private static boolean inSight(String text) {
+        View v = written(text);
+        if (v == null) {
+            return false;
+        }
+        int[] at = new int[2];
+        v.getLocationOnScreen(at);
+        return at[1] > AndroidUtilities.dp(100) && at[1] + v.getHeight() < v.getRootView().getHeight() - AndroidUtilities.dp(70);
     }
 
     /** Brings the switch of the encryption screen into sight. */
@@ -6520,7 +6835,7 @@ public final class SpiderE2E {
         return res;
     }
 
-    private static void deliverChannelMessage(long dialogId, TLRPC.Message m) {
+    static void deliverChannelMessage(long dialogId, TLRPC.Message m) {
         TL_update.TL_updateNewChannelMessage u = new TL_update.TL_updateNewChannelMessage();
         u.message = m;
         int pts = MessagesStorage.getInstance(0).getChannelPtsSync(-dialogId);
@@ -6557,6 +6872,7 @@ public final class SpiderE2E {
         });
         sleep(1500);
 
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_ONLY);
         // 1. Forum (locked topic 5 «Лабы»): two consecutive Telegram messages; the 2nd must update the notification even though unread_count is already > 0.
         SpiderKeys.setTopicPlain(0, FORUM, 5, false);
         String wire1 = peer.seal(FORUM, "Первое тайное в лабах", null, null);
@@ -6573,6 +6889,7 @@ public final class SpiderE2E {
                 () -> forumNotificationMessages() >= 2, SpiderE2E::notifications);
         check("second forum notification hides text in MessagingStyle too", !notifications().contains("Второе тайное") && !notifications().contains("Первое тайное"), notifications());
         check("forum hidden messages do not allow reply popup", !NotificationsController.getInstance(0).hasMessagesToReply(), notifications());
+        notifyMode(SpiderSecurityPrefs.NOTIFY_NAME_AND_TEXT);
 
         // 2. Reply from notification shade in locked topic 5: must go out encrypted into topic 5.
         replyFromShade(FORUM, 5, 811, "Ответ из шторки в лабы");
@@ -7073,13 +7390,14 @@ public final class SpiderE2E {
             TLRPC.TL_messageService kick = new TLRPC.TL_messageService();
             kick.peer_id = new TLRPC.TL_peerChat();
             kick.peer_id.chat_id = grpId;
-            kick.date = now() + 5;
+            kick.date = now();
             TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
             del.user_id = memUid;
             kick.action = del;
+            SpiderE2EV2.whoIsHere.put(grpTest + ":" + memUid, "absent");
             SpiderAuto.onService(ME, kick);
-            check("Removed member loses trust immediately",
-                    !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
+            await("Removed member loses trust as soon as Telegram confirms it", 60000,
+                    () -> !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
                             && SpiderAuto.isRejectedOrRemoved(ME, grpTest, memUid, mem1.bundle.deviceId), null);
 
             SpiderAuto.onRelayControl(ME, grpTest, memUid, SpiderControl.announce(mem1, Spidergram.wireChatId(ME, grpTest), now() + 10), now() + 10);
@@ -7810,15 +8128,17 @@ public final class SpiderE2E {
         TLRPC.TL_messageService kickSvc = new TLRPC.TL_messageService();
         kickSvc.peer_id = new TLRPC.TL_peerChannel();
         kickSvc.peer_id.channel_id = GROUP_REKEY_ID;
+        kickSvc.id = 92009;
         kickSvc.date = now() - 100;
         TLRPC.TL_messageActionChatDeleteUser kickAct = new TLRPC.TL_messageActionChatDeleteUser();
         kickAct.user_id = kickedUid;
         kickSvc.action = kickAct;
+        SpiderE2EV2.whoIsHere.put(GROUP_REKEY + ":" + kickedUid, "absent");
         SpiderAuto.onService(ME, kickSvc);
         SpiderControl.Identity kickedPeer = SpiderControl.Identity.generate(kickedUid);
         fromTelegram(0, GROUP_REKEY, kickedUid, 92010, SpiderControl.announce(kickedPeer, GROUP_REKEY, now() - 500), now() - 500);
-        check("old ANNOUNCE in history does not resurrect kicked user",
-                SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, kickedUid, kickedPeer.bundle.deviceId), null);
+        await("old ANNOUNCE in history does not resurrect kicked user", 60000,
+                () -> SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, kickedUid, kickedPeer.bundle.deviceId), null);
 
         TLRPC.TL_messageService addSvc = new TLRPC.TL_messageService();
         addSvc.peer_id = new TLRPC.TL_peerChannel();
@@ -8016,6 +8336,7 @@ public final class SpiderE2E {
             stage("boards", () -> boardsAfterRestart(peer));
             stage("release_a", SpiderE2E::releaseAAfterRestart);
             stage("v2_step0", SpiderE2EV2::runStep0AfterRestart);
+            stage("v2_mail", SpiderE2EV2::mailboxAfterRestart);
             stage("later", SpiderE2ELater::afterKill);
             stage("lab_cross", SpiderE2ELab::afterRestart);
             log("END");
@@ -8056,6 +8377,7 @@ public final class SpiderE2E {
         for (int i = 0; i < 20; i++) {
             for (SpiderRelayCodec.Item item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL); item != null; item = peer.next(GROUP, SpiderRelayCodec.TYPE_CONTROL)) {
                 posted++;
+                log("  key message " + item.envelope[1] + " " + SpiderControl.toHex(item.envelope).hashCode() + " of " + item.date + ", the box of " + keyIds(GROUP));
                 again += envelopes.put(SpiderControl.toHex(item.envelope), 1) == null ? 0 : 1;
             }
         }
@@ -8069,9 +8391,10 @@ public final class SpiderE2E {
         String files = tab(PEER, MediaDataController.MEDIA_FILE);
         check("the tab with files survives a restart", files.equals("2 end «Таблица от второго» «Таблица из приложения»"), files);
         back();
+        final int badge = MessagesStorage.getInstance(0).getMainUnreadCount(); // the stages of the newer version have chats of their own
         ui(() -> MessagesController.getInstance(0).markDialogAsRead(GROUP, 50, 50, now(), false, 0, 0, true, 0));
         await("«mark as read» in the list works", 10000, () -> SpiderRelay.unreadCount(0, GROUP, 0) == 0, () -> SpiderRelay.unreadCount(0, GROUP, 0));
-        await("the badge follows", 10000, () -> MessagesStorage.getInstance(0).getMainUnreadCount() == 1, () -> MessagesStorage.getInstance(0).getMainUnreadCount());
+        await("the badge follows", 10000, () -> badge >= 2 && MessagesStorage.getInstance(0).getMainUnreadCount() == badge - 1, () -> badge + " -> " + MessagesStorage.getInstance(0).getMainUnreadCount());
         counts("at the end");
         if (upgraded) {
             peer.skip(PEER);
@@ -8079,6 +8402,14 @@ public final class SpiderE2E {
             SpiderRelay.wake();
             await("the old key opens what comes after the update", 40000, () -> find(PEER, "Письмо после обновления") != null, () -> dump(PEER));
             open(PEER);
+            // The older version may have left its formatted draft here: it would be sent in place of the answer.
+            if (chat().getChatActivityEnterView().isRichDraftActive()) {
+                finger("the button that throws the draft away", labelled(LocaleController.getString(R.string.ArticleDeleteDraft)), 60);
+                sleep(800);
+                finger("the word that agrees", written(LocaleController.getString(R.string.Delete)), 60);
+                await("a draft can be thrown away after the update", 10000, () -> !chat().getChatActivityEnterView().isRichDraftActive(), null);
+                sleep(800);
+            }
             type("Ответ после обновления", true);
             SpiderRelayCodec.Item item = peer.await(PEER, SpiderRelayCodec.TYPE_MESSAGE, "an answer goes out");
             check("and the other phone can read it", item != null && "Ответ после обновления".equals(peer.open(PEER, item).text), item);
@@ -8100,9 +8431,11 @@ public final class SpiderE2E {
             SpiderE2EV2.verifyUpgradeFromSpider35(peer);
             SpiderE2EV2.runAll(peer, true);
             SpiderE2EV2.runStep0Checks();
-            stage("later", () -> SpiderE2ELater.run(peer));
-            SpiderE2EV2.prepareRealSigkill();
+            if (!"update".equals(part())) { // they have a part of the run of their own
+                stage("later", () -> SpiderE2ELater.run(peer));
+            }
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
+            SpiderE2EV2.prepareRealSigkill(); // the last thing: the app would send these packets by and by
             prefs().edit().putBoolean("after_sigkill", true).putInt("kill_passed", passed).putInt("kill_failed", failed).commit();
             log("SIGKILL_NOW");
             sleep(60000);
@@ -8150,7 +8483,7 @@ public final class SpiderE2E {
 
         // 2b. A3 Benchmark (Item 15): 100 encrypted messages putSync vs putBatched + flush on Android SQLite
         final long benchUid = 999888777L;
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
         byte[] sampleBody = Spidergram.Body.pack(benchUid, "Бенчмарк архива 100 сообщений", new ArrayList<>(), null, null);
         long tSync0 = System.currentTimeMillis();
         for (int i = 0; i < 100; i++) {
@@ -8165,7 +8498,7 @@ public final class SpiderE2E {
             SpiderArchive.putSync(benchUid, br);
         }
         long sync100Ms = System.currentTimeMillis() - tSync0;
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
 
         long tBatch0 = System.currentTimeMillis();
         for (int i = 0; i < 100; i++) {
@@ -8184,7 +8517,7 @@ public final class SpiderE2E {
         long batchTotalMs = System.currentTimeMillis() - tBatch0;
         log("== A3 Benchmark 100 encrypted msgs: putSync=" + sync100Ms + "ms putBatched_enqueue=" + batchEnqueueMs + "ms putBatched_total=" + batchTotalMs + "ms");
         check("A3 batched 100 writes stored all 100 records", SpiderArchive.count(benchUid) == 100, SpiderArchive.count(benchUid));
-        SpiderArchive.forgetAccount(benchUid);
+        SpiderArchive.wipeForTest(benchUid);
 
         // 3. A4 Backup: measure real Argon2id (64 MiB, t=3) on Android + full E2E streaming backup/restore
         String code30 = SpiderBackupCodec.generateRecoveryCode();
@@ -8293,7 +8626,7 @@ public final class SpiderE2E {
             check("A4 E2E streaming backup captured all 3 files", bRes.ok && bRes.recordsCount == 3 && bRes.filesCount == 3 && bRes.writtenFiles.size() == 1, bRes.error + " r=" + bRes.recordsCount + " f=" + bRes.filesCount);
 
             // Simulate clean install / logout wipe & check Item 14 directories removed
-            SpiderArchive.forgetAccount(benchUid);
+            SpiderArchive.wipeForTest(benchUid);
             SpiderBackup.forgetAccount(benchUid);
             SpiderSecurityPrefs.forgetAccount(benchUid);
             java.io.File wipedRestored = new java.io.File(ApplicationLoader.applicationContext.getFilesDir(), "spider_restored_" + benchUid);
@@ -8325,7 +8658,7 @@ public final class SpiderE2E {
             SpiderBackup.RestoreResult r2 = SpiderBackup.restoreFromFileListSync(0, benchUid, bRes.writtenFiles, e2eCode);
             check("A4 E2E repeat restore creates zero duplicates", r2.ok && r2.recordsImported == 0 && r2.relayMessagesPlaced == 0, "r=" + r2.recordsImported + " rel=" + r2.relayMessagesPlaced);
         } finally {
-            SpiderArchive.forgetAccount(benchUid);
+            SpiderArchive.wipeForTest(benchUid);
             SpiderBackup.forgetAccount(benchUid);
             SpiderSecurityPrefs.forgetAccount(benchUid);
             java.io.File[] fs = e2eBkDir.listFiles();

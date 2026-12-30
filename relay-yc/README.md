@@ -57,15 +57,18 @@ with their usual `poll`. Until then no answer to anybody says that something is 
 
 - **Table `later`**: `id` (a hash of the author's secret for this letter), `v` (which change), `box`, `at` (when), `made`
   (when it was first put, for the order), `d` (the sealed item), `seq` (its number once it is in the box), `ts` (when it was
-  sent or taken back; 40 days later the row is deleted). Two rows of `boxes` belong to it: `later` (when the next letter is
-  due, and when the timer was here) and `later-count` (how many are waiting).
+  sent or taken back; 40 days later the row is deleted), `src` (which address it came from, as a hash with a key; empty as soon
+  as it does not wait any more). Some rows of `boxes` belong to it: `later` (when the next letter is due, and when the timer was
+  here), `later-count` (how many are waiting), `later-from…` (how many of one address) and `later-salt` (the key of those hashes,
+  which the server makes for itself at the first letter).
 - **From the second it is due** a letter cannot be changed or taken back any more, even if the timer has not been here yet:
   `hold` and `drop` send it off then and answer `sent`.
 - **Timer**: every minute it calls the function, which reads one row and does nothing more unless something is due. What is
   due moves into the boxes in one transaction, then the phones are woken as with `wake`, then the letter is ticked off.
   The next run takes up whatever was left. If the timer is not heard of for 3 hours, new letters are refused (503 `timer`);
   the waiting ones still go, at least 3 minutes late, with somebody's ordinary message (one in 8 looks).
-- **Limits**: 16 KB each, 26 days ahead, 3000 waiting altogether (48 MB at most).
+- **Limits**: 16 KB each, 26 days ahead, 3000 waiting altogether (48 MB at most), 200 from one network address
+  (an IPv6 network of /64 counts as one). Both answer 507 `full`, and the app leaves the letter to Telegram.
 - **What the server sees**: that something of some size will go into some box at some time, when it was put, changed or
   taken back, and from which address the request came. Not who wrote it, nor what it is.
 
@@ -127,7 +130,8 @@ The apps may come later: the old ones do not notice the new function. Nothing is
 - **Back again**: the new version and the timer. What became due meanwhile goes out at the first run. If that is
   not wanted, take the waiting letters away first, while the timer is stopped and the old version is on:
   `DELETE FROM later WHERE at IS NOT NULL; UPSERT INTO boxes (box, last) VALUES ("later", 0ul), ("later-count", 0ul);`
-  The same two lines empty the queue if it is full of rubbish (507 `full`).
+  `UPDATE boxes SET last = 0ul WHERE box >= "later-from" AND box < "later-frop";`
+  The same lines empty the queue if it is full of rubbish (507 `full`).
 
 ## API
 

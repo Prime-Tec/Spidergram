@@ -41558,6 +41558,17 @@ public class ChatActivity extends BaseFragment implements
                 didPressTime(cell);
                 return;
             }
+            // Spidergram: the author may be known to the encrypted header, but not to this phone.
+            if (org.telegram.messenger.spidergram.SpiderForward.openSource(cell.getMessageObject(), (id, post) -> {
+                TLRPC.Chat from = id < 0 ? getMessagesController().getChat(-id) : null;
+                if (from != null) {
+                    openChat(cell, from, post, true);
+                } else if (id > 0) {
+                    openUserProfile(id);
+                }
+            }, () -> showForwardHint(cell))) {
+                return;
+            }
             showForwardHint(cell);
         }
 
