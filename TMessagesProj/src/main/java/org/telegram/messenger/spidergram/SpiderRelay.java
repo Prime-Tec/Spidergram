@@ -32,8 +32,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -215,6 +217,8 @@ public final class SpiderRelay {
     private static final LinkedHashMap<String, Integer> redirects = lru(MAX_REDIRECTS);
     /** Mailbox items that cannot be read yet: their key or their sender's keys have not arrived. */
     private static final ArrayList<Deferred> waiting = new ArrayList<>();
+    /** Waiting letters, as they are stored, that the Android Keystore could not open this time. */
+    private static final ArrayList<JSONObject> waitingClosed = new ArrayList<>();
     /** Mailbox copies waiting a moment for their Telegram copy. */
     private static final ArrayList<Deferred> deferred = new ArrayList<>();
     /** Telegram's twins of copies that had been shown from the mailbox, "ownerUid:dialogId:msgId" (not saved). */
@@ -400,6 +404,8 @@ public final class SpiderRelay {
         String undecided;
         /** The message that this edit or reaction is about, else null. */
         final String about;
+        /** As a waiting letter lies in the storage. It is encrypted once: the Android Keystore is slow. */
+        private String stored;
 
         Deferred(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, long due, boolean sealed) {
             this.sealed = sealed;
@@ -411,6 +417,14 @@ public final class SpiderRelay {
             SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
             about = item == null || item.replyWire == null || item.type != SpiderRelayCodec.TYPE_EDIT && item.type != SpiderRelayCodec.TYPE_REACTION
                     ? null : SpiderControl.toHex(item.replyWire);
+        }
+
+        /** Best called before {@link #lock} is taken. */
+        String stored() {
+            if (stored == null) {
+                stored = SpiderKeys.wrap(ByteBuffer.allocate(1 + relayKey.length + raw.length).put((byte) relayKey.length).put(relayKey).put(raw).array());
+            }
+            return stored;
         }
     }
 
@@ -1677,6 +1691,7 @@ public final class SpiderRelay {
                 && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId);
         Deferred d = new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + (undecided ? UNDECIDED_TTL : WAITING_TTL), sealed);
         d.undecided = undecided ? item.userId + ":" + item.deviceId : null;
+        d.stored();
         synchronized (lock) {
             waiting.add(d);
             if (undecided) {
@@ -4728,6 +4743,7 @@ public final class SpiderRelay {
             seenSecretly.keySet().removeIf(k -> k.startsWith(prefix));
             hellos.keySet().removeIf(k -> k.startsWith(prefix));
             waiting.removeIf(d -> d.ownerUid == ownerUid);
+            waitingClosed.removeIf(w -> w.optLong("ou") == ownerUid);
             deferred.removeIf(d -> d.ownerUid == ownerUid);
             countUnread();
         }
@@ -4954,8 +4970,26 @@ public final class SpiderRelay {
                     if (ou == 0) {
                         ou = SpiderKeys.legacyOwnerOf(dl);
                     }
+                    String stored = w.has("w") ? w.getString("w") : null;
+                    byte[] relayKey, raw;
+                    if (stored != null) {
+                        boolean[] lost = new boolean[1];
+                        byte[] both = SpiderKeys.unwrap(stored, lost);
+                        if (both == null || both.length < 1 || both.length < 1 + (both[0] & 0xff)) {
+                            if (!lost[0] && both == null && w.optLong("t") > SpiderKeys.now()) {
+                                waitingClosed.add(w); // cannot be opened this time: kept for the next start
+                            }
+                            continue;
+                        }
+                        relayKey = Arrays.copyOfRange(both, 1, 1 + (both[0] & 0xff));
+                        raw = Arrays.copyOfRange(both, 1 + relayKey.length, both.length);
+                    } else { // as versions before wrote it
+                        relayKey = Base64.decode(w.getString("k"), Base64.NO_WRAP);
+                        raw = Base64.decode(w.getString("d"), Base64.NO_WRAP);
+                    }
                     if (ou != 0) {
-                        Deferred x = new Deferred(ou, dl, Base64.decode(w.getString("k"), Base64.NO_WRAP), Base64.decode(w.getString("d"), Base64.NO_WRAP), w.optLong("t"), w.optBoolean("s"));
+                        Deferred x = new Deferred(ou, dl, relayKey, raw, w.optLong("t"), w.optBoolean("s"));
+                        x.stored = stored;
                         x.undecided = w.has("u") ? w.getString("u") : null;
                         waiting.add(x);
                     }
@@ -5107,8 +5141,11 @@ public final class SpiderRelay {
                 }
                 o.put("handled", a);
                 a = new JSONArray();
+                for (JSONObject w : waitingClosed) {
+                    a.put(w);
+                }
                 for (Deferred d : waiting) {
-                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("k", b64(d.relayKey)).put("d", b64(d.raw)).put("t", d.due).put("s", d.sealed).put("u", d.undecided));
+                    a.put(new JSONObject().put("ou", d.ownerUid).put("dl", d.dialogId).put("w", d.stored()).put("t", d.due).put("s", d.sealed).put("u", d.undecided));
                 }
                 o.put("waiting", a);
                 a = new JSONArray();
