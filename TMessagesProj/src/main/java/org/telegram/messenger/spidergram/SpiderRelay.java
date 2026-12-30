@@ -398,6 +398,8 @@ public final class SpiderRelay {
         final boolean sealed;
         /** The device ("uid:deviceId") it is from, if nobody has decided about that one yet, else null. */
         String undecided;
+        /** The message that this edit or reaction is about, else null. */
+        final String about;
 
         Deferred(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, long due, boolean sealed) {
             this.sealed = sealed;
@@ -406,6 +408,9 @@ public final class SpiderRelay {
             this.relayKey = relayKey;
             this.raw = raw;
             this.due = due;
+            SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
+            about = item == null || item.replyWire == null || item.type != SpiderRelayCodec.TYPE_EDIT && item.type != SpiderRelayCodec.TYPE_REACTION
+                    ? null : SpiderControl.toHex(item.replyWire);
         }
     }
 
@@ -1643,7 +1648,8 @@ public final class SpiderRelay {
     /** What cannot be read yet is tried again later, see {@link #processWaiting}. */
     private static void keepWaiting(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean sealed) {
         SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
-        boolean undecided = item != null && (item.type != SpiderRelayCodec.TYPE_CONTROL || SpiderV2Manager.isUserOut(ownerUid, dialogId, item.userId))
+        boolean early = item != null && (item.type == SpiderRelayCodec.TYPE_EDIT || item.type == SpiderRelayCodec.TYPE_REACTION);
+        boolean undecided = early || item != null && (item.type != SpiderRelayCodec.TYPE_CONTROL || SpiderV2Manager.isUserOut(ownerUid, dialogId, item.userId))
                 && (SpiderV2Manager.isV2Chat(ownerUid, dialogId) || SpiderV2Manager.isUserInDoubt(ownerUid, dialogId, item.userId))
                 && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId);
         Deferred d = new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + (undecided ? UNDECIDED_TTL : WAITING_TTL), sealed);
@@ -2996,18 +3002,6 @@ public final class SpiderRelay {
         return null;
     }
 
-    /** The message is known here and somebody else has written it: nothing is noted about such a change. */
-    private static boolean isOfAnother(long ownerUid, int account, long dialogId, String id, long userId) {
-        int msgId;
-        synchronized (lock) {
-            id = rootOf(id);
-            Seen s = seen.get(scoped(ownerUid, id));
-            msgId = s != null && s.dialogId == dialogId ? s.msgId : 0;
-        }
-        long author = authorOf(ownerUid, account, dialogId, msgId, id, keptOf(ownerUid, id));
-        return author != 0 && author != userId;
-    }
-
     /** False if the message it is about has not come yet (it is tried again later). */
     private static boolean onChangeItem(long ownerUid, int account, long dialogId, SpiderRelayCodec.Item item) {
         if (item.replyWire == null) {
@@ -3019,8 +3013,33 @@ public final class SpiderRelay {
         String id = SpiderControl.toHex(item.replyWire);
         int msgId = 0;
         boolean relayOnly = false;
-        if (edit && isOfAnother(ownerUid, account, dialogId, id, item.userId)) {
-            return true;
+        SpiderArchiveCodec.Record original = null;
+        if (edit) {
+            // Only who wrote it changes it, and that is found out before anything is opened or noted.
+            Seen shown;
+            synchronized (lock) {
+                id = rootOf(id);
+                shown = seen.get(scoped(ownerUid, id));
+                if (shown != null && shown.dialogId != dialogId) {
+                    shown = null;
+                }
+            }
+            original = keptOf(ownerUid, id);
+            if (original == null && shown != null && shown.msgId > 0) {
+                original = SpiderArchive.getByDialogMsg(ownerUid, dialogId, shown.msgId);
+            }
+            long author = original != null && original.dialogId != dialogId ? -1 : authorOf(ownerUid, account, dialogId, shown == null ? 0 : shown.msgId, id, original);
+            if (author == 0) {
+                synchronized (lock) {
+                    return handled.containsKey(scoped(ownerUid, id)); // deleted here, or not here yet: once more when it comes
+                }
+            }
+            if (author != item.userId) {
+                return true;
+            }
+            if (original != null && original.v2Auth != null && original.v2Auth.length > 0 && SpiderCodec.kind(wire) != SpiderV2Codec.VERSION_MSG_V2) {
+                return true; // the older format does not replace a message of the new one
+            }
         }
         synchronized (lock) {
             id = rootOf(id);
@@ -3049,35 +3068,11 @@ public final class SpiderRelay {
                 return true; // deleted here
             }
         }
-        if (msgId == 0) {
-            // Item 5: In v2, an edit that arrives BEFORE its original must be decrypted & archived right away
-            // (before its chain/epoch key expires) and remembered in SpiderChanges so the later original merges it.
-            if (edit && SpiderCodec.kind(wire) == SpiderV2Codec.VERSION_MSG_V2) {
-                SpiderV2Engine.RecvResult earlyEdit = Spidergram.openRelayV2(ownerUid, dialogId, item.userId, wire, item.date, true);
-                if (earlyEdit != null && earlyEdit.body != null) {
-                    SpiderChanges.rememberEdit(ownerUid, dialogId, id, item.userId, wire, item.date);
-                    return true;
-                }
-            }
-            return item.date < SpiderKeys.now() - 3600;
+        if (msgId == 0 && original != null && original.msgId != 0) {
+            msgId = original.msgId; // noted so long ago that only the archive knows its number
         }
-        SpiderArchiveCodec.Record original = null;
-        if (edit) {
-            // Only who wrote it changes it, and that is found out before anything is opened or written down.
-            original = keptOf(ownerUid, id);
-            if (original == null && msgId > 0) {
-                original = SpiderArchive.getByDialogMsg(ownerUid, dialogId, msgId);
-            }
-            long author = authorOf(ownerUid, account, dialogId, msgId, id, original);
-            if (author == 0) {
-                return false; // not known yet: once more when the message is here
-            }
-            if (author != item.userId) {
-                return true;
-            }
-            if (original != null && original.v2Auth != null && original.v2Auth.length > 0 && SpiderCodec.kind(wire) != SpiderV2Codec.VERSION_MSG_V2) {
-                return true; // the older format does not replace a message of the new one
-            }
+        if (msgId == 0) {
+            return false; // the message is not here yet; the letter waits as it is, see keepWaiting
         }
         noteActivity();
         scheduleSave();
@@ -3909,6 +3904,12 @@ public final class SpiderRelay {
                 }
                 if (before == null || before.msgId != msgId || before.dialogId != dialogId) {
                     seen.put(sid, new Seen(ownerUid, dialogId, msgId));
+                    for (Deferred d : waiting) {
+                        if (d.about != null && d.ownerUid == ownerUid && d.about.equals(id)) {
+                            queue.postRunnable(SpiderRelay::onDeviceDecided, 1000); // when the message is written down
+                            break;
+                        }
+                    }
                     seenWire.put(k, id);
                     changed = true;
                 }

@@ -3035,6 +3035,10 @@ public final class SpiderAuto {
             return;
         }
         ensureLoaded();
+        boolean isNew = !isAuto(ownerUid, to) && !SpiderV2Manager.isV2Chat(ownerUid, to);
+        if (isNew && SpiderKeys.isSendExplicitlyDisabled(ownerUid, from)) {
+            SpiderKeys.setSendEnabled(ownerUid, to, false); // the user has turned it off
+        }
         boolean migratedV2 = SpiderV2Manager.migrateGroupToSupergroup(ownerUid, from, to);
         String ck = SpiderKeys.chatKey(ownerUid, to);
         synchronized (lock) {
@@ -4177,7 +4181,8 @@ public final class SpiderAuto {
             return -1;
         }
         String caption = String.format(SpiderStrings.ADMIN_HISTORY_LINE,
-                name(account, uid), name(account, target.userId), SpiderV2Manager.safetyCode16(target.ed25519));
+                SpiderForward.nameOf(MessagesController.getInstance(account).getUser(uid)),
+                SpiderForward.nameOf(MessagesController.getInstance(account).getUser(target.userId)), SpiderV2Manager.safetyCode16(target.ed25519));
         try {
             java.io.File dir = new java.io.File(org.telegram.messenger.ApplicationLoader.applicationContext.getCacheDir(), "spider_transfer");
             if (!dir.exists()) {
