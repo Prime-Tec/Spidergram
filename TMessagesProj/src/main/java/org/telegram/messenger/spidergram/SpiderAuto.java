@@ -198,8 +198,12 @@ public final class SpiderAuto {
         int plainOkV2Seq = -1;
         /** userId -> latest leave/kick message timestamp. */
         final HashMap<Long, Long> removedAt = new HashMap<>();
-        /** userId -> latest join/add/announce message timestamp. */
+        /** userId -> the last time they were certainly in the group: a join message or the word of the server. */
         final HashMap<Long, Long> rejoinedAt = new HashMap<>();
+        /** userId -> a leave/kick message the server has to be asked about, see {@link SpiderV2Engine.Presence}. */
+        final HashMap<Long, Long> doubtAt = new HashMap<>();
+        /** Vouch id -> when it was sent, for those whose own clock says something else. */
+        final HashMap<String, Long> vouchSentAt = new HashMap<>();
         final LinkedHashSet<String> members = new LinkedHashSet<>();
         /** "keyId:uid:deviceId" -> Unix timestamp when that key was last served to that device. */
         final HashMap<String, Long> served = new HashMap<>();
@@ -280,6 +284,8 @@ public final class SpiderAuto {
         public boolean left;
         /** Another device of the same person is trusted. */
         public boolean ownerHasOther;
+        /** Telegram does not say whether its owner is in the group, see {@link SpiderV2Manager.PeerView#unsaid}. */
+        public boolean unsaid;
         /** This device sent us a group key that waits for our approval. */
         public boolean sentKey;
         public long approvedByUser;
@@ -580,16 +586,17 @@ public final class SpiderAuto {
         }
     }
 
-    /** People who are known to have left this chat: user id -> when, and when they came back later (0 if they did not). */
+    /** People who are known to have left this chat: user id -> when, when they were last in it, and a departure to be checked (0 if none). */
     static Map<Long, long[]> peopleWhoLeft(long ownerUid, long dialogId) {
         ensureLoaded();
         Map<Long, long[]> out = new HashMap<>();
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
             if (st != null) {
-                for (Map.Entry<Long, Long> e : st.removedAt.entrySet()) {
-                    Long back = st.rejoinedAt.get(e.getKey());
-                    out.put(e.getKey(), new long[]{e.getValue(), back == null ? 0L : back});
+                Set<Long> people = new HashSet<>(st.removedAt.keySet());
+                people.addAll(st.doubtAt.keySet());
+                for (long u : people) {
+                    out.put(u, new long[]{at(st.removedAt, u), at(st.rejoinedAt, u), at(st.doubtAt, u)});
                 }
             }
         }
@@ -642,7 +649,7 @@ public final class SpiderAuto {
         }
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
-            if (st == null || !st.enabled || isRemoved(st, userId)) {
+            if (st == null || !st.enabled || isRemoved(st, userId) || inDoubt(st, userId)) {
                 return false;
             }
             String k = userId + ":" + deviceId;
@@ -687,6 +694,111 @@ public final class SpiderAuto {
         m.message = wire;
         m.date = (int) date;
         onControl(ownerUid, m, dialogId, senderId, true, sourceRelayKey);
+    }
+
+    /** SpiderV2Manager: a packet of the older key exchange that was held is looked at again. True if it does not wait any more. */
+    static boolean onHeldControl(long ownerUid, long dialogId, long senderId, String wire, long date, boolean fromRelay, byte[] relayKey) {
+        byte[] raw = SpiderCodec.unwrapBytes(wire);
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (raw == null || st == null || !st.enabled) {
+                return true;
+            }
+            if (gateLocked(st, raw, senderId, fromRelay, date) == GATE_WAIT) {
+                return false;
+            }
+        }
+        TLRPC.TL_message m = new TLRPC.TL_message();
+        m.message = wire;
+        m.date = (int) date;
+        onControl(ownerUid, m, dialogId, senderId, fromRelay, relayKey);
+        return true;
+    }
+
+    private static final int GATE_OPEN = 0;
+    /** It has to wait on disk: for the word of the server or for the trust of its author. */
+    private static final int GATE_WAIT = 1;
+    /** Nothing is to be done because of it. */
+    private static final int GATE_SHUT = 2;
+
+    /** Caller holds {@link #lock}. The same rules as in {@link SpiderV2Engine}: who may say something in this group now, and by which way. */
+    private static int gateLocked(ChatState st, byte[] raw, long senderId, boolean fromRelay, long date) {
+        SpiderControl.Identity me = identities.get(st.uid);
+        long user;
+        String device;
+        byte[] ed25519;
+        long created;
+        SpiderControl.Vouch vouch = null;
+        if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
+            SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
+            if (a == null) return GATE_OPEN; // whoever reads it says what is wrong
+            user = a.bundle.userId;
+            device = a.bundle.key();
+            ed25519 = a.bundle.ed25519;
+            created = a.created;
+        } else if (raw[1] == SpiderControl.TYPE_KEYS) {
+            SpiderControl.Keys k = SpiderControl.parseKeys(raw, me);
+            if (k == null) return GATE_OPEN;
+            user = k.sender.userId;
+            device = k.sender.key();
+            ed25519 = k.sender.ed25519;
+            created = 0L;
+        } else if (raw[1] == SpiderControl.TYPE_VOUCH) {
+            vouch = SpiderControl.parseVouch(raw);
+            if (vouch == null) return GATE_OPEN;
+            user = vouch.userId;
+            device = vouch.key();
+            ed25519 = vouch.ed25519;
+            created = vouch.created;
+        } else {
+            return GATE_OPEN;
+        }
+        if (me != null && device.equals(me.bundle.key())
+                || validateSenderLocked(accountFor(st.uid), st.dialogId, user, SpiderTrust.deviceOf(device), ed25519, senderId, fromRelay) != null) {
+            return GATE_OPEN;
+        }
+        SpiderControl.Bundle known = devices.get(device);
+        SpiderTrust.Result trust = trust(st);
+        if (trust.isRejected(device) || known != null && !SpiderCrypto.constantTimeEquals(known.ed25519, ed25519)) {
+            return GATE_OPEN;
+        }
+        long sentAt = sentAt(fromRelay, date, created);
+        if (isRemoved(st, user)) {
+            return raw[1] == SpiderControl.TYPE_ANNOUNCE && sentAt > at(st.removedAt, user) ? GATE_WAIT : GATE_SHUT;
+        }
+        if (inDoubt(st, user)) {
+            return GATE_WAIT;
+        }
+        if (fromRelay && !trust.isTrusted(device)) {
+            // The mailbox does not say who it is from: a device becomes known and trusted only through Telegram.
+            return raw[1] == SpiderControl.TYPE_ANNOUNCE ? GATE_SHUT : GATE_WAIT;
+        }
+        if (vouch != null && vouch.approves()) {
+            if (sentAt <= at(st.removedAt, vouch.targetUserId)) {
+                return GATE_SHUT;
+            }
+            if (isRemoved(st, vouch.targetUserId) || inDoubt(st, vouch.targetUserId)) {
+                return GATE_WAIT;
+            }
+        }
+        return GATE_OPEN;
+    }
+
+    private static long sentAt(boolean fromRelay, long date, long created) {
+        long now = SpiderKeys.now();
+        return !fromRelay && date > 0 ? date : created > 0 ? Math.min(created, now) : now;
+    }
+
+    /** Whom an announcement or an approval is about, 0 for other packets. */
+    static long subjectOf(byte[] raw) {
+        if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
+            SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
+            return a == null ? 0 : a.bundle.userId;
+        } else if (raw[1] == SpiderControl.TYPE_VOUCH) {
+            SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
+            return v == null ? 0 : v.targetUserId;
+        }
+        return 0;
     }
 
     public static Status status(int account, long dialogId) {
@@ -821,6 +933,7 @@ public final class SpiderAuto {
             d.ownerHasOther |= o != p && o.userId == p.userId && o.trusted;
         }
         d.sentKey = p.sentKey;
+        d.unsaid = p.unsaid;
         d.verified = p.verified || isVerifiedLocked(st, d.key, p.ed25519);
         d.autoTrusted = d.state == STATE_TRUSTED && !d.verified && isPrivateChat(st.dialogId)
                 && !SpiderSecurityPrefs.effectiveConfirmNewDevices(st.uid, st.dialogId);
@@ -1018,7 +1131,7 @@ public final class SpiderAuto {
             devices.put(me.bundle.key(), me.bundle);
             st.members.add(me.bundle.key());
             noteFirstSeen(st, me.bundle.key(), now);
-            noteRejoined(st, uid, now);
+            noteJoinedLocked(st, uid, now);
             st.trustDirty = true;
             firstKey = manual && !SpiderKeys.hasKeysForUid(uid, dialogId) && st.unknownSeenAt == 0
                     && !Spidergram.sawRecentSpiderTraffic(uid, dialogId, ANSWER_WINDOW) && knownOthers(st, me) == 0;
@@ -1854,6 +1967,12 @@ public final class SpiderAuto {
             if (st == null || !st.enabled || me == null) {
                 return;
             }
+            if (anyInDoubt(st)) { // it is made as soon as the server has said who is in the group
+                st.rotate = true;
+                st.rotateSince = Math.max(st.rotateSince, 1);
+                save();
+                return;
+            }
             SpiderKeys.Key key = SpiderKeys.generate(uid, dialogId, servedTs);
             if (key == null) {
                 return;
@@ -1943,6 +2062,27 @@ public final class SpiderAuto {
             // cannot edit a pre-join message into a new device's ANNOUNCE/KEYS to backdate firstSeen.
             long effectiveDate = Math.max(message.date, message.edit_date);
             int account = accountFor(st.uid);
+            int gate = gateLocked(st, raw, senderId, fromRelay, effectiveDate);
+            if (gate == GATE_WAIT) {
+                if (!SpiderV2Manager.hold(ownerUid, dialogId, senderId, message.message, effectiveDate, fromRelay, sourceRelayKey)) {
+                    if (fromRelay) {
+                        throw new IllegalStateException("a key packet could not be written down");
+                    }
+                    return null;
+                }
+                SpiderV2Manager.lookAgain(account, ownerUid, dialogId); // the server is asked there
+                return SpiderStrings.CONTROL_KEYS_V2;
+            } else if (gate == GATE_SHUT) {
+                SpiderControl.Vouch v = fromRelay || raw[1] != SpiderControl.TYPE_VOUCH ? null : SpiderControl.parseVouch(raw);
+                if (v != null && v.approves() && st.vouches.remove(v.id()) != null) {
+                    // The mailbox had brought the same and could not tell how old it is.
+                    retrust(st);
+                    st.rotate = true;
+                    st.rotateSince = Math.max(st.rotateSince, now);
+                    save();
+                }
+                return SpiderStrings.CONTROL_KEYS_V2;
+            }
             if (raw[1] == SpiderControl.TYPE_ANNOUNCE) {
                 SpiderControl.Announce a = SpiderControl.parseAnnounce(raw);
                 if (a == null || a.chatId != wireId) {
@@ -1951,9 +2091,6 @@ public final class SpiderAuto {
                 String senderErr = validateSenderLocked(account, dialogId, a.bundle.userId, a.bundle.deviceId, a.bundle.ed25519, senderId, fromRelay);
                 if (senderErr != null) {
                     return senderErr;
-                }
-                if (fromRelay && isRemoved(st, a.bundle.userId)) {
-                    return null; // backup channel never restores a removed member
                 }
                 if (!pin(a.bundle)) {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
@@ -1974,9 +2111,6 @@ public final class SpiderAuto {
                 }
                 long announceDate = fromRelay ? Math.min(rawAnnDate, now) : Math.min(rawAnnDate, now + CLOCK_SKEW);
                 noteFirstSeen(st, k, firstSeenDate);
-                if (!fromRelay) {
-                    noteRejoined(st, a.bundle.userId, announceDate);
-                }
                 fresh = retrust(st);
                 if (!dm && !fromRelay && hasHeldFrom(st, k)) {
                     SpiderTrust.Result tNow = trust(st);
@@ -2081,9 +2215,6 @@ public final class SpiderAuto {
                 String senderErr = validateSenderLocked(account, dialogId, k.sender.userId, k.sender.deviceId, k.sender.ed25519, senderId, fromRelay);
                 if (senderErr != null) {
                     return senderErr;
-                }
-                if (fromRelay && isRemoved(st, k.sender.userId)) {
-                    return null;
                 }
                 if (!pin(k.sender)) {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
@@ -2231,9 +2362,6 @@ public final class SpiderAuto {
                 if (senderErr != null) {
                     return senderErr;
                 }
-                if (fromRelay && isRemoved(st, v.userId)) {
-                    return null;
-                }
                 SpiderControl.Bundle author = devices.get(v.key());
                 if (author != null && !SpiderCrypto.constantTimeEquals(author.ed25519, v.ed25519)) {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
@@ -2243,6 +2371,12 @@ public final class SpiderAuto {
                 }
                 SpiderTrust.Result before = trust(st);
                 st.vouches.put(v.id(), v);
+                long vouchSent = sentAt(fromRelay, effectiveDate, v.created);
+                if (vouchSent == v.created) {
+                    st.vouchSentAt.remove(v.id());
+                } else if (!fromRelay || !st.vouchSentAt.containsKey(v.id())) {
+                    st.vouchSentAt.put(v.id(), vouchSent);
+                }
                 fresh = retrust(st);
                 cleanAskedKeysLocked(st);
                 SpiderTrust.Result after = trust(st);
@@ -2282,6 +2416,9 @@ public final class SpiderAuto {
                 }
             }
             notices = !st.notices.isEmpty();
+        }
+        if (!fresh.isEmpty()) {
+            SpiderV2Manager.lookAgain(accountFor(ownerUid), ownerUid, dialogId); // what these devices sent waits for that
         }
         if (dmRotateNow && dmRotateAccount >= 0) {
             final int rotAcc = dmRotateAccount;
@@ -2676,56 +2813,239 @@ public final class SpiderAuto {
             migrateGroup(ownerUid, -message.action.chat_id, dialogId);
             return;
         }
-        boolean rotateSoon = false;
-        long removedUserForV2 = 0L;
-        final Set<Long> joined = new HashSet<>();
-        final long eventAt = message.date > 0 ? message.date : SpiderKeys.now();
+        final long at = message.date > 0 ? message.date : SpiderKeys.now();
+        long left = 0L;
+        final Map<Long, Integer> todo = new HashMap<>();
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
             if (st == null || !st.enabled) {
                 return;
             }
             TLRPC.MessageAction action = message.action;
-            long msgDate = message.date > 0 ? message.date : SpiderKeys.now();
-            boolean changed = false;
             if (action instanceof TLRPC.TL_messageActionChatDeleteUser) {
-                long left = action.user_id;
-                changed |= noteRemoved(st, left, msgDate);
-                if (left != st.uid) {
-                    removedUserForV2 = left;
-                    demoteOutsidersLocked(st);
-                    List<SpiderKeys.Key> keys = SpiderKeys.keys(ownerUid, dialogId);
-                    boolean knows = !keys.isEmpty() && knownOutsideLocked(st, keys.get(0).keyId);
-                    if (!keys.isEmpty() && (message.date >= keys.get(0).created || knows)) {
-                        st.rotate = true;
-                        st.rotateSince = Math.max(st.rotateSince, Math.max(1, message.date));
-                        changed = true;
-                        rotateSoon = knows && msgDate > SpiderKeys.now() - CLOCK_TOLERANCE;
-                    }
+                left = action.user_id;
+                if (left > 0L && left != st.uid) {
+                    todo.put(left, noteLeftLocked(st, left, at));
                 }
             } else if (action instanceof TLRPC.TL_messageActionChatAddUser) {
                 for (Long u : action.users) {
-                    changed |= noteRejoined(st, u, msgDate);
-                    joined.add(u);
+                    todo.put(u, noteJoinedLocked(st, u, at));
                 }
-            } else if (action instanceof TLRPC.TL_messageActionChatJoinedByLink || action instanceof TLRPC.TL_messageActionChatJoinedByRequest) {
-                if (message.from_id != null) {
-                    changed |= noteRejoined(st, message.from_id.user_id, msgDate);
-                    joined.add(message.from_id.user_id);
-                }
+            } else if ((action instanceof TLRPC.TL_messageActionChatJoinedByLink || action instanceof TLRPC.TL_messageActionChatJoinedByRequest)
+                    && message.from_id != null) {
+                todo.put(message.from_id.user_id, noteJoinedLocked(st, message.from_id.user_id, at));
             }
-            if (changed) {
-                save();
+            if (todo.isEmpty()) {
+                return;
+            }
+            save();
+        }
+        for (Map.Entry<Long, Integer> e : todo.entrySet()) {
+            if (e.getKey() == left) {
+                SpiderV2Manager.onUserLeft(accountFor(ownerUid), ownerUid, dialogId, left, at, message.id, e.getValue());
+            } else {
+                SpiderV2Manager.onUserJoined(accountFor(ownerUid), ownerUid, dialogId, e.getKey(), at, e.getValue());
             }
         }
-        if (removedUserForV2 > 0L) {
-            SpiderV2Manager.onUserRemoved(accountFor(ownerUid), ownerUid, dialogId, removedUserForV2, eventAt);
+    }
+
+    // ---- who is in the group: the same rules as in SpiderV2Engine ------------------------------------
+
+    private static long at(Map<Long, Long> times, long userId) {
+        Long t = times.get(userId);
+        return t == null ? 0L : t;
+    }
+
+    private static boolean inDoubt(ChatState st, long userId) {
+        long q = at(st.doubtAt, userId);
+        return q > at(st.removedAt, userId) && q > at(st.rejoinedAt, userId);
+    }
+
+    private static boolean anyInDoubt(ChatState st) {
+        for (long u : st.doubtAt.keySet()) {
+            if (inDoubt(st, u)) {
+                return true;
+            }
         }
-        for (long u : joined) {
-            SpiderV2Manager.onUserJoined(accountFor(ownerUid), ownerUid, dialogId, u, eventAt);
+        return false;
+    }
+
+    /** Nobody of the group is in doubt any more. A new key that is due goes out at once if a message waits for it. */
+    static void onAllKnown(int account, long ownerUid, long dialogId, boolean atOnce) {
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (st == null || !st.enabled || !st.rotate || anyInDoubt(st)) {
+                return;
+            }
         }
-        if (rotateSoon) {
+        if (atOnce && account >= 0) {
+            rotate(account, dialogId);
+        } else {
             scheduleRotate(ownerUid, dialogId);
+        }
+    }
+
+    /** Caller holds {@link #lock}. Returns {@code SpiderV2Engine.ASK_SERVER}, {@code NEW_KEY}, both or 0. */
+    private static int noteLeftLocked(ChatState st, long userId, long t) {
+        long joined = at(st.rejoinedAt, userId);
+        if (t < joined || t <= at(st.removedAt, userId) || t <= at(st.doubtAt, userId)) {
+            return inDoubt(st, userId) ? SpiderV2Engine.ASK_SERVER : 0;
+        }
+        if (t == joined) { // which was first cannot be told
+            st.doubtAt.remove(userId);
+            return SpiderV2Engine.ASK_SERVER | takeOutLocked(st, userId, t);
+        }
+        for (String k : st.members) {
+            if (SpiderTrust.userOf(k) == userId) {
+                st.doubtAt.put(userId, t);
+                return SpiderV2Engine.ASK_SERVER;
+            }
+        }
+        for (SpiderControl.Vouch v : st.vouches.values()) {
+            if (v.targetUserId == userId && v.approves()) {
+                st.doubtAt.put(userId, t);
+                return SpiderV2Engine.ASK_SERVER;
+            }
+        }
+        return takeOutLocked(st, userId, t);
+    }
+
+    private static int noteJoinedLocked(ChatState st, long userId, long t) {
+        if (userId <= 0 || t <= at(st.rejoinedAt, userId)) {
+            return 0;
+        }
+        boolean stood = isRemoved(st, userId) || inDoubt(st, userId);
+        long q = at(st.doubtAt, userId);
+        st.rejoinedAt.put(userId, t);
+        if (q <= t) {
+            st.doubtAt.remove(userId);
+        }
+        if (q == t) {
+            return SpiderV2Engine.ASK_SERVER | takeOutLocked(st, userId, t);
+        }
+        if (userId == st.uid && st.announcedAt > 0 && t > st.announcedAt) {
+            st.needAnnounce = true; // for the others this device went with its owner
+        }
+        return stood && !isRemoved(st, userId) && !inDoubt(st, userId) ? SpiderV2Engine.CLEARED : 0;
+    }
+
+    /** What the server says about a person; see {@link SpiderV2Engine#onServerSays}. */
+    static int onServerSays(long ownerUid, long dialogId, long userId, int what, long askedAt) {
+        int todo;
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (st == null || !st.enabled || userId == st.uid) {
+                return 0;
+            }
+            boolean doubt = inDoubt(st, userId);
+            if (!doubt && !isRemoved(st, userId)) {
+                return 0;
+            }
+            long out = Math.max(at(st.removedAt, userId), at(st.doubtAt, userId));
+            if (askedAt <= out) {
+                return SpiderV2Engine.ASK_SERVER;
+            }
+            if (what == SpiderV2Engine.SAYS_PRESENT) {
+                st.rejoinedAt.put(userId, Math.max(askedAt, at(st.rejoinedAt, userId)));
+                st.doubtAt.remove(userId);
+                todo = SpiderV2Engine.CLEARED;
+            } else if (what == SpiderV2Engine.SAYS_NOTHING_BUT_WROTE || what == SpiderV2Engine.SAYS_NOTHING && doubt) {
+                st.doubtAt.remove(userId);
+                st.removedAt.put(userId, out);
+                st.rejoinedAt.put(userId, out + 1);
+                todo = SpiderV2Engine.CLEARED | burnTrustLocked(st, userId, out, askedAt);
+            } else if (doubt) {
+                st.doubtAt.remove(userId);
+                todo = SpiderV2Engine.CLEARED | takeOutLocked(st, userId, out);
+            } else {
+                return 0;
+            }
+            save();
+        }
+        return todo;
+    }
+
+    /** Caller holds {@link #lock}. */
+    private static int takeOutLocked(ChatState st, long userId, long t) {
+        st.removedAt.put(userId, Math.max(t, at(st.removedAt, userId)));
+        int todo = burnTrustLocked(st, userId, t, t);
+        demoteOutsidersLocked(st);
+        return todo;
+    }
+
+    /** Caller holds {@link #lock}. Whatever made this person trusted until then does not hold any more, and the key they have goes. */
+    private static int burnTrustLocked(ChatState st, long userId, long until, long since) {
+        boolean lost = false;
+        SpiderTrust.Result before = trust(st);
+        for (String k : st.members) {
+            if (SpiderTrust.userOf(k) != userId) {
+                continue;
+            }
+            lost |= before.isTrusted(k);
+            st.autoAccepted.remove(k);
+            st.verified.remove(k);
+            st.verifiedKeys.remove(k);
+            st.proven.remove(k);
+        }
+        for (Iterator<SpiderControl.Vouch> it = st.vouches.values().iterator(); it.hasNext(); ) {
+            SpiderControl.Vouch v = it.next();
+            Long sent = st.vouchSentAt.get(v.id());
+            if (v.targetUserId == userId && v.approves() && (sent == null ? v.created : sent) <= until) {
+                it.remove();
+                st.vouchSentAt.remove(v.id());
+            }
+        }
+        retrust(st);
+        List<SpiderKeys.Key> keys = SpiderKeys.keys(st.uid, st.dialogId);
+        if (keys.isEmpty() || !lost && until < keys.get(0).created && !knownOutsideLocked(st, keys.get(0).keyId)) {
+            return 0;
+        }
+        st.rotate = true;
+        st.rotateSince = Math.max(st.rotateSince, Math.max(1, since));
+        return SpiderV2Engine.NEW_KEY;
+    }
+
+    static List<Long> usersInDoubt(long ownerUid, long dialogId) {
+        ensureLoaded();
+        List<Long> out = new ArrayList<>();
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (st != null && st.enabled) {
+                for (long u : st.doubtAt.keySet()) {
+                    if (inDoubt(st, u)) {
+                        out.add(u);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Groups where the server has to be asked about somebody. */
+    static List<Long> dialogsInDoubt(long ownerUid) {
+        ensureLoaded();
+        List<Long> out = new ArrayList<>();
+        synchronized (lock) {
+            for (ChatState st : chats.values()) {
+                if (st.uid == ownerUid && st.enabled && !st.doubtAt.isEmpty()) {
+                    out.add(st.dialogId);
+                }
+            }
+        }
+        return out;
+    }
+
+    static long leftAt(long ownerUid, long dialogId, long userId) {
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            return st == null ? 0L : Math.max(at(st.removedAt, userId), at(st.doubtAt, userId));
+        }
+    }
+
+    static boolean isUserOut(long ownerUid, long dialogId, long userId) {
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            return st != null && st.enabled && isRemoved(st, userId);
         }
     }
 
@@ -2796,8 +3116,10 @@ public final class SpiderAuto {
             st.needAnnounce |= old.needAnnounce;
             st.announcedAt = Math.max(st.announcedAt, old.announcedAt);
             st.plainOk = !migratedV2 && old.plainOk && ids.isEmpty();
-            st.removedAt.putAll(old.removedAt);
-            st.rejoinedAt.putAll(old.rejoinedAt);
+            later(st.removedAt, old.removedAt);
+            later(st.rejoinedAt, old.rejoinedAt);
+            later(st.doubtAt, old.doubtAt);
+            st.vouchSentAt.putAll(old.vouchSentAt);
             st.members.addAll(old.members);
             st.wantedAfter.putAll(old.wantedAfter);
             st.vouches.putAll(old.vouches);
@@ -2881,38 +3203,27 @@ public final class SpiderAuto {
     }
 
     private static boolean isRemoved(ChatState st, long userId) {
-        Long rem = st.removedAt.get(userId);
-        if (rem == null) {
-            return false;
-        }
-        Long rej = st.rejoinedAt.get(userId);
-        return rej == null || rem > rej;
+        long rem = at(st.removedAt, userId);
+        return rem > 0 && rem >= at(st.rejoinedAt, userId);
     }
 
-    private static boolean noteRemoved(ChatState st, long userId, long date) {
-        if (userId <= 0) {
-            return false;
+    private static void later(Map<Long, Long> into, Map<Long, Long> from) {
+        for (Map.Entry<Long, Long> e : from.entrySet()) {
+            into.put(e.getKey(), Math.max(e.getValue(), at(into, e.getKey())));
         }
-        long t = date > 0 ? date : SpiderKeys.now();
-        Long prev = st.removedAt.get(userId);
-        if (prev == null || t > prev) {
-            st.removedAt.put(userId, t);
-            return true;
-        }
-        return false;
     }
 
-    private static boolean noteRejoined(ChatState st, long userId, long date) {
-        if (userId <= 0) {
-            return false;
+    private static void readTimes(JSONObject o, Map<Long, Long> into) {
+        if (o == null) {
+            return;
         }
-        long t = date > 0 ? date : SpiderKeys.now();
-        Long prev = st.rejoinedAt.get(userId);
-        if (prev == null || t > prev) {
-            st.rejoinedAt.put(userId, t);
-            return true;
+        for (Iterator<String> it = o.keys(); it.hasNext(); ) {
+            String k = it.next();
+            try {
+                into.put(Long.parseLong(k), o.optLong(k, 1L));
+            } catch (NumberFormatException ignore) {
+            }
         }
-        return false;
     }
 
     /**
@@ -3462,7 +3773,7 @@ public final class SpiderAuto {
             HashSet<Long> current = participants(account, dialogId);
             List<SpiderControl.Bundle> ready = new ArrayList<>(bundles.size());
             for (SpiderControl.Bundle b : bundles) {
-                if (!isRemoved(st, b.userId) && trust.isTrusted(b.key()) && mayHoldLocked(st, b.key())
+                if (!isRemoved(st, b.userId) && !inDoubt(st, b.userId) && trust.isTrusted(b.key()) && mayHoldLocked(st, b.key())
                         && (current == null || current.contains(b.userId))) {
                     ready.add(b);
                 }
@@ -4325,14 +4636,13 @@ public final class SpiderAuto {
                             st.removedAt.put(removed.getLong(i), 1L);
                         }
                     }
-                    JSONObject rejObj = o.optJSONObject("rejoinedAt");
-                    if (rejObj != null) {
-                        for (Iterator<String> rit = rejObj.keys(); rit.hasNext(); ) {
-                            String rk = rit.next();
-                            try {
-                                st.rejoinedAt.put(Long.parseLong(rk), rejObj.optLong(rk, 1L));
-                            } catch (NumberFormatException ignore) {
-                            }
+                    readTimes(o.optJSONObject("rejoinedAt"), st.rejoinedAt);
+                    readTimes(o.optJSONObject("doubtAt"), st.doubtAt);
+                    JSONObject sentObj = o.optJSONObject("vouchSent");
+                    if (sentObj != null) {
+                        for (Iterator<String> vit = sentObj.keys(); vit.hasNext(); ) {
+                            String vk = vit.next();
+                            st.vouchSentAt.put(vk, sentObj.optLong(vk));
                         }
                     }
                     JSONArray members = o.optJSONArray("members");
@@ -4512,6 +4822,8 @@ public final class SpiderAuto {
         final int plainOkV2Seq;
         final Map<Long, Long> removedAt;
         final Map<Long, Long> rejoinedAt;
+        final Map<Long, Long> doubtAt;
+        final Map<String, Long> vouchSentAt;
         final List<String> members;
         final Map<String, Long> served;
         final Map<String, Long> wantedAfter;
@@ -4549,6 +4861,8 @@ public final class SpiderAuto {
             this.plainOkV2Seq = st.plainOkV2Seq;
             this.removedAt = st.removedAt.isEmpty() ? Collections.<Long, Long>emptyMap() : new HashMap<>(st.removedAt);
             this.rejoinedAt = st.rejoinedAt.isEmpty() ? Collections.<Long, Long>emptyMap() : new HashMap<>(st.rejoinedAt);
+            this.doubtAt = new HashMap<>(st.doubtAt);
+            this.vouchSentAt = new HashMap<>(st.vouchSentAt);
             this.members = new ArrayList<>(st.members);
             this.served = new HashMap<>(st.served);
             this.wantedAfter = st.wantedAfter.isEmpty() ? Collections.<String, Long>emptyMap() : new HashMap<>(st.wantedAfter);
@@ -4691,6 +5005,16 @@ public final class SpiderAuto {
                         rj.put(Long.toString(re.getKey()), re.getValue());
                     }
                     o.put("rejoinedAt", rj);
+                }
+                if (!st.doubtAt.isEmpty()) {
+                    JSONObject dj = new JSONObject();
+                    for (Map.Entry<Long, Long> de : st.doubtAt.entrySet()) {
+                        dj.put(Long.toString(de.getKey()), de.getValue());
+                    }
+                    o.put("doubtAt", dj);
+                }
+                if (!st.vouchSentAt.isEmpty()) {
+                    o.put("vouchSent", new JSONObject(st.vouchSentAt));
                 }
                 o.put("members", new JSONArray(st.members));
                 JSONObject servedObj = new JSONObject();

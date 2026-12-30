@@ -2173,8 +2173,12 @@ public final class Spidergram {
                     s.v2 = true;
                     return s;
                 }
-                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : SpiderV2Manager.isStorageBroken(uid) ? "storage"
+                throw new Blocked(ready == SpiderV2Manager.EpochSendReady.MEMBER_CHECK ? SpiderV2Engine.MEMBER_CHECK
+                        : ready == SpiderV2Manager.EpochSendReady.KEYS_PENDING ? "keys_pending" : SpiderV2Manager.isStorageBroken(uid) ? "storage"
                         : SpiderV2Manager.hasNobodyToWriteTo(uid, dialogId) ? "nobody" : "no_key");
+            }
+            if (SpiderV2Manager.isMemberCheck(account, uid, dialogId)) {
+                throw new Blocked(SpiderV2Engine.MEMBER_CHECK);
             }
             s.key = keyFor(uid, dialogId);
             if (s.key != null) {
@@ -2548,7 +2552,7 @@ public final class Spidergram {
             }
             if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
                 if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
-                    throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                    throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
                 }
             } else if (!hasAnySendChannel(uid, dialogId)) {
                 throw new Blocked("no_key");
@@ -3248,7 +3252,7 @@ public final class Spidergram {
         s.editMsgId = msgId;
         if (SpiderV2Manager.isV2Chat(uid, dialogId)) {
             if (!SpiderV2Manager.hasSendableV2Epoch(uid, dialogId)) {
-                throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+                throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
             }
             s.v2 = true;
             return sealText(s, uid, text, entities, rich, null, new SpiderExtras(), Integer.MAX_VALUE);
@@ -3352,7 +3356,7 @@ public final class Spidergram {
                     return forwardedEditSealing(uid, dialogId, source, s);
                 }
             }
-            throw new Blocked(SpiderV2Manager.hasPendingKeyPackets(uid, dialogId) ? "keys_pending" : "no_key");
+            throw new Blocked(SpiderV2Manager.whyNotSendable(account, uid, dialogId));
         }
         s.key = editKeyFor(uid, dialogId, messageId);
         if (s.key != null) {
@@ -3552,7 +3556,7 @@ public final class Spidergram {
                     s.account, uid, s.cryptoDialogId(), s.context, body, false, s.viewOnce,
                     cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, ref));
             if (res == null || !res.ok || res.wire == null) {
-                throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
+                throw new Blocked(SpiderV2Manager.whyNotSent(res));
             }
             if (res.wire.length() > maxChars) {
                 throw new Blocked("too_long");
@@ -3631,7 +3635,7 @@ public final class Spidergram {
                             s.account, uid, s.cryptoDialogId(), s.context, body, true, s.viewOnce,
                             cacheKeyFor(s, body), buildOutgoingArchiveCtx(s, d.ref));
                     if (res == null || !res.ok || res.wire == null) {
-                        throw new Blocked(res != null && "epoch_keys_pending".equals(res.error) ? "keys_pending" : "no_key");
+                        throw new Blocked(SpiderV2Manager.whyNotSent(res));
                     }
                     if (res.wire.length() <= maxChars) {
                         return res.wire;

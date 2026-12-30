@@ -81,7 +81,9 @@ public final class SpiderV2Engine {
 
     private static final byte[] STATE_MAGIC = {'S', 'P', 'V', '2'};
     private static final byte STATE_VERSION = 2;
-    private static final byte[] TAIL_MAGIC = {'T', '1'};
+    private static final byte[] TAIL_MAGIC = {'T', '2'};
+    /** The same without {@link Decision#sentAt} and {@link Presence#doubtAt}. */
+    private static final byte[] TAIL_MAGIC_1 = {'T', '1'};
     private static final int IDENTITY_HASH_BYTES = 32;
     private static final byte KIND_DEVICE = 1;
     private static final byte KIND_CHAT = 2;
@@ -412,8 +414,11 @@ public final class SpiderV2Engine {
         public final long at;
         /** Taken by the person on this device; an approval from elsewhere does not lift such a rejection. */
         public final boolean own;
+        /** When it was sent as far as this device can tell: that, and not the clock of its author, is compared with a departure. */
+        public final long sentAt;
 
-        public Decision(byte[] identityHash, long userId, long deviceId, byte verdict, long at, boolean own) {
+        public Decision(byte[] identityHash, long userId, long deviceId, byte verdict, long at, boolean own, long sentAt) {
+            this.sentAt = sentAt;
             this.identityHash = identityHash;
             this.userId = userId;
             this.deviceId = deviceId;
@@ -427,15 +432,39 @@ public final class SpiderV2Engine {
         }
     }
 
-    /** When a person was last taken out of the group and when they last joined it (0 if not known). */
+    /**
+     * What Telegram has said about a person of a group: the last departure that is certain, the last time they were
+     * certainly in it, and a departure read somewhere (in old history, too) that the server has to be asked about.
+     * Times of the server, 0 if there is none.
+     */
     public static final class Presence {
         public long removedAt;
         public long joinedAt;
+        public long doubtAt;
 
         boolean isOut() {
-            return removedAt > 0L && joinedAt <= removedAt;
+            return removedAt > 0L && removedAt >= joinedAt;
+        }
+
+        boolean inDoubt() {
+            return doubtAt > Math.max(removedAt, joinedAt);
         }
     }
+
+    /** What {@link #noteLeft}, {@link #noteJoined} and {@link #onServerSays} ask for; 0 is nothing. */
+    public static final int ASK_SERVER = 1;
+    /** Somebody who was in the group is out: the chat needs a new key. */
+    public static final int NEW_KEY = 2;
+    /** Nothing stands in the way of this person any more: what waited for that is looked at again. */
+    public static final int CLEARED = 4;
+
+    /** What the server says about a person. */
+    public static final int SAYS_ABSENT = 0;
+    public static final int SAYS_PRESENT = 1;
+    /** It does not tell (the list of the group is hidden): they are trusted again only when somebody approves them. */
+    public static final int SAYS_NOTHING = 2;
+    /** The same, but since the departure Telegram has brought an announcement of theirs. */
+    public static final int SAYS_NOTHING_BUT_WROTE = 3;
 
     /** Who manages a group, as far as this is known right now. */
     public interface Roles {
@@ -452,8 +481,18 @@ public final class SpiderV2Engine {
         /** Who sent it according to Telegram or to the letter in the mailbox, 0 or less if that is not known. */
         final long senderUserId;
         final Roles roles;
+        /** It came through the mailbox: whoever has its keys can write any name there. */
+        final boolean fromRelay;
+        /** The date of the message in Telegram, 0 if there is none. */
+        final long messageDate;
 
         public ControlContext(boolean dm, long peerUserId, long senderUserId, Roles roles) {
+            this(dm, peerUserId, senderUserId, roles, false, 0L);
+        }
+
+        public ControlContext(boolean dm, long peerUserId, long senderUserId, Roles roles, boolean fromRelay, long messageDate) {
+            this.fromRelay = fromRelay;
+            this.messageDate = messageDate;
             this.dm = dm;
             this.peerUserId = peerUserId;
             this.senderUserId = senderUserId;
@@ -462,6 +501,16 @@ public final class SpiderV2Engine {
 
         boolean sentBy(long userId) {
             return senderUserId <= 0L || senderUserId == userId;
+        }
+
+        /** Telegram itself says that this person has sent it. */
+        boolean provenBy(long userId) {
+            return !fromRelay && senderUserId == userId;
+        }
+
+        /** When the packet was sent: the date of Telegram, or what its author says, but not later than now. */
+        long sentAt(long created, long now) {
+            return !fromRelay && messageDate > 0L ? messageDate : Math.min(created, now);
         }
 
         boolean rolesKnown() {
@@ -903,7 +952,8 @@ public final class SpiderV2Engine {
         Decision cur = st.decisions.get(k);
         if (cur == null || !cur.rejects() || p.rejectedHere && !cur.own) {
             st.decisions.put(k, new Decision(hash, p.userId, p.deviceId, SpiderV2Codec.VERDICT_REJECT,
-                    Math.max(p.rejectedAt, cur == null ? 0L : cur.at), p.rejectedHere || cur != null && cur.own && cur.rejects()));
+                    Math.max(p.rejectedAt, cur == null ? 0L : cur.at), p.rejectedHere || cur != null && cur.own && cur.rejects(),
+                    Math.max(p.rejectedAt, cur == null ? 0L : cur.sentAt)));
         }
     }
 
@@ -1103,6 +1153,20 @@ public final class SpiderV2Engine {
         return p == null ? 0L : p.removedAt;
     }
 
+    private static boolean inDoubt(ChatState st, long userId) {
+        Presence p = st.presence.get(userId);
+        return p != null && p.inDoubt();
+    }
+
+    private static Presence presenceOf(ChatState st, long userId) {
+        Presence p = st.presence.get(userId);
+        if (p == null) {
+            p = new Presence();
+            st.presence.put(userId, p);
+        }
+        return p;
+    }
+
     private static void setRejected(PeerDevice p, long at) {
         p.trusted = false;
         p.rejected = true;
@@ -1134,7 +1198,7 @@ public final class SpiderV2Engine {
     private static void keepDecision(ChatState st, String k, Decision d) {
         Decision cur = st.decisions.get(k);
         boolean staysOwn = !d.own && d.rejects() && cur != null && cur.own && cur.rejects();
-        st.decisions.put(k, staysOwn ? new Decision(d.identityHash, d.userId, d.deviceId, d.verdict, d.at, true) : d);
+        st.decisions.put(k, staysOwn ? new Decision(d.identityHash, d.userId, d.deviceId, d.verdict, d.at, true, d.sentAt) : d);
     }
 
     /** Returns true if this changed who is trusted. */
@@ -1153,7 +1217,7 @@ public final class SpiderV2Engine {
     private static void trimDecisions(ChatState st, String keep) {
         int left = 0;
         for (Presence p : st.presence.values()) {
-            if (p.removedAt != 0L) left++;
+            if (p.removedAt != 0L || p.doubtAt != 0L) left++;
         }
         while (st.decisions.size() + left > MAX_DECISIONS) {
             String oldest = null;
@@ -1173,58 +1237,155 @@ public final class SpiderV2Engine {
     private Decision decideHere(ChatState st, PeerDevice p, byte verdict) {
         byte[] hash = hashOf(p);
         Decision cur = st.decisions.get(SpiderControl.toHex(hash));
-        long at = Math.max(clock.nowSeconds(), cur == null ? 0L : cur.at + 1);
-        Decision d = new Decision(hash, p.userId, p.deviceId, verdict, at, true);
+        long now = clock.nowSeconds();
+        long at = Math.max(now, cur == null ? 0L : cur.at + 1);
+        Decision d = new Decision(hash, p.userId, p.deviceId, verdict, at, true, now);
         decide(st, d);
         return d;
     }
 
     /**
-     * Telegram says this person left the group or was taken out. Their devices go, and nothing of theirs is
-     * accepted until they join again. Returns true if a device went, so that the chat needs a new key.
+     * Telegram says this person left the group or was taken out at that time. The message may be old and the one about
+     * their return not read yet, so nothing is taken from them before the server has answered, see {@link #onServerSays}.
      */
-    public boolean noteRemoved(long chatId, long userId, long at) {
-        if (userId <= 0L || userId == ownerUid || at <= 0L) return false;
+    public int noteLeft(long chatId, long userId, long at) {
+        if (userId <= 0L || userId == ownerUid || at <= 0L) return 0;
         ChatState st = chat(chatId);
-        Presence p = st.presence.get(userId);
-        if (p == null) {
-            p = new Presence();
-            st.presence.put(userId, p);
-        }
-        if (at <= p.removedAt) return false;
-        p.removedAt = at;
-        boolean gone = false;
-        if (p.isOut()) {
-            for (PeerDevice d : new ArrayList<>(st.knownDevices.values())) {
-                if (d.userId == userId) {
-                    if (d.rejected) noteRejection(st, d);
-                    st.knownDevices.remove(d.key());
-                    gone = true;
-                }
-            }
-            for (String k : new ArrayList<>(st.decisions.keySet())) {
-                Decision d = st.decisions.get(k);
-                if (d.userId == userId && !d.rejects() && d.at <= at) st.decisions.remove(k);
-            }
+        Presence cur = st.presence.get(userId);
+        if (cur != null && (at < cur.joinedAt || at <= cur.removedAt || at <= cur.doubtAt)) return cur.inDoubt() ? ASK_SERVER : 0;
+        Presence p = presenceOf(st, userId);
+        int todo;
+        if (at == p.joinedAt) { // which was first cannot be told
+            p.doubtAt = 0L;
+            todo = (takeOut(st, userId, p, at) ? NEW_KEY : 0) | ASK_SERVER;
+        } else if (hasSomethingOf(st, userId)) {
+            p.doubtAt = at;
+            todo = ASK_SERVER;
+        } else {
+            takeOut(st, userId, p, at); // there is nothing to lose
+            todo = 0;
         }
         trimDecisions(st, null);
-        return saveChat(st, "user_removed", Durability.FULL) && gone;
+        return saveChat(st, "user_left", Durability.FULL) ? todo : ASK_SERVER;
     }
 
-    /** Telegram says this person joined at that time, or was a member then. Returns true if they are back by that. */
-    public boolean noteJoined(long chatId, long userId, long at) {
-        if (userId <= 0L || at <= 0L) return false;
+    /** Telegram says this person joined at that time. */
+    public int noteJoined(long chatId, long userId, long at) {
+        if (userId <= 0L || at <= 0L) return 0;
+        ChatState st = chat(chatId);
+        Presence p = presenceOf(st, userId);
+        if (at <= p.joinedAt) return 0;
+        boolean stood = p.isOut() || p.inDoubt();
+        p.joinedAt = at;
+        int todo = 0;
+        if (p.doubtAt == at) { // which was first cannot be told
+            p.doubtAt = 0L;
+            todo = (takeOut(st, userId, p, at) ? NEW_KEY : 0) | ASK_SERVER;
+        } else if (p.doubtAt < at) {
+            p.doubtAt = 0L;
+        }
+        trimJoins(st, userId);
+        boolean saved = saveChat(st, "user_joined", Durability.NORMAL);
+        return todo | (saved && stood && !p.isOut() && !p.inDoubt() ? CLEARED : 0);
+    }
+
+    /**
+     * The answer of the server to the question whether this person is in the group. What counts is when it was asked: an
+     * answer that was on its way when they left says nothing.
+     */
+    public int onServerSays(long chatId, long userId, int answer, long askedAt) {
+        if (userId <= 0L || userId == ownerUid || askedAt <= 0L) return 0;
         ChatState st = chat(chatId);
         Presence p = st.presence.get(userId);
-        if (p == null) {
-            p = new Presence();
-            st.presence.put(userId, p);
+        if (p == null || !p.isOut() && !p.inDoubt()) return 0;
+        if (askedAt <= p.removedAt || askedAt <= p.doubtAt) return ASK_SERVER;
+        int todo;
+        if (answer == SAYS_PRESENT) {
+            p.joinedAt = Math.max(p.joinedAt, askedAt);
+            p.doubtAt = 0L;
+            todo = CLEARED;
+        } else if (answer == SAYS_NOTHING_BUT_WROTE || answer == SAYS_NOTHING && p.inDoubt()) {
+            long at = Math.max(p.removedAt, p.doubtAt);
+            p.removedAt = at;
+            p.joinedAt = at + 1L;
+            p.doubtAt = 0L;
+            todo = CLEARED | (dropTrust(st, userId, at) ? NEW_KEY : 0);
+        } else if (p.inDoubt()) {
+            long at = p.doubtAt;
+            p.doubtAt = 0L;
+            todo = CLEARED | (takeOut(st, userId, p, at) ? NEW_KEY : 0);
+        } else {
+            return 0;
         }
-        if (at <= p.joinedAt) return false;
-        boolean wasOut = p.isOut();
-        p.joinedAt = at;
-        trimJoins(st, userId);
-        return saveChat(st, "user_joined", Durability.NORMAL) && wasOut && !p.isOut();
+        return saveChat(st, "server_says", Durability.FULL) ? todo : ASK_SERVER;
+    }
+
+    /** Whatever made this person trusted until then does not hold any more; the devices stay and wait. True if one was trusted. */
+    private static boolean dropTrust(ChatState st, long userId, long at) {
+        boolean lost = false;
+        for (PeerDevice d : st.knownDevices.values()) {
+            if (d.userId != userId) continue;
+            lost |= d.trusted;
+            d.trusted = false;
+            d.verified = false;
+        }
+        burnApprovals(st, userId, at);
+        return lost;
+    }
+
+    private static void burnApprovals(ChatState st, long userId, long at) {
+        for (String k : new ArrayList<>(st.decisions.keySet())) {
+            Decision d = st.decisions.get(k);
+            if (d.userId == userId && !d.rejects() && d.sentAt <= at) st.decisions.remove(k);
+        }
+    }
+
+    private static boolean hasSomethingOf(ChatState st, long userId) {
+        for (PeerDevice d : st.knownDevices.values()) {
+            if (d.userId == userId) return true;
+        }
+        for (Decision d : st.decisions.values()) {
+            if (d.userId == userId && !d.rejects()) return true;
+        }
+        return false;
+    }
+
+    /** Their devices go, and nothing of theirs is accepted until they join again. True if a device went. */
+    private static boolean takeOut(ChatState st, long userId, Presence p, long at) {
+        p.removedAt = Math.max(p.removedAt, at);
+        if (!p.isOut()) return false;
+        boolean gone = false;
+        for (PeerDevice d : new ArrayList<>(st.knownDevices.values())) {
+            if (d.userId == userId) {
+                if (d.rejected) noteRejection(st, d);
+                st.knownDevices.remove(d.key());
+                gone = true;
+            }
+        }
+        burnApprovals(st, userId, p.removedAt);
+        return gone;
+    }
+
+    /** What the older key exchange knows of the same person; the later of the two holds. Returns true if a device went. */
+    public boolean takePresence(long chatId, long userId, long removedAt, long joinedAt, long doubtAt) {
+        if (userId <= 0L || userId == ownerUid) return false;
+        ChatState st = chat(chatId);
+        Presence cur = st.presence.get(userId);
+        if (cur != null && removedAt <= cur.removedAt && joinedAt <= cur.joinedAt && doubtAt <= Math.max(cur.doubtAt, Math.max(cur.removedAt, cur.joinedAt))) {
+            return false;
+        }
+        boolean gone = mergePresence(st, userId, removedAt, joinedAt, doubtAt);
+        trimDecisions(st, null);
+        return saveChat(st, "presence_v1", Durability.FULL) && gone;
+    }
+
+    private static boolean mergePresence(ChatState st, long userId, long removedAt, long joinedAt, long doubtAt) {
+        Presence p = presenceOf(st, userId);
+        p.joinedAt = Math.max(p.joinedAt, joinedAt);
+        p.doubtAt = Math.max(p.doubtAt, doubtAt);
+        p.removedAt = Math.max(p.removedAt, removedAt);
+        if (!p.inDoubt()) p.doubtAt = 0L;
+        return p.isOut() && takeOut(st, userId, p, p.removedAt);
     }
 
     /** Who only joined and never left is kept for the case that an older message about leaving is read later. */
@@ -1233,7 +1394,7 @@ public final class SpiderV2Engine {
         long oldest = 0L;
         long at = Long.MAX_VALUE;
         for (Map.Entry<Long, Presence> e : st.presence.entrySet()) {
-            if (e.getValue().removedAt != 0L) continue;
+            if (e.getValue().removedAt != 0L || e.getValue().doubtAt != 0L || hasSomethingOf(st, e.getKey())) continue;
             n++;
             if (e.getKey() != keep && e.getValue().joinedAt < at) {
                 at = e.getValue().joinedAt;
@@ -1247,6 +1408,46 @@ public final class SpiderV2Engine {
         return isOut(chat(chatId), userId);
     }
 
+    /** People the server has to be asked about. While there are any, nothing is sent and no key is made. */
+    public List<Long> usersInDoubt(long chatId) {
+        return usersInDoubt(chat(chatId));
+    }
+
+    private static List<Long> usersInDoubt(ChatState st) {
+        List<Long> out = new ArrayList<>();
+        for (Map.Entry<Long, Presence> e : st.presence.entrySet()) {
+            if (e.getValue().inDoubt()) out.add(e.getKey());
+        }
+        return out;
+    }
+
+    /** When they were last said to have left, 0 if never. */
+    public long leftAt(long chatId, long userId) {
+        Presence p = chat(chatId).presence.get(userId);
+        return p == null ? 0L : Math.max(p.removedAt, p.doubtAt);
+    }
+
+    /** True if the server did not say whether they are in the group, see {@link #SAYS_NOTHING}, and nothing is known since. */
+    public boolean isUserUnsaid(long chatId, long userId) {
+        Presence p = chat(chatId).presence.get(userId);
+        return p != null && p.removedAt > 0L && p.joinedAt == p.removedAt + 1L;
+    }
+
+    public boolean isUserInDoubt(long chatId, long userId) {
+        return inDoubt(chat(chatId), userId);
+    }
+
+    /** True if somebody who may read this chat has no key for sending: a new one is due. */
+    public boolean needsNewEpoch(long chatId) {
+        ChatState st = chat(chatId);
+        if (st.protocolVersion < 2 || !hasRecipient(chatId)) return false;
+        long now = clock.nowSeconds();
+        for (PeerDevice p : st.knownDevices.values()) {
+            if (p.trusted && !p.rejected && p.highestPreKeyId > 0 && p.x25519Pub != null && !isInActiveEpoch(st, p.userId, p.deviceId, now)) return true;
+        }
+        return false;
+    }
+
     /** People who are out of the group for this device, see {@link #noteJoined}. */
     public List<Long> usersOut(long chatId) {
         List<Long> out = new ArrayList<>();
@@ -1254,6 +1455,14 @@ public final class SpiderV2Engine {
             if (e.getValue().isOut()) out.add(e.getKey());
         }
         return out;
+    }
+
+    /** Of what was decided in two groups that are one now, the rejection holds, whenever it was. */
+    private static Decision stricter(Decision a, Decision b) {
+        if (a == null) return b;
+        Decision d = a.rejects() != b.rejects() ? a.rejects() ? a : b : b.at > a.at ? b : a;
+        boolean own = a.rejects() != b.rejects() ? d.own : a.own || b.own;
+        return new Decision(d.identityHash, d.userId, d.deviceId, d.verdict, Math.max(a.at, b.at), own, Math.max(a.sentAt, b.sentAt));
     }
 
     /**
@@ -1269,17 +1478,10 @@ public final class SpiderV2Engine {
         }
         st.confirmNewDevices |= old.confirmNewDevices;
         for (Map.Entry<Long, Presence> e : old.presence.entrySet()) {
-            Presence cur = st.presence.get(e.getKey());
-            if (cur == null) {
-                cur = new Presence();
-                st.presence.put(e.getKey(), cur);
-            }
-            cur.removedAt = Math.max(cur.removedAt, e.getValue().removedAt);
-            cur.joinedAt = Math.max(cur.joinedAt, e.getValue().joinedAt);
+            mergePresence(st, e.getKey(), e.getValue().removedAt, e.getValue().joinedAt, e.getValue().doubtAt);
         }
         for (Map.Entry<String, Decision> e : old.decisions.entrySet()) {
-            Decision cur = st.decisions.get(e.getKey());
-            if (outweighs(e.getValue(), cur)) keepDecision(st, e.getKey(), e.getValue());
+            st.decisions.put(e.getKey(), stricter(st.decisions.get(e.getKey()), e.getValue()));
         }
         for (PeerDevice p : old.knownDevices.values()) {
             PeerDevice cur = st.knownDevices.get(p.key());
@@ -1299,8 +1501,14 @@ public final class SpiderV2Engine {
             }
         }
         for (PeerDevice p : new ArrayList<>(st.knownDevices.values())) {
-            if (isOut(st, p.userId)) st.knownDevices.remove(p.key());
-            else if (p.rejected) noteRejection(st, p);
+            if (isOut(st, p.userId)) {
+                st.knownDevices.remove(p.key());
+                continue;
+            }
+            // A rejection holds for the device whichever of the two groups it was known in.
+            Decision d = decisionOf(st, p.userId, p.deviceId, p.ed25519Pub);
+            if (d != null && d.rejects() && !p.rejected) setRejected(p, d.at);
+            if (p.rejected) noteRejection(st, p);
         }
         trimDecisions(st, null);
         old.migratedTo = toChatId;
@@ -1332,6 +1540,8 @@ public final class SpiderV2Engine {
         WAITS,
         /** That depends on who manages the group, which is not known yet. */
         NEEDS_ROLES,
+        /** The server has not said yet whether they are still in the group. */
+        DOUBT,
         OUT,
         REJECTED,
         OTHER_KEY
@@ -1347,8 +1557,11 @@ public final class SpiderV2Engine {
         if (isOut(st, userId)) return Standing.OUT;
         Decision dec = decisionOf(st, userId, deviceId, ed25519Pub);
         if (p != null && p.rejected || dec != null && dec.rejects()) return Standing.REJECTED;
-        if (p != null && p.trusted || dec != null) return Standing.TRUSTED;
-        if (st.confirmNewDevices) return Standing.WAITS;
+        if (inDoubt(st, userId)) return Standing.DOUBT;
+        if (p != null && p.trusted) return Standing.TRUSTED;
+        if (ctx.fromRelay) return Standing.WAITS; // the mailbox does not say who it is from
+        if (dec != null) return Standing.TRUSTED;
+        if (st.confirmNewDevices || !ctx.provenBy(userId)) return Standing.WAITS;
         if (ctx.dm) {
             return p == null || p.highestPreKeyId == 0 ? Standing.WELCOME : Standing.WAITS;
         }
@@ -1392,11 +1605,18 @@ public final class SpiderV2Engine {
         long now = clock.nowSeconds();
         if (isOut(st, ann.userId)) {
             // Telegram's word that they are back may still be on its way.
-            return ann.created > removedAt(st, ann.userId)
+            return ctx.sentAt(ann.created, now) > removedAt(st, ann.userId)
                     ? ControlResult.waits("user_removed", null) : ControlResult.refused("user_removed");
         }
         String k = peerKey(ann.userId, ann.deviceId);
         PeerDevice existing = st.knownDevices.get(k);
+        if (inDoubt(st, ann.userId) && (existing == null || !existing.rejected)) {
+            return ControlResult.waits(MEMBER_CHECK, null);
+        }
+        if (ctx.fromRelay && (existing == null || !existing.trusted && !existing.rejected)) {
+            // Nothing is changed by it, or its copy in Telegram could not say who the device is any more.
+            return ControlResult.refused(UNPROVEN);
+        }
         if (existing != null) {
             if (!Arrays.equals(existing.ed25519Pub, ann.ed25519Pub)) {
                 return new ControlResult(false, "ed25519_pin_mismatch", false, false, null);
@@ -1437,7 +1657,7 @@ public final class SpiderV2Engine {
 
         PeerDevice fresh = new PeerDevice(
                 ann.userId, ann.deviceId, ann.ed25519Pub.clone(),
-                ctx.dm && !st.confirmNewDevices, false, 0L, false,
+                ctx.dm && !st.confirmNewDevices && ctx.provenBy(ann.userId), false, 0L, false,
                 ann.capsLevel, ann.preKeyId, ann.preKeyCreated,
                 ann.x25519Pub.clone(), ann.mlkemPub.clone(), 0, now);
         applyDecision(st, fresh);
@@ -1472,6 +1692,13 @@ public final class SpiderV2Engine {
                     ? new ControlResult(true, "self", false, false, null) : ControlResult.refused("untrusted_voucher");
         }
         PeerDevice author = st.knownDevices.get(peerKey(v.userId, v.deviceId));
+        Standing standing = standing(st, ctx, v.userId, v.deviceId, v.ed25519Pub);
+        if (standing == Standing.DOUBT) {
+            return ControlResult.waits(MEMBER_CHECK, null);
+        }
+        if (ctx.fromRelay && standing == Standing.WAITS) {
+            return ControlResult.waits("sender_untrusted", null);
+        }
         if (author == null || !author.trusted || author.rejected || isOut(st, v.userId)
                 || !Arrays.equals(author.ed25519Pub, v.ed25519Pub)) {
             return ControlResult.refused("untrusted_voucher");
@@ -1490,11 +1717,32 @@ public final class SpiderV2Engine {
         if (v.created > clock.nowSeconds() + DECISION_FUTURE_SECONDS) {
             return ControlResult.refused("from_the_future");
         }
-        if (approves && v.created <= removedAt(st, v.targetUserId)) {
+        long sentAt = ctx.sentAt(v.created, clock.nowSeconds());
+        String dk = SpiderControl.toHex(v.targetIdentityHash);
+        Decision cur = st.decisions.get(dk);
+        boolean sameAgain = cur != null && !cur.own && cur.at == v.created && cur.verdict == v.verdict && !ctx.fromRelay;
+        if (approves && sentAt <= removedAt(st, v.targetUserId)) {
+            if (sameAgain) { // the mailbox could not tell how old it is
+                st.decisions.remove(dk);
+                boolean lost = target != null && target.trusted;
+                if (lost) target.trusted = false;
+                if (!saveChat(st, "vouch_burnt", Durability.FULL)) return ControlResult.refused(NOT_SAVED);
+                return new ControlResult(true, "before_removal", lost, false, null);
+            }
             return ControlResult.refused("before_removal");
         }
-        Decision decision = new Decision(v.targetIdentityHash.clone(), v.targetUserId, v.targetDeviceId, v.verdict, v.created, false);
-        if (!outweighs(decision, st.decisions.get(SpiderControl.toHex(v.targetIdentityHash)))) {
+        if (approves && isOut(st, v.targetUserId)) {
+            return ControlResult.waits("user_removed", null);
+        }
+        if (approves && inDoubt(st, v.targetUserId)) {
+            return ControlResult.waits(MEMBER_CHECK, null);
+        }
+        Decision decision = new Decision(v.targetIdentityHash.clone(), v.targetUserId, v.targetDeviceId, v.verdict, v.created, false, sentAt);
+        if (!outweighs(decision, cur)) {
+            if (sameAgain && cur.sentAt != sentAt) {
+                st.decisions.put(dk, decision);
+                if (!saveChat(st, "vouch_date", Durability.NORMAL)) return ControlResult.refused(NOT_SAVED);
+            }
             return new ControlResult(true, "older", false, false, null);
         }
         boolean changed = decide(st, decision);
@@ -1550,6 +1798,10 @@ public final class SpiderV2Engine {
 
     /** The packet is good, but it could not be written down: it has to be given again. */
     static final String NOT_SAVED = "not_saved";
+    /** The server is being asked whether somebody is still in the group. */
+    static final String MEMBER_CHECK = "member_check";
+    /** A new device in the mailbox: only its copy in Telegram says whose it is. */
+    static final String UNPROVEN = "unproven";
 
     public ControlResult onMembersV2(long chatId, String wire, ControlContext ctx) {
         DeviceState d = ensureInitialized(0L);
@@ -1572,6 +1824,8 @@ public final class SpiderV2Engine {
                 return ControlResult.waits("sender_untrusted", pkt.epochId);
             case NEEDS_ROLES:
                 return ControlResult.waits("need_admins", pkt.epochId);
+            case DOUBT:
+                return ControlResult.waits(MEMBER_CHECK, pkt.epochId);
             case OTHER_KEY:
                 return new ControlResult(false, "sender_pin_mismatch", false, false, null);
             default:
@@ -1618,6 +1872,9 @@ public final class SpiderV2Engine {
         ChatState st = chat(chatId);
         if (st.protocolVersion < 2) {
             return new RotateResult(false, "not_on_v2", null, 0, Collections.emptyList(), Collections.emptyList());
+        }
+        if (!usersInDoubt(st).isEmpty()) {
+            return new RotateResult(false, MEMBER_CHECK, null, 0, Collections.emptyList(), Collections.emptyList());
         }
         if (!hasRecipient(chatId)) {
             return new RotateResult(false, "no_recipients", null, 0, Collections.emptyList(), Collections.emptyList());
@@ -1738,9 +1995,13 @@ public final class SpiderV2Engine {
             zeroize(pkt.epochSecretForMe);
             return ControlResult.waits("need_admins", pkt.epochId);
         }
+        if (sender == Standing.DOUBT) {
+            zeroize(pkt.epochSecretForMe);
+            return ControlResult.waits(MEMBER_CHECK, pkt.epochId);
+        }
         if (sender == Standing.WAITS) {
             zeroize(pkt.epochSecretForMe);
-            if (senderPeer == null) { // so that there is something to decide about
+            if (senderPeer == null && !ctx.fromRelay) { // so that there is something to decide about
                 st.knownDevices.put(sk, senderDevice(pkt, false, now));
                 if (!saveChat(st, "keys_from_new", Durability.NORMAL)) {
                     return new ControlResult(false, NOT_SAVED, false, false, pkt.epochId);
@@ -1900,6 +2161,9 @@ public final class SpiderV2Engine {
         ChatState st = chat(chatId);
         if (st.protocolVersion < 2) {
             return SendResult.fail("chat_not_on_v2", false);
+        }
+        if (!usersInDoubt(st).isEmpty()) {
+            return SendResult.fail(MEMBER_CHECK, false);
         }
         long now = clock.nowSeconds();
         scrubExpiredServiceKeys(st, now);
@@ -2949,16 +3213,16 @@ public final class SpiderV2Engine {
         writeInt(out, keys.size());
         for (String k : keys) {
             Decision d = st.decisions.get(k);
-            write(out, ByteBuffer.allocate(d.identityHash.length + 8 + 8 + 1 + 1 + 8)
+            write(out, ByteBuffer.allocate(d.identityHash.length + 8 + 8 + 1 + 1 + 8 + 8)
                     .put(d.identityHash).putLong(d.userId).putLong(d.deviceId)
-                    .put(d.verdict).put((byte) (d.own ? 1 : 0)).putLong(d.at).array());
+                    .put(d.verdict).put((byte) (d.own ? 1 : 0)).putLong(d.at).putLong(d.sentAt).array());
         }
         List<Long> people = new ArrayList<>(st.presence.keySet());
         Collections.sort(people);
         writeInt(out, people.size());
         for (long uid : people) {
             Presence p = st.presence.get(uid);
-            write(out, ByteBuffer.allocate(24).putLong(uid).putLong(p.removedAt).putLong(p.joinedAt).array());
+            write(out, ByteBuffer.allocate(32).putLong(uid).putLong(p.removedAt).putLong(p.joinedAt).putLong(p.doubtAt).array());
         }
         write(out, ByteBuffer.allocate(8).putLong(st.migratedTo).array());
         List<String> buffered = new ArrayList<>(st.pendingMembersAt.keySet());
@@ -2971,7 +3235,9 @@ public final class SpiderV2Engine {
     }
 
     private static void decodeTail(ChatState st, ByteBuffer b) {
-        if (b.remaining() < 2 || !Arrays.equals(take(b, 2), TAIL_MAGIC)) {
+        byte[] magic = b.remaining() < 2 ? null : take(b, 2);
+        boolean first = Arrays.equals(magic, TAIL_MAGIC_1);
+        if (!first && !Arrays.equals(magic, TAIL_MAGIC)) {
             st.trustUnproven = st.protocolVersion >= 2;
             return;
         }
@@ -2981,13 +3247,15 @@ public final class SpiderV2Engine {
             long did = b.getLong();
             byte verdict = b.get();
             boolean own = b.get() != 0;
-            st.decisions.put(SpiderControl.toHex(hash), new Decision(hash, uid, did, verdict, b.getLong(), own));
+            long at = b.getLong();
+            st.decisions.put(SpiderControl.toHex(hash), new Decision(hash, uid, did, verdict, at, own, first ? at : b.getLong()));
         }
         for (int i = b.getInt(); i > 0; i--) {
             long uid = b.getLong();
             Presence p = new Presence();
             p.removedAt = b.getLong();
             p.joinedAt = b.getLong();
+            p.doubtAt = first ? 0L : b.getLong();
             st.presence.put(uid, p);
         }
         st.migratedTo = b.getLong();

@@ -1666,8 +1666,9 @@ public final class SpiderRelay {
     /** What cannot be read yet is tried again later, see {@link #processWaiting}. */
     private static void keepWaiting(long ownerUid, long dialogId, byte[] relayKey, byte[] raw, boolean sealed) {
         SpiderRelayCodec.Item item = SpiderRelayCodec.parse(raw);
-        boolean undecided = item != null && item.type != SpiderRelayCodec.TYPE_CONTROL
-                && SpiderV2Manager.isV2Chat(ownerUid, dialogId) && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId);
+        boolean undecided = item != null && (item.type != SpiderRelayCodec.TYPE_CONTROL || SpiderV2Manager.isUserOut(ownerUid, dialogId, item.userId))
+                && (SpiderV2Manager.isV2Chat(ownerUid, dialogId) || SpiderV2Manager.isUserInDoubt(ownerUid, dialogId, item.userId))
+                && !SpiderAuto.isTrusted(ownerUid, dialogId, item.userId, item.deviceId);
         Deferred d = new Deferred(ownerUid, dialogId, relayKey, raw, SpiderKeys.now() + (undecided ? UNDECIDED_TTL : WAITING_TTL), sealed);
         d.undecided = undecided ? item.userId + ":" + item.deviceId : null;
         synchronized (lock) {
@@ -1867,6 +1868,12 @@ public final class SpiderRelay {
         boolean mine = item.userId == self.uid;
         if (mine && item.deviceId == self.identity.bundle.deviceId) {
             return true; // posted by this very device
+        }
+        if (item.type != SpiderRelayCodec.TYPE_CONTROL && SpiderV2Manager.isUserInDoubt(ownerUid, dialogId, item.userId)) {
+            return false; // the server is being asked whether they are still in the group
+        }
+        if (item.type == SpiderRelayCodec.TYPE_CONTROL && SpiderV2Manager.isUserOut(ownerUid, dialogId, item.userId)) {
+            return false; // Telegram's word that they are back may still be on its way
         }
         if (SpiderAuto.isRejectedOrRemoved(ownerUid, dialogId, item.userId, item.deviceId)) {
             return true; // rejected device or removed member must not act via old mailbox keys
