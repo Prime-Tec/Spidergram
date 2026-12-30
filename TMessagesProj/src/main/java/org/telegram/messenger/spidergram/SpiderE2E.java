@@ -825,6 +825,10 @@ public final class SpiderE2E {
             return null;
         }
         if (account == 0) {
+            TLObject members = SpiderE2EV2.membersAnswer(request);
+            if (members != null) {
+                return members;
+            }
             TLObject v2Mock = SpiderE2EV2.mockLocalAnswer(request, account);
             if (v2Mock != null) {
                 return v2Mock;
@@ -1220,6 +1224,7 @@ public final class SpiderE2E {
         stage("release_b", () -> SpiderE2EV2.runAll(peer, false));
         stage("v2_step0", SpiderE2EV2::runStep0Checks);
         stage("v2_mail", SpiderE2EV2::mailbox);
+        stage("members", SpiderE2EV2::members);
         if (!whole()) {
             stage("later", () -> SpiderE2ELater.run(peer));
             stage("later", () -> SpiderE2ELater.beforeKill(peer));
@@ -7380,13 +7385,14 @@ public final class SpiderE2E {
             TLRPC.TL_messageService kick = new TLRPC.TL_messageService();
             kick.peer_id = new TLRPC.TL_peerChat();
             kick.peer_id.chat_id = grpId;
-            kick.date = now() + 5;
+            kick.date = now();
             TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
             del.user_id = memUid;
             kick.action = del;
+            SpiderE2EV2.whoIsHere.put(grpTest + ":" + memUid, "absent");
             SpiderAuto.onService(ME, kick);
-            check("Removed member loses trust immediately",
-                    !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
+            await("Removed member loses trust as soon as Telegram confirms it", 60000,
+                    () -> !SpiderAuto.isTrusted(ME, grpTest, memUid, mem1.bundle.deviceId)
                             && SpiderAuto.isRejectedOrRemoved(ME, grpTest, memUid, mem1.bundle.deviceId), null);
 
             SpiderAuto.onRelayControl(ME, grpTest, memUid, SpiderControl.announce(mem1, Spidergram.wireChatId(ME, grpTest), now() + 10), now() + 10);
@@ -8117,15 +8123,17 @@ public final class SpiderE2E {
         TLRPC.TL_messageService kickSvc = new TLRPC.TL_messageService();
         kickSvc.peer_id = new TLRPC.TL_peerChannel();
         kickSvc.peer_id.channel_id = GROUP_REKEY_ID;
+        kickSvc.id = 92009;
         kickSvc.date = now() - 100;
         TLRPC.TL_messageActionChatDeleteUser kickAct = new TLRPC.TL_messageActionChatDeleteUser();
         kickAct.user_id = kickedUid;
         kickSvc.action = kickAct;
+        SpiderE2EV2.whoIsHere.put(GROUP_REKEY + ":" + kickedUid, "absent");
         SpiderAuto.onService(ME, kickSvc);
         SpiderControl.Identity kickedPeer = SpiderControl.Identity.generate(kickedUid);
         fromTelegram(0, GROUP_REKEY, kickedUid, 92010, SpiderControl.announce(kickedPeer, GROUP_REKEY, now() - 500), now() - 500);
-        check("old ANNOUNCE in history does not resurrect kicked user",
-                SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, kickedUid, kickedPeer.bundle.deviceId), null);
+        await("old ANNOUNCE in history does not resurrect kicked user", 60000,
+                () -> SpiderAuto.isRejectedOrRemoved(ME, GROUP_REKEY, kickedUid, kickedPeer.bundle.deviceId), null);
 
         TLRPC.TL_messageService addSvc = new TLRPC.TL_messageService();
         addSvc.peer_id = new TLRPC.TL_peerChannel();

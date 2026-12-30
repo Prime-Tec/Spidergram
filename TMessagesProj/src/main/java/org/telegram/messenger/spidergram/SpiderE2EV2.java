@@ -129,6 +129,152 @@ final class SpiderE2EV2 {
     private static volatile long mockHugeVirtualDialog;
     private static volatile int mockHugeVirtualDate;
 
+    /** "dialog:user" -> present, absent or hidden; no entry = no answer. */
+    static final Map<String, String> whoIsHere = Collections.synchronizedMap(new HashMap<>());
+
+    static TLObject membersAnswer(TLObject request) {
+        if (request instanceof TLRPC.TL_channels_getParticipant) {
+            TLRPC.TL_channels_getParticipant r = (TLRPC.TL_channels_getParticipant) request;
+            String what = whoIsHere.get(-r.channel.channel_id + ":" + (r.participant == null ? 0L : r.participant.user_id));
+            if ("present".equals(what)) {
+                TLRPC.TL_channels_channelParticipant is = new TLRPC.TL_channels_channelParticipant();
+                is.participant = new TLRPC.TL_channelParticipant();
+                is.participant.user_id = r.participant.user_id;
+                return is;
+            } else if (what != null) {
+                TLRPC.TL_error no = new TLRPC.TL_error();
+                no.code = 400;
+                no.text = "absent".equals(what) ? "USER_NOT_PARTICIPANT" : "CHAT_ADMIN_REQUIRED";
+                return no;
+            }
+        } else if (request instanceof TLRPC.TL_channels_getParticipants && ((TLRPC.TL_channels_getParticipants) request).filter instanceof TLRPC.TL_channelParticipantsAdmins
+                && whoIsHere.containsValue("hidden")) {
+            return new TLRPC.TL_channels_channelParticipants();
+        } else if (request instanceof TLRPC.TL_messages_getFullChat) {
+            String group = -((TLRPC.TL_messages_getFullChat) request).chat_id + ":";
+            boolean known = false;
+            TLRPC.TL_messages_chatFull is = new TLRPC.TL_messages_chatFull();
+            is.full_chat = new TLRPC.TL_chatFull();
+            is.full_chat.participants = new TLRPC.TL_chatParticipants();
+            TLRPC.TL_chatParticipant me = new TLRPC.TL_chatParticipant();
+            me.user_id = SpiderE2E.ME;
+            is.full_chat.participants.participants.add(me);
+            synchronized (whoIsHere) {
+                for (Map.Entry<String, String> e : whoIsHere.entrySet()) {
+                    if (e.getKey().startsWith(group)) {
+                        known = true;
+                        if ("present".equals(e.getValue())) {
+                            TLRPC.TL_chatParticipant p = new TLRPC.TL_chatParticipant();
+                            p.user_id = Long.parseLong(e.getKey().substring(group.length()));
+                            is.full_chat.participants.participants.add(p);
+                        }
+                    }
+                }
+            }
+            return known ? is : null;
+        }
+        return null;
+    }
+
+    private static void leaves(long dialogId, long userId, long at) {
+        TLRPC.TL_messageService m = new TLRPC.TL_messageService();
+        m.id = 77_000 + (int) (at % 1000);
+        m.peer_id = new TLRPC.TL_peerChannel();
+        m.peer_id.channel_id = -dialogId;
+        m.date = (int) at;
+        TLRPC.TL_messageActionChatDeleteUser del = new TLRPC.TL_messageActionChatDeleteUser();
+        del.user_id = userId;
+        m.action = del;
+        SpiderAuto.onService(SpiderE2E.ME, m);
+    }
+
+    private static boolean reads(FictionalV2Peer who, long chat, long dialogId, String text) {
+        List<String> keys = mockSentKeyPacketsByDialog.get(dialogId), wires = mockSentDataWiresByDialog.get(dialogId);
+        if (keys == null || wires == null) return false;
+        for (String k : new ArrayList<>(keys)) who.engine.onKeysV2(chat, k, ANYBODY);
+        for (String w : new ArrayList<>(wires)) {
+            SpiderV2Engine.RecvResult r = who.engine.receiveMessage(chat, SpiderCodec.CONTEXT_MESSAGE, w, SpiderE2E.ME, false);
+            if (r.status == SpiderV2Engine.RecvStatus.OK && r.body != null && text.equals(Spidergram.Body.unpack(r.body).text)) return true;
+        }
+        return false;
+    }
+
+    /** Who is in a group: Telegram is asked before anything changes, what is written meanwhile waits and goes by itself. */
+    static void members() throws Exception {
+        SpiderE2E.log("== v2: who is in the group");
+        SpiderV2Manager.setTestFreshServerTime(true);
+        SpiderV2Manager.setTestClockOffsetSeconds(0L);
+        final long id = 1999000161L, group = -id, chat = Spidergram.wireChatId(SpiderE2E.ME, group);
+        try {
+            mockSendActive = true;
+            mockSendTargetDialogs.add(group);
+            long now = SpiderV2Manager.serverNowSeconds(0);
+            FictionalV2Peer bob = setupPairedV2ChatWithEpoch(id, "Кто в группе", PEER_BOB, 91301L, "Боб", "Местный", now);
+            bob.clockOverrideSec = 0L;
+            FictionalV2Peer carol = new FictionalV2Peer(PEER_CAROL, 91302L);
+            carol.storage.backfillComplete.add(chat);
+            carol.engine.initFreshV2Chat(chat, false);
+            carol.engine.onAnnounceV2(chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, group), ANYBODY);
+            final TLRPC.TL_user carolUser = SpiderE2E.user(PEER_CAROL, "Кэрол", "Местная", "user_" + PEER_CAROL);
+            carolUser.access_hash = 5;
+            SpiderE2E.ui(() -> MessagesController.getInstance(0).putUser(carolUser, false));
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, group, PEER_CAROL, carol.announceWire(chat, false), (int) now, false, null);
+            SpiderAuto.approve(0, group, carol.key());
+            SpiderE2E.await("a group of three", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId())
+                    && SpiderV2Manager.hasSendableV2Epoch(SpiderE2E.ME, group), null);
+            SpiderE2E.sleep(2000);
+
+            int seq = SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group);
+            whoIsHere.put(group + ":" + PEER_CAROL, "present");
+            leaves(group, PEER_CAROL, now - 5 * 86400L);
+            SpiderE2E.sleep(4000);
+            SpiderE2E.check("an old departure changes nothing for a member", SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId())
+                    && SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group) == seq && !SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group),
+                    seq + " -> " + SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group));
+
+            whoIsHere.clear();
+            leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
+            final String text = "Без Кэрол";
+            SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(
+                    text, group, null, null, null, true, null, null, null, true, 0, 0, null, false)));
+            SpiderE2E.sleep(6000);
+            SpiderE2E.check("without an answer the message waits, trust stays", mockSentDataWiresByDialog.get(group) == null
+                    && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId()),
+                    mockSendOrderLog.toString());
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderE2E.check("the question is not forgotten", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group), null);
+            whoIsHere.put(group + ":" + PEER_CAROL, "absent");
+            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> mockSendOrderLog.toString());
+            SpiderE2E.check("who left does not read it", !SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId()) && !reads(carol, chat, group, text), null);
+
+            // Bob, in a group that hides its members.
+            whoIsHere.put(group + ":" + PEER_BOB, "hidden");
+            leaves(group, PEER_BOB, SpiderV2Manager.serverNowSeconds(0));
+            SpiderE2E.await("a hidden list: the device waits for an approval", 90000, () -> !SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId())
+                    && !SpiderAuto.isRejectedOrRemoved(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
+            SpiderAuto.approve(0, group, bob.key());
+            SpiderE2E.await("and gets it back", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
+
+            // The mailbox introduces nobody, the same letter from Telegram does.
+            FictionalV2Peer dave = new FictionalV2Peer(PEER_DAVE, 91303L);
+            final String hello = dave.announceWire(chat, false);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, group, PEER_DAVE, hello, SpiderE2E.now(), true, null);
+            SpiderE2E.check("the mailbox introduces nobody", !knows(group, dave), null);
+            SpiderE2E.fromTelegram(group, PEER_DAVE, 77_900, hello, SpiderE2E.now());
+            SpiderE2E.await("Telegram does", 20000, () -> knows(group, dave), null);
+        } finally {
+            whoIsHere.clear();
+            resetMockTelegram();
+        }
+    }
+
+    private static boolean knows(long dialogId, FictionalV2Peer who) {
+        for (SpiderAuto.Device d : SpiderAuto.devices(0, dialogId)) {
+            if (d.key.equals(who.key())) return true;
+        }
+        return false;
+    }
+
     static TLObject mockLocalAnswer(TLObject request, int account) {
         if (!mockHistoryActive || account != 0) {
             return null;
