@@ -195,18 +195,38 @@ final class SpiderE2EV2 {
         SpiderAuto.onService(SpiderE2E.ME, m);
     }
 
+    private static volatile String lastRead;
+    private static final Set<String> inBoxes = Collections.synchronizedSet(new java.util.LinkedHashSet<>());
+
     private static boolean reads(FictionalV2Peer who, long chat, long dialogId, String text) {
         List<String> keys = mockSentKeyPacketsByDialog.get(dialogId), wires = new ArrayList<>();
         if (keys == null) return false;
         if (mockSentDataWiresByDialog.get(dialogId) != null) wires.addAll(mockSentDataWiresByDialog.get(dialogId));
-        TLRPC.Message m = SpiderE2E.find(dialogId, text); // while Telegram is out of reach it goes through the mailbox
-        String local = m == null || m.send_state != 0 ? null : SpiderRelay.wireOf(SpiderE2E.ME, dialogId, m.id);
-        if (local != null) wires.add(local);
-        for (String k : new ArrayList<>(keys)) who.engine.onKeysV2(chat, k, ANYBODY);
+        StringBuilder how = new StringBuilder();
+        for (String k : new ArrayList<>(keys)) how.append(" key:").append(who.engine.onKeysV2(chat, k, ANYBODY).reason);
+        // While Telegram is out of reach it goes through the mailbox: whoever has the keys looks there, the others are given what was found.
+        for (SpiderV2Engine.EpochState e : new ArrayList<>(who.engine.chat(chat).epochs.values())) {
+            if (e.creatorUserId != SpiderE2E.ME) continue;
+            try {
+                JSONObject box = new JSONObject().put("k", Base64.encodeToString(e.relayKey, Base64.NO_WRAP)).put("after", 0);
+                org.json.JSONArray items = SpiderE2E.http(new JSONObject().put("op", "poll").put("boxes", new org.json.JSONArray().put(box))).getJSONArray("boxes").getJSONObject(0).optJSONArray("items");
+                for (int n = 0; items != null && n < items.length(); n++) {
+                    byte[] raw = Base64.decode(items.getJSONObject(n).getString("d"), Base64.NO_WRAP);
+                    if (SpiderRelayCodec.isHidden(raw)) raw = SpiderRelayCodec.unhide(raw, e.relayKey, e.relayItemKey);
+                    SpiderRelayCodec.Item item = raw == null ? null : SpiderRelayCodec.parse(raw);
+                    if (item != null && item.type == SpiderRelayCodec.TYPE_MESSAGE) inBoxes.add(SpiderCodec.wrapBytes(item.envelope));
+                }
+            } catch (Exception x) {
+                how.append(' ').append(x);
+            }
+        }
+        wires.addAll(inBoxes);
         for (String w : new ArrayList<>(wires)) {
             SpiderV2Engine.RecvResult r = who.engine.receiveMessage(chat, SpiderCodec.CONTEXT_MESSAGE, w, SpiderE2E.ME, false);
-            if (r.status == SpiderV2Engine.RecvStatus.OK && r.body != null && text.equals(Spidergram.Body.unpack(r.body).text)) return true;
+            how.append(" letter:").append(r.status);
+            if ((r.status == SpiderV2Engine.RecvStatus.OK || r.status == SpiderV2Engine.RecvStatus.FROM_ARCHIVE) && r.body != null && text.equals(Spidergram.Body.unpack(r.body).text)) return true;
         }
+        lastRead = how.toString();
         return false;
     }
 
@@ -294,7 +314,7 @@ final class SpiderE2EV2 {
                     && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
             SpiderE2E.log("waiting: " + presence(group));
             whoIsHere.put(group + ":" + PEER_CAROL, "absent");
-            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> presence(group));
+            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> lastRead + " " + presence(group));
             SpiderE2E.check("who left does not read it", !marked(group, carol) && !reads(carol, chat, group, text), presence(group));
 
             // Bob: the app is started anew before the answer, and the group hides its members.
@@ -852,6 +872,7 @@ final class SpiderE2EV2 {
         erin.storage.backfillComplete.add(chat);
         erin.engine.initFreshV2Chat(chat, false);
         hear(erin.engine, chat, bob.announceWire(chat, false));
+        hear(erin.engine, chat, carol.announceWire(chat, false));
         hear(erin.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL));
         hello = erin.announceWire(chat, false);
         hear(bob.engine, chat, hello);
