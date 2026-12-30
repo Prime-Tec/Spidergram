@@ -1,0 +1,76 @@
+/**
+ * The app for Windows without its window: the same page (dist of the bench build) in Chrome.
+ *   node pc_page.mjs smoke <out.png>            the first screen, a real number is refused, only test servers
+ *   node pc_page.mjs login <phone> <out.png>    logs in with a made-up number (99966XYYYY)
+ * PC_DIR: the repository of the app for Windows. PC_PROFILE: where the browser keeps the login.
+ */
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+
+const { chromium } = createRequire(path.resolve(process.env.PC_DIR, 'package.json'))('playwright-core');
+const [what, ...args] = process.argv.slice(2);
+const picture = args.at(-1);
+const NET = '/tmp/lab/net.json'; // Chrome's own list of everything that was asked, the workers of the page included
+const context = await chromium.launchPersistentContext(process.env.PC_PROFILE || '/tmp/lab/pc-profile', {
+  channel: 'chrome', args: [`--log-net-log=${NET}`], viewport: { width: 1100, height: 760 }, locale: 'en-US',
+});
+const REAL = /yandexcloud|workers\.dev|github\.com|\/apiws(?!_test)|\/apiw1(?!_test)/;
+const page = context.pages()[0] || await context.newPage();
+const logs = [];
+page.on('console', (m) => logs.push(m.text()));
+
+let failed = 0;
+let passed = 0;
+function check(name, ok, more = '') {
+  console.log(`${ok ? 'OK' : 'FAIL'} pc: ${name} ${ok ? '' : more}`);
+  if (ok) passed++; else failed++;
+}
+
+async function typePhone(phone) {
+  const field = page.locator('#sign-in-phone-number');
+  if (!await field.isVisible().catch(() => false)) {
+    await page.getByRole('button', { name: /phone/i }).first().click({ timeout: 60_000 });
+  }
+  await field.waitFor({ timeout: 30_000 });
+  await field.fill('');
+  await field.pressSequentially(`+${phone}`, { delay: 40 });
+  await page.locator('#auth-phone-number-form button[type=submit]').click({ timeout: 15_000 });
+}
+
+try {
+  await page.goto('http://127.0.0.1:1234/');
+  await page.locator('#auth-qr-form, #auth-phone-number-form').first().waitFor({ timeout: 90_000 });
+  check('the login screen opens', true);
+  if (what === 'smoke') {
+    await typePhone('79990000000');
+    await page.waitForTimeout(3000);
+    check('a real number is refused', logs.some((l) => l.includes('spidergram-testlab-build')), logs.slice(-5).join(' | '));
+    check('no code is asked for', !await page.locator('#sign-in-code').isVisible());
+  } else {
+    const [phone] = args;
+    if (!/^99966[123]\d{4}$/.test(phone)) throw new Error('only made-up numbers');
+    await typePhone(phone);
+    await page.locator('#sign-in-code').waitFor({ timeout: 60_000 });
+    await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(5), { delay: 80 });
+    const name = page.locator('#registration-first-name');
+    const chats = page.locator('#LeftColumn');
+    await name.or(chats).first().waitFor({ timeout: 60_000 });
+    if (await name.isVisible()) {
+      await name.fill('Lab');
+      await page.locator('#auth-registration-form button[type=submit]').click();
+      await chats.waitFor({ timeout: 60_000 });
+    }
+    check('logged in on the test servers', true);
+  }
+} catch (e) {
+  check(`${what} to its end`, false, String(e).slice(0, 600));
+}
+await page.screenshot({ path: picture }).catch(() => undefined);
+await context.close();
+const urls = [...new Set(fs.readFileSync(NET, 'utf8').match(/(?:wss?|https?):\/\/[^"\\\s]+/g) || [])];
+const bad = urls.filter((u) => REAL.test(u));
+check('no real server was asked', !bad.length, bad.join(' '));
+check('the test servers were asked', urls.some((u) => /\/apiw(s|1)_test/.test(u)));
+console.log(`== passed ${passed}, failed ${failed}`);
+process.exit(failed ? 1 : 0);

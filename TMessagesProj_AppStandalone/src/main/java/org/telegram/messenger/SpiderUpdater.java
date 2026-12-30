@@ -50,7 +50,7 @@ import java.util.Set;
  */
 public class SpiderUpdater {
 
-    private static final String REPO = "https://github.com/Prime-Tec/Spidergram/releases/";
+    private static final String REPO = org.telegram.messenger.spidergram.SpiderLab.ON ? "https://updates.invalid/" : "https://github.com/Prime-Tec/Spidergram/releases/";
     private static final String INFO_URL = REPO + "latest/download/update.json";
     private static final String SIG_URL = REPO + "latest/download/update.json.sig";
     private static final String FILE_PREFIX = REPO + "download/";
@@ -166,6 +166,12 @@ public class SpiderUpdater {
     // ---- checking -------------------------------------------------------------------------------
 
     public void checkForUpdate(boolean force, Runnable whenDone) {
+        if (org.telegram.messenger.spidergram.SpiderLab.ON) { // the test bench has no updates
+            if (whenDone != null) {
+                whenDone.run();
+            }
+            return;
+        }
         if (checking) {
             if (whenDone != null) {
                 AndroidUtilities.runOnUIThread(whenDone, 1500);

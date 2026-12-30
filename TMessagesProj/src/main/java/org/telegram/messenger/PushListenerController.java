@@ -1839,6 +1839,9 @@ public class PushListenerController {
 
         @Override
         public boolean hasServices() {
+            if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+                return false; // the test bench has no pushes
+            }
             if (hasServices == null) {
                 try {
                     int resultCode = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(ApplicationLoader.applicationContext);

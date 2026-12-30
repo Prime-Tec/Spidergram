@@ -151,4 +151,38 @@ telegramApp {
     fullVersionCode = Integer.parseInt(APP_VERSION_CODE) * 100000 + Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "0") % 100000
 }
 
+// Test branch only: the build for the test bench (SpiderLab) has a made-up Firebase project and never the key of releases,
+// and every APK is looked through before the build counts as done.
+def spiderTestlab = System.getenv("SPIDER_TESTLAB") == "1"
+if (spiderTestlab && System.getenv("ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD")) {
+    throw new GradleException("The build for the test bench is not signed with the key of releases")
+}
+["debug", "standalone"].each { type ->
+    def made = file("src/$type/google-services.json")
+    if (spiderTestlab) {
+        made.parentFile.mkdirs()
+        made.bytes = file("../e2e/lab/google-services.json").bytes
+    } else {
+        made.delete()
+    }
+}
+tasks.configureEach { task ->
+    def m = task.name =~ /^assembleAfat(Debug|Standalone)$/
+    if (m.matches()) {
+        def out = file("$buildDir/outputs/apk/afat/${m.group(1).toLowerCase()}")
+        def guard = file("../e2e/lab/guard.py")
+        task.doLast {
+            out.listFiles().findAll { it.name.endsWith(".apk") }.each { apk ->
+                def p = new ProcessBuilder("python3", guard.path, spiderTestlab ? "lab" : "plain", apk.path).redirectErrorStream(true).start()
+                def text = p.inputStream.text
+                println text
+                if (p.waitFor() != 0) {
+                    apk.delete()
+                    throw new GradleException(text)
+                }
+            }
+        }
+    }
+}
+
 apply plugin: 'com.google.gms.google-services'

@@ -344,7 +344,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private boolean checkShowPermissions = true;
     private boolean newAccount;
     private boolean syncContacts = true;
-    private boolean testBackend = false;
+    private boolean testBackend = org.telegram.messenger.spidergram.SpiderLab.ON;
 
     @ActivityMode
     private int activityMode = MODE_LOGIN;
@@ -2519,7 +2519,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             }
 
             final boolean allowTestBackend = (BuildVars.DEBUG_VERSION || TEST_BACKEND_IN_STORE && !BuildConfig.BUNDLE) || getConnectionsManager().isTestBackend();
-            if (allowTestBackend && activityMode == MODE_LOGIN) {
+            if (allowTestBackend && !org.telegram.messenger.spidergram.SpiderLab.ON && activityMode == MODE_LOGIN) {
                 testBackendCheckBox = new CheckBoxCell(context, 2);
                 testBackendCheckBox.setText(getString(R.string.DebugTestBackend), "", testBackend = getConnectionsManager().isTestBackend(), false);
                 addView(testBackendCheckBox, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT, Gravity.LEFT | Gravity.TOP, 16, 0, 16 + (LocaleController.isRTL && AndroidUtilities.isSmallScreen() ? 56 : 0), 0));
@@ -3091,6 +3091,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                 return;
             }
             String phone = PhoneFormat.stripExceptNumbers("" + codeField.getText() + phoneField.getText());
+            if (!org.telegram.messenger.spidergram.SpiderLab.mayLogIn(phone)) {
+                needShowAlert(getString(R.string.RestorePasswordNoEmailTitle), "Test bench: only made-up numbers 99966XYYYY");
+                needHideProgress(false);
+                return;
+            }
             if (activityMode == MODE_LOGIN) {
                 if (getParentActivity() instanceof LaunchActivity) {
                     for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {

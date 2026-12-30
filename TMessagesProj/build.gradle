@@ -164,6 +164,8 @@ android {
         // Spidergram: api_id/api_hash come from the environment (GitHub Actions secrets), never from the source.
         buildConfigField "int", "SPIDERGRAM_API_ID", (System.getenv("SPIDERGRAM_API_ID") ?: "0")
         buildConfigField "String", "SPIDERGRAM_API_HASH", "\"" + (System.getenv("SPIDERGRAM_API_HASH") ?: "") + "\""
+        // Test branch only: the build for the test bench, see SpiderLab.
+        buildConfigField "boolean", "SPIDER_TESTLAB", System.getenv("SPIDER_TESTLAB") == "1" ? "true" : "false"
 
     }
 

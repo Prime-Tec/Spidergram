@@ -58,7 +58,7 @@ public final class SpiderPush {
     /** Telegram's Web Push token type (core.telegram.org/api/push-updates). */
     public static final int TOKEN_TYPE_WEB = 10;
     /** The relay; the Firebase token of this install goes after the last slash. */
-    static final String RELAY = "https://spidergram-push.spidergram.workers.dev/p/";
+    static final String RELAY = SpiderLab.ON ? "" : "https://spidergram-push.spidergram.workers.dev/p/";
     /** Data key of the relay's wake-up message. */
     private static final String WAKE_KEY = "spw";
 
@@ -74,6 +74,9 @@ public final class SpiderPush {
      * auth secret that Web Push requires (Telegram refuses a subscription without valid ones).
      */
     public static String webPushToken(String firebaseToken) {
+        if (SpiderLab.ON) {
+            return null; // the test bench has no pushes
+        }
         try {
             JSONObject keys = new JSONObject();
             String[] k = keys();

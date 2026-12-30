@@ -2,6 +2,7 @@
 # Test branch only: builds a debug APK with the native libraries of the last release, starts an Android
 # emulator that can reach nothing but the stub of the mailbox server, and lets the app test itself.
 cd "$(dirname "$0")/.."
+export SPIDER_TESTLAB=1 # the build for the bench, see SpiderLab
 # PART says which part of the run this is (see .github/workflows/spidergram-check.yml):
 #   walk    this version from nothing: the whole walk and a restart
 #   update  the version of e2e/FROM does the walk, this one is put over it: all checks after an update, a real kill

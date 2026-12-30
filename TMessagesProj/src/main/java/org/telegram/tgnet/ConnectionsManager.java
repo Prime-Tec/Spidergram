@@ -274,6 +274,12 @@ public class ConnectionsManager extends BaseController {
             userPremium = getUserConfig().getCurrentUser().premium;
         }
         init(SharedConfig.buildVersion(), TLRPC.LAYER, BuildVars.APP_ID, deviceModel, systemVersion, appVersion, langCode, systemLangCode, configPath, FileLog.getNetworkLogPath(), pushString, fingerprint, timezoneOffset, getUserConfig().getClientUserId(), userPremium, enablePushConnection);
+        if (org.telegram.messenger.spidergram.SpiderLab.ON && !org.telegram.messenger.spidergram.SpiderE2E.isOn()) {
+            if (!isTestBackend()) { // the test bench: Telegram's test servers and no others
+                native_switchBackend(currentAccount, false);
+            }
+            AndroidUtilities.runOnUIThread(() -> android.util.Log.i("SpiderLab", org.telegram.messenger.spidergram.SpiderLab.MARK + " account " + currentAccount + " test servers " + isTestBackend()), 3000);
+        }
     }
 
     private String getRegId() {

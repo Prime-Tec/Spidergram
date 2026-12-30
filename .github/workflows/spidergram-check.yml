@@ -5,8 +5,17 @@ name: Spidergram compile check
 
 on:
   push:
-    branches: ['spider-*']
+    branches: ['spider-*', 'test-lab']
   workflow_dispatch:
+    inputs:
+      run:
+        description: 'Groups of e2e/lab/groups.json, "all", or walk / update / server; empty: what e2e/lab/RUN says'
+        required: false
+        default: ''
+      login:
+        description: 'Log in with made-up accounts on the test servers of Telegram'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,23 +30,111 @@ jobs:
     timeout-minutes: 5
     outputs:
       parts: ${{ steps.list.outputs.parts }}
+      groups: ${{ steps.list.outputs.groups }}
+      ordinary: ${{ steps.list.outputs.ordinary }}
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: e2e
           fetch-depth: 1
       - id: list
+        env:
+          RUN: ${{ inputs.run }}
         run: |
-          if [ -f e2e/PARTS ]; then # some of the parts, for a quick look; "only" is what e2e/ONLY says
-            echo "parts=$(cat e2e/PARTS)" >> "$GITHUB_OUTPUT"
-          elif [ -f e2e/ONLY ]; then
-            echo 'parts=["only"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'parts=["walk","update","later","server"]' >> "$GITHUB_OUTPUT"
-          fi
+          # Branch test-lab: the first line of e2e/lab/RUN (see e2e/lab/README.md)
+          [ -n "$RUN" ] || RUN="$(head -1 e2e/lab/RUN)"
+          python3 - "$RUN" >> "$GITHUB_OUTPUT" <<'PY'
+          import json, re, sys
+          words = re.findall(r"[a-z0-9_]+", sys.argv[1])
+          old = [w for w in words if w in ("walk", "update", "server")]
+          print("parts=" + json.dumps(old))
+          print("groups=" + " ".join(w for w in words if w not in old and w != "ordinary"))
+          print("ordinary=" + str("ordinary" in words).lower())
+          PY
+
+  # Everything of the test bench on one machine: emulator, app for Windows, mailbox server.
+  bench:
+    needs: parts
+    if: needs.parts.outputs.groups != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      NDK_VERSION: 27.2.12479018
+      GROUPS_TO_RUN: ${{ needs.parts.outputs.groups }}
+      LAB_LOGIN: ${{ inputs.login && '1' || '0' }}
+      PC_DIR: ${{ github.workspace }}/pc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: Prime-Tec/Spidergram-Desktop
+          ref: test-lab
+          path: pc
+          fetch-depth: 1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - name: Machine
+        run: |
+          mkdir -p /tmp/lab
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;$NDK_VERSION" "cmake;3.22.1" > /dev/null
+          python3 -m pip install -q --break-system-packages pillow -r relay-yc/requirements.txt
+          df -h / | tail -1
+      - name: Build
+        env:
+          SPIDERGRAM_API_ID: ${{ secrets.SPIDERGRAM_API_ID }}
+          SPIDERGRAM_API_HASH: ${{ secrets.SPIDERGRAM_API_HASH }}
+          TELEGRAM_API_ID: ${{ secrets.SPIDERGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.SPIDERGRAM_API_HASH }}
+        run: python3 e2e/lab/bench.py build
+      - name: Bench
+        run: python3 e2e/lab/bench.py up
+      - name: Accounts (off unless asked for)
+        run: python3 e2e/lab/bench.py login
+      - name: Groups
+        run: python3 e2e/lab/bench.py run $GROUPS_TO_RUN
+
+  ordinary:
+    needs: parts
+    if: needs.parts.outputs.ordinary == 'true'
+    name: an ordinary build has nothing of the bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          python3 e2e/libs.py
+          ./gradlew.real --build-cache :TMessagesProj_AppStandalone:assembleAfatDebug > /tmp/gradle.log 2>&1 || { tail -40 /tmp/gradle.log; exit 1; }
+          grep "== guard" /tmp/gradle.log
+          APK=TMessagesProj_AppStandalone/build/outputs/apk/afat/debug/app.apk
+          python3 e2e/lab/guard.py plain $APK
+          if python3 e2e/lab/guard.py lab $APK; then echo "the guard sees no difference"; exit 1; fi
 
   e2e:
     needs: parts
+    if: needs.parts.outputs.parts != '[]'
     name: ${{ matrix.part }}
     strategy:
       fail-fast: false

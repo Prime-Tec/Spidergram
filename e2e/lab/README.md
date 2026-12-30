@@ -73,3 +73,9 @@ jobs:
             --results-dir results \
             --md-out "$GITHUB_STEP_SUMMARY"
 ```
+
+## The test bench (`bench.py`)
+
+One machine with the emulator, the PC app and the mailbox server of the bench; both apps are built with
+`SPIDER_TESTLAB=1` (`SpiderLab`): Telegram's test servers, no pushes, updates or bot. Groups of functions are in
+`groups.json`; the first line of `RUN` says what a push to `test-lab` runs.

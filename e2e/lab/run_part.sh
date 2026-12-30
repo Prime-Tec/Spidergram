@@ -2,6 +2,7 @@
 # Standalone runner for one test-lab part (<= 45 minutes), writing a normalized JSON result
 # for e2e/lab/summary.py. Does not modify e2e/run.sh, e2e/drive.py, e2e/ONLY, e2e/FROM, or e2e/MINIFY.
 set -uo pipefail
+export SPIDER_TESTLAB=1 # the build for the bench, see SpiderLab
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"

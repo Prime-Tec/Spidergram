@@ -1,0 +1,21 @@
+{
+  "smoke":     {"what": "the builds of the bench: test servers, no real address, no real number", "smoke": true},
+  "private":   {"what": "private chat: keys, trust, answers", "android": ["private", "trust", "keys", "reply"], "pc": ["engine/engine", "engine/a2_confirm", "v2/v2.test"]},
+  "groups":    {"what": "groups, topics, members, key changes", "android": ["members", "many", "forum", "release_a", "release_b", "v2_step0", "v2_mail"], "pc": ["runtime/v2_scenarios", "v2/v2_desktop_runtime"]},
+  "text":      {"what": "text, long text, formatting, edits", "android": ["rich", "long", "twins", "partly", "list"], "pc": ["core/core", "runtime/runtime.test"]},
+  "forward":   {"what": "forwarding and sharing", "android": ["forwards", "forwardfiles", "share"], "pc": ["runtime/forward_author"]},
+  "files":     {"what": "files, albums, large files, gallery", "android": ["files", "parts", "gallery", "jumps"], "pc": ["runtime/stage2"]},
+  "voice":     {"what": "voice, round video, music", "android": ["voice", "music"]},
+  "stickers":  {"what": "stickers and GIFs", "android": ["stickers", "gifs"]},
+  "boards":    {"what": "polls and checklists", "android": ["boards"]},
+  "leaks":     {"what": "no plain text gets out, no copying", "android": ["nocopy", "leaks"], "pc": ["runtime/leaks"]},
+  "search":    {"what": "search in a chat", "android": ["search"]},
+  "pins":      {"what": "pins, folders, tags", "android": ["pins", "folders", "tags"]},
+  "ghost":     {"what": "ghost mode, drafts", "android": ["ghost"], "pc": ["runtime/service_drafts"]},
+  "circle":    {"what": "premium for one's own circle", "android": ["circle"]},
+  "settings":  {"what": "security switches, several accounts", "android": ["settings", "accounts"], "pc": ["runtime/a5_switches", "engine/securityPrefs"]},
+  "archive":   {"what": "archive and backup", "pc": ["engine/archive", "engine/backup", "runtime/archive.runtime", "runtime/backup_e2e"]},
+  "restart":   {"what": "restarts, lost packets, two windows, clocks", "pc": ["runtime/runtime_resilience", "runtime/runtime_paths", "v2/multi_window", "v2/v2_sync_and_lifecycle", "runtime/testlab_critical"]},
+  "later":     {"what": "messages for later, Android and PC together", "android": ["later"], "part": "later", "beside": {"test": "runtime/cross.test", "url": "SPIDER_CROSS_URL"}, "pc": ["engine/later", "runtime/later"]},
+  "cross":     {"what": "a chat between Android and PC", "android": ["lab_cross"], "beside": {"test": "runtime/cross_chat", "url": "SPIDER_CROSS_CHAT_URL"}}
+}
