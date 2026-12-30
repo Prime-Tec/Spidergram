@@ -206,6 +206,25 @@ final class SpiderE2EV2 {
         return false;
     }
 
+    /** The device has its mark of trust, whether or not something about its owner is being asked now. */
+    private static boolean marked(long dialogId, FictionalV2Peer who) {
+        SpiderV2Manager.AccountRuntime rt = SpiderV2Manager.runtime(SpiderE2E.ME);
+        SpiderV2Engine.PeerDevice d = rt == null ? null : rt.engine.chat(Spidergram.wireChatId(SpiderE2E.ME, dialogId)).knownDevices.get(who.key());
+        return d != null && d.trusted;
+    }
+
+    private static String presence(long dialogId) {
+        SpiderV2Manager.AccountRuntime rt = SpiderV2Manager.runtime(SpiderE2E.ME);
+        if (rt == null) return "no runtime";
+        SpiderV2Engine.ChatState st = rt.engine.chat(Spidergram.wireChatId(SpiderE2E.ME, dialogId));
+        StringBuilder b = new StringBuilder("v" + st.protocolVersion + " now " + SpiderV2Manager.serverNowSeconds(0) + " log " + mockSendOrderLog + " waits " + rt.pendingSendRetries.keySet());
+        for (Map.Entry<Long, SpiderV2Engine.Presence> e : st.presence.entrySet()) {
+            b.append(" | ").append(e.getKey()).append(" R").append(e.getValue().removedAt).append(" P").append(e.getValue().joinedAt).append(" Q").append(e.getValue().doubtAt);
+        }
+        for (SpiderV2Engine.PeerDevice d : st.knownDevices.values()) b.append(" | ").append(d.key()).append(d.trusted ? " trusted" : " waits");
+        return b.toString();
+    }
+
     /** Who is in a group: Telegram is asked before anything changes, what is written meanwhile waits and goes by itself. */
     static void members() throws Exception {
         SpiderE2E.log("== v2: who is in the group");
@@ -240,27 +259,33 @@ final class SpiderE2EV2 {
                     seq + " -> " + SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group));
 
             whoIsHere.clear();
+            mockSendOrderLog.clear();
             leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
             final String text = "Без Кэрол";
             SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(
                     text, group, null, null, null, true, null, null, null, true, 0, 0, null, false)));
             SpiderE2E.sleep(6000);
             SpiderE2E.check("without an answer the message waits, trust stays", mockSentDataWiresByDialog.get(group) == null
-                    && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId()),
-                    mockSendOrderLog.toString());
-            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
-            SpiderE2E.check("the question is not forgotten", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group), null);
+                    && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
             whoIsHere.put(group + ":" + PEER_CAROL, "absent");
-            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> mockSendOrderLog.toString());
-            SpiderE2E.check("who left does not read it", !SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId()) && !reads(carol, chat, group, text), null);
+            SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> presence(group));
+            SpiderE2E.check("who left does not read it", !marked(group, carol) && !reads(carol, chat, group, text), presence(group));
 
-            // Bob, in a group that hides its members.
-            whoIsHere.put(group + ":" + PEER_BOB, "hidden");
+            // Bob: the app is started anew before the answer, and the group hides its members.
             leaves(group, PEER_BOB, SpiderV2Manager.serverNowSeconds(0));
-            SpiderE2E.await("a hidden list: the device waits for an approval", 90000, () -> !SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId())
-                    && !SpiderAuto.isRejectedOrRemoved(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
+            SpiderE2E.sleep(2000);
+            String before0 = presence(group);
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderE2E.check("the question is not forgotten", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, bob), before0 + " -> " + presence(group));
+            whoIsHere.put(group + ":" + PEER_BOB, "hidden");
+            SpiderE2E.await("a hidden list: the device waits for an approval", 90000, () -> {
+                SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, group);
+                SpiderE2E.sleep(1000);
+                return !SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && !marked(group, bob)
+                        && !SpiderAuto.isRejectedOrRemoved(SpiderE2E.ME, group, PEER_BOB, bob.deviceId());
+            }, () -> presence(group));
             SpiderAuto.approve(0, group, bob.key());
-            SpiderE2E.await("and gets it back", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), null);
+            SpiderE2E.await("and gets it back", 20000, () -> SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_BOB, bob.deviceId()), () -> presence(group));
 
             // Encryption that is turned off stays off when the group moves.
             final long before = 1999000162L, after = 1999000163L;
