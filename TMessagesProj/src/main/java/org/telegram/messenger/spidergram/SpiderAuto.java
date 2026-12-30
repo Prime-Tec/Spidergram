@@ -2907,6 +2907,10 @@ public final class SpiderAuto {
                 return SpiderV2Engine.ASK_SERVER;
             }
         }
+        if (SpiderV2Manager.hasSomethingOf(st.uid, st.dialogId, userId)) {
+            st.doubtAt.put(userId, t); // what is written here is merged into the newer exchange at the next start
+            return SpiderV2Engine.ASK_SERVER;
+        }
         return takeOutLocked(st, userId, t);
     }
 

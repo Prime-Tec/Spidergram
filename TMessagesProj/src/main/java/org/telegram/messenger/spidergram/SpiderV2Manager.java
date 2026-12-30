@@ -2574,6 +2574,15 @@ public final class SpiderV2Manager {
         return rt != null && isUserOut(rt, dialogId, userId);
     }
 
+    /** True if the newer exchange has devices or approvals of this person in the group, or cannot say now. */
+    static boolean hasSomethingOf(long ownerUid, long dialogId, long userId) {
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return true;
+        synchronized (rt.engineLock) {
+            return rt.engine.hasSomethingOf(Spidergram.wireChatId(ownerUid, dialogId), userId);
+        }
+    }
+
     /** True while the server is being asked whether this person is still in the group: what they send waits. */
     static boolean isUserInDoubt(long ownerUid, long dialogId, long userId) {
         AccountRuntime rt = dialogId >= 0 ? null : runtime(ownerUid);
