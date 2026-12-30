@@ -222,6 +222,11 @@ final class SpiderE2EV2 {
             b.append(" | ").append(e.getKey()).append(" R").append(e.getValue().removedAt).append(" P").append(e.getValue().joinedAt).append(" Q").append(e.getValue().doubtAt);
         }
         for (SpiderV2Engine.PeerDevice d : st.knownDevices.values()) b.append(" | ").append(d.key()).append(d.trusted ? " trusted" : " waits");
+        for (SpiderV2Engine.EpochState e : st.epochs.values()) {
+            b.append(" | epoch ").append(e.epochSeq).append(' ').append(e.epochIdHex(), 0, 6).append(" of ").append(e.members.size()).append(" by ").append(e.creatorUserId);
+        }
+        b.append(" | letters ").append(SpiderRelay.undecidedForTest(SpiderE2E.ME, dialogId)).append(" | tries ").append(rt.retryAttemptsByMsgId);
+        for (TLRPC.Message m : SpiderE2E.all(dialogId)) if (m.out) b.append(" | ").append(m.id).append(" st").append(m.send_state).append(' ').append(m.message == null ? "" : m.message.substring(0, Math.min(12, m.message.length())));
         return b.toString();
     }
 
@@ -258,6 +263,20 @@ final class SpiderE2EV2 {
                     && SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group) == seq && !SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group),
                     seq + " -> " + SpiderV2Manager.maxEpochSeqForTest(SpiderE2E.ME, group));
 
+            // A restart before the answer: nobody is taken out meanwhile.
+            whoIsHere.clear();
+            leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
+            SpiderV2Manager.dropRuntimeInMemoryForTest(SpiderE2E.ME);
+            SpiderE2E.check("a restart does not answer the question", SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
+            SpiderE2E.sleep(1500);
+            whoIsHere.put(group + ":" + PEER_CAROL, "present");
+            SpiderE2E.await("the member is still here", 60000, () -> {
+                SpiderV2Manager.onChatOpened(0, SpiderE2E.ME, group);
+                SpiderE2E.sleep(1000);
+                return SpiderAuto.isTrusted(SpiderE2E.ME, group, PEER_CAROL, carol.deviceId());
+            }, () -> presence(group));
+            SpiderE2E.sleep(2000);
+
             whoIsHere.clear();
             mockSendOrderLog.clear();
             leaves(group, PEER_CAROL, SpiderV2Manager.serverNowSeconds(0));
@@ -267,6 +286,7 @@ final class SpiderE2EV2 {
             SpiderE2E.sleep(6000);
             SpiderE2E.check("without an answer the message waits, trust stays", mockSentDataWiresByDialog.get(group) == null
                     && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
+            SpiderE2E.log("waiting: " + presence(group));
             whoIsHere.put(group + ":" + PEER_CAROL, "absent");
             SpiderE2E.await("confirmed: the message goes by itself, with a new key", 90000, () -> reads(bob, chat, group, text), () -> presence(group));
             SpiderE2E.check("who left does not read it", !marked(group, carol) && !reads(carol, chat, group, text), presence(group));
@@ -841,7 +861,7 @@ final class SpiderE2EV2 {
         SpiderE2E.await("one more letter waits", 40000, () -> {
             SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
             return SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1;
-        }, () -> SpiderE2E.dump(GROUP_MAIL));
+        }, () -> "box " + box3.epochIdHex().substring(0, 6) + " " + presence(GROUP_MAIL));
         SpiderE2E.sleep(5000); // it is written down
         SpiderE2E.prefs().edit().putString("patient", erin.key()).commit();
     }
@@ -851,12 +871,12 @@ final class SpiderE2EV2 {
     static void mailboxAfterRestart() throws Exception {
         SpiderE2E.check("a device that is written down is never made anew", SpiderV2Manager.storeFor(SpiderE2E.ME).isDeviceUnreadable(), null);
         String key = SpiderE2E.prefs().getString("patient", null);
-        SpiderE2E.check("the letter waits after a restart", key != null && SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, PATIENT) == null, key);
+        SpiderE2E.check("the letter waits after a restart", key != null && SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, PATIENT) == null, key + " " + presence(GROUP_MAIL));
         java.io.File f = new java.io.File(org.telegram.messenger.ApplicationLoader.getFilesDirFixed(), "spidergram_relay.json");
         org.json.JSONArray kept = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("waiting");
         SpiderE2E.check("and lies there closed", kept.length() > 0 && !kept.getJSONObject(0).has("d") && !kept.getJSONObject(0).has("k") && kept.getJSONObject(0).getString("w").startsWith("k1:"), kept.length());
         SpiderAuto.approve(0, GROUP_MAIL, key);
-        SpiderE2E.await("approved after the restart, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, PATIENT) != null, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.await("approved after the restart, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, PATIENT) != null, () -> presence(GROUP_MAIL));
     }
 
     static void runAll(SpiderE2E.Peer legacyPeer, boolean upgraded) throws Exception {
