@@ -169,7 +169,7 @@ public final class SpiderV2Store implements SpiderV2Engine.Storage {
         SpiderArchive.AccountDb adb = db();
         if (adb == null || SpiderArchive.hasKeyError(ownerUid)) return true;
         try (Cursor c = adb.db.rawQuery("SELECT 1 FROM v2_device WHERE id = 1 LIMIT 1", null)) {
-            return c.moveToFirst() && loadDeviceMeta() == null;
+            return c.moveToFirst(); // it is there and was not read a moment ago: a new one must not replace it
         } catch (Throwable e) {
             FileLog.e(e);
             return true;
