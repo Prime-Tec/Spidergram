@@ -8331,6 +8331,7 @@ public final class SpiderE2E {
             stage("boards", () -> boardsAfterRestart(peer));
             stage("release_a", SpiderE2E::releaseAAfterRestart);
             stage("v2_step0", SpiderE2EV2::runStep0AfterRestart);
+            stage("v2_mail", SpiderE2EV2::mailboxAfterRestart);
             stage("later", SpiderE2ELater::afterKill);
             log("END");
             return;

@@ -108,6 +108,7 @@ final class SpiderE2EV2 {
     private static final long PEER_CAROL = 777056L;
     private static final long PEER_OLD = 777057L;
     private static final long PEER_DAVE = 777058L;
+    private static final long PEER_ERIN = 777069L;
 
     // ---- Mock Telegram server hooks (for real catchup, error handling & packet-confirm tests) ---
     private static volatile boolean mockHistoryActive;
@@ -794,6 +795,42 @@ final class SpiderE2EV2 {
         SpiderE2E.check("the keys of the older exchange stay with the device", seen != null && Arrays.equals(seen.x25519, v1Bundle.x25519) && Arrays.equals(seen.mlkem, v1Bundle.mlkem), null);
         SpiderAuto.disable(SpiderE2E.ME, GROUP_OLD_KEYS);
         SpiderKeys.removeAll(SpiderE2E.ME, GROUP_OLD_KEYS);
+
+        // A letter of one more new device waits through a restart of the app, see mailboxAfterRestart().
+        FictionalV2Peer erin = new FictionalV2Peer(PEER_ERIN, 91204L);
+        erin.storage.backfillComplete.add(chat);
+        erin.engine.initFreshV2Chat(chat, false);
+        hear(erin.engine, chat, bob.announceWire(chat, false));
+        hear(erin.engine, chat, SpiderV2Manager.buildAnnounceWireForTest(SpiderE2E.ME, GROUP_MAIL));
+        hello = erin.announceWire(chat, false);
+        hear(bob.engine, chat, hello);
+        SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_ERIN, hello, SpiderE2E.now(), false, null);
+        next = bob.engine.rotateEpoch(chat, true);
+        for (String p : next.packets) {
+            erin.engine.onKeysV2(chat, p, ANYBODY);
+            SpiderV2Manager.onControlV2(0, SpiderE2E.ME, GROUP_MAIL, PEER_BOB, p, SpiderE2E.now(), false, null);
+        }
+        confirmAll(bob.engine, chat, next.epochId, next.packets);
+        SpiderV2Engine.EpochState box3 = bob.engine.activeSendEpoch(chat);
+        erin.post(box3, SpiderRelayCodec.TYPE_MESSAGE, null, erin.letter(chat, PATIENT));
+        SpiderE2E.await("one more letter waits", 40000, () -> {
+            SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
+            return SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1;
+        }, () -> SpiderE2E.dump(GROUP_MAIL));
+        SpiderE2E.sleep(5000); // it is written down
+        SpiderE2E.prefs().edit().putString("patient", erin.key()).commit();
+    }
+
+    private static final String PATIENT = "Письмо, которое ждёт одобрения";
+
+    static void mailboxAfterRestart() throws Exception {
+        String key = SpiderE2E.prefs().getString("patient", null);
+        SpiderE2E.check("the letter waits after a restart", key != null && SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, PATIENT) == null, key);
+        java.io.File f = new java.io.File(org.telegram.messenger.ApplicationLoader.getFilesDirFixed(), "spidergram_relay.json");
+        org.json.JSONArray kept = new JSONObject(new String(java.nio.file.Files.readAllBytes(f.toPath()), java.nio.charset.StandardCharsets.UTF_8)).getJSONArray("waiting");
+        SpiderE2E.check("and lies there closed", kept.length() > 0 && !kept.getJSONObject(0).has("d") && !kept.getJSONObject(0).has("k") && kept.getJSONObject(0).getString("w").startsWith("k1:"), kept.length());
+        SpiderAuto.approve(0, GROUP_MAIL, key);
+        SpiderE2E.await("approved after the restart, it is shown", 40000, () -> SpiderE2E.find(GROUP_MAIL, PATIENT) != null, () -> SpiderE2E.dump(GROUP_MAIL));
     }
 
     static void runAll(SpiderE2E.Peer legacyPeer, boolean upgraded) throws Exception {
