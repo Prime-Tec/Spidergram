@@ -196,8 +196,12 @@ final class SpiderE2EV2 {
     }
 
     private static boolean reads(FictionalV2Peer who, long chat, long dialogId, String text) {
-        List<String> keys = mockSentKeyPacketsByDialog.get(dialogId), wires = mockSentDataWiresByDialog.get(dialogId);
-        if (keys == null || wires == null) return false;
+        List<String> keys = mockSentKeyPacketsByDialog.get(dialogId), wires = new ArrayList<>();
+        if (keys == null) return false;
+        if (mockSentDataWiresByDialog.get(dialogId) != null) wires.addAll(mockSentDataWiresByDialog.get(dialogId));
+        TLRPC.Message m = SpiderE2E.find(dialogId, text); // while Telegram is out of reach it goes through the mailbox
+        String local = m == null || m.send_state != 0 ? null : SpiderRelay.wireOf(SpiderE2E.ME, dialogId, m.id);
+        if (local != null) wires.add(local);
         for (String k : new ArrayList<>(keys)) who.engine.onKeysV2(chat, k, ANYBODY);
         for (String w : new ArrayList<>(wires)) {
             SpiderV2Engine.RecvResult r = who.engine.receiveMessage(chat, SpiderCodec.CONTEXT_MESSAGE, w, SpiderE2E.ME, false);
@@ -225,7 +229,7 @@ final class SpiderE2EV2 {
         for (SpiderV2Engine.EpochState e : st.epochs.values()) {
             b.append(" | epoch ").append(e.epochSeq).append(' ').append(e.epochIdHex(), 0, 6).append(" of ").append(e.members.size()).append(" by ").append(e.creatorUserId);
         }
-        b.append(" | letters ").append(SpiderRelay.undecidedForTest(SpiderE2E.ME, dialogId)).append(" | tries ").append(rt.retryAttemptsByMsgId);
+        b.append(" | letters ").append(SpiderRelay.undecidedForTest(SpiderE2E.ME, dialogId)).append(SpiderRelay.waitingForTest(SpiderE2E.ME, dialogId)).append(" | tries ").append(rt.retryAttemptsByMsgId);
         for (TLRPC.Message m : SpiderE2E.all(dialogId)) if (m.out) b.append(" | ").append(m.id).append(" st").append(m.send_state).append(' ').append(m.message == null ? "" : m.message.substring(0, Math.min(12, m.message.length())));
         return b.toString();
     }
@@ -284,7 +288,9 @@ final class SpiderE2EV2 {
             SpiderE2E.ui(() -> SendMessagesHelper.getInstance(0).sendMessage(SendMessagesHelper.SendMessageParams.of(
                     text, group, null, null, null, true, null, null, null, true, 0, 0, null, false)));
             SpiderE2E.sleep(6000);
+            TLRPC.Message held = SpiderE2E.find(group, text);
             SpiderE2E.check("without an answer the message waits, trust stays", mockSentDataWiresByDialog.get(group) == null
+                    && held != null && held.send_state != 0 && SpiderRelay.wireOf(SpiderE2E.ME, group, held.id) == null
                     && SpiderV2Manager.isMemberCheck(0, SpiderE2E.ME, group) && marked(group, carol), presence(group));
             SpiderE2E.log("waiting: " + presence(group));
             whoIsHere.put(group + ":" + PEER_CAROL, "absent");
@@ -857,6 +863,7 @@ final class SpiderE2EV2 {
         }
         confirmAll(bob.engine, chat, next.epochId, next.packets);
         SpiderV2Engine.EpochState box3 = bob.engine.activeSendEpoch(chat);
+        SpiderE2E.check("nothing else waits", SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 0, SpiderRelay.waitingForTest(SpiderE2E.ME, GROUP_MAIL) + " original " + heldId);
         erin.post(box3, SpiderRelayCodec.TYPE_MESSAGE, null, erin.letter(chat, PATIENT));
         SpiderE2E.await("one more letter waits", 40000, () -> {
             SpiderRelay.pollDialogForKeys(SpiderE2E.ME, GROUP_MAIL);
