@@ -1340,6 +1340,11 @@ public final class SpiderV2Engine {
         }
     }
 
+    /** True if this person has devices or approvals here, so that something would be lost with them. */
+    public boolean hasSomethingOf(long chatId, long userId) {
+        return hasSomethingOf(chat(chatId), userId);
+    }
+
     private static boolean hasSomethingOf(ChatState st, long userId) {
         for (PeerDevice d : st.knownDevices.values()) {
             if (d.userId == userId) return true;
