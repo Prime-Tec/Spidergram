@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Prime-Tec/Spidergram-Desktop
-          ref: test-lab
+          ref: test-lab-2
           path: pc
           fetch-depth: 1
       - uses: actions/setup-java@v4

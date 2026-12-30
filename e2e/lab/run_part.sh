@@ -77,7 +77,7 @@ case "$PART" in
     IMAGE_PID=$!
 
     if [ ! -d "$PC_DIR" ]; then
-      PC_BRANCH="${SPIDER_PC_BRANCH:-test-lab}"
+      PC_BRANCH="${SPIDER_PC_BRANCH:-test-lab-2}"
       git clone -q --depth 1 -b "$PC_BRANCH" https://github.com/Prime-Tec/Spidergram-Desktop "$PC_DIR" > /tmp/lab-pc-clone.log 2>&1 &
       CLONE_PID=$!
     else
