@@ -1709,6 +1709,26 @@ public final class SpiderRelay {
         }
     }
 
+    static String waitingForTest(long ownerUid, long dialogId) {
+        StringBuilder sb = new StringBuilder();
+        ArrayList<Deferred> all;
+        synchronized (lock) {
+            all = new ArrayList<>(waiting);
+        }
+        for (Deferred w : all) {
+            SpiderRelayCodec.Item item = w.ownerUid == ownerUid && w.dialogId == dialogId ? SpiderRelayCodec.parse(w.raw) : null;
+            if (item != null) {
+                sb.append(" [type ").append(item.type).append(" of ").append(item.userId).append(" about ").append(w.about).append(", ").append(w.undecided);
+                if (item.type == SpiderRelayCodec.TYPE_MESSAGE) {
+                    SpiderV2Engine.RecvResult r = SpiderV2Manager.receiveSingle(ownerUid, dialogId, SpiderCodec.CONTEXT_MESSAGE, SpiderCodec.wrapBytes(item.envelope), item.userId, true, item.date, null);
+                    sb.append(' ').append(r == null ? null : r.status);
+                }
+                sb.append(']');
+            }
+        }
+        return sb.toString();
+    }
+
     /** Somebody has decided about a device: what it sent is looked at now. */
     static void onDeviceDecided() {
         queue.postRunnable(() -> {
