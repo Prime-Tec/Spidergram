@@ -824,6 +824,7 @@ final class SpiderE2EV2 {
     private static final String PATIENT = "Письмо, которое ждёт одобрения";
 
     static void mailboxAfterRestart() throws Exception {
+        SpiderE2E.check("a device that is written down is never made anew", SpiderV2Manager.storeFor(SpiderE2E.ME).isDeviceUnreadable(), null);
         String key = SpiderE2E.prefs().getString("patient", null);
         SpiderE2E.check("the letter waits after a restart", key != null && SpiderRelay.undecidedForTest(SpiderE2E.ME, GROUP_MAIL) == 1 && SpiderE2E.find(GROUP_MAIL, PATIENT) == null, key);
         java.io.File f = new java.io.File(org.telegram.messenger.ApplicationLoader.getFilesDirFixed(), "spidergram_relay.json");
