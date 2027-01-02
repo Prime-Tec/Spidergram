@@ -1100,7 +1100,8 @@ public final class SpiderAuto {
         if (!v2) {
             send(account, dialogId, SpiderControl.announce(me, Spidergram.wireChatId(uid, dialogId), now));
         }
-        SpiderV2Manager.sendAnnounceV2(account, uid, dialogId, !SpiderKeys.hasKeysForUid(uid, dialogId));
+        boolean needEpoch = v2 ? !SpiderV2Manager.hasLiveV2Epochs(uid, dialogId) : !SpiderKeys.hasKeysForUid(uid, dialogId);
+        SpiderV2Manager.sendAnnounceV2(account, uid, dialogId, needEpoch);
         if (manual) {
             SpiderKeys.setSendEnabled(uid, dialogId, true); // only the user turns on what the user has turned off
         }
@@ -2008,9 +2009,12 @@ public final class SpiderAuto {
         List<SpiderControl.Bundle> unservedAfterKey = Collections.emptyList();
         SpiderControl.Bundle directServe = null;
         final int keysBefore = SpiderKeys.keys(ownerUid, dialogId).size();
-        final boolean hasV2Epochs = SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
         final long wireId = Spidergram.wireChatId(ownerUid, dialogId);
         final boolean dm = isPrivateChat(dialogId);
+        final long effectiveDatePre = Math.max(message.date, message.edit_date);
+        final long effectiveSenderPre = senderId > 0 ? senderId : (dm && !message.out ? dialogId : 0L);
+        final boolean allowLegacyPeerWarn = (raw[1] == SpiderControl.TYPE_ANNOUNCE || raw[1] == SpiderControl.TYPE_KEYS)
+                && SpiderV2Manager.shouldWarnLegacyV1Peer(ownerUid, dialogId, effectiveSenderPre, effectiveDatePre);
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
             if (st == null || !st.enabled) {
@@ -2059,7 +2063,7 @@ public final class SpiderAuto {
                 String k = a.bundle.key();
                 boolean mine = me != null && k.equals(me.bundle.key());
                 if (legacyErased) {
-                    if (!mine && !hasV2Epochs) {
+                    if (!mine && a.bundle.userId != ownerUid && allowLegacyPeerWarn) {
                         st.peerNeedsUpdateForV2 = true;
                         save();
                         shown = SpiderStrings.LEGACY_V1_PEER_UPDATE;
@@ -2194,7 +2198,7 @@ public final class SpiderAuto {
                 String from = k.sender.key();
                 boolean fromMe = me != null && from.equals(me.bundle.key());
                 if (legacyErased) {
-                    if (!fromMe && !hasV2Epochs) {
+                    if (!fromMe && k.sender.userId != ownerUid && allowLegacyPeerWarn) {
                         st.peerNeedsUpdateForV2 = true;
                         save();
                         shown = SpiderStrings.LEGACY_V1_PEER_UPDATE;
