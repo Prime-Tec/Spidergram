@@ -20,8 +20,7 @@ import java.util.Arrays;
  * where {@code platform_ascii} is {@code "android"} or {@code "desktop"}.
  *
  * <p>Two hardcoded 32-byte Ed25519 public keys are embedded: primary (kept inside Android Keystore
- * on the owner's phone) and backup (written once on paper and wiped from the phone). Until real
- * release keys are generated on the owner's phone and embedded here, the placeholder all-zero keys
+ * on the owner's phone) and backup (written once on paper and wiped from the phone). All-zero keys
  * fail closed and reject every signature.
  */
 public final class SpiderUpdateVerify {
@@ -32,21 +31,13 @@ public final class SpiderUpdateVerify {
     private static final byte[] DOMAIN_PREFIX = "spidergram/update/1\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] BACKUP_CHECK_PREFIX = "spidergram/update/backup-check/1\0".getBytes(StandardCharsets.US_ASCII);
 
-    /**
-     * Primary 32-byte Ed25519 public key (64 hex chars).
-     * Replace with the public key generated on the owner's phone before public release.
-     * All-zero placeholder fails closed.
-     */
+    /** Primary 32-byte Ed25519 release verification public key (64 hex chars). */
     public static final String PRIMARY_PUBLIC_KEY_HEX =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+            "c1c5e87fae8e1f1f9bf615dd515648ad683e0d4aca9f59f3c18089450d6f2ae2";
 
-    /**
-     * Backup 32-byte Ed25519 public key (64 hex chars).
-     * Replace with the backup public key generated on the owner's phone before public release.
-     * All-zero placeholder fails closed.
-     */
+    /** Backup 32-byte Ed25519 release verification public key (64 hex chars). */
     public static final String BACKUP_PUBLIC_KEY_HEX =
-            "0000000000000000000000000000000000000000000000000000000000000000";
+            "36652680195e85338a8b8bffc258949b3c37942c6b3d4b62006c07d418fb964d";
 
     private static final byte[] PRIMARY_PUBLIC_KEY = parseHex(PRIMARY_PUBLIC_KEY_HEX, 32);
     private static final byte[] BACKUP_PUBLIC_KEY = parseHex(BACKUP_PUBLIC_KEY_HEX, 32);

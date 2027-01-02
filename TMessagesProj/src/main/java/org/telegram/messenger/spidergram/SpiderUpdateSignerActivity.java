@@ -64,13 +64,8 @@ import javax.crypto.spec.GCMParameterSpec;
  */
 public class SpiderUpdateSignerActivity extends UniversalFragment {
 
-    /**
-     * Optional owner Telegram user ID. When non-zero, only this account can access the screen.
-     * When zero before release (pre-release keygen), access is gated by either an existing
-     * on-device signing key for this account or the hidden bootstrap trigger while public keys
-     * are not yet embedded.
-     */
-    public static final long OWNER_UID = 0L;
+    /** Owner Telegram user ID: only this account can see and open the release signing screen. */
+    public static final long OWNER_UID = 1203234477L;
 
     private static final String KEYSTORE = "AndroidKeyStore";
     private static final String KEY_ALIAS = "spidergram-release-signer-v1";
