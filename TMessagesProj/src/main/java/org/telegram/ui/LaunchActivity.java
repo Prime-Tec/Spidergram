@@ -419,6 +419,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
         AndroidUtilities.checkDisplaySize(this, getResources().getConfiguration());
         org.telegram.messenger.spidergram.SpiderE2E.prepare();
         org.telegram.messenger.spidergram.SpiderE2E.start();
+        if (org.telegram.messenger.spidergram.SpiderLab.ON && !org.telegram.messenger.spidergram.SpiderE2E.isOn()) {
+            org.telegram.messenger.spidergram.SpiderLabLive.register(this);
+        }
         currentAccount = UserConfig.selectedAccount;
         if (BuildVars.DEBUG_VERSION || BuildVars.DEBUG_PRIVATE_VERSION) {
             registerDebugThemeReceiver();

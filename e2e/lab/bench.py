@@ -31,8 +31,8 @@ PKG = "app.spidergram"
 APK = os.path.join(ROOT, "TMessagesProj_AppStandalone/build/outputs/apk/afat/debug/app.apk")
 GROUPS = json.load(open(os.path.join(HERE, "groups.json"), encoding="utf-8"))
 LOGIN = os.environ.get("LAB_LOGIN") == "1"
-# Telegram's test servers (TMessagesProj/jni/tgnet/ConnectionsManager.cpp, initDatacenters)
-TEST_SERVERS = ["149.154.175.10", "149.154.167.40", "149.154.175.117"]
+# Telegram's test servers (TMessagesProj/jni/tgnet/ConnectionsManager.cpp, initDatacenters + my.telegram.org DC1)
+TEST_SERVERS = ["149.154.175.10", "149.154.175.40", "149.154.167.40", "149.154.175.117"]
 os.environ["PATH"] = os.pathsep.join([os.environ.get("ANDROID_HOME", "") + "/platform-tools", os.environ["PATH"]])
 ENV = dict(os.environ, SPIDER_TESTLAB="1", PC_DIR=PC_DIR, LAB_ROOT=ROOT, NODE_OPTIONS="--max-old-space-size=6144")
 
@@ -181,9 +181,14 @@ def android(group, g):
     code = sh(["python3", "e2e/drive.py"], log, timeout=2400, env=env, tail=5)
     text = open(log, errors="replace").read()
     m = re.search(r"== passed (\d+), failed (\d+), finished runs (\d+), crash (\w+)", text)
-    for line in text.splitlines():
+    lines = text.splitlines()
+    printed = set()
+    for idx, line in enumerate(lines):
         if re.search(r"\bFAIL|FATAL|did not come to the end", line):
-            print("  ", line[:300])
+            for j in range(max(0, idx - 8), min(len(lines), idx + 12)):
+                if j not in printed:
+                    printed.add(j)
+                    print("  ", lines[j][:300])
     note = "" if m and m.group(4) == "False" else "the app crashed or gave no count"
     prop("debug.spider.e2e", "")
     result(group, "android", int(m.group(1)) if m else 0, int(m.group(2)) if m else 1, code, note)
@@ -269,6 +274,7 @@ def run(names):
                 log = OUT + "/%s.live.log" % name
                 code = sh(["python3", os.path.join(HERE, "live", name + ".py")], log, timeout=1800, tail=5)
                 text = open(log, errors="replace").read()
+                print(text[-16000:], flush=True)
                 m = re.search(r"== passed (\d+), failed (\d+)", text)
                 result(name, "live", int(m.group(1)) if m else 0, int(m.group(2)) if m else 1, code)
         except Exception as e:
@@ -300,25 +306,61 @@ def login():
     if not LOGIN:
         say("login is off (LAB_LOGIN=1 turns it on)")
         return 0
-    import phone
+    import phone, shutil
     dc = 2
-    numbers = {who: "99966%d%04d" % (dc, random.randint(1000, 9998)) for who in ("android", "pc")}
-    json.dump(numbers, open(OUT + "/accounts.json", "w"))
+    used = set()
+
+    def fresh_num():
+        while True:
+            n = "99966%d%04d" % (dc, random.randint(1000, 9998))
+            if n not in used:
+                used.add(n)
+                return n
+
+    numbers = {}
     prop("debug.spider.e2e", "")
-    adb("shell", "pm", "clear", PKG)
-    sh(["adb", "install", "-r", "-g", APK], OUT + "/install.log")
     if not firewall(True):
+        say("firewall(True) failed")
         return 1
-    phone.launch()
-    time.sleep(10)
-    try:
-        phone.log_in(numbers["android"])
-        say("android: logged in")
-    except Exception as e:
-        say("android: NOT logged in:", e, phone.texts())
-        phone.shot(OUT + "/login-android.png")
+    android_ok = False
+    for attempt in range(1, 5):
+        num = fresh_num()
+        adb("shell", "am", "force-stop", PKG)
+        adb("shell", "pm", "clear", PKG)
+        sh(["adb", "install", "-r", "-g", APK], OUT + "/install.log")
+        phone.launch()
+        time.sleep(10)
+        try:
+            phone.log_in(num)
+            numbers["android"] = num
+            android_ok = True
+            say("android: logged in (%s, attempt %d)" % (num, attempt))
+            break
+        except Exception as e:
+            say("android: attempt %d (%s) failed: %s" % (attempt, num, e))
+            phone.shot(OUT + "/login-android-%d.png" % attempt)
+    if not android_ok:
+        say("android: NOT logged in after 4 attempts")
         return 1
-    return sh(["node", os.path.join(HERE, "pc_page.mjs"), "login", numbers["pc"], OUT + "/login-pc.png"], timeout=300)
+
+    pc_profile = os.environ.get("PC_PROFILE", OUT + "/pc-profile")
+    pc_ok = False
+    for attempt in range(1, 5):
+        num = fresh_num()
+        if os.path.exists(pc_profile):
+            shutil.rmtree(pc_profile, ignore_errors=True)
+        code = sh(["node", os.path.join(HERE, "pc_page.mjs"), "login", num, OUT + "/login-pc-%d.png" % attempt], timeout=300)
+        if code == 0:
+            numbers["pc"] = num
+            pc_ok = True
+            say("pc: logged in (%s, attempt %d)" % (num, attempt))
+            break
+        say("pc: attempt %d (%s) failed (code %d)" % (attempt, num, code))
+    if not pc_ok:
+        say("pc: NOT logged in after 4 attempts")
+        return 1
+    json.dump(numbers, open(OUT + "/accounts.json", "w"))
+    return 0
 
 
 if __name__ == "__main__":

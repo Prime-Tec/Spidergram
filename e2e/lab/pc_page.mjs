@@ -58,14 +58,23 @@ try {
     await page.locator('#sign-in-code').waitFor({ timeout: 60_000 });
     await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(5), { delay: 80 });
     const name = page.locator('#registration-first-name');
+    const pwd = page.locator('#sign-in-password');
     const chats = page.locator('#LeftColumn');
-    await name.or(chats).first().waitFor({ timeout: 60_000 });
+    await name.or(pwd).or(chats).first().waitFor({ timeout: 60_000 });
+    if (await pwd.isVisible()) {
+      throw new Error('2FA_REQUIRED');
+    }
     if (await name.isVisible()) {
-      await name.fill('Lab');
-      await page.locator('#auth-registration-form button[type=submit]').click();
+      await name.click();
+      await name.pressSequentially('Lab', { delay: 40 });
+      const submit = page.locator('#auth-registration-form button[type=submit]');
+      await submit.waitFor({ timeout: 15_000 });
+      await submit.click();
       await chats.waitFor({ timeout: 60_000 });
     }
+    const hasBridge = await page.evaluate(() => Boolean(window.__spiderLab));
     check('logged in on the test servers', true);
+    check('live test bridge is available', hasBridge);
   }
 } catch (e) {
   check(`${what} to its end`, false, String(e).slice(0, 600));

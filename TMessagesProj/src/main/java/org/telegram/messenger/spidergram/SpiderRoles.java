@@ -255,6 +255,29 @@ final class SpiderRoles {
                     continue;
                 }
                 ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
+                    if (SpiderLab.ON) {
+                        if (response instanceof TLRPC.TL_channels_channelParticipant) {
+                            TLRPC.ChannelParticipant cp = ((TLRPC.TL_channels_channelParticipant) response).participant;
+                            boolean bannedView = cp instanceof TLRPC.TL_channelParticipantBanned
+                                    && (cp.banned_rights == null || cp.banned_rights.view_messages);
+                            android.util.Log.i("SpiderLab", "channels.getParticipant OK channel=" + (-dialogId)
+                                    + " user=" + userId
+                                    + " class=" + (cp == null ? "null" : cp.getClass().getSimpleName())
+                                    + " left=" + (cp != null && cp.left)
+                                    + " bannedView=" + bannedView
+                                    + " isThere=" + (cp != null && isThere(cp)));
+                        } else if (error != null) {
+                            android.util.Log.i("SpiderLab", "channels.getParticipant ERR channel=" + (-dialogId)
+                                    + " user=" + userId
+                                    + " code=" + error.code
+                                    + " text=" + error.text
+                                    + " isRefusal=" + isRefusal(error));
+                        } else {
+                            android.util.Log.i("SpiderLab", "channels.getParticipant OTHER channel=" + (-dialogId)
+                                    + " user=" + userId
+                                    + " resp=" + (response == null ? "null" : response.getClass().getSimpleName()));
+                        }
+                    }
                     if (response instanceof TLRPC.TL_channels_channelParticipant && ((TLRPC.TL_channels_channelParticipant) response).participant != null) {
                         answer.says(userId, isThere(((TLRPC.TL_channels_channelParticipant) response).participant)
                                 ? SpiderV2Engine.SAYS_PRESENT : SpiderV2Engine.SAYS_ABSENT, startedAt);
@@ -262,8 +285,15 @@ final class SpiderRoles {
                         answer.says(userId, SpiderV2Engine.SAYS_ABSENT, startedAt);
                     } else if (isRefusal(error)) {
                         // The list of the group is hidden, but its admins are named to everybody.
-                        askAdmins(account, req.channel, (admins) -> answer.says(userId,
-                                admins != null && admins.contains(userId) ? SpiderV2Engine.SAYS_PRESENT : SpiderV2Engine.SAYS_NOTHING, startedAt));
+                        askAdmins(account, req.channel, (admins) -> {
+                            int verdict = admins != null && admins.contains(userId)
+                                    ? SpiderV2Engine.SAYS_PRESENT : SpiderV2Engine.SAYS_NOTHING;
+                            if (SpiderLab.ON) {
+                                android.util.Log.i("SpiderLab", "channels.getParticipant admins-fallback channel=" + (-dialogId)
+                                        + " user=" + userId + " admins=" + admins + " verdict=" + verdict);
+                            }
+                            answer.says(userId, verdict, startedAt);
+                        });
                     }
                 });
             }

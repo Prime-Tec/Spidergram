@@ -85,17 +85,47 @@ def type_number(number):
 
 
 def log_in(number):
-    """NOT TRIED YET against Telegram: written from the code of LoginActivity."""
+    """Logs in on Telegram's test servers with a made-up number 99966XYYYY."""
     type_number(number)
-    if wait(r"^(yes|continue|correct)$", 8):   # "Is this the correct number?"
-        tap(r"^(yes|continue|correct)$", 5)
-    if not wait(r"code", 40):
-        raise RuntimeError("no screen for the code")
+    # Handle "Is this the correct number?" and optional permissions rationale ("Continue")
+    for _ in range(3):
+        if wait(r"code|telegram messages|verification|sms", 5):
+            break
+        if find(r"^(yes|continue|correct|ok)$"):
+            tap(r"^(yes|continue|correct|ok)$", 5)
+            time.sleep(1.5)
+    if not wait(r"code|telegram messages|verification|sms", 45):
+        raise RuntimeError("no screen for the code; screen: " + texts())
+    code_fields = [n for n in nodes() if "EditText" in n[1]]
+    if code_fields:
+        adb("shell", "input", "tap", str(code_fields[0][2]), str(code_fields[0][3]))
+        time.sleep(0.5)
     write(number[5] * 5)
-    if wait(r"first name", 20):
-        write("Lab")
-        tap(r"^(done|next)$", 10)
-        if wait(r"^accept$", 5):
-            tap(r"^accept$", 5)
-    if not wait(r"new message|search|chats", 40):
-        raise RuntimeError("no list of chats")
+    time.sleep(3)
+    end = time.time() + 45
+    while time.time() < end:
+        cur = texts()
+        if re.search(r"new message|open navigation menu|chats|saved messages", cur, re.I):
+            return
+        if re.search(r"two-step|enter.*password|cloud password", cur, re.I):
+            raise RuntimeError("2FA_REQUIRED")
+        if re.search(r"flood|too many|try again later", cur, re.I):
+            raise RuntimeError("FLOOD_WAIT: " + cur[:200])
+        if re.search(r"first name|your info|sign up", cur, re.I):
+            fields = [n for n in nodes() if "EditText" in n[1]]
+            if fields:
+                adb("shell", "input", "tap", str(fields[0][2]), str(fields[0][3]))
+                time.sleep(0.5)
+            write("Lab")
+            time.sleep(0.5)
+            tap(r"^(done|next|sign up|continue)$", 10)
+            if wait(r"^accept$", 6):
+                tap(r"^accept$", 5)
+            time.sleep(2)
+            continue
+        if re.search(r"^accept$|^continue$", cur, re.I):
+            tap(r"^(accept|continue)$", 5)
+            time.sleep(1.5)
+            continue
+        time.sleep(1.5)
+    raise RuntimeError("no list of chats; screen: " + texts())

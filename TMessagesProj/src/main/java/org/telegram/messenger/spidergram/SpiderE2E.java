@@ -1750,7 +1750,9 @@ public final class SpiderE2E {
         SpiderKeys.Key k = SpiderKeys.keys(ME, PEER).get(0);
         String wire = SpiderCodec.seal(k.aeadKey, k.keyId, SpiderCodec.CONTEXT_MESSAGE, Spidergram.wireChatId(ME, PEER), PEER, x.pack(), true, true);
         peer.post(PEER, SpiderRelayCodec.TYPE_MESSAGE, SpiderRelayCodec.FLAG_RELAY_ONLY, null, SpiderCodec.unwrapBytes(wire), now(), SpiderRelay.fromHex(object), x.cipherSize);
-        await("a file comes", 30000, () -> shownFile("Таблица от второго") != null, () -> dump(PEER));
+        await("a file comes", 30000, () -> shownFile("Таблица от второго") != null, () -> "open=" + SpidergramUi.openChatRef()
+                + " down=" + SpiderRelay.telegramDown(0) + " tgUp=" + telegramUp + " lastErr=" + SpiderRelay.lastErrorForTest()
+                + " unread=" + SpiderRelay.unreadCount(0, PEER, 0) + " dump=" + dump(PEER));
         MessageObject got = shownFile("Таблица от второго");
         if (got != null) {
             check("it shows the size of the file itself", SpiderMedia.shownSize(got.getDocument()) == other.length, SpiderMedia.shownSize(got.getDocument()));
