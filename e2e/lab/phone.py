@@ -71,30 +71,57 @@ def type_number(number):
     time.sleep(2)
     fields = [n for n in nodes() if "EditText" in n[1]]
     if len(fields) < 2:
-        raise RuntimeError("no fields for a number")
+        raise RuntimeError("no fields for a number; screen: " + texts())
     code = 3 if number.startswith("999") else 1
-    for (_, _, x, y), part in zip(fields[:2], (number[:code], number[code:])):
-        adb("shell", "input", "tap", str(x), str(y))
-        time.sleep(0.5)
+    # 1. Country code field (delete only existing digits so focus never jumps)
+    cur_code, _, cx, cy = fields[0]
+    adb("shell", "input", "tap", str(cx), str(cy))
+    time.sleep(0.5)
+    adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
+    for _ in range(len(re.sub(r"\D", "", cur_code)) + 2):
+        adb("shell", "input", "keyevent", "67")
+    write(number[:code])
+    time.sleep(0.8)
+    # 2. Phone number field (NEVER backspace past empty, or Telegram jumps focus back to codeField!)
+    fields = [n for n in nodes() if "EditText" in n[1]]
+    cur_phone, _, px, py = fields[1]
+    adb("shell", "input", "tap", str(px), str(py))
+    time.sleep(0.5)
+    existing_phone = re.sub(r"\D", "", cur_phone)
+    if existing_phone:
         adb("shell", "input", "keyevent", "KEYCODE_MOVE_END")
-        for _ in range(12):
+        for _ in range(len(existing_phone)):
             adb("shell", "input", "keyevent", "67")
-        write(part)
-        time.sleep(0.5)
+    write(number[code:])
+    time.sleep(0.8)
     tap(r"^(done|next)$", 10)
+
+
+def _is_code_screen(cur):
+    if re.search(r"your phone number|country code", cur, re.I):
+        return False
+    return bool(re.search(r"check your telegram|we've sent|enter.*code|activation code|sent.*sms|phone verification|didn't get", cur, re.I))
 
 
 def log_in(number):
     """Logs in on Telegram's test servers with a made-up number 99966XYYYY."""
     type_number(number)
-    # Handle "Is this the correct number?" and optional permissions rationale ("Continue")
-    for _ in range(3):
-        if wait(r"code|telegram messages|verification|sms", 5):
+    # Handle "Is this the correct number?" ("Yes") and optional permissions rationale ("Continue")
+    end = time.time() + 50
+    code_ready = False
+    while time.time() < end:
+        cur = texts()
+        if _is_code_screen(cur):
+            code_ready = True
             break
-        if find(r"^(yes|continue|correct|ok)$"):
-            tap(r"^(yes|continue|correct|ok)$", 5)
+        if re.search(r"flood|too many|try again later|banned|invalid", cur, re.I):
+            raise RuntimeError("SEND_CODE_ERR: " + cur[:300])
+        if find(r"^(yes|continue|correct)$"):
+            tap(r"^(yes|continue|correct)$", 5)
             time.sleep(1.5)
-    if not wait(r"code|telegram messages|verification|sms", 45):
+            continue
+        time.sleep(1.2)
+    if not code_ready:
         raise RuntimeError("no screen for the code; screen: " + texts())
     code_fields = [n for n in nodes() if "EditText" in n[1]]
     if code_fields:
@@ -105,7 +132,7 @@ def log_in(number):
     end = time.time() + 45
     while time.time() < end:
         cur = texts()
-        if re.search(r"new message|open navigation menu|chats|saved messages", cur, re.I):
+        if re.search(r"new message|open navigation menu|chats|saved messages", cur, re.I) and not _is_code_screen(cur):
             return
         if re.search(r"two-step|enter.*password|cloud password", cur, re.I):
             raise RuntimeError("2FA_REQUIRED")
@@ -123,7 +150,7 @@ def log_in(number):
                 tap(r"^accept$", 5)
             time.sleep(2)
             continue
-        if re.search(r"^accept$|^continue$", cur, re.I):
+        if find(r"^(accept|continue)$"):
             tap(r"^(accept|continue)$", 5)
             time.sleep(1.5)
             continue
