@@ -125,10 +125,11 @@ def log_in(number):
     if not code_ready:
         raise RuntimeError("no screen for the code; screen: " + texts())
     code_fields = [n for n in nodes() if "EditText" in n[1]]
+    code_len = len(code_fields) if 5 <= len(code_fields) <= 6 else 5
     if code_fields:
         adb("shell", "input", "tap", str(code_fields[0][2]), str(code_fields[0][3]))
         time.sleep(0.5)
-    write(number[5] * 5)
+    write(number[5] * code_len)
     time.sleep(3)
     end = time.time() + 45
     while time.time() < end:

@@ -56,11 +56,30 @@ try {
     if (!/^99966[123]\d{4}$/.test(phone)) throw new Error('only made-up numbers');
     await typePhone(phone);
     await page.locator('#sign-in-code').waitFor({ timeout: 60_000 });
-    await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(5), { delay: 80 });
+    const authBefore = await page.evaluate(() => {
+      const a = window.__spiderLab?.getGlobal?.()?.auth;
+      return a ? { state: a.state, codeLength: a.codeLength, isCodeViaApp: a.isCodeViaApp, errorKey: a.errorKey } : null;
+    });
+    const codeLen = (authBefore && authBefore.codeLength >= 5 && authBefore.codeLength <= 6) ? authBefore.codeLength : 5;
+    console.log('pc login code screen:', JSON.stringify(authBefore), 'typing len=', codeLen);
+    await page.locator('#sign-in-code').click();
+    await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(codeLen), { delay: 80 });
     const name = page.locator('#registration-first-name');
     const pwd = page.locator('#sign-in-password');
     const chats = page.locator('#LeftColumn');
-    await name.or(pwd).or(chats).first().waitFor({ timeout: 60_000 });
+    try {
+      await name.or(pwd).or(chats).first().waitFor({ timeout: 60_000 });
+    } catch (waitErr) {
+      const authAfter = await page.evaluate(() => {
+        const a = window.__spiderLab?.getGlobal?.()?.auth;
+        return {
+          auth: a ? { state: a.state, codeLength: a.codeLength, errorKey: a.errorKey, isLoading: a.isLoading } : null,
+          inputVal: document.querySelector('#sign-in-code')?.value,
+          body: (document.body.innerText || '').slice(0, 400),
+        };
+      }).catch(String);
+      throw new Error(`${waitErr} | authAfter=${JSON.stringify(authAfter)}`);
+    }
     if (await pwd.isVisible()) {
       throw new Error('2FA_REQUIRED');
     }

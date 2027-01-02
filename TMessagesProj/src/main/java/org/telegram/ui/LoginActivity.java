@@ -1797,6 +1797,10 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
     private boolean isRequestingFirebaseSms;
     private void fillNextCodeParams(Bundle params, TLRPC.auth_SentCode res, boolean animate) {
+        if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+            android.util.Log.i("SpiderLab", "fillNextCodeParams res=" + (res == null ? "null" : res.getClass().getSimpleName())
+                    + " type=" + (res == null || res.type == null ? "null" : res.type.getClass().getSimpleName() + " len=" + res.type.length));
+        }
         if (res instanceof TLRPC.TL_auth_sentCodePaymentRequired) {
             final TLRPC.TL_auth_sentCodePaymentRequired auth = (TLRPC.TL_auth_sentCodePaymentRequired) res;
             params.putString("product", auth.store_product);
@@ -3133,8 +3137,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             settings.allow_flashcall = simcardAvailable && allowCall && allowCancelCall && allowReadCallLog;
             settings.allow_missed_call = simcardAvailable && allowCall;
             settings.allow_app_hash = settings.allow_firebase = PushListenerController.GooglePushListenerServiceProvider.INSTANCE.hasServices();
-            if (forceDisableSafetyNet || TextUtils.isEmpty(BuildVars.SAFETYNET_KEY)) {
+            if (forceDisableSafetyNet || TextUtils.isEmpty(BuildVars.SAFETYNET_KEY) || org.telegram.messenger.spidergram.SpiderLab.ON) {
                 settings.allow_firebase = false;
+                if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+                    settings.allow_app_hash = false;
+                }
             }
 
             ArrayList<TLRPC.TL_auth_authorization> loginTokens = AuthTokensHelper.getSavedLogInTokens();

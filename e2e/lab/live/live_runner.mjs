@@ -156,7 +156,12 @@ async function ensurePcLoggedIn(page, phone) {
     await field.pressSequentially(`+${phone}`, { delay: 40 });
     await page.locator('#auth-phone-number-form button[type=submit]').click({ timeout: 15_000 });
     await page.locator('#sign-in-code').waitFor({ timeout: 60_000 });
-    await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(5), { delay: 80 });
+    const codeLen = await page.evaluate(() => {
+      const l = window.__spiderLab?.getGlobal?.()?.auth?.codeLength;
+      return l >= 5 && l <= 6 ? l : 5;
+    });
+    await page.locator('#sign-in-code').click();
+    await page.locator('#sign-in-code').pressSequentially(phone[5].repeat(codeLen), { delay: 80 });
     const name = page.locator('#registration-first-name');
     const pwd = page.locator('#sign-in-password');
     await name.or(pwd).or(left).first().waitFor({ timeout: 60_000 });
