@@ -107,18 +107,19 @@ def log_in(number):
     """Logs in on Telegram's test servers with a made-up number 99966XYYYY."""
     type_number(number)
     # Handle "Is this the correct number?" ("Yes") and optional permissions rationale ("Continue")
-    end = time.time() + 50
+    time.sleep(1.5)
+    end = time.time() + 55
     code_ready = False
     while time.time() < end:
         cur = texts()
         if _is_code_screen(cur):
             code_ready = True
             break
-        if re.search(r"flood|too many|try again later|banned|invalid", cur, re.I):
+        if re.search(r"flood|too many attempts|try again later|number is banned|invalid phone number|wrong country", cur, re.I):
             raise RuntimeError("SEND_CODE_ERR: " + cur[:300])
         if find(r"^(yes|continue|correct)$"):
             tap(r"^(yes|continue|correct)$", 5)
-            time.sleep(1.5)
+            time.sleep(2.0)
             continue
         time.sleep(1.2)
     if not code_ready:
