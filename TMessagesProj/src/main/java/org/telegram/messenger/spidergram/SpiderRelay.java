@@ -616,10 +616,10 @@ public final class SpiderRelay {
             tickInternal();
         } catch (Throwable e) {
             FileLog.e(e);
-            if (ApplicationLoader.mainInterfacePaused) {
+            if (ApplicationLoader.mainInterfacePaused && !wakePending) {
                 SpiderPush.releaseWakeLock();
             }
-            schedule(SWEEP_DOWN_MS);
+            scheduleAfterTick(SWEEP_DOWN_MS);
         }
     }
 

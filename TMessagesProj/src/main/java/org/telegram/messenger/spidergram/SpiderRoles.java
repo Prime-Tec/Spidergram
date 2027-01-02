@@ -53,6 +53,7 @@ final class SpiderRoles {
 
     private static final Map<String, Known> known = new ConcurrentHashMap<>();
     private static final Map<String, Long> asked = new ConcurrentHashMap<>();
+    private static final Map<String, Integer> unresolvedPeerTries = new ConcurrentHashMap<>();
 
     private static final Set<String> unknownForTest = ConcurrentHashMap.newKeySet(); // test branch
 
@@ -229,16 +230,32 @@ final class SpiderRoles {
             }
             for (Map.Entry<Long, Integer> e : seenIn.entrySet()) {
                 final long userId = e.getKey();
+                final String what = key(ownerUid, dialogId) + ":" + userId;
                 TLRPC.User user = controller.getUser(userId);
                 if (user == null) {
                     user = MessagesStorage.getInstance(account).getUserSync(userId);
                 }
                 TLRPC.InputPeer participant = participantPeer(controller, chat, user, userId, e.getValue());
                 if (participant == null) {
-                    again = again == 0L ? ASK_AGAIN_MS : Math.min(again, ASK_AGAIN_MS);
+                    if (!mayAsk(what)) {
+                        long in = askAgainIn(what);
+                        again = again == 0L ? in : Math.min(again, in);
+                        continue;
+                    }
+                    int tries = unresolvedPeerTries.merge(what, 1, Integer::sum);
+                    if (tries < 2) {
+                        again = again == 0L ? ASK_AGAIN_MS : Math.min(again, ASK_AGAIN_MS);
+                        continue;
+                    }
+                    final TLRPC.InputChannel fallbackChannel = MessagesController.getInputChannel(chat);
+                    askAdmins(account, fallbackChannel, (admins) -> {
+                        unresolvedPeerTries.remove(what);
+                        answer.says(userId,
+                                admins != null && admins.contains(userId) ? SpiderV2Engine.SAYS_PRESENT : SpiderV2Engine.SAYS_NOTHING, startedAt);
+                    });
                     continue;
                 }
-                String what = key(ownerUid, dialogId) + ":" + userId;
+                unresolvedPeerTries.remove(what);
                 if (!mayAsk(what)) {
                     long in = askAgainIn(what);
                     again = again == 0L ? in : Math.min(again, in);
@@ -341,6 +358,7 @@ final class SpiderRoles {
         String prefix = ownerUid + ":";
         known.keySet().removeIf(k -> k.startsWith(prefix));
         asked.keySet().removeIf(k -> k.startsWith(prefix));
+        unresolvedPeerTries.keySet().removeIf(k -> k.startsWith(prefix));
     }
 
     /** Emulator checks have no server to ask: {@code null} means that the list is not known. */

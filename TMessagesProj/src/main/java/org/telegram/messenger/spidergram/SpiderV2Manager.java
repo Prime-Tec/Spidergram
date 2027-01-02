@@ -1954,14 +1954,8 @@ public final class SpiderV2Manager {
         List<PendingOutboxDispatch> outboxToSend = new ArrayList<>();
         long now = serverNowSeconds(account);
 
-        // Collect enabled chats and v1-keyed chats BEFORE taking engineLock (preserves SpiderAuto.lock -> engineLock order).
+        // Collect enabled chats BEFORE taking engineLock (preserves SpiderAuto.lock -> engineLock order).
         List<Long> enabledDialogs = SpiderAuto.listEnabledDialogsForUid(rt.ownerUid);
-        List<Long> legacyKeyDialogs = new ArrayList<>();
-        for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
-            if (ref.ownerUid == rt.ownerUid) {
-                legacyKeyDialogs.add(ref.dialogId);
-            }
-        }
 
         synchronized (rt.engineLock) {
             preKeyBefore = rt.engine.deviceState().currentPreKeyId;
@@ -1988,7 +1982,7 @@ public final class SpiderV2Manager {
                     outboxToSend.add(new PendingOutboxDispatch(dialogId, wireChatId, ob.epochId, ob.packets));
                 }
             }
-            upgradedV2ForLegacyPrune = collectUpgradedV2IfLegacyIdentityOverLocked(rt, now, enabledDialogs, legacyKeyDialogs);
+            upgradedV2ForLegacyPrune = collectUpgradedV2IfLegacyIdentityOverLocked(rt, now, enabledDialogs);
         }
         if (upgradedV2ForLegacyPrune != null) {
             SpiderAuto.eraseLegacyV1StaticKemPair(rt.ownerUid, upgradedV2ForLegacyPrune);
@@ -2043,25 +2037,25 @@ public final class SpiderV2Manager {
     }
 
     private static Set<Long> collectUpgradedV2IfLegacyIdentityOverLocked(
-            AccountRuntime rt, long now, List<Long> enabledDialogs, List<Long> legacyKeyDialogs) {
+            AccountRuntime rt, long now, List<Long> enabledDialogs) {
+        HashSet<Long> enabledWireChats = new HashSet<>();
+        for (long dialogId : enabledDialogs) {
+            enabledWireChats.add(Spidergram.wireChatId(rt.ownerUid, dialogId));
+        }
         HashSet<Long> upgradedV2Chats = new HashSet<>();
         long latestUpgradeAt = 0L;
         for (Long cid : rt.store.listChatIds()) {
             SpiderV2Engine.ChatState cs = rt.engine.chat(cid);
-            if (cs.protocolVersion < 2 || !cs.legacyV1Keys.isEmpty()) {
+            if (cs.protocolVersion >= 2 && cs.legacyV1Keys.isEmpty()) {
+                upgradedV2Chats.add(cid);
+                if (cs.v2UpgradedAt > latestUpgradeAt) {
+                    latestUpgradeAt = cs.v2UpgradedAt;
+                }
+            } else if (enabledWireChats.contains(cid) || (cs.protocolVersion >= 2 && !cs.legacyV1Keys.isEmpty())) {
                 return null;
-            }
-            upgradedV2Chats.add(cid);
-            if (cs.v2UpgradedAt > latestUpgradeAt) {
-                latestUpgradeAt = cs.v2UpgradedAt;
             }
         }
         for (long dialogId : enabledDialogs) {
-            if (!upgradedV2Chats.contains(Spidergram.wireChatId(rt.ownerUid, dialogId))) {
-                return null;
-            }
-        }
-        for (long dialogId : legacyKeyDialogs) {
             if (!upgradedV2Chats.contains(Spidergram.wireChatId(rt.ownerUid, dialogId))) {
                 return null;
             }
@@ -2070,6 +2064,31 @@ public final class SpiderV2Manager {
             return null;
         }
         return upgradedV2Chats;
+    }
+
+    /**
+     * True when an incoming v1 control packet from {@code senderUid} genuinely indicates the peer
+     * still runs an older build after our static v1 KEM pair was erased.
+     */
+    static boolean shouldWarnLegacyV1Peer(long ownerUid, long dialogId, long senderUid, long msgDateSec) {
+        if (ownerUid == 0 || dialogId == 0 || senderUid <= 0 || senderUid == ownerUid) return false;
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return false;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            SpiderV2Engine.ChatState cs = rt.engine.chat(wireChatId);
+            if (cs == null) return true;
+            if (!cs.epochs.isEmpty() || cs.maxEpochSeq > 0) return false;
+            for (SpiderV2Engine.PeerDevice p : cs.knownDevices.values()) {
+                if (p.userId == senderUid && p.capsLevel >= SpiderV2Codec.CAPS_LEVEL_V2) {
+                    return false;
+                }
+            }
+            if (!cs.knownDevices.isEmpty() && cs.v2UpgradedAt > 0L && msgDateSec > 0L && msgDateSec < cs.v2UpgradedAt) {
+                return false;
+            }
+            return true;
+        }
     }
 
     /** Initializes a newly enabled chat directly on v2 (used once static v1 KEM pair has been pruned). */
@@ -2653,7 +2672,7 @@ public final class SpiderV2Manager {
         long wireChatId = Spidergram.wireChatId(rt.ownerUid, dialogId);
         Map<Long, Integer> now = new HashMap<>();
         long serverNow = serverNowSeconds(account);
-        long delay = 0L;
+        long clockDelay = 0L;
         for (long userId : peopleToAskAbout(rt, dialogId)) {
             long since = SpiderAuto.leftAt(rt.ownerUid, dialogId, userId);
             synchronized (rt.engineLock) {
@@ -2661,24 +2680,25 @@ public final class SpiderV2Manager {
             }
             if (serverNow <= since) { // an answer of the same second would not tell what came first
                 long in = (since - serverNow + 1L) * 1000L;
-                delay = delay == 0L ? in : Math.min(delay, in);
+                clockDelay = clockDelay == 0L ? in : Math.min(clockDelay, in);
             } else {
                 now.put(userId, parseIntSafe(rt.store.getMeta(META_LEFT_IN_PREFIX + dialogId + ":" + userId), 0));
             }
         }
-        if (now.isEmpty() && delay == 0L) return;
-        long in = SpiderRoles.askMembers(account, rt.ownerUid, dialogId, now,
+        if (now.isEmpty() && clockDelay == 0L) return;
+        long retryDelay = now.isEmpty() ? 0L : SpiderRoles.askMembers(account, rt.ownerUid, dialogId, now,
                 (userId, what, askedAt) -> v2Queue.postRunnable(() -> onServerSays(account, rt, dialogId, userId, what, askedAt)));
-        if (in > 0L) delay = delay == 0L ? in : Math.min(delay, in);
-        if (delay == 0L) {
-            SpiderKeys.ChatRef open = SpidergramUi.openChatRef();
-            boolean waits = open != null && open.ownerUid == rt.ownerUid && open.dialogId == dialogId;
-            synchronized (rt.retryLock) {
-                waits |= rt.pendingSendRetries.containsKey(dialogId);
-            }
-            if (!waits) return;
-            delay = ASK_WHO_IS_HERE_MS;
+        SpiderKeys.ChatRef open = SpidergramUi.openChatRef();
+        boolean waits = open != null && open.ownerUid == rt.ownerUid && open.dialogId == dialogId;
+        synchronized (rt.retryLock) {
+            waits |= rt.pendingSendRetries.containsKey(dialogId);
         }
+        long delay = clockDelay;
+        if (waits) {
+            long nextWait = retryDelay > 0L ? retryDelay : ASK_WHO_IS_HERE_MS;
+            delay = delay == 0L ? nextWait : Math.min(delay, nextWait);
+        }
+        if (delay == 0L) return;
         final Runnable again = () -> {
             rt.asking.remove(dialogId);
             askWhoIsHere(account, rt, dialogId);
