@@ -950,8 +950,8 @@ async function runCoreSuite(ctx) {
     const basic = await pcEval(pageC, async ({ title, uA, uB }) => {
       const lab = window.__spiderLab;
       try {
-        const chat = await lab.callApiDirect('createGroupChat', { title, users: [uA, uB] });
-        return { ok: Boolean(chat), chat };
+        const res = await lab.callApiDirect('createGroupChat', { title, users: [uA, uB] });
+        return { ok: Boolean(res?.chat), chat: res?.chat, missingUsers: res?.missingUsers };
       } catch (e) {
         return { ok: false, error: String(e) };
       }

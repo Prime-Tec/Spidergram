@@ -1534,7 +1534,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     }
 
     public void setPage(@ViewNumber int page, boolean animated, Bundle params, boolean back) {
-        if (SpiderLab.ON) {
+        if (org.telegram.messenger.spidergram.SpiderLab.ON) {
             android.util.Log.i("SpiderLab", "LoginActivity.setPage=" + page);
         }
         boolean needFloatingButton = page == VIEW_PHONE_INPUT || page == VIEW_REGISTER || page == VIEW_PASSWORD ||
@@ -1687,7 +1687,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private boolean pendingSwitchingAccount;
 
     private void onAuthSuccess(TLRPC.TL_auth_authorization res, boolean afterSignup) {
-        if (SpiderLab.ON) {
+        if (org.telegram.messenger.spidergram.SpiderLab.ON) {
             android.util.Log.i("SpiderLab", "LoginActivity.onAuthSuccess uid=" + (res != null && res.user != null ? res.user.id : 0) + " afterSignup=" + afterSignup);
         }
         MessagesController.getInstance(currentAccount).cleanup();
@@ -5154,11 +5154,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         f.animateFocusedProgress(0);
                     }
 
-                    if (SpiderLab.ON) {
+                    if (org.telegram.messenger.spidergram.SpiderLab.ON) {
                         android.util.Log.i("SpiderLab", "auth.signIn start phone=" + req.phone_number + " codeLen=" + (req.phone_code == null ? 0 : req.phone_code.length()));
                     }
                     int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-                        if (SpiderLab.ON) {
+                        if (org.telegram.messenger.spidergram.SpiderLab.ON) {
                             android.util.Log.i("SpiderLab", "auth.signIn done resp=" + (response == null ? "null" : response.getClass().getSimpleName()) + " err=" + (error == null ? "null" : (error.code + ":" + error.text)));
                         }
                         tryHideProgress(false, true);
@@ -8594,7 +8594,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             }
             needShowProgress(0);
             ConnectionsManager.getInstance(currentAccount).sendRequestTyped(request, AndroidUtilities::runOnUIThread, (response, error) -> {
-                if (SpiderLab.ON) {
+                if (org.telegram.messenger.spidergram.SpiderLab.ON) {
                     android.util.Log.i("SpiderLab", "auth.signUp done resp=" + (response == null ? "null" : response.getClass().getSimpleName()) + " err=" + (error == null ? "null" : (error.code + ":" + error.text)));
                 }
                 nextPressed = false;
