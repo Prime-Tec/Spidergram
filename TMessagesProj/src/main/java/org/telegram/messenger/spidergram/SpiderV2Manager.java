@@ -1949,9 +1949,18 @@ public final class SpiderV2Manager {
         int preKeyAfter;
         List<Long> upgradedDialogs = new ArrayList<>();
         List<Long> pruneV1Dialogs = new ArrayList<>();
-        boolean eraseLegacyIdentity;
+        Set<Long> upgradedV2ForLegacyPrune;
         List<PendingOutboxDispatch> outboxToSend = new ArrayList<>();
         long now = serverNowSeconds(account);
+
+        // Collect enabled chats and v1-keyed chats BEFORE taking engineLock (preserves SpiderAuto.lock -> engineLock order).
+        List<Long> enabledDialogs = SpiderAuto.listEnabledDialogsForUid(rt.ownerUid);
+        List<Long> legacyKeyDialogs = new ArrayList<>();
+        for (SpiderKeys.ChatRef ref : SpiderKeys.dialogsWithKeys()) {
+            if (ref.ownerUid == rt.ownerUid) {
+                legacyKeyDialogs.add(ref.dialogId);
+            }
+        }
 
         synchronized (rt.engineLock) {
             preKeyBefore = rt.engine.deviceState().currentPreKeyId;
@@ -1978,10 +1987,10 @@ public final class SpiderV2Manager {
                     outboxToSend.add(new PendingOutboxDispatch(dialogId, wireChatId, ob.epochId, ob.packets));
                 }
             }
-            eraseLegacyIdentity = isLegacyIdentityOverLocked(rt, now);
+            upgradedV2ForLegacyPrune = collectUpgradedV2IfLegacyIdentityOverLocked(rt, now, enabledDialogs, legacyKeyDialogs);
         }
-        if (eraseLegacyIdentity) {
-            SpiderAuto.eraseLegacyV1StaticKemPair(rt.ownerUid);
+        if (upgradedV2ForLegacyPrune != null) {
+            SpiderAuto.eraseLegacyV1StaticKemPair(rt.ownerUid, upgradedV2ForLegacyPrune);
         }
 
         for (long d : pruneV1Dialogs) {
@@ -2032,20 +2041,51 @@ public final class SpiderV2Manager {
         });
     }
 
-    private static boolean isLegacyIdentityOverLocked(AccountRuntime rt, long now) {
-        boolean anyV1Left = false;
+    private static Set<Long> collectUpgradedV2IfLegacyIdentityOverLocked(
+            AccountRuntime rt, long now, List<Long> enabledDialogs, List<Long> legacyKeyDialogs) {
+        HashSet<Long> upgradedV2Chats = new HashSet<>();
         long latestUpgradeAt = 0L;
         for (Long cid : rt.store.listChatIds()) {
             SpiderV2Engine.ChatState cs = rt.engine.chat(cid);
             if (cs.protocolVersion < 2 || !cs.legacyV1Keys.isEmpty()) {
-                anyV1Left = true;
-                break;
+                return null;
             }
+            upgradedV2Chats.add(cid);
             if (cs.v2UpgradedAt > latestUpgradeAt) {
                 latestUpgradeAt = cs.v2UpgradedAt;
             }
         }
-        return !anyV1Left && latestUpgradeAt > 0L && now - latestUpgradeAt >= LEGACY_IDENTITY_PRUNE_GRACE_SEC;
+        for (long dialogId : enabledDialogs) {
+            if (!upgradedV2Chats.contains(Spidergram.wireChatId(rt.ownerUid, dialogId))) {
+                return null;
+            }
+        }
+        for (long dialogId : legacyKeyDialogs) {
+            if (!upgradedV2Chats.contains(Spidergram.wireChatId(rt.ownerUid, dialogId))) {
+                return null;
+            }
+        }
+        if (latestUpgradeAt <= 0L || now - latestUpgradeAt < LEGACY_IDENTITY_PRUNE_GRACE_SEC) {
+            return null;
+        }
+        return upgradedV2Chats;
+    }
+
+    /** Initializes a newly enabled chat directly on v2 (used once static v1 KEM pair has been pruned). */
+    static void initFreshV2Chat(long ownerUid, long dialogId, boolean confirmNewDevices) {
+        if (ownerUid == 0 || dialogId == 0) return;
+        AccountRuntime rt = runtime(ownerUid);
+        if (rt == null) return;
+        long wireChatId = Spidergram.wireChatId(ownerUid, dialogId);
+        synchronized (rt.engineLock) {
+            rt.store.rememberDialogMapping(wireChatId, dialogId);
+            rt.engine.initFreshV2Chat(wireChatId, confirmNewDevices);
+            if (!rt.forgotten && runtimes.get(ownerUid) == rt) {
+                accountsWithV2.put(ownerUid, Boolean.TRUE);
+                anyV2 = true;
+            }
+        }
+        SpiderAuto.noteOnV2(ownerUid, dialogId);
     }
 
     private static final class PendingOutboxDispatch {
@@ -2323,6 +2363,11 @@ public final class SpiderV2Manager {
         }
         if (announced != null) {
             SpiderCaps.note(announced.userId, announced.deviceId, announced.capsLevel);
+            if (!"self".equals(res.reason)) {
+                SpiderAuto.clearLegacyPeerNeedsUpdate(ownerUid, dialogId);
+            }
+        } else if (epochInstalled) {
+            SpiderAuto.clearLegacyPeerNeedsUpdate(ownerUid, dialogId);
         }
         if (pruneV1) {
             SpiderKeys.pruneAllForV2Chat(ownerUid, dialogId);

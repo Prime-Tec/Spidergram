@@ -383,7 +383,8 @@ final class SpiderControl {
             byte[] ct = take(b, SpiderPq.MLKEM_CIPHERTEXT_BYTES);
             byte[] wrapped = take(b, SpiderCrypto.KEY_BYTES + SpiderCrypto.TAG_BYTES);
             keys.recipients.add(new long[]{userId, deviceId});
-            if (me != null && userId == me.bundle.userId && deviceId == me.bundle.deviceId && keys.secretForMe == null) {
+            if (me != null && userId == me.bundle.userId && deviceId == me.bundle.deviceId && keys.secretForMe == null
+                    && !isAllZero(me.mlkemPrivate) && !isAllZero(me.x25519Private)) {
                 try {
                     byte[] ssKem = SpiderPq.mlKemDecapsulate(me.mlkemPrivate, ct);
                     byte[] ssX = SpiderPq.x25519(me.x25519Private, ephPub);
@@ -398,6 +399,18 @@ final class SpiderControl {
             }
         }
         return keys;
+    }
+
+    static boolean isAllZero(byte[] a) {
+        if (a == null || a.length == 0) {
+            return true;
+        }
+        for (byte b : a) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** True if {@code wire} is a syntactically valid, properly signed key-exchange packet. */

@@ -455,6 +455,7 @@ final class SpiderStrings {
     static final String V2_UPGRADE_DISABLED_DONE = "Устройство отключено";
     static final String V2_UPGRADE_READY_DAYS = "Все устройства готовы. Усиленная защита включится через %d дн. — успейте сделать резервную копию.";
     static final String V2_UPGRADE_READY_SOON = "Все устройства готовы. Усиленная защита включится совсем скоро.";
+    static final String LEGACY_V1_PEER_UPDATE = "🔒 Собеседник использует старую версию Spidergram. Чтобы включить шифрование, ему нужно обновить приложение.";
 
     static final String ADMIN_HISTORY_BTN = "Отдать историю за 30 дней";
     static final String ADMIN_HISTORY_TITLE = "Отдать историю за 30 дней?";

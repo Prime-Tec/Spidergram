@@ -185,6 +185,9 @@ public class SpiderEncryptionActivity extends UniversalFragment {
             return;
         }
         String topShadow = status.peerOutdatedConfirmWarning ? SpiderStrings.SECURITY_PEER_OLD_CONFIRM : null;
+        if (status.peerNeedsUpdateForV2 && !hasAnyKeys) {
+            topShadow = topShadow == null ? SpiderStrings.LEGACY_V1_PEER_UPDATE : topShadow + "\n\n" + SpiderStrings.LEGACY_V1_PEER_UPDATE;
+        }
         if (!v2.onV2 && v2.waitingPeers.isEmpty() && v2.v2ReadySince > 0L) {
             String readyMsg = v2.daysUntilV2 > 0
                     ? String.format(SpiderStrings.V2_UPGRADE_READY_DAYS, v2.daysUntilV2)
