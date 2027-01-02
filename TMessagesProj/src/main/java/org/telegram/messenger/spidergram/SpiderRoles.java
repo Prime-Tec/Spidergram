@@ -12,7 +12,6 @@ import org.telegram.messenger.FileLog;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.MessagesStorage;
 import org.telegram.tgnet.ConnectionsManager;
-import org.telegram.tgnet.OutputSerializedData;
 import org.telegram.tgnet.TLRPC;
 
 import java.util.HashSet;
@@ -215,30 +214,24 @@ final class SpiderRoles {
             }
             for (Map.Entry<Long, Integer> e : seenIn.entrySet()) {
                 final long userId = e.getKey();
+                TLRPC.User user = controller.getUser(userId);
+                if (user == null) {
+                    user = MessagesStorage.getInstance(account).getUserSync(userId);
+                }
+                TLRPC.InputPeer participant = participantPeer(controller, chat, user, userId, e.getValue());
+                if (participant == null) {
+                    again = again == 0L ? ASK_AGAIN_MS : Math.min(again, ASK_AGAIN_MS);
+                    continue;
+                }
                 String what = key(ownerUid, dialogId) + ":" + userId;
                 if (!mayAsk(what)) {
                     long in = askAgainIn(what);
                     again = again == 0L ? in : Math.min(again, in);
                     continue;
                 }
-                TLRPC.User user = controller.getUser(userId);
-                if (user == null) {
-                    user = MessagesStorage.getInstance(account).getUserSync(userId);
-                }
                 TLRPC.TL_channels_getParticipant req = new TLRPC.TL_channels_getParticipant();
                 req.channel = MessagesController.getInputChannel(chat);
-                if (user != null && (user.access_hash != 0 || user.self)) {
-                    req.participant = MessagesController.getInputPeer(user);
-                } else if (e.getValue() != 0) {
-                    PeerFromMessage from = new PeerFromMessage();
-                    from.group = MessagesController.getInputPeer(chat);
-                    from.msgId = e.getValue();
-                    from.user_id = userId;
-                    req.participant = from;
-                } else {
-                    again = again == 0L ? ASK_AGAIN_MS : Math.min(again, ASK_AGAIN_MS);
-                    continue;
-                }
+                req.participant = participant;
                 ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
                     if (response instanceof TLRPC.TL_channels_channelParticipant && ((TLRPC.TL_channels_channelParticipant) response).participant != null) {
                         answer.says(userId, isThere(((TLRPC.TL_channels_channelParticipant) response).participant)
@@ -259,18 +252,36 @@ final class SpiderRoles {
         return again;
     }
 
-    /** {@code inputPeerUserFromMessage}: a person this phone knows only from a message of the group. */
-    private static final class PeerFromMessage extends TLRPC.InputPeer {
-        TLRPC.InputPeer group;
-        int msgId;
-
-        @Override
-        public void serializeToStream(OutputSerializedData stream) {
-            stream.writeInt32(0xa87b0a1c);
-            group.serializeToStream(stream);
-            stream.writeInt32(msgId);
-            stream.writeInt64(user_id);
+    /**
+     * Resolves an InputPeer for {@code channels.getParticipant}. Never uses a min user's access_hash in
+     * {@code inputPeerUser}; falls back to {@code inputPeerUserFromMessage} when a message reference exists.
+     */
+    private static TLRPC.InputPeer participantPeer(
+            MessagesController controller, TLRPC.Chat chat, TLRPC.User user, long userId, int seenInMsgId) {
+        if (user != null && user.self) {
+            return new TLRPC.TL_inputPeerSelf();
         }
+        if (user != null && !user.min && user.access_hash != 0) {
+            return MessagesController.getInputPeer(user);
+        }
+        if (seenInMsgId != 0) {
+            TLRPC.TL_inputPeerUserFromMessage from = new TLRPC.TL_inputPeerUserFromMessage();
+            from.peer = MessagesController.getInputPeer(chat);
+            from.msg_id = seenInMsgId;
+            from.user_id = userId;
+            return from;
+        }
+        if (user != null && user.fromMessageDialogId != 0 && user.fromMessageDialogId != userId && user.fromMessageId != 0) {
+            TLRPC.InputPeer fromPeer = controller.getInputPeer(user.fromMessageDialogId);
+            if (fromPeer != null && !(fromPeer instanceof TLRPC.TL_inputPeerEmpty)) {
+                TLRPC.TL_inputPeerUserFromMessage from = new TLRPC.TL_inputPeerUserFromMessage();
+                from.peer = fromPeer;
+                from.msg_id = user.fromMessageId;
+                from.user_id = userId;
+                return from;
+            }
+        }
+        return null;
     }
 
     /** Whoever only may not write is in the group all the same. */
