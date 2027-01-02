@@ -239,6 +239,8 @@ public final class SpiderAuto {
         final HashSet<String> rotatedForUnconfirmed = new HashSet<>();
         /** True when a DM peer (older build) shared a key epoch with a device we have not confirmed. */
         boolean peerOutdatedConfirmWarning;
+        /** True when a legacy v1 peer spoke in a chat after our static v1 KEM pair was erased. */
+        boolean peerNeedsUpdateForV2;
         /** Own new devices (userId == uid) eligible for optional 1-tap encrypted archive transfer (A2). */
         final LinkedHashSet<String> historyOffers = new LinkedHashSet<>();
         /** The supergroup this basic group has become, or 0. */
@@ -266,6 +268,7 @@ public final class SpiderAuto {
         public int pending;
         public String myCode;
         public boolean peerOutdatedConfirmWarning;
+        public boolean peerNeedsUpdateForV2;
         public boolean confirmNewDevicesActive;
         public boolean confirmByPeer;
         public int historyOffers;
@@ -829,6 +832,7 @@ public final class SpiderAuto {
                 }
                 s.devices = Math.max(active, me != null ? 1 : 0);
                 s.peerOutdatedConfirmWarning = st.peerOutdatedConfirmWarning;
+                s.peerNeedsUpdateForV2 = st.peerNeedsUpdateForV2;
                 s.historyOffers = st.historyOffers.size();
             }
             if (uid != 0 && isPrivateChat(dialogId)) {
@@ -850,7 +854,11 @@ public final class SpiderAuto {
         List<SpiderKeys.Key> keys = SpiderKeys.keys(uid, dialogId);
         if (v2St != null && v2St.onV2) {
             s.keyCreated = v2St.activeEpochCreated > 0 ? v2St.activeEpochCreated : (keys.isEmpty() ? 0 : keys.get(0).created);
-            s.waitingForKey = s.auto && !SpiderV2Manager.hasSendableV2Epoch(uid, dialogId);
+            boolean hasSendable = SpiderV2Manager.hasSendableV2Epoch(uid, dialogId);
+            s.waitingForKey = s.auto && !hasSendable;
+            if (hasSendable) {
+                s.peerNeedsUpdateForV2 = false;
+            }
         } else {
             s.keyCreated = keys.isEmpty() ? 0 : keys.get(0).created;
             s.waitingForKey = s.auto && !SpiderKeys.hasKeysForUid(uid, dialogId);
@@ -1106,6 +1114,7 @@ public final class SpiderAuto {
         SpiderControl.Identity me;
         boolean firstKey;
         boolean checkDmDeadlock = false;
+        boolean legacyErased;
         long now = syncedNow(account);
         synchronized (lock) {
             me = identities.get(uid);
@@ -1113,6 +1122,7 @@ public final class SpiderAuto {
                 me = SpiderControl.Identity.generate(uid);
                 identities.put(uid, me);
             }
+            legacyErased = isLegacyV1StaticKemErasedLocked(me);
             ChatState st = chats.get(ck);
             if (st == null) {
                 st = new ChatState(uid, dialogId);
@@ -1133,9 +1143,9 @@ public final class SpiderAuto {
             noteFirstSeen(st, me.bundle.key(), now);
             noteJoinedLocked(st, uid, now);
             st.trustDirty = true;
-            firstKey = manual && !SpiderKeys.hasKeysForUid(uid, dialogId) && st.unknownSeenAt == 0
+            firstKey = !legacyErased && manual && !SpiderKeys.hasKeysForUid(uid, dialogId) && st.unknownSeenAt == 0
                     && !Spidergram.sawRecentSpiderTraffic(uid, dialogId, ANSWER_WINDOW) && knownOthers(st, me) == 0;
-            if (isPrivateChat(dialogId) && !firstKey && !SpiderKeys.hasKeysForUid(uid, dialogId)
+            if (!legacyErased && isPrivateChat(dialogId) && !firstKey && !SpiderKeys.hasKeysForUid(uid, dialogId)
                     && st.peerFreshAnnounceAt >= now - DM_DEADLOCK_WINDOW) {
                 checkDmDeadlock = true;
             }
@@ -1143,7 +1153,10 @@ public final class SpiderAuto {
             save();
         }
         SpidergramUi.clearPrompted(uid, dialogId);
-        boolean v2 = SpiderV2Manager.isV2Chat(uid, dialogId);
+        if (legacyErased && !SpiderV2Manager.isV2Chat(uid, dialogId)) {
+            SpiderV2Manager.initFreshV2Chat(uid, dialogId, SpiderSecurityPrefs.effectiveConfirmNewDevices(uid, dialogId));
+        }
+        boolean v2 = legacyErased || SpiderV2Manager.isV2Chat(uid, dialogId);
         if (!v2) {
             send(account, dialogId, SpiderControl.announce(me, Spidergram.wireChatId(uid, dialogId), now));
         }
@@ -1846,6 +1859,9 @@ public final class SpiderAuto {
             if (account < 0 || st == null || !st.enabled || me == null) {
                 return;
             }
+            if (st.onV2 || isLegacyV1StaticKemErasedLocked(me)) {
+                return;
+            }
             boolean changed = cleanAskedKeysLocked(st);
             if (asksForKeyLocked(st)) {
                 long now = syncedNow(account);
@@ -1957,6 +1973,9 @@ public final class SpiderAuto {
             SpiderV2Manager.rotateEpoch(account, uid, dialogId, true, null);
             return;
         }
+        if (isLegacyV1StaticKemErased(uid)) {
+            return;
+        }
         List<String> texts;
         List<SpiderControl.Bundle> recipients;
         int keyId;
@@ -2049,6 +2068,7 @@ public final class SpiderAuto {
         List<SpiderControl.Bundle> unservedAfterKey = Collections.emptyList();
         SpiderControl.Bundle directServe = null;
         final int keysBefore = SpiderKeys.keys(ownerUid, dialogId).size();
+        final boolean hasV2Epochs = SpiderV2Manager.hasLiveV2Epochs(ownerUid, dialogId);
         final long wireId = Spidergram.wireChatId(ownerUid, dialogId);
         final boolean dm = isPrivateChat(dialogId);
         synchronized (lock) {
@@ -2057,6 +2077,7 @@ public final class SpiderAuto {
                 return null;
             }
             SpiderControl.Identity me = identities.get(st.uid);
+            boolean legacyErased = isLegacyV1StaticKemErasedLocked(me);
             long now = SpiderKeys.now();
             // Edited messages keep their original message.date in Telegram: use max(date, edit_date) so an admin
             // cannot edit a pre-join message into a new device's ANNOUNCE/KEYS to backdate firstSeen.
@@ -2096,6 +2117,17 @@ public final class SpiderAuto {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 String k = a.bundle.key();
+                boolean mine = me != null && k.equals(me.bundle.key());
+                if (legacyErased) {
+                    if (!mine && !hasV2Epochs) {
+                        st.peerNeedsUpdateForV2 = true;
+                        save();
+                        shown = SpiderStrings.LEGACY_V1_PEER_UPDATE;
+                    } else {
+                        shown = mine ? SpiderStrings.CONTROL_ANNOUNCE_SELF
+                                : String.format(dm ? SpiderStrings.CONTROL_ANNOUNCE_DM : SpiderStrings.CONTROL_ANNOUNCE, a.bundle.code());
+                    }
+                } else {
                 boolean wasKnownMember = st.members.contains(k);
                 if (wasKnownMember && !st.firstSeen.containsKey(k)) {
                     st.firstSeen.put(k, 1L);
@@ -2141,7 +2173,6 @@ public final class SpiderAuto {
                         }
                     }
                 }
-                boolean mine = me != null && k.equals(me.bundle.key());
                 SpiderTrust.Result trust = trust(st);
                 boolean isHistorical = isHistoricalDevice(st, k);
                 boolean isRecent = !fromRelay && announceDate > now - ANSWER_WINDOW;
@@ -2207,6 +2238,7 @@ public final class SpiderAuto {
                         shown = String.format(a.bundle.userId == st.uid ? SpiderStrings.CONTROL_ANNOUNCE_MY_ACCOUNT : SpiderStrings.CONTROL_ANNOUNCE_PENDING, a.bundle.code());
                     }
                 }
+                }
             } else if (raw[1] == SpiderControl.TYPE_KEYS) {
                 SpiderControl.Keys k = SpiderControl.parseKeys(raw, me);
                 if (k == null || k.chatId != wireId) {
@@ -2220,6 +2252,16 @@ public final class SpiderAuto {
                     return SpiderStrings.CONTROL_KEY_CHANGED;
                 }
                 String from = k.sender.key();
+                boolean fromMe = me != null && from.equals(me.bundle.key());
+                if (legacyErased) {
+                    if (!fromMe && !hasV2Epochs) {
+                        st.peerNeedsUpdateForV2 = true;
+                        save();
+                        shown = SpiderStrings.LEGACY_V1_PEER_UPDATE;
+                    } else {
+                        shown = String.format(dm ? SpiderStrings.CONTROL_KEYS_DM : SpiderStrings.CONTROL_KEYS, k.recipients.size());
+                    }
+                } else {
                 if (st.members.contains(from) && !st.firstSeen.containsKey(from)) {
                     st.firstSeen.put(from, 1L);
                 }
@@ -2231,7 +2273,6 @@ public final class SpiderAuto {
                 noteFirstSeen(st, from, fromRelay ? now : keyMsgDate);
                 fresh = retrust(st);
                 SpiderTrust.Result trust = trust(st);
-                boolean fromMe = me != null && from.equals(me.bundle.key());
                 boolean trusted = fromMe || trust.isTrusted(from);
                 // A5 DM deadlock recovery (all old own devices lost while confirmNewDevices is active):
                 // if this fresh device has NO chat keys yet and announced in this DM, accept KEYS from the peer.
@@ -2352,6 +2393,7 @@ public final class SpiderAuto {
                     shown = String.format(SpiderStrings.CONTROL_KEYS_HELD, name(account, k.sender.userId));
                 } else {
                     shown = String.format(dm ? SpiderStrings.CONTROL_KEYS_DM : SpiderStrings.CONTROL_KEYS, k.recipients.size());
+                }
                 }
             } else if (raw[1] == SpiderControl.TYPE_VOUCH) {
                 SpiderControl.Vouch v = SpiderControl.parseVouch(raw);
@@ -3631,7 +3673,7 @@ public final class SpiderAuto {
                 dmDeadlockPending.remove(ck);
                 ChatState st = chats.get(ck);
                 SpiderControl.Identity me = st == null ? null : identities.get(st.uid);
-                if (st != null && st.enabled && me != null && isPrivateChat(dialogId)
+                if (st != null && st.enabled && me != null && !isLegacyV1StaticKemErasedLocked(me) && isPrivateChat(dialogId)
                         && !SpiderKeys.hasKeysForUid(ownerUid, dialogId)
                         && st.announcedAt > 0 && st.peerFreshAnnounceAt >= st.announcedAt - DM_DEADLOCK_WINDOW
                         && !otherDevices(st, me).isEmpty()) {
@@ -3774,7 +3816,7 @@ public final class SpiderAuto {
         synchronized (lock) {
             ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
             SpiderControl.Identity me = st == null || !st.enabled ? null : identities.get(st.uid);
-            if (st == null || me == null) {
+            if (st == null || me == null || isLegacyV1StaticKemErasedLocked(me)) {
                 return;
             }
             SpiderTrust.Result trust = trust(st);
@@ -4509,8 +4551,45 @@ public final class SpiderAuto {
         SpiderEncryptionActivity.onStateChanged(ownerUid, dialogId);
     }
 
+    static boolean isLegacyV1StaticKemErased(long ownerUid) {
+        if (ownerUid == 0) {
+            return false;
+        }
+        ensureLoaded();
+        synchronized (lock) {
+            return isLegacyV1StaticKemErasedLocked(identities.get(ownerUid));
+        }
+    }
+
+    private static boolean isLegacyV1StaticKemErasedLocked(SpiderControl.Identity id) {
+        return id != null && (SpiderControl.isAllZero(id.x25519Private) || SpiderControl.isAllZero(id.mlkemPrivate));
+    }
+
+    static void clearLegacyPeerNeedsUpdate(long ownerUid, long dialogId) {
+        if (ownerUid == 0 || dialogId == 0) {
+            return;
+        }
+        ensureLoaded();
+        boolean changed = false;
+        synchronized (lock) {
+            ChatState st = chats.get(SpiderKeys.chatKey(ownerUid, dialogId));
+            if (st != null && st.peerNeedsUpdateForV2) {
+                st.peerNeedsUpdateForV2 = false;
+                changed = true;
+                save();
+            }
+        }
+        if (changed) {
+            AndroidUtilities.runOnUIThread(() -> onV2StateChanged(ownerUid, dialogId));
+        }
+    }
+
     /** Erases legacy static X25519 & ML-KEM private keys once all chats have migrated to v2 (keeps permanent Ed25519). */
     static void eraseLegacyV1StaticKemPair(long ownerUid) {
+        eraseLegacyV1StaticKemPair(ownerUid, null);
+    }
+
+    static void eraseLegacyV1StaticKemPair(long ownerUid, Set<Long> expectedUpgradedWireChats) {
         if (ownerUid == 0) {
             return;
         }
@@ -4520,13 +4599,15 @@ public final class SpiderAuto {
             if (id == null) {
                 return;
             }
-            boolean nonZero = false;
-            for (byte b : id.x25519Private) {
-                if (b != 0) {
-                    nonZero = true;
-                    break;
+            if (expectedUpgradedWireChats != null) {
+                for (ChatState st : chats.values()) {
+                    if (st.uid == ownerUid && st.enabled
+                            && !expectedUpgradedWireChats.contains(Spidergram.wireChatId(ownerUid, st.dialogId))) {
+                        return;
+                    }
                 }
             }
+            boolean nonZero = !SpiderControl.isAllZero(id.x25519Private) || !SpiderControl.isAllZero(id.mlkemPrivate);
             if (!nonZero) {
                 return;
             }
@@ -4752,6 +4833,7 @@ public final class SpiderAuto {
                     addAll(st.rotatedForUnconfirmed, o.optJSONArray("rotUnc"));
                     addAll(st.historyOffers, o.optJSONArray("histOff"));
                     st.peerOutdatedConfirmWarning = o.optBoolean("peerOldConf", false);
+                    st.peerNeedsUpdateForV2 = o.optBoolean("pnu", false);
                     JSONArray dmRots = o.optJSONArray("dmRots");
                     for (int i = 0; dmRots != null && i < dmRots.length(); i++) {
                         st.dmNewDeviceRotations.add(dmRots.getLong(i));
@@ -4853,6 +4935,7 @@ public final class SpiderAuto {
         final List<Long> dmNewDeviceRotations;
         final List<String> rotatedForUnconfirmed;
         final boolean peerOutdatedConfirmWarning;
+        final boolean peerNeedsUpdateForV2;
         final List<String> historyOffers;
         final long migratedTo;
 
@@ -4890,6 +4973,7 @@ public final class SpiderAuto {
             this.dmNewDeviceRotations = st.dmNewDeviceRotations.isEmpty() ? Collections.<Long>emptyList() : new ArrayList<>(st.dmNewDeviceRotations);
             this.rotatedForUnconfirmed = st.rotatedForUnconfirmed.isEmpty() ? Collections.<String>emptyList() : new ArrayList<>(st.rotatedForUnconfirmed);
             this.peerOutdatedConfirmWarning = st.peerOutdatedConfirmWarning;
+            this.peerNeedsUpdateForV2 = st.peerNeedsUpdateForV2;
             this.historyOffers = st.historyOffers.isEmpty() ? Collections.<String>emptyList() : new ArrayList<>(st.historyOffers);
             this.migratedTo = st.migratedTo;
             this.verifiedKeys = new HashMap<>(st.verifiedKeys);
@@ -5110,6 +5194,9 @@ public final class SpiderAuto {
                 }
                 if (st.peerOutdatedConfirmWarning) {
                     o.put("peerOldConf", true);
+                }
+                if (st.peerNeedsUpdateForV2) {
+                    o.put("pnu", true);
                 }
                 if (!st.historyOffers.isEmpty()) {
                     o.put("histOff", new JSONArray(st.historyOffers));

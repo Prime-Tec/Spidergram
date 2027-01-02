@@ -142,7 +142,9 @@ public final class SpiderRelay {
     private static final DispatchQueue queue = new DispatchQueue("spiderRelay");
     private static final Object lock = new Object();
     private static final Object fileLock = new Object();
+    private static final Object scheduleLock = new Object();
     private static volatile boolean loaded;
+    private static volatile boolean wakePending;
     private static boolean saveQueued;
     private static boolean observing;
     private static volatile long lastActivity;
@@ -583,13 +585,30 @@ public final class SpiderRelay {
 
     /** Poll now (an encrypted chat opened, the connection changed, the app came back). */
     public static void wake() {
-        queue.cancelRunnable(tick);
-        queue.postRunnable(tick);
+        synchronized (scheduleLock) {
+            wakePending = true;
+            queue.cancelRunnable(tick);
+            queue.postRunnable(tick);
+        }
     }
 
     private static void schedule(long delayMs) {
-        queue.cancelRunnable(tick);
-        queue.postRunnable(tick, delayMs);
+        synchronized (scheduleLock) {
+            queue.cancelRunnable(tick);
+            queue.postRunnable(tick, delayMs);
+        }
+    }
+
+    private static void scheduleAfterTick(long delayMs) {
+        synchronized (scheduleLock) {
+            long actualDelay = delayMs;
+            if (wakePending) {
+                wakePending = false;
+                actualDelay = Math.min(delayMs, 200L);
+            }
+            queue.cancelRunnable(tick);
+            queue.postRunnable(tick, actualDelay);
+        }
     }
 
     private static void tick() {
@@ -608,6 +627,9 @@ public final class SpiderRelay {
     private static boolean oldBoxesRead;
 
     private static void tickInternal() {
+        synchronized (scheduleLock) {
+            wakePending = false;
+        }
         ensureLoaded();
         flushOutbox();
         SpiderLater.wake();
@@ -685,23 +707,27 @@ public final class SpiderRelay {
                 }
             }
         }
-        long next = sweepEvery;
-        if (chatOpen) {
+        boolean downNow = telegramDown();
+        boolean backgroundNow = ApplicationLoader.mainInterfacePaused;
+        SpiderKeys.ChatRef openNow = SpidergramUi.openChatRef();
+        boolean chatOpenNow = !backgroundNow && openNow != null && SpiderKeys.hasKeysForUid(openNow.ownerUid, openNow.dialogId);
+        long next = backgroundNow ? WAKE_SWEEP_MS : downNow ? SWEEP_DOWN_MS : SWEEP_UP_MS;
+        if (chatOpenNow) {
             long quiet = SpiderKeys.now() - lastActivity;
-            next = down ? (quiet < ACTIVE_SECONDS ? DOWN_FAST_MS : quiet < STEADY_SECONDS ? DOWN_STEADY_MS : DOWN_SLOW_MS)
-                    : quiet < ACTIVE_SECONDS || someoneWithoutTelegram(open.ownerUid, open.dialogId) ? UP_FAST_MS : UP_SLOW_MS;
-            if (down) {
-                sayHere(open.ownerUid, open.dialogId);
+            next = downNow ? (quiet < ACTIVE_SECONDS ? DOWN_FAST_MS : quiet < STEADY_SECONDS ? DOWN_STEADY_MS : DOWN_SLOW_MS)
+                    : quiet < ACTIVE_SECONDS || someoneWithoutTelegram(openNow.ownerUid, openNow.dialogId) ? UP_FAST_MS : UP_SLOW_MS;
+            if (downNow) {
+                sayHere(openNow.ownerUid, openNow.dialogId);
             }
         }
         if (!deferred.isEmpty()) {
             next = Math.min(next, 2_000);
         }
-        if (background && answered && !more && deferred.isEmpty()) {
+        if (backgroundNow && answered && !more && deferred.isEmpty() && !wakePending) {
             wakeUntil = 0;
             SpiderPush.releaseWakeLock();
         }
-        schedule(more ? 200 : next);
+        scheduleAfterTick(more ? 200 : next);
         if (answered && sweep) {
             register(dialogs);
             sayHello(dialogs);
