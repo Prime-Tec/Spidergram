@@ -1618,6 +1618,36 @@ public final class SpiderRelay {
         return lastError;
     }
 
+    /** Test branch only. */
+    static String debugStateForTest(long ownerUid, long dialogId) {
+        long nowMs = System.currentTimeMillis();
+        SpiderKeys.ChatRef open = SpidergramUi.openChatRef();
+        StringBuilder sb = new StringBuilder();
+        sb.append("bg=").append(ApplicationLoader.mainInterfacePaused)
+                .append(" open=").append(open == null ? "null" : (open.ownerUid + ":" + open.dialogId))
+                .append(" down=").append(telegramDown(0))
+                .append(" agoPoll=").append(nowMs - lastPollMs)
+                .append(" agoSweep=").append(nowMs - lastSweepMs)
+                .append(" polls=").append(pollCount)
+                .append(" err=").append(lastError);
+        synchronized (lock) {
+            sb.append(" wait=").append(waiting.size())
+                    .append(" def=").append(deferred.size())
+                    .append(" out=").append(outbox.size());
+        }
+        sb.append(" boxes=[");
+        List<BoxSpec> boxes = boxesForDialog(ownerUid, dialogId, 4, 4);
+        for (int i = 0; i < boxes.size(); i++) {
+            BoxSpec b = boxes.get(i);
+            if (i > 0) sb.append(',');
+            String hex = SpiderControl.toHex(b.relayKey);
+            sb.append(b.isV2 ? "v2:" : "v1:").append(hex.substring(0, Math.min(8, hex.length())))
+                    .append("@").append(cursor(ownerUid, b.relayKey));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
     static void pollDialogForKeys(long ownerUid, long dialogId) {
         if (ownerUid == 0 || dialogId == 0) {
             return;
