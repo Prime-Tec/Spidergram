@@ -2900,6 +2900,11 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
 
         @Override
         public void onNextPressed(String code) {
+            if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+                android.util.Log.i("SpiderLab", "PhoneView.onNextPressed confirmed=" + confirmedNumber
+                        + " countryState=" + countryState + " nextPressed=" + nextPressed
+                        + " code=" + codeField.getText() + " phone=" + phoneField.getText());
+            }
             if (getParentActivity() == null || nextPressed || isRequestingFirebaseSms) {
                 return;
             }
@@ -3227,7 +3232,18 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             phoneInputData.phoneNumber = "+" + codeField.getText() + " " + phoneField.getText();
             phoneInputData.country = currentCountry;
             phoneInputData.patterns = phoneFormatMap.get(codeField.getText().toString());
+            if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+                ConnectionsManager cm0 = ConnectionsManager.getInstance(currentAccount);
+                android.util.Log.i("SpiderLab", "auth.sendCode start phone=" + phone
+                        + " testBackend=" + cm0.isTestBackend() + " dc=" + cm0.getCurrentDatacenterId()
+                        + " conn=" + cm0.getConnectionState());
+            }
             int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                if (org.telegram.messenger.spidergram.SpiderLab.ON) {
+                    android.util.Log.i("SpiderLab", "auth.sendCode done resp="
+                            + (response == null ? "null" : response.getClass().getSimpleName())
+                            + " err=" + (error == null ? "null" : error.code + ":" + error.text));
+                }
                 nextPressed = false;
                 if (error == null) {
                     if (response instanceof TLRPC.TL_auth_sentCodeSuccess) {

@@ -323,13 +323,19 @@ def login():
         say("firewall(True) failed")
         return 1
     android_ok = False
-    for attempt in range(1, 5):
+    for attempt in range(1, 3):
         num = fresh_num()
         adb("shell", "am", "force-stop", PKG)
         adb("shell", "pm", "clear", PKG)
         sh(["adb", "install", "-r", "-g", APK], OUT + "/install.log")
+        adb("logcat", "-c")
         phone.launch()
-        time.sleep(10)
+        time.sleep(6)
+        # Restart once after native_switchBackend saved testBackend=true so tgnet starts cleanly on test DCs
+        adb("shell", "am", "force-stop", PKG)
+        time.sleep(1)
+        phone.launch()
+        time.sleep(8)
         try:
             phone.log_in(num)
             numbers["android"] = num
@@ -338,14 +344,13 @@ def login():
             break
         except Exception as e:
             say("android: attempt %d (%s) failed: %s" % (attempt, num, e))
+            say("android SpiderLab logcat:\n" + adb("logcat", "-d", "-s", "SpiderLab:I", "AndroidRuntime:E")[-3000:])
+            say("android iptables:\n" + adb("shell", "iptables -L OUTPUT -v -n"))
             phone.shot(OUT + "/login-android-%d.png" % attempt)
-    if not android_ok:
-        say("android: NOT logged in after 4 attempts")
-        return 1
 
     pc_profile = os.environ.get("PC_PROFILE", OUT + "/pc-profile")
     pc_ok = False
-    for attempt in range(1, 5):
+    for attempt in range(1, 4):
         num = fresh_num()
         if os.path.exists(pc_profile):
             shutil.rmtree(pc_profile, ignore_errors=True)
@@ -356,8 +361,8 @@ def login():
             say("pc: logged in (%s, attempt %d)" % (num, attempt))
             break
         say("pc: attempt %d (%s) failed (code %d)" % (attempt, num, code))
-    if not pc_ok:
-        say("pc: NOT logged in after 4 attempts")
+    if not android_ok or not pc_ok:
+        say("login failed: android_ok=%s pc_ok=%s" % (android_ok, pc_ok))
         return 1
     json.dump(numbers, open(OUT + "/accounts.json", "w"))
     return 0
