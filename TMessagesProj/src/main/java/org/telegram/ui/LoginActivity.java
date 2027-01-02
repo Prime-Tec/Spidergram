@@ -1534,6 +1534,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     }
 
     public void setPage(@ViewNumber int page, boolean animated, Bundle params, boolean back) {
+        if (SpiderLab.ON) {
+            android.util.Log.i("SpiderLab", "LoginActivity.setPage=" + page);
+        }
         boolean needFloatingButton = page == VIEW_PHONE_INPUT || page == VIEW_REGISTER || page == VIEW_PASSWORD ||
                 page == VIEW_NEW_PASSWORD_STAGE_1 || page == VIEW_NEW_PASSWORD_STAGE_2 || page == VIEW_ADD_EMAIL || page == VIEW_CODE_PHRASE || page == VIEW_CODE_WORD;
         if (page == currentViewNum) {
@@ -1684,6 +1687,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
     private boolean pendingSwitchingAccount;
 
     private void onAuthSuccess(TLRPC.TL_auth_authorization res, boolean afterSignup) {
+        if (SpiderLab.ON) {
+            android.util.Log.i("SpiderLab", "LoginActivity.onAuthSuccess uid=" + (res != null && res.user != null ? res.user.id : 0) + " afterSignup=" + afterSignup);
+        }
         MessagesController.getInstance(currentAccount).cleanup();
         ConnectionsManager.getInstance(currentAccount).setUserId(res.user.id);
         UserConfig.getInstance(currentAccount).clearConfig();
@@ -5148,7 +5154,13 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
                         f.animateFocusedProgress(0);
                     }
 
+                    if (SpiderLab.ON) {
+                        android.util.Log.i("SpiderLab", "auth.signIn start phone=" + req.phone_number + " codeLen=" + (req.phone_code == null ? 0 : req.phone_code.length()));
+                    }
                     int reqId = ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+                        if (SpiderLab.ON) {
+                            android.util.Log.i("SpiderLab", "auth.signIn done resp=" + (response == null ? "null" : response.getClass().getSimpleName()) + " err=" + (error == null ? "null" : (error.code + ":" + error.text)));
+                        }
                         tryHideProgress(false, true);
 
                         boolean ok = false;
@@ -8582,6 +8594,9 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             }
             needShowProgress(0);
             ConnectionsManager.getInstance(currentAccount).sendRequestTyped(request, AndroidUtilities::runOnUIThread, (response, error) -> {
+                if (SpiderLab.ON) {
+                    android.util.Log.i("SpiderLab", "auth.signUp done resp=" + (response == null ? "null" : response.getClass().getSimpleName()) + " err=" + (error == null ? "null" : (error.code + ":" + error.text)));
+                }
                 nextPressed = false;
                 if (response instanceof TLRPC.TL_auth_authorization) {
                     hidePrivacyView();

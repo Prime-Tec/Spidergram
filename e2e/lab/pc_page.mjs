@@ -57,8 +57,16 @@ try {
     await typePhone(phone);
     await page.locator('#sign-in-code').waitFor({ timeout: 60_000 });
     const authBefore = await page.evaluate(() => {
-      const a = window.__spiderLab?.getGlobal?.()?.auth;
-      return a ? { state: a.state, codeLength: a.codeLength, isCodeViaApp: a.isCodeViaApp, errorKey: a.errorKey } : null;
+      const g = window.__spiderLab?.getGlobal?.();
+      const a = g?.auth;
+      return a ? {
+        state: a.state,
+        phoneNumber: a.phoneNumber,
+        codeLength: a.codeLength,
+        isCodeViaApp: a.isCodeViaApp,
+        errorKey: a.errorKey,
+        isTestServer: g?.config?.isTestServer,
+      } : null;
     });
     const codeLen = (authBefore && authBefore.codeLength >= 5 && authBefore.codeLength <= 6) ? authBefore.codeLength : 5;
     console.log('pc login code screen:', JSON.stringify(authBefore), 'typing len=', codeLen);
@@ -67,23 +75,46 @@ try {
     const name = page.locator('#registration-first-name');
     const pwd = page.locator('#sign-in-password');
     const chats = page.locator('#LeftColumn');
-    try {
-      await name.or(pwd).or(chats).first().waitFor({ timeout: 60_000 });
-    } catch (waitErr) {
+    const deadline = Date.now() + 45_000;
+    let outcome = '';
+    while (Date.now() < deadline) {
+      if (await chats.isVisible().catch(() => false)) { outcome = 'chats'; break; }
+      if (await name.isVisible().catch(() => false)) { outcome = 'register'; break; }
+      if (await pwd.isVisible().catch(() => false)) { outcome = 'password'; break; }
+      const st = await page.evaluate(() => {
+        const g = window.__spiderLab?.getGlobal?.();
+        const a = g?.auth;
+        return a ? {
+          state: a.state,
+          phoneNumber: a.phoneNumber,
+          codeLength: a.codeLength,
+          errorKey: a.errorKey,
+          isLoading: a.isLoading,
+          isTestServer: g?.config?.isTestServer,
+          inputVal: document.querySelector('#sign-in-code')?.value,
+        } : null;
+      }).catch(() => null);
+      if (st && st.errorKey && !st.isLoading) {
+        throw new Error(`AUTH_ERROR: ${JSON.stringify(st)} | console=${logs.slice(-15).join(' | ')}`);
+      }
+      await page.waitForTimeout(500);
+    }
+    if (!outcome) {
       const authAfter = await page.evaluate(() => {
-        const a = window.__spiderLab?.getGlobal?.()?.auth;
+        const g = window.__spiderLab?.getGlobal?.();
+        const a = g?.auth;
         return {
-          auth: a ? { state: a.state, codeLength: a.codeLength, errorKey: a.errorKey, isLoading: a.isLoading } : null,
+          auth: a ? { state: a.state, phoneNumber: a.phoneNumber, codeLength: a.codeLength, errorKey: a.errorKey, isLoading: a.isLoading } : null,
           inputVal: document.querySelector('#sign-in-code')?.value,
           body: (document.body.innerText || '').slice(0, 400),
         };
       }).catch(String);
-      throw new Error(`${waitErr} | authAfter=${JSON.stringify(authAfter)}`);
+      throw new Error(`TIMEOUT waiting after code | authAfter=${JSON.stringify(authAfter)}`);
     }
-    if (await pwd.isVisible()) {
+    if (outcome === 'password') {
       throw new Error('2FA_REQUIRED');
     }
-    if (await name.isVisible()) {
+    if (outcome === 'register') {
       await name.click();
       await name.pressSequentially('Lab', { delay: 40 });
       const submit = page.locator('#auth-registration-form button[type=submit]');
@@ -101,6 +132,8 @@ try {
 await page.screenshot({ path: picture }).catch(() => undefined);
 await context.close();
 const urls = [...new Set(fs.readFileSync(NET, 'utf8').match(/(?:wss?|https?):\/\/[^"\\\s]+/g) || [])];
+const tgUrls = urls.filter((u) => /telegram/.test(u));
+console.log('pc net telegram urls:', tgUrls.join(' '));
 const bad = urls.filter((u) => REAL.test(u));
 check('no real server was asked', !bad.length, bad.join(' '));
 check('the test servers were asked', urls.some((u) => /\/apiw(s|1)_test/.test(u)));

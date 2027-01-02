@@ -307,10 +307,9 @@ def login():
         say("login is off (LAB_LOGIN=1 turns it on)")
         return 0
     import phone, shutil
-    dc = 2
     used = set()
 
-    def fresh_num():
+    def fresh_num(dc):
         while True:
             n = "99966%d%04d" % (dc, random.randint(1000, 9998))
             if n not in used:
@@ -323,8 +322,9 @@ def login():
         say("firewall(True) failed")
         return 1
     android_ok = False
-    for attempt in range(1, 3):
-        num = fresh_num()
+    android_dc = 2
+    for attempt, dc in enumerate((2, 1, 3), start=1):
+        num = fresh_num(dc)
         adb("shell", "am", "force-stop", PKG)
         adb("shell", "pm", "clear", PKG)
         sh(["adb", "install", "-r", "-g", APK], OUT + "/install.log")
@@ -339,28 +339,34 @@ def login():
         try:
             phone.log_in(num)
             numbers["android"] = num
+            numbers["android_dc"] = dc
+            android_dc = dc
             android_ok = True
-            say("android: logged in (%s, attempt %d)" % (num, attempt))
+            say("android: logged in (%s, dc=%d, attempt %d)" % (num, dc, attempt))
+            say("android SpiderLab logcat:\n" + adb("logcat", "-d", "-s", "SpiderLab:I")[-1500:])
             break
         except Exception as e:
-            say("android: attempt %d (%s) failed: %s" % (attempt, num, e))
+            say("android: attempt %d (%s, dc=%d) failed: %s" % (attempt, num, dc, e))
             say("android SpiderLab logcat:\n" + adb("logcat", "-d", "-s", "SpiderLab:I", "AndroidRuntime:E")[-3000:])
             say("android iptables:\n" + adb("shell", "iptables -L OUTPUT -v -n"))
             phone.shot(OUT + "/login-android-%d.png" % attempt)
 
     pc_profile = os.environ.get("PC_PROFILE", OUT + "/pc-profile")
     pc_ok = False
-    for attempt in range(1, 4):
-        num = fresh_num()
+    pc_dcs = [android_dc] + [d for d in (2, 1, 3) if d != android_dc]
+    for attempt, dc in enumerate(pc_dcs, start=1):
+        num = fresh_num(dc)
         if os.path.exists(pc_profile):
             shutil.rmtree(pc_profile, ignore_errors=True)
         code = sh(["node", os.path.join(HERE, "pc_page.mjs"), "login", num, OUT + "/login-pc-%d.png" % attempt], timeout=300)
         if code == 0:
             numbers["pc"] = num
+            numbers["pc_dc"] = dc
+            numbers["dc"] = dc
             pc_ok = True
-            say("pc: logged in (%s, attempt %d)" % (num, attempt))
+            say("pc: logged in (%s, dc=%d, attempt %d)" % (num, dc, attempt))
             break
-        say("pc: attempt %d (%s) failed (code %d)" % (attempt, num, code))
+        say("pc: attempt %d (%s, dc=%d) failed (code %d)" % (attempt, num, dc, code))
     if not android_ok or not pc_ok:
         say("login failed: android_ok=%s pc_ok=%s" % (android_ok, pc_ok))
         return 1

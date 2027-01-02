@@ -16,6 +16,7 @@ def launch():
 
 def nodes():
     """[(text, class, x, y)] of what is on the screen."""
+    adb("shell", "rm", "-f", "/sdcard/ui.xml")
     adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
     xml = adb("shell", "cat", "/sdcard/ui.xml").decode("utf-8", "replace")
     found = []
@@ -24,6 +25,10 @@ def nodes():
         x1, y1, x2, y2 = map(int, re.findall(r"-?\d+", a.get("bounds", "[0,0][0,0]"))[:4])
         found.append(((a.get("text") or a.get("content-desc") or ""), a.get("class", ""), (x1 + x2) // 2, (y1 + y2) // 2))
     return found
+
+
+def spider_log():
+    return adb("logcat", "-d", "-s", "SpiderLab:I").decode("utf-8", "replace")
 
 
 def texts():
@@ -110,7 +115,20 @@ def log_in(number):
     time.sleep(1.5)
     end = time.time() + 55
     code_ready = False
+    code_len = 5
     while time.time() < end:
+        slog = spider_log()
+        m_err = re.search(r"auth\.sendCode done resp=null err=(\S+)", slog)
+        if m_err:
+            raise RuntimeError("SEND_CODE_ERR: " + m_err.group(1))
+        m_len = re.search(r"fillNextCodeParams .*len=(\d+)", slog)
+        if m_len:
+            parsed = int(m_len.group(1))
+            if 5 <= parsed <= 6:
+                code_len = parsed
+        if re.search(r"LoginActivity\.setPage=[12]\b", slog):
+            code_ready = True
+            break
         cur = texts()
         if _is_code_screen(cur):
             code_ready = True
@@ -124,15 +142,53 @@ def log_in(number):
         time.sleep(1.2)
     if not code_ready:
         raise RuntimeError("no screen for the code; screen: " + texts())
+    # LoginActivitySmsView plays a Lottie animation that blocks uiautomator dump,
+    # and onShow() already focuses codeField[0] after SHOW_DELAY.
+    time.sleep(1.8)
     code_fields = [n for n in nodes() if "EditText" in n[1]]
-    code_len = len(code_fields) if 5 <= len(code_fields) <= 6 else 5
-    if code_fields:
+    if len(code_fields) >= 5:
+        if 5 <= len(code_fields) <= 6:
+            code_len = len(code_fields)
         adb("shell", "input", "tap", str(code_fields[0][2]), str(code_fields[0][3]))
         time.sleep(0.5)
     write(number[5] * code_len)
     time.sleep(3)
     end = time.time() + 45
+    registered = False
     while time.time() < end:
+        slog = spider_log()
+        if "LoginActivity.onAuthSuccess" in slog:
+            time.sleep(3)
+            return
+        if re.search(r"LoginActivity\.setPage=6\b", slog) or "SESSION_PASSWORD_NEEDED" in slog:
+            raise RuntimeError("2FA_REQUIRED")
+        m_sign = re.search(r"auth\.signIn done resp=null err=(\S+)", slog)
+        if m_sign:
+            raise RuntimeError("SIGN_IN_ERR: " + m_sign.group(1))
+        m_up = re.search(r"auth\.signUp done resp=null err=(\S+)", slog)
+        if m_up:
+            raise RuntimeError("SIGN_UP_ERR: " + m_up.group(1))
+        if re.search(r"LoginActivity\.setPage=5\b", slog) and not registered:
+            registered = True
+            time.sleep(1.5)
+            fields = [n for n in nodes() if "EditText" in n[1]]
+            if fields:
+                adb("shell", "input", "tap", str(fields[0][2]), str(fields[0][3]))
+                time.sleep(0.4)
+            write("Lab")
+            time.sleep(0.6)
+            if find(r"^(done|next|sign up|continue)$"):
+                tap(r"^(done|next|sign up|continue)$", 5)
+            else:
+                # Move from firstName to lastName, then submit
+                adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+                time.sleep(0.4)
+                adb("shell", "input", "keyevent", "KEYCODE_ENTER")
+            time.sleep(2.0)
+            if wait(r"^accept$", 5):
+                tap(r"^accept$", 5)
+            time.sleep(2.0)
+            continue
         cur = texts()
         if re.search(r"new message|open navigation menu|chats|saved messages", cur, re.I) and not _is_code_screen(cur):
             return
@@ -140,18 +196,6 @@ def log_in(number):
             raise RuntimeError("2FA_REQUIRED")
         if re.search(r"flood|too many|try again later", cur, re.I):
             raise RuntimeError("FLOOD_WAIT: " + cur[:200])
-        if re.search(r"first name|your info|sign up", cur, re.I):
-            fields = [n for n in nodes() if "EditText" in n[1]]
-            if fields:
-                adb("shell", "input", "tap", str(fields[0][2]), str(fields[0][3]))
-                time.sleep(0.5)
-            write("Lab")
-            time.sleep(0.5)
-            tap(r"^(done|next|sign up|continue)$", 10)
-            if wait(r"^accept$", 6):
-                tap(r"^accept$", 5)
-            time.sleep(2)
-            continue
         if find(r"^(accept|continue)$"):
             tap(r"^(accept|continue)$", 5)
             time.sleep(1.5)

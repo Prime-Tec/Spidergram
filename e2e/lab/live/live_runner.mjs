@@ -181,11 +181,11 @@ async function ensurePcLoggedIn(page, phone) {
   }, { timeout: 60_000 });
 }
 
-async function launchFreshPcAccount(profileDir, usedNumbers) {
+async function launchFreshPcAccount(profileDir, usedNumbers, dc = 2) {
   for (let attempt = 1; attempt <= 4; attempt++) {
     let num;
     do {
-      num = `999662${Math.floor(1000 + Math.random() * 8998)}`;
+      num = `99966${dc}${Math.floor(1000 + Math.random() * 8998)}`;
     } while (usedNumbers.has(num));
     usedNumbers.add(num);
     fs.rmSync(profileDir, { recursive: true, force: true });
@@ -1130,7 +1130,7 @@ async function main() {
   }
   log(`Accounts ready: A=${meA.uid} (@${meA.username}), B=${meB.uid} (@${meB.username})`);
 
-  const pcC = await launchFreshPcAccount(PC_PROFILE_C, usedNumbers);
+  const pcC = await launchFreshPcAccount(PC_PROFILE_C, usedNumbers, accounts.dc || 2);
   const meC = await pcWhoami(pcC.page);
   check('setup: 3rd Test DC account (Admin C) logged in', Boolean(meC && meC.uid !== '0'), JSON.stringify(meC));
 
