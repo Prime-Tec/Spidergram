@@ -8457,7 +8457,18 @@ public final class SpiderE2E {
         check("A1 backup key verifies", SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigBackup, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
         check("A1 desktop sig rejected on android", !SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigDesktop, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
         check("A1 foreign sig rejected", !SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigForeign, SpiderUpdateVerify.PLATFORM_ANDROID, pKey.publicKey, bKey.publicKey), null);
-        check("A1 placeholder zero keys fail closed", !SpiderUpdateVerify.verify(sampleManifest, sigPrimary, SpiderUpdateVerify.PLATFORM_ANDROID), null);
+        check("A1 release keys configured", SpiderUpdateVerify.hasConfiguredKeys(), null);
+        check("A1 explicit zero keys fail closed", !SpiderUpdateVerify.verifyWithKeys(sampleManifest, sigPrimary, SpiderUpdateVerify.PLATFORM_ANDROID, new byte[32], new byte[32]), null);
+        check("A1 embedded keys reject foreign/empty/bad sigs",
+                !SpiderUpdateVerify.verify(sampleManifest, sigPrimary, SpiderUpdateVerify.PLATFORM_ANDROID)
+                && !SpiderUpdateVerify.verify(sampleManifest, new byte[0], SpiderUpdateVerify.PLATFORM_ANDROID)
+                && !SpiderUpdateVerify.verify(sampleManifest, "bad".getBytes(StandardCharsets.UTF_8), SpiderUpdateVerify.PLATFORM_ANDROID),
+                null);
+        check("A1 owner UID bound and hidden for non-owner",
+                SpiderUpdateSignerActivity.OWNER_UID == 1203234477L
+                && !SpiderUpdateSignerActivity.isVisibleForAccount(0)
+                && !SpiderUpdateSignerActivity.canOpenForAccount(0),
+                null);
 
         // 2. A3 Archive: store record under real Android Keystore + SQLite and read back
         byte[] testWireId = new byte[16];
